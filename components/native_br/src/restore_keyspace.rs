@@ -5319,8 +5319,7 @@ impl BackupCluster {
                     .values()
                     .filter(|file| file.is_columnar_file() && file.get_level() == 2)
                     .map(|file| file.get_snap_version())
-                    .max()
-                    .unwrap_or_default();
+                    .fold(source.meta.columnar_l2_snap_version, cmp::max);
 
                 if retention.retain_fts {
                     sstables_cnt += Self::copy_retained_fts(&source.meta, &mut meta);

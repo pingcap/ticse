@@ -4577,21 +4577,35 @@ impl ShardDataCore {
             .unwrap_or_else(SnapVersion::zero)
     }
 
-    pub(crate) fn is_upper_columnar_file_selectable(&self, version: SnapVersion) -> bool {
-        let (vec_ver, fts_ver) = (
+    pub(crate) fn upper_columnar_selectable_watermarks(&self) -> (SnapVersion, SnapVersion) {
+        (
             self.min_vec_index_version(),
             self.fts_levels.l0_snap_version,
-        );
+        )
+    }
+
+    pub(crate) fn is_upper_columnar_file_selectable(
+        version: SnapVersion,
+        vec_ver: SnapVersion,
+        fts_ver: SnapVersion,
+    ) -> bool {
         (vec_ver.is_zero() || vec_ver >= version) && (fts_ver.is_zero() || fts_ver >= version)
     }
 
     pub(crate) fn has_selectable_columnar_major_files(&self) -> bool {
-        !self.col_levels.levels[2].files.is_empty()
-            || self.col_levels.levels[..2].iter().any(|l| {
-                l.files
-                    .iter()
-                    .any(|f| self.is_upper_columnar_file_selectable(f.get_snap_version().unwrap()))
+        if !self.col_levels.levels[2].files.is_empty() {
+            return true;
+        }
+        let (vec_ver, fts_ver) = self.upper_columnar_selectable_watermarks();
+        self.col_levels.levels[..2].iter().any(|l| {
+            l.files.iter().any(|f| {
+                Self::is_upper_columnar_file_selectable(
+                    f.get_snap_version().unwrap(),
+                    vec_ver,
+                    fts_ver,
+                )
             })
+        })
     }
 
     pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {

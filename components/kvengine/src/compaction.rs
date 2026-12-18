@@ -1752,21 +1752,29 @@ impl Engine {
         runner.run();
     }
 
+    #[cfg(test)]
     pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+        self.compact_inner(shard).await.0
+    }
+
+    async fn compact_inner(&self, shard: Arc<Shard>) -> (Option<Result<pb::ChangeSet>>, bool) {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag;
                 "active" => shard.is_active(),
                 "initial_flushed" => shard.get_initial_flushed(),
             );
-            return None;
+            return (None, false);
         }
         fail_point!("before_kvengine_compact");
         store_bool(&shard.compacting, true);
-        fail_point!("kvengine_compact", |_| Some(Err(
-            FallbackLocalCompactorDisabled
-        )));
-        match shard.get_compaction_priority() {
+        let priority = shard.get_compaction_priority();
+        let is_columnar_l2_gc = matches!(priority, Some(CompactionPriority::ColumnarL2Gc { .. }));
+        fail_point!("kvengine_compact", |_| (
+            Some(Err(FallbackLocalCompactorDisabled)),
+            is_columnar_l2_gc,
+        ));
+        let result = match priority {
             Some(CompactionPriority::L0 {
                 file_candidate,
                 size_triggered,
@@ -1849,17 +1857,16 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L2_GC])
                     .inc();
-                let result = self
+                let mut result = self
                     .trigger_columnar_major_compaction_from_col(&shard, schema_version, true)
-                    .await?;
-                let mut cs = result.inspect_err(|err| {
-                    warn!("{} columnar L2 GC failed, retry on next GC tick", tag; "err" => ?err);
-                }).ok()?;
-                // The level-2 worker marks every rewrite as manual. A GC result
-                // must never acknowledge a concurrent manual request.
-                cs.mut_columnar_compaction()
-                    .set_is_manual_major_compaction(false);
-                Some(Ok(cs))
+                    .await;
+                if let Some(Ok(cs)) = &mut result {
+                    // The level-2 worker marks every rewrite as manual. A GC result
+                    // must never acknowledge a concurrent manual request.
+                    cs.mut_columnar_compaction()
+                        .set_is_manual_major_compaction(false);
+                }
+                result
             }
             Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
@@ -1942,7 +1949,8 @@ impl Engine {
                 store_bool(&shard.compacting, false);
                 None
             }
-        }
+        };
+        (result, is_columnar_l2_gc)
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
@@ -4238,6 +4246,11 @@ impl Engine {
         }
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
+        let (vec_ver, fts_ver) = if l2_only {
+            (SnapVersion::zero(), SnapVersion::zero())
+        } else {
+            data.upper_columnar_selectable_watermarks()
+        };
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             if l2_only && level != 2 {
                 continue;
@@ -4245,7 +4258,9 @@ impl Engine {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
-                    if !data.is_upper_columnar_file_selectable(version) {
+                    if !crate::shard::ShardDataCore::is_upper_columnar_file_selectable(
+                        version, vec_ver, fts_ver,
+                    ) {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -9175,6 +9190,7 @@ pub(crate) enum CompactMsg {
     Finish {
         task_id: u64,
         id_ver: IdVer,
+        is_columnar_l2_gc: bool,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
     },
@@ -9274,8 +9290,9 @@ impl CompactRunner {
                 CompactMsg::Finish {
                     task_id,
                     id_ver,
+                    is_columnar_l2_gc,
                     result,
-                } => self.compaction_finished(id_ver, task_id, *result),
+                } => self.compaction_finished(id_ver, task_id, is_columnar_l2_gc, *result),
 
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
@@ -9353,11 +9370,12 @@ impl CompactRunner {
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let (result, is_columnar_l2_gc) = engine.compact_inner(shard).await;
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
-                    result,
+                    is_columnar_l2_gc,
+                    result: Box::new(result),
                 });
             }));
     }
@@ -9366,6 +9384,7 @@ impl CompactRunner {
         &mut self,
         id_ver: IdVer,
         task_id: u64,
+        is_columnar_l2_gc: bool,
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
@@ -9396,6 +9415,7 @@ impl CompactRunner {
             return;
         }
 
+        let mut need_refresh_l2_gc = false;
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9421,6 +9441,7 @@ impl CompactRunner {
                     .with_label_values(&["local_compaction_disabled"])
                     .inc();
                 error!("shard {} local compaction disabled, no need retry", tag);
+                need_refresh_l2_gc = is_columnar_l2_gc;
                 true
             }
             Some(Err(CompactionNotRetryable(e))) => {
@@ -9428,6 +9449,7 @@ impl CompactRunner {
                     .with_label_values(&["not_retryable"])
                     .inc();
                 error!("shard {} compaction failed {}, not retryable", tag, e);
+                need_refresh_l2_gc = is_columnar_l2_gc;
                 true
             }
             Some(Err(TableError(table::Error::SchemaOutOfDate(info)))) => {
@@ -9440,6 +9462,8 @@ impl CompactRunner {
                         shard.set_outdated_schema_ver(info.schema_ver);
                         self.engine.refresh_shard_states(&shard);
                     }
+                } else {
+                    need_refresh_l2_gc = is_columnar_l2_gc;
                 }
                 self.schedule_pending_compaction();
                 true
@@ -9448,9 +9472,18 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["failure"])
                     .inc();
-                error!("shard {} compaction failed {}, retrying", tag, e);
-                self.compact(id_ver);
-                false
+                if is_columnar_l2_gc {
+                    warn!(
+                        "shard {} columnar L2 GC failed {}, retry on next GC tick",
+                        tag, e
+                    );
+                    need_refresh_l2_gc = true;
+                    true
+                } else {
+                    error!("shard {} compaction failed {}, retrying", tag, e);
+                    self.compact(id_ver);
+                    false
+                }
             }
             None => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9469,7 +9502,13 @@ impl CompactRunner {
         if need_reset_compacting {
             let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok();
             if let Some(shard) = shard {
+                if need_refresh_l2_gc {
+                    self.engine.refresh_shard_states(&shard);
+                }
                 store_bool(&shard.compacting, false);
+            }
+            if need_refresh_l2_gc {
+                self.schedule_pending_compaction();
             }
         }
     }
@@ -9928,7 +9967,7 @@ mod tests {
 
         // The old future can first run after Clear reset this flag.
         store_bool(&shard.compacting, true);
-        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        runner.compaction_finished(id_ver, 1, false, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
@@ -9956,7 +9995,7 @@ mod tests {
         // Like a concurrent flush, publish work independently of Finish. A
         // state refresh on this empty shard would erase the file-GC candidate.
         assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
-        runner.compaction_finished(id_ver, 1, None);
+        runner.compaction_finished(id_ver, 1, false, None);
         assert!(matches!(
             shard.get_compaction_priority(),
             Some(CompactionPriority::L0 {
@@ -9998,7 +10037,7 @@ mod tests {
                 runner
                     .running
                     .insert(id_ver, RunningCompaction { task_id, obsolete });
-                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
+                runner.compaction_finished(id_ver, task_id, false, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
                 });
