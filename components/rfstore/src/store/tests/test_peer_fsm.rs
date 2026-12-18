@@ -5302,44 +5302,47 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     mark_shutdown();
 }
 
-fn setup_empty_columnar_peer_env(
-    table_id: i64,
-) -> (PeerFsm, RaftContext, TempDir, Arc<kvengine::Shard>) {
-    let (mut fsm, raft_ctx, tmp_dir) = build_test_env(TestConfig::default());
+#[test]
+fn test_columnar_l2_gc_and_empty_manual_peer_ordering() {
+    use kvengine::{
+        MANUAL_MAJOR_COMPACTION as MMC, MANUAL_MAJOR_COMPACTION_DISABLE as MMC_OFF,
+        MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR as MMC_COL,
+        dfs::{FileType, Options as DfsOpts},
+        table::fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_columnar},
+        },
+    };
+
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _tmp) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.r.state = Leader;
-    let region_id = fsm.peer.region().get_id();
-    let kv = raft_ctx.global.engines.kv.clone();
-    kv.set_build_columnar(true);
-    let shard = kv.get_shard(region_id).unwrap();
-
-    let mut col_info = kvengine::table::columnar::new_int_handle_column_info();
-    col_info.set_column_id(1);
-    let schema = Schema::new(SchemaBuf::new(
-        table_id,
-        kvengine::table::columnar::new_int_handle_column_info(),
-        kvengine::table::columnar::new_version_column_info(),
-        vec![col_info],
-        vec![],
-        0,
-        vec![],
-        vec![],
-        ::schema::schema::StorageClassSpec::default(),
-        None,
-    ));
-    let schema_id = 1001;
-    let schema_bytes: bytes::Bytes =
-        build_schema_file(shard.keyspace_id, 10, vec![schema], 0).into();
-    kv.fs
-        .get_runtime()
-        .block_on(kv.fs.create(
-            schema_id,
-            schema_bytes,
-            kvengine::dfs::Options::default().with_type(kvengine::dfs::FileType::Schema),
-        ))
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    ctx.cfg.maintenance_tick_interval = ctx.cfg.raft_base_tick_interval;
+    fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
+    let kv = ctx.global.engines.kv.clone();
+    let shard = kv.get_shard(fsm.peer.region().get_id()).unwrap();
+    let schema = SchemaBuilder::<IntPk>::new(40)
+        .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
+        .schema();
+    let (fs, rt) = (&kv.fs, kv.fs.get_runtime());
+    let sb: bytes::Bytes = build_schema_file(shard.keyspace_id, 10, vec![schema.clone()], 0).into();
+    rt.block_on(fs.create(1001, sb, DfsOpts::default().with_type(FileType::Schema)))
         .unwrap();
-
+    let put_col = |id: u64, lvl: usize, snap: u64, k: i64, del: bool| {
+        let ver = if del { 100 } else { 200 };
+        let b = new_columnar(id, snap)
+            .table::<IntPk>(&schema, |r| r(k, ver, del, |d| d(k)))
+            .finish_as_bytes();
+        let opts = DfsOpts::default().with_type(FileType::Columnar);
+        rt.block_on(fs.create(id, b.clone(), opts)).unwrap();
+        let mem = Arc::new(kvengine::table::file::InMemFile::new(id, b));
+        let f =
+            kvengine::table::columnar::ColumnarFile::open(mem, None, Default::default()).unwrap();
+        f.to_columnar_create(lvl)
+    };
     let mut seq = shard.get_meta_sequence();
-    let mut apply_both = |mut cs: kvenginepb::ChangeSet| {
+    let mut apply_both = |fsm: &mut PeerFsm, mut cs: kvenginepb::ChangeSet| {
         seq += 1;
         cs.set_sequence(seq);
         fsm.peer
@@ -5348,254 +5351,730 @@ fn setup_empty_columnar_peer_env(
             .as_mut()
             .unwrap()
             .apply_change_set(&cs);
-        let prepared = kv.prepare_change_set(cs, Default::default()).unwrap();
-        kv.apply_change_set(&prepared).unwrap();
+        let prep = kv.prepare_change_set(cs, Default::default()).unwrap();
+        kv.apply_change_set(&prep).unwrap();
     };
-
-    let mut schema_cs = kvengine::new_change_set(shard.id, shard.ver);
-    let sm = schema_cs.mut_update_schema_meta();
-    sm.set_keyspace_id(shard.keyspace_id);
-    sm.set_file_id(schema_id);
-    sm.set_version(10);
-    apply_both(schema_cs);
-
-    let mut col_cs = kvengine::new_change_set(shard.id, shard.ver);
-    let comp = col_cs.mut_columnar_compaction();
-    comp.set_target_level(2);
-    comp.set_snap_version(20);
-    comp.set_columnar_table_ids(vec![table_id]);
-    apply_both(col_cs);
-
+    let mut scs = kvengine::new_change_set(shard.id, shard.ver);
+    let sm = scs.mut_update_schema_meta();
+    (sm.keyspace_id, sm.file_id, sm.version) = (shard.keyspace_id, 1001, 10);
+    apply_both(&mut fsm, scs);
+    let mut ics = kvengine::new_change_set(shard.id, shard.ver);
+    let ic = ics.mut_columnar_compaction();
+    (ic.target_level, ic.snap_version) = (2, 20);
+    ic.set_columnar_table_ids(vec![40]);
+    apply_both(&mut fsm, ics);
+    kv.opts.set_build_columnar(true);
     kv.set_shard_active(shard.id, true);
-    let last_idx = fsm.peer.raft_group.raft.raft_log.last_index();
-    let mut apply_state = fsm.peer.get_store().apply_state();
-    apply_state.applied_index = last_idx;
-    fsm.peer.mut_store().set_applied_state(apply_state);
-    (fsm, raft_ctx, tmp_dir, shard)
-}
-
-#[test]
-fn test_empty_manual_columnar_proposal_fenced_and_ordered() {
-    ::test_util::init_log_for_test();
-    let (mut fsm, mut raft_ctx, _tmp_dir, shard) = setup_empty_columnar_peer_env(40);
-    let kv = raft_ctx.global.engines.kv.clone();
-
-    let trigger_empty_completion = |fsm: &mut PeerFsm| {
-        shard.set_property(
-            kvengine::MANUAL_MAJOR_COMPACTION,
-            kvengine::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
-        );
+    let sync = |fsm: &mut PeerFsm| {
+        let mut st = fsm.peer.get_store().apply_state();
+        st.applied_index = fsm.peer.raft_group.raft.raft_log.last_index();
+        fsm.peer.mut_store().set_applied_state(st);
+    };
+    let tick = |fsm: &mut PeerFsm, ctx: &mut RaftContext| {
+        fsm.ticker.schedule(PEER_TICK_MAINTENANCE);
+        tick_peer(fsm, ctx);
+    };
+    let set_mm = |fsm: &mut PeerFsm, val: &[u8]| {
+        shard.set_property(MMC, val);
         fsm.peer
             .mut_store()
             .shard_meta
             .as_mut()
             .unwrap()
-            .set_property(
-                kvengine::MANUAL_MAJOR_COMPACTION,
-                kvengine::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
-            );
-        kv.refresh_shard_states(&shard);
-        let start = std::time::Instant::now();
-        while !shard.has_pending_empty_manual_columnar() {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "timed out waiting for empty manual completion guard"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut cs = kvengine::new_change_set(shard.id, shard.ver);
-        cs.set_property_key(kvengine::MANUAL_MAJOR_COMPACTION.to_string());
-        cs.set_property_value(kvengine::MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
-        cs
+            .set_property(MMC, val);
     };
+    let last_idx = |fsm: &PeerFsm| fsm.peer.raft_group.raft.raft_log.last_index();
+    let meta_l2_ver = |fsm: &PeerFsm| {
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .columnar_l2_snap_version
+            .into_inner()
+    };
+    sync(&mut fsm);
 
-    // 1. Newer row-store manual request fences and rejects stale empty completion.
-    let stale_cs = trigger_empty_completion(&mut fsm);
-    let before = raft_ctx.raft_metrics.propose.change_set.get();
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.on_manual_major_compact(true, false, Callback::None);
-        handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
-            stale_cs,
-            Callback::None,
-        ))]);
+    // 1. Two consecutive empty manual requests complete once each and keep
+    //    watermark 20.
+    for _ in 0..2 {
+        set_mm(&mut fsm, MMC_COL);
+        let before = last_idx(&fsm);
+        tick(&mut fsm, &mut ctx);
+        assert_eq!(last_idx(&fsm), before + 1);
+        tick(&mut fsm, &mut ctx);
+        assert_eq!(last_idx(&fsm), before + 1);
+        sync(&mut fsm);
+        set_mm(&mut fsm, MMC_OFF);
+        assert_eq!(meta_l2_ver(&fsm), 20);
     }
-    assert_eq!(raft_ctx.raft_metrics.propose.change_set.get(), before);
-    assert!(!shard.has_pending_empty_manual_columnar());
-    assert_eq!(kv.is_shard_compacting(shard.id), Some(false));
 
-    let last_idx = fsm.peer.raft_group.raft.raft_log.last_index();
-    let mut apply_state = fsm.peer.get_store().apply_state();
-    apply_state.applied_index = last_idx;
-    fsm.peer.mut_store().set_applied_state(apply_state);
+    // 2. Build disabled defers; re-enabling resumes on next tick.
+    set_mm(&mut fsm, MMC_COL);
+    kv.opts.set_build_columnar(false);
+    let before = last_idx(&fsm);
+    tick(&mut fsm, &mut ctx);
+    assert_eq!(last_idx(&fsm), before);
+    kv.opts.set_build_columnar(true);
+    tick(&mut fsm, &mut ctx);
+    assert_eq!(last_idx(&fsm), before + 1);
+    sync(&mut fsm);
 
-    // 2. Repeated columnar request bumps generation and rejects stale empty
-    //    completion.
-    let stale_gen_cs = trigger_empty_completion(&mut fsm);
-    shard.set_property(
-        kvengine::MANUAL_MAJOR_COMPACTION,
-        kvengine::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
-    );
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
-            stale_gen_cs,
-            Callback::None,
-        ))]);
-    }
-    assert_eq!(raft_ctx.raft_metrics.propose.change_set.get(), before);
-    assert!(!shard.has_pending_empty_manual_columnar());
-    assert_eq!(kv.is_shard_compacting(shard.id), Some(false));
-
-    // 3. Clear columnar in metadata rejects stale empty completion and preserves
-    //    watermark 0.
-    let stale_clear_cs = trigger_empty_completion(&mut fsm);
+    // 3. In-flight row request and clear_columnar block completion without
+    //    restoring watermark 0.
+    set_mm(&mut fsm, MMC_COL);
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_manual_major_compact(true, false, Callback::None);
+    let after_row = last_idx(&fsm);
+    tick(&mut fsm, &mut ctx);
+    assert_eq!(last_idx(&fsm), after_row);
+    sync(&mut fsm);
+    set_mm(&mut fsm, MMC_COL);
     fsm.peer
         .mut_store()
         .shard_meta
         .as_mut()
         .unwrap()
         .columnar_l2_snap_version = 0.into();
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
-            stale_clear_cs,
-            Callback::None,
-        ))]);
-    }
-    assert_eq!(raft_ctx.raft_metrics.propose.change_set.get(), before);
-    assert_eq!(
-        fsm.peer
-            .get_store()
-            .shard_meta
-            .as_ref()
-            .unwrap()
-            .columnar_l2_snap_version
-            .into_inner(),
-        0
-    );
-    assert!(!shard.has_pending_empty_manual_columnar());
-    assert_eq!(kv.is_shard_compacting(shard.id), Some(false));
-
-    // 4. Matching state proposes the ordered property clear and keeps watermark
-    //    intact.
+    tick(&mut fsm, &mut ctx);
+    assert_eq!(last_idx(&fsm), after_row);
     fsm.peer
         .mut_store()
         .shard_meta
         .as_mut()
         .unwrap()
         .columnar_l2_snap_version = 20.into();
-    let valid_cs = trigger_empty_completion(&mut fsm);
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
-            valid_cs.clone(),
+    set_mm(&mut fsm, MMC_OFF);
+
+    // 4. Coexisting L0/L1 + in-flight Raft entries still allow L2 GC; stale meta
+    //    rejects it.
+    let mut acs = kvengine::new_change_set(shard.id, shard.ver);
+    let ac = acs.mut_columnar_compaction();
+    (ac.target_level, ac.snap_version) = (2, 20);
+    for (id, l, sv, k, d) in [
+        (2001, 2, 20, 1, true),
+        (2003, 1, 25, 2, false),
+        (2004, 0, 30, 3, false),
+    ] {
+        ac.mut_columnar_change()
+            .mut_columnar_creates()
+            .push(put_col(id, l, sv, k, d));
+    }
+    apply_both(&mut fsm, acs);
+    let mut gs = txn_types::GcState::default(shard.keyspace_id);
+    (gs.is_keyspace_level_gc, gs.gc_safe_point) = (true, 200.into());
+    let mut gm = collections::HashMap::default();
+    gm.insert(shard.keyspace_id, gs);
+    let states = txn_types::ClusterGcStates::new(gm, tikv_util::time::Instant::now());
+    kv.update_cluster_gc_states_cache(states);
+
+    let mut gcs = kvengine::new_change_set(shard.id, shard.ver);
+    let gc = gcs.mut_columnar_compaction();
+    (gc.target_level, gc.snap_version) = (2, 20);
+    let mut del = kvenginepb::ColumnarDelete::new();
+    (del.id, del.level) = (2001, 2);
+    gc.mut_columnar_change().mut_columnar_deletes().push(del);
+    shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+
+    let mut st = fsm.peer.get_store().apply_state();
+    st.applied_index = st.applied_index.saturating_sub(1);
+    fsm.peer.mut_store().set_applied_state(st);
+    let before = ctx.raft_metrics.propose.change_set.get();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
             Callback::None,
-        ))]);
-    }
-    assert_eq!(raft_ctx.raft_metrics.propose.change_set.get(), before + 1);
-    let mut entry = raft::eraftpb::Entry::default();
-    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
-    entry.set_term(fsm.peer.term());
-    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
-    {
-        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, valid_cs, false),
-            PreprocessResult::Ok
-        ));
-    }
-    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
-    assert_eq!(meta.columnar_l2_snap_version.into_inner(), 20);
-    assert_eq!(
-        meta.get_property(kvengine::MANUAL_MAJOR_COMPACTION)
-            .as_deref(),
-        Some(kvengine::MANUAL_MAJOR_COMPACTION_DISABLE)
+        )],
     );
-    kv.finish_empty_manual_columnar_compaction(shard.id, shard.ver, true);
-    assert!(!shard.has_pending_empty_manual_columnar());
-    assert_eq!(kv.is_shard_compacting(shard.id), Some(false));
+    assert_eq!(ctx.raft_metrics.propose.change_set.get(), before + 1);
+
+    sync(&mut fsm);
+    let saved_meta = fsm.peer.get_store().shard_meta.clone();
+    let promo = put_col(2005, 2, 30, 8, false);
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.columnar_l2_snap_version = 30.into();
+    meta.add_file(2005, kvengine::FileMeta::from_columnar_table(&promo));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(ctx.raft_metrics.propose.change_set.get(), before + 1);
+    assert_eq!(meta_l2_ver(&fsm), 30);
+
+    // Replay of an already-applied L2 GC is rejected by baseline file-existence
+    // dedup.
+    fsm.peer.mut_store().shard_meta = saved_meta;
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut entry = raft::eraftpb::Entry::default();
+    entry.index = meta.seq + 1;
+    entry.term = fsm.peer.term();
+    let mut pctx = PreprocessContext::from_raft_context(&mut ctx);
+    let res = PreprocessRef::from_peer(&mut fsm.peer).preprocess_change_set(
+        &mut pctx,
+        &entry,
+        gcs.clone(),
+        false,
+    );
+    assert!(matches!(res, PreprocessResult::Ok));
+    entry.index += 1;
+    let res = PreprocessRef::from_peer(&mut fsm.peer)
+        .preprocess_change_set(&mut pctx, &entry, gcs, false);
+    assert!(matches!(
+        res,
+        PreprocessResult::Rejected {
+            reason: RejectedReason::Duplicated,
+            ..
+        }
+    ));
+    assert_eq!(meta_l2_ver(&fsm), 20);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::remove_table(false)]
+#[case::file_id_zero(true)]
+fn test_columnar_l2_gc_proposal_fence(#[case] file_id_zero: bool) {
+    use kvengine::{
+        dfs::{FileType, Options as DfsOpts},
+        table::fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_columnar},
+        },
+    };
+
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _tmp) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let kv = ctx.global.engines.kv.clone();
+    let shard = kv.get_shard(fsm.peer.region().get_id()).unwrap();
+    let schema = SchemaBuilder::<IntPk>::new(40)
+        .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
+        .schema();
+    let (fs, rt) = (&kv.fs, kv.fs.get_runtime());
+    let sb: bytes::Bytes = build_schema_file(shard.keyspace_id, 10, vec![schema.clone()], 0).into();
+    rt.block_on(fs.create(1001, sb, DfsOpts::default().with_type(FileType::Schema)))
+        .unwrap();
+    let put_col = |id: u64, lvl: usize, snap: u64, k: i64, del: bool| {
+        let ver = if del { 100 } else { 200 };
+        let b = new_columnar(id, snap)
+            .table::<IntPk>(&schema, |r| r(k, ver, del, |d| d(k)))
+            .finish_as_bytes();
+        let opts = DfsOpts::default().with_type(FileType::Columnar);
+        rt.block_on(fs.create(id, b.clone(), opts)).unwrap();
+        let mem = Arc::new(kvengine::table::file::InMemFile::new(id, b));
+        let f =
+            kvengine::table::columnar::ColumnarFile::open(mem, None, Default::default()).unwrap();
+        f.to_columnar_create(lvl)
+    };
+    let mut seq = shard.get_meta_sequence();
+    let mut apply_both = |fsm: &mut PeerFsm, mut cs: kvenginepb::ChangeSet| {
+        seq += 1;
+        cs.set_sequence(seq);
+        fsm.peer
+            .mut_store()
+            .shard_meta
+            .as_mut()
+            .unwrap()
+            .apply_change_set(&cs);
+        let prep = kv.prepare_change_set(cs, Default::default()).unwrap();
+        kv.apply_change_set(&prep).unwrap();
+    };
+    let mut scs = kvengine::new_change_set(shard.id, shard.ver);
+    let sm = scs.mut_update_schema_meta();
+    (sm.keyspace_id, sm.file_id, sm.version) = (shard.keyspace_id, 1001, 10);
+    apply_both(&mut fsm, scs);
+    let mut acs = kvengine::new_change_set(shard.id, shard.ver);
+    let ac = acs.mut_columnar_compaction();
+    (ac.target_level, ac.snap_version) = (2, 20);
+    ac.set_columnar_table_ids(vec![40]);
+    for (id, l, sv, k, d) in [(2001, 2, 20, 1, true), (2003, 1, 25, 2, false)] {
+        ac.mut_columnar_change()
+            .mut_columnar_creates()
+            .push(put_col(id, l, sv, k, d));
+    }
+    apply_both(&mut fsm, acs);
+    kv.opts.set_build_columnar(true);
+    kv.set_shard_active(shard.id, true);
+    let mut gs = txn_types::GcState::default(shard.keyspace_id);
+    (gs.is_keyspace_level_gc, gs.gc_safe_point) = (true, 200.into());
+    let mut gm = collections::HashMap::default();
+    gm.insert(shard.keyspace_id, gs);
+    kv.update_cluster_gc_states_cache(txn_types::ClusterGcStates::new(
+        gm,
+        tikv_util::time::Instant::now(),
+    ));
+
+    let mut gcs = kvengine::new_change_set(shard.id, shard.ver);
+    let gc = gcs.mut_columnar_compaction();
+    (gc.target_level, gc.snap_version) = (2, 20);
+    let mut del = kvenginepb::ColumnarDelete::new();
+    (del.id, del.level) = (2001, 2);
+    gc.mut_columnar_change().mut_columnar_deletes().push(del);
+
+    let sync = |fsm: &mut PeerFsm| {
+        let mut st = fsm.peer.get_store().apply_state();
+        st.applied_index = fsm.peer.raft_group.raft.raft_log.last_index();
+        fsm.peer.mut_store().set_applied_state(st);
+    };
+    let last_idx = |fsm: &PeerFsm| fsm.peer.raft_group.raft.raft_log.last_index();
+    sync(&mut fsm);
+
+    // applied_index_term != peer.term rejects L2 GC until the new leader applies
+    // its term.
+    shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    let saved_term = fsm.peer.raft_group.raft.term;
+    fsm.peer.raft_group.raft.term = saved_term + 1;
+    let before = last_idx(&fsm);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(last_idx(&fsm), before);
+    fsm.peer.raft_group.raft.term = saved_term;
+
+    // In-flight normal write, row flush, and row compaction do not advance the
+    // columnar meta fence.
+    let write_req = pessimistic_lock_request(&fsm);
+    let mut flush_cs = kvengine::new_change_set(shard.id, shard.ver);
+    flush_cs.mut_flush().set_version(100);
+    let mut compact_cs = kvengine::new_change_set(shard.id, shard.ver);
+    compact_cs.mut_compaction();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![
+            PeerMsg::RaftCommand(RaftCommand::new(
+                write_req,
+                TraceContext::default(),
+                Callback::None,
+            )),
+            PeerMsg::GenerateEngineChangeSet(flush_cs, Callback::None),
+            PeerMsg::GenerateEngineChangeSet(compact_cs, Callback::None),
+        ],
+    );
+    let after_row_ops = last_idx(&fsm);
+    assert_eq!(after_row_ops, before + 3);
+    assert_eq!(fsm.peer.last_columnar_meta_propose_index, 0);
+    shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(last_idx(&fsm), after_row_ops + 1);
+    assert_eq!(fsm.peer.last_columnar_meta_propose_index, after_row_ops + 1);
+    // A second L2 GC while the first ColumnarCompaction is in flight is fenced.
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(last_idx(&fsm), after_row_ops + 1);
+
+    // In-flight UpdateSchemaMeta (removing table or clearing file_id to 0) fences
+    // old L2 GC.
+    sync(&mut fsm);
+    shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    let new_schemas = if file_id_zero {
+        vec![]
+    } else {
+        vec![
+            SchemaBuilder::<IntPk>::new(41)
+                .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
+                .schema(),
+        ]
+    };
+    let sb11: bytes::Bytes = build_schema_file(shard.keyspace_id, 11, new_schemas, 0).into();
+    let sf11 =
+        SchemaFile::open(Arc::new(kvengine::table::file::InMemFile::new(1002, sb11))).unwrap();
+    let before_schema = last_idx(&fsm);
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_update_schema_file(sf11);
+    let schema_idx = last_idx(&fsm);
+    assert_eq!(schema_idx, before_schema + 1);
+    assert_eq!(fsm.peer.last_columnar_meta_propose_index, schema_idx);
+    let entry = &fsm
+        .peer
+        .raft_group
+        .raft
+        .raft_log
+        .entries(schema_idx, None, raft::GetEntriesContext::empty(false))
+        .unwrap()[0];
+    let mut cmd = RaftCmdRequest::default();
+    protobuf::Message::merge_from_bytes(&mut cmd, &entry.data).unwrap();
+    let log = rlog::CustomRaftLog::new_from_data(cmd.get_custom_request().get_data());
+    let proposed_cs = log.get_change_set().unwrap();
+    assert_eq!(
+        proposed_cs.get_update_schema_meta().get_file_id(),
+        if file_id_zero { 0 } else { 1002 }
+    );
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(last_idx(&fsm), schema_idx);
+
+    // In-flight ClearColumnar also fences old L2 GC.
+    sync(&mut fsm);
+    shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::ClearColumnar {
+            restore_version: None,
+        })],
+    );
+    let clear_idx = last_idx(&fsm);
+    assert_eq!(clear_idx, schema_idx + 1);
+    assert_eq!(fsm.peer.last_columnar_meta_propose_index, clear_idx);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            gcs.clone(),
+            Callback::None,
+        )],
+    );
+    assert_eq!(last_idx(&fsm), clear_idx);
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
 
-#[test]
-fn test_stale_columnar_l2_gc_rejected_when_meta_ahead_of_live_shard() {
+#[rstest]
+#[case::ingest_load_fts("load")]
+#[case::ingest_sst_fts("sst")]
+#[case::schema_v11_first("schema_first")]
+#[case::schema_v11_retry("schema_retry")]
+fn test_columnar_l2_gc_ingest_and_schema_recheck(#[case] mode: &str) {
+    use kvengine::{
+        dfs::{FileType, Options as DfsOpts},
+        table::fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_columnar, new_write_batch},
+        },
+    };
+
     ::test_util::init_log_for_test();
-    let (mut fsm, mut raft_ctx, _tmp_dir, shard) = setup_empty_columnar_peer_env(41);
-    let l2_file_id = 2001u64;
-    let promoted_id = 2002u64;
-
-    // Simulate prepare lag: ShardMeta has advanced to watermark 30 with an added
-    // disjoint L2 file, while applied_index == last_index and a stale GC for
-    // {l2_file_id} at watermark 20 arrives.
-    {
-        let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
-        meta.columnar_l2_snap_version = 30.into();
-        for (id, snap, small, big) in [
-            (l2_file_id, 20u64, b"k0".as_slice(), b"k2".as_slice()),
-            (promoted_id, 30u64, b"k8".as_slice(), b"k9".as_slice()),
-        ] {
-            let mut create = kvenginepb::ColumnarCreate::new();
-            create.set_id(id);
-            create.set_level(2);
-            create.set_smallest(small.to_vec());
-            create.set_biggest(big.to_vec());
-            create.set_snap_version(snap);
-            meta.add_file(id, kvengine::FileMeta::from_columnar_table(&create));
-        }
+    let mut region = initial_region(1, 1, 1);
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
+    let (engines, _tmp) =
+        new_test_engines_with_options(&region, |opt| opt.enable_columnar_gc = true);
+    let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let mut ctx = new_test_raft_ctx(engines, None);
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let kv = ctx.global.engines.kv.clone();
+    let shard = kv.get_shard(fsm.peer.region().get_id()).unwrap();
+    let is_ingest = mode == "load" || mode == "sst";
+    let mut sb_builder =
+        SchemaBuilder::<IntPk>::new(40).column(1, tidb_query_datatype::FieldTypeTp::LongLong);
+    if is_ingest {
+        sb_builder = sb_builder
+            .column(2, tidb_query_datatype::FieldTypeTp::String)
+            .fts_index(kvenginepb::fts::FullTextIndexDef {
+                index_id: 1,
+                col_id: 2,
+                parser_type: "STANDARD_V1".to_string(),
+                ..Default::default()
+            });
     }
-
-    let mut gc_cs = kvengine::new_change_set(shard.id, shard.ver);
-    {
-        let comp = gc_cs.mut_columnar_compaction();
-        comp.set_target_level(2);
-        comp.set_snap_version(20);
-        let mut del = kvenginepb::ColumnarDelete::new();
-        del.set_id(l2_file_id);
-        del.set_level(2);
-        comp.mut_columnar_change().mut_columnar_deletes().push(del);
-    }
-    assert!(kvengine::is_columnar_l2_gc(gc_cs.get_columnar_compaction()));
-
-    let before = raft_ctx.raft_metrics.propose.change_set.get();
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
-            gc_cs.clone(),
-            Callback::None,
-        ))]);
-    }
-    assert_eq!(raft_ctx.raft_metrics.propose.change_set.get(), before);
-
-    // Even if a stale GC result reached preprocess, ShardMeta rejects it as
-    // duplicated.
-    let mut entry = raft::eraftpb::Entry::default();
-    entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
-    entry.set_term(fsm.peer.term());
-    let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
-    {
-        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, gc_cs, false),
-            PreprocessResult::Rejected {
-                reason: RejectedReason::Duplicated,
-                ..
-            }
-        ));
-    }
-    assert_eq!(
+    let schema = sb_builder.schema();
+    let (fs, rt) = (&kv.fs, kv.fs.get_runtime());
+    let sb: bytes::Bytes = build_schema_file(shard.keyspace_id, 10, vec![schema.clone()], 0).into();
+    rt.block_on(fs.create(1001, sb, DfsOpts::default().with_type(FileType::Schema)))
+        .unwrap();
+    let put_col = |id: u64, lvl: usize, snap: u64, k: i64, del: bool| {
+        let ver = if del { 100 } else { 200 };
+        let b = new_columnar(id, snap)
+            .table::<IntPk>(&schema, |r| {
+                r(k, ver, del, |d| {
+                    d(k);
+                    if is_ingest {
+                        d("body");
+                    }
+                })
+            })
+            .finish_as_bytes();
+        rt.block_on(fs.create(
+            id,
+            b.clone(),
+            DfsOpts::default().with_type(FileType::Columnar),
+        ))
+        .unwrap();
+        let f = kvengine::table::columnar::ColumnarFile::open(
+            Arc::new(kvengine::table::file::InMemFile::new(id, b)),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        f.to_columnar_create(lvl)
+    };
+    let mut seq = shard.get_meta_sequence();
+    let mut apply_both = |fsm: &mut PeerFsm, mut cs: kvenginepb::ChangeSet| {
+        seq += 1;
+        cs.set_sequence(seq);
         fsm.peer
-            .get_store()
+            .mut_store()
             .shard_meta
-            .as_ref()
+            .as_mut()
             .unwrap()
-            .columnar_l2_snap_version
-            .into_inner(),
-        30
-    );
+            .apply_change_set(&cs);
+        let prep = kv.prepare_change_set(cs, Default::default()).unwrap();
+        kv.apply_change_set(&prep).unwrap();
+    };
+    let mut scs = kvengine::new_change_set(shard.id, shard.ver);
+    let sm = scs.mut_update_schema_meta();
+    (sm.keyspace_id, sm.file_id, sm.version) = (shard.keyspace_id, 1001, 10);
+    apply_both(&mut fsm, scs);
+    let mut acs = kvengine::new_change_set(shard.id, shard.ver);
+    let ac = acs.mut_columnar_compaction();
+    (ac.target_level, ac.snap_version) = (2, 20);
+    ac.set_columnar_table_ids(vec![40]);
+    for (id, l, sv, k, d) in [(2001, 2, 20, 1, true), (2003, 1, 25, 2, false)] {
+        ac.mut_columnar_change()
+            .mut_columnar_creates()
+            .push(put_col(id, l, sv, k, d));
+    }
+    if !is_ingest {
+        ac.mut_columnar_change()
+            .mut_columnar_creates()
+            .push(put_col(2002, 2, 20, 3, false));
+    }
+    apply_both(&mut fsm, acs);
+    if is_ingest {
+        let mut fcs = kvengine::new_change_set(shard.id, shard.ver);
+        let mut idx = kvenginepb::fts::TableIndexId::new();
+        (idx.table_id, idx.index_id) = (40, 1);
+        fcs.mut_fts_update().mut_add_tracked_indexes().push(idx);
+        fcs.mut_fts_update().set_set_snap_version(25);
+        apply_both(&mut fsm, fcs);
+        assert!(shard.fts_index_ready(40, 1));
+    }
+    kv.opts.set_build_columnar(true);
+    kv.set_shard_active(shard.id, true);
+    let mut gs = txn_types::GcState::default(shard.keyspace_id);
+    (gs.is_keyspace_level_gc, gs.gc_safe_point) = (true, 200.into());
+    let mut gm = collections::HashMap::default();
+    gm.insert(shard.keyspace_id, gs);
+    kv.update_cluster_gc_states_cache(txn_types::ClusterGcStates::new(
+        gm,
+        tikv_util::time::Instant::now(),
+    ));
+    let (_, receiver) = ctx
+        .global
+        .engines
+        .meta_change_channel
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap();
+    assert!(shard.check_need_columnar_gc(200));
+    kv.trigger_compact(shard.id_ver());
+    let StoreMsg::GenerateEngineChangeSet(gcs, _) =
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+    else {
+        panic!("expected columnar L2 GC change set");
+    };
+    assert!(kvengine::is_columnar_l2_gc(gcs.get_columnar_compaction()));
+    if !is_ingest {
+        assert!(
+            !gcs.get_columnar_compaction()
+                .get_columnar_change()
+                .get_columnar_creates()
+                .is_empty()
+        );
+    }
 
+    let sync = |fsm: &mut PeerFsm| {
+        let mut st = fsm.peer.get_store().apply_state();
+        st.applied_index = fsm.peer.raft_group.raft.raft_log.last_index();
+        fsm.peer.mut_store().set_applied_state(st);
+    };
+    let last_idx = |fsm: &PeerFsm| fsm.peer.raft_group.raft.raft_log.last_index();
+    let preprocess = |fsm: &mut PeerFsm, ctx: &mut RaftContext, idx| {
+        let entry = fsm
+            .peer
+            .raft_group
+            .raft
+            .raft_log
+            .entries(idx, None, raft::GetEntriesContext::empty(false))
+            .unwrap()
+            .remove(0);
+        let mut pctx = PreprocessContext::from_raft_context(ctx);
+        assert!(matches!(
+            PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut pctx, &entry),
+            PreprocessResult::Ok
+        ));
+        let mut cmd = RaftCmdRequest::default();
+        protobuf::Message::merge_from_bytes(&mut cmd, &entry.data).unwrap();
+        let mut cs = rlog::CustomRaftLog::new_from_data(cmd.get_custom_request().get_data())
+            .get_change_set()
+            .unwrap();
+        cs.sequence = entry.index;
+        cs
+    };
+    for _ in 0..4 {
+        let req = pessimistic_lock_request(&fsm);
+        handle_peer_msgs(
+            &mut fsm,
+            &mut ctx,
+            vec![PeerMsg::RaftCommand(RaftCommand::new(
+                req,
+                TraceContext::default(),
+                Callback::None,
+            ))],
+        );
+    }
+    sync(&mut fsm);
+    let before = last_idx(&fsm);
+
+    if is_ingest {
+        let mut iter = new_write_batch()
+            .table::<IntPk>(&schema, |row| {
+                row.v1(12, 201, |d| {
+                    d(12i64);
+                    d("new");
+                })
+            })
+            .finish();
+        let mut ics = kv
+            .build_ingest_files(
+                shard.id,
+                shard.ver,
+                &mut *iter,
+                b"ingest-1".to_vec(),
+                fsm.peer.get_store().shard_meta.clone().unwrap(),
+            )
+            .unwrap();
+        if mode == "sst" {
+            let mut builder = rlog::CustomBuilder::new();
+            builder.set_change_set(&ics);
+            let mut cmd = pessimistic_lock_request(&fsm);
+            cmd.set_custom_request(builder.build());
+            handle_peer_msgs(
+                &mut fsm,
+                &mut ctx,
+                vec![PeerMsg::RaftCommand(RaftCommand::new(
+                    cmd,
+                    TraceContext::default(),
+                    Callback::None,
+                ))],
+            );
+        } else {
+            ics.mut_ingest_files().clear_properties();
+            ics.mut_ingest_files().set_max_ts(201);
+            handle_peer_msgs(
+                &mut fsm,
+                &mut ctx,
+                vec![PeerMsg::CasualMessage(CasualMessage::IngestFiles {
+                    cs: ics,
+                    callback: Callback::None,
+                })],
+            );
+        }
+        let ingest_idx = last_idx(&fsm);
+        assert_eq!(ingest_idx, before + 1);
+        assert_eq!(fsm.peer.last_columnar_meta_propose_index, ingest_idx);
+        handle_peer_msgs(
+            &mut fsm,
+            &mut ctx,
+            vec![PeerMsg::GenerateEngineChangeSet(gcs, Callback::None)],
+        );
+        assert_eq!(last_idx(&fsm), ingest_idx);
+        let ingest_cs = preprocess(&mut fsm, &mut ctx, ingest_idx);
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        assert!(meta.columnar_table_ids.is_empty());
+        assert!(meta.fts_indexes.contains(&(40, 1)));
+        assert!(meta.all_files().contains_key(&2001));
+        let prep = kv
+            .prepare_change_set(ingest_cs, Default::default())
+            .unwrap();
+        kv.apply_change_set(&prep).unwrap();
+        assert!(shard.fts_index_ready(40, 1));
+    } else {
+        let s11 = SchemaBuilder::<IntPk>::new(40)
+            .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
+            .column(2, tidb_query_datatype::FieldTypeTp::LongLong)
+            .schema();
+        let sb11: bytes::Bytes = build_schema_file(shard.keyspace_id, 11, vec![s11], 0).into();
+        rt.block_on(fs.create(
+            1002,
+            sb11.clone(),
+            DfsOpts::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+        let sf11 =
+            SchemaFile::open(Arc::new(kvengine::table::file::InMemFile::new(1002, sb11))).unwrap();
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        ctx.global.router.store_sender = store_sender;
+        if mode == "schema_retry" {
+            fsm.peer.raft_group.raft.lead_transferee = Some(2);
+            handle_peer_msgs(
+                &mut fsm,
+                &mut ctx,
+                vec![PeerMsg::GenerateEngineChangeSet(
+                    gcs.clone(),
+                    Callback::None,
+                )],
+            );
+            assert_eq!(last_idx(&fsm), before);
+            fsm.peer.raft_group.raft.lead_transferee = None;
+        }
+        PeerMsgHandler::new(&mut fsm, &mut ctx).on_update_schema_file(sf11);
+        let schema_idx = last_idx(&fsm);
+        assert_eq!(schema_idx, before + 1);
+        let schema_cs = preprocess(&mut fsm, &mut ctx, schema_idx);
+        let prep = kv
+            .prepare_change_set(schema_cs, Default::default())
+            .unwrap();
+        kv.apply_change_set(&prep).unwrap();
+        sync(&mut fsm);
+        let (deliver_cs, deliver_cb) = if mode == "schema_retry" {
+            let StoreMsg::GenerateEngineChangeSet(retry, cb) = store_receiver.try_recv().unwrap()
+            else {
+                panic!("expected retried L2 GC");
+            };
+            assert_eq!(retry, gcs);
+            (retry, cb)
+        } else {
+            (gcs.clone(), Callback::None)
+        };
+        handle_peer_msgs(
+            &mut fsm,
+            &mut ctx,
+            vec![PeerMsg::GenerateEngineChangeSet(deliver_cs, deliver_cb)],
+        );
+        assert_eq!(last_idx(&fsm), schema_idx);
+        let l2_ids: Vec<u64> = shard
+            .new_snap_access()
+            .get_columnar_levels()
+            .into_iter()
+            .filter_map(|(f, l)| (l == 2).then_some(f.id()))
+            .collect();
+        assert_eq!(l2_ids, vec![2001, 2002]);
+    }
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

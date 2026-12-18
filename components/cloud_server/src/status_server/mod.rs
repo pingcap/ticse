@@ -3799,7 +3799,7 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let previous = engine.set_build_columnar(switch);
+            let previous = engine.opts.set_build_columnar(switch);
             info!("build columnar switch: {} -> {}", previous, switch);
             Ok(make_response(
                 StatusCode::OK,

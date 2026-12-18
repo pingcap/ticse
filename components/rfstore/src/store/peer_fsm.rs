@@ -1008,7 +1008,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
-            if self.ctx.global.engines.kv.opts.enable_columnar_gc {
+            if self.ctx.global.engines.kv.opts.enable_columnar_gc
+                || self
+                    .peer
+                    .get_store()
+                    .shard_meta
+                    .as_ref()
+                    .is_some_and(|meta| {
+                        meta.get_property(MANUAL_MAJOR_COMPACTION)
+                            .is_some_and(|v| !v.is_empty())
+                    })
+            {
                 self.check_gc_compaction();
             }
             self.fsm.peer.check_peers();
@@ -1430,7 +1440,9 @@ impl<'a> PeerMsgHandler<'a> {
             .engine_total_keys_written
             .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
-        if self.fsm.stopped {}
+        if !self.fsm.stopped {
+            self.maybe_complete_empty_manual_columnar();
+        }
     }
 
     fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
@@ -3563,49 +3575,52 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    fn maybe_complete_empty_manual_columnar(&mut self) {
+        let store = self.peer.get_store();
+        let Some(meta) = store.shard_meta.as_ref() else {
+            return;
+        };
+        if meta.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
+            != Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
+            || !self.peer.is_leader()
+            || self.peer.pending_merge_state.is_some()
+            || store.is_applying_snapshot()
+            || store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
+            || store.applied_index_term() != self.peer.term()
+        {
+            return;
+        }
+        let Ok(shard) = self
+            .ctx
+            .global
+            .engines
+            .kv
+            .get_shard_with_ver(meta.id, meta.ver)
+        else {
+            return;
+        };
+        if shard.matches_empty_manual_columnar_completion(meta) {
+            self.on_manual_major_compact(false, true, Callback::None);
+        }
+    }
+
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
-        if kvengine::is_empty_manual_columnar_property(&cs) {
-            let kv = &self.ctx.global.engines.kv;
-            let store = self.peer.get_store();
-            let valid = self.peer.is_leader()
-                && store.applied_index() == self.peer.raft_group.raft.raft_log.last_index()
-                && kv
-                    .get_shard_with_ver(cs.shard_id, cs.shard_ver)
-                    .is_ok_and(|shard| {
-                        shard.prepare_empty_manual_columnar_proposal(|snap_version| {
-                            store.shard_meta.as_ref().is_some_and(|meta| {
-                                meta.ver == cs.shard_ver
-                                    && meta.matches_empty_manual_columnar_completion(snap_version)
-                            })
-                        })
-                    });
-            if !valid {
-                kv.finish_empty_manual_columnar_compaction(cs.shard_id, cs.shard_ver, false);
-                return;
-            }
-        }
         let comp = cs.get_columnar_compaction();
         // Only automatic GC replaces L2 alone without changing the table set.
         if kvengine::is_columnar_l2_gc(comp) {
             let kv = &self.ctx.global.engines.kv;
             let store = self.peer.get_store();
-            // A re-elected leader or lagging prepare may have newer L2 metadata
-            // than the live shard or earlier L2 promotions still queued.
-            if store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
-                || !store
-                    .shard_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.matches_columnar_l2_gc(comp))
-                || !kv
-                    .get_shard_with_ver(cs.shard_id, cs.shard_ver)
-                    .is_ok_and(|shard| {
-                        shard.matches_columnar_gc(
-                            comp,
-                            kv.get_gc_safe_point(shard.keyspace_id).into_inner(),
-                        )
-                    })
-            {
+            let meta = store.shard_meta.as_ref();
+            let shard = kv.get_shard_with_ver(cs.shard_id, cs.shard_ver).ok();
+            let valid = self.peer.is_leader()
+                && store.applied_index_term() == self.peer.term()
+                && store.applied_index() >= self.peer.last_columnar_meta_propose_index
+                && meta.zip(shard).is_some_and(|(m, s)| {
+                    let sp = kv.get_gc_safe_point(s.keyspace_id).into_inner();
+                    s.matches_columnar_gc(Some(m), comp, sp)
+                });
+            if !valid {
                 kv.meta_committed(&cs, true);
                 return;
             }
@@ -3642,9 +3657,6 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             } else {
                 info!("{} proposed meta change event", tag);
-                if kvengine::is_empty_manual_columnar_property(&cs) {
-                    kv.finish_empty_manual_columnar_compaction(cs.shard_id, cs.shard_ver, true);
-                }
                 cb.invoke_with_response(resp.response);
             }
         }));
@@ -4563,10 +4575,11 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
-    fn check_gc_compaction(&self) {
+    fn check_gc_compaction(&mut self) {
         if !self.peer.is_leader() {
             return;
         }
+        self.maybe_complete_empty_manual_columnar();
         let kv = &self.ctx.global.engines.kv;
         if kv.is_critical_low_space() {
             debug!("{} skip gc compaction because kvengine disk space is critically low", self.fsm.peer.tag();
