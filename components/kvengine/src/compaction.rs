@@ -4305,7 +4305,18 @@ impl Engine {
                 {
                     return None;
                 }
-                shard.set_pending_columnar_gc_schema(Some((schema_version, schema_file_id)));
+                let created_file_ids = cs
+                    .get_columnar_compaction()
+                    .get_columnar_change()
+                    .get_columnar_creates()
+                    .iter()
+                    .map(|f| f.id)
+                    .collect();
+                shard.set_pending_columnar_gc(Some((
+                    schema_version,
+                    schema_file_id,
+                    created_file_ids,
+                )));
             }
         }
         Some(result)
@@ -9384,7 +9395,7 @@ impl CompactRunner {
             // Reactivation can lose its request while the old task owns the slot.
             // Recomputing priority here could overwrite a concurrent flush's decision.
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                shard.set_pending_columnar_gc_schema(None);
+                shard.set_pending_columnar_gc(None);
                 store_bool(&shard.compacting, false);
                 self.engine.try_trigger_compact(&shard);
             }

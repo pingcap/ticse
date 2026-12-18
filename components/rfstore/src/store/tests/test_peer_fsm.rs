@@ -5488,9 +5488,21 @@ impl ColumnarGcPeerEnv {
         self.preprocess_and_apply(self.last_idx());
     }
 
+    fn set_pending_gc(&self, ver: i64, fid: u64, cs: &kvenginepb::ChangeSet) {
+        let created_ids = cs
+            .get_columnar_compaction()
+            .get_columnar_change()
+            .get_columnar_creates()
+            .iter()
+            .map(|f| f.id)
+            .collect();
+        self.shard
+            .set_pending_columnar_gc(Some((ver, fid, created_ids)));
+    }
+
     fn assert_fences_gc(&mut self, gcs: &kvenginepb::ChangeSet, propose: impl FnOnce(&mut Self)) {
         self.sync();
-        self.shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+        self.set_pending_gc(10, 1001, gcs);
         let before = self.last_idx();
         propose(self);
         let idx = self.last_idx();
@@ -5547,13 +5559,14 @@ fn test_columnar_l2_gc_and_empty_manual_peer_ordering() {
 
     // on_generate_engine_change_set rejects L2 GC when shard_meta has advanced.
     env.apply_col_files(&[(2001, 2, 20, 1, true)], vec![]);
-    env.shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    let gcs = env.gc_change_set(2001);
+    env.set_pending_gc(10, 1001, &gcs);
     let promo = env.put_col((2005, 2, 30, 8, false));
     let meta = env.shard_meta_mut();
     meta.columnar_l2_snap_version = 30.into();
     meta.add_file(2005, kvengine::FileMeta::from_columnar_table(&promo));
     let before = env.last_idx();
-    env.send_gc(env.gc_change_set(2001));
+    env.send_gc(gcs);
     assert_eq!(env.last_idx(), before);
     assert_eq!(env.shard_meta_mut().columnar_l2_snap_version, 30.into());
 }
@@ -5565,7 +5578,7 @@ fn test_columnar_l2_gc_proposal_fence() {
 
     // applied_index_term != peer.term rejects L2 GC until the new leader applies
     // its term.
-    env.shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    env.set_pending_gc(10, 1001, &gcs);
     let saved_term = env.fsm.peer.raft_group.raft.term;
     env.fsm.peer.raft_group.raft.term = saved_term + 1;
     let before = env.last_idx();
@@ -5585,7 +5598,7 @@ fn test_columnar_l2_gc_proposal_fence() {
     let after_row_ops = env.last_idx();
     assert_eq!(after_row_ops, before + 3);
     assert_eq!(env.fsm.peer.last_columnar_meta_propose_index, 0);
-    env.shard.set_pending_columnar_gc_schema(Some((10, 1001)));
+    env.set_pending_gc(10, 1001, &gcs);
     env.send_gc(gcs.clone());
     let gc_idx = after_row_ops + 1;
     assert_eq!(env.last_idx(), gc_idx);
@@ -5627,8 +5640,8 @@ fn test_columnar_l2_gc_proposal_fence() {
 
 #[rstest]
 #[case::first(false)]
-#[case::retry(true)]
-fn test_columnar_l2_gc_schema_recheck(#[case] retry: bool) {
+#[case::dropped_no_retry(true)]
+fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
     use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
 
     let files = [
@@ -5658,27 +5671,21 @@ fn test_columnar_l2_gc_schema_recheck(#[case] retry: bool) {
     let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
     env.ctx.global.router.store_sender = store_sender;
     let before = env.last_idx();
-    if retry {
+    if dropped {
         env.fsm.peer.raft_group.raft.lead_transferee = Some(2);
         env.send_gc(gcs.clone());
         assert_eq!(env.last_idx(), before);
         env.fsm.peer.raft_group.raft.lead_transferee = None;
+        // Dropped L2 GC proposals must not be re-enqueued for retry.
+        assert!(store_receiver.try_recv().is_err());
+        assert!(!env.shard.is_compacting());
     }
     PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_update_schema_file(sf11);
     let schema_idx = env.last_idx();
     assert_eq!(schema_idx, before + 1);
     env.preprocess_and_apply(schema_idx);
 
-    if retry {
-        let StoreMsg::GenerateEngineChangeSet(retry_cs, cb) = store_receiver.try_recv().unwrap()
-        else {
-            panic!("expected retried L2 GC");
-        };
-        assert_eq!(retry_cs, gcs);
-        env.send_msg(PeerMsg::GenerateEngineChangeSet(retry_cs, cb));
-    } else {
-        env.send_gc(gcs);
-    }
+    env.send_gc(gcs);
     assert_eq!(env.last_idx(), schema_idx);
     let levels = env.shard.new_snap_access().get_columnar_levels();
     let l2_ids: Vec<u64> = levels
@@ -5686,4 +5693,106 @@ fn test_columnar_l2_gc_schema_recheck(#[case] retry: bool) {
         .filter_map(|(f, l)| (l == 2).then_some(f.id()))
         .collect();
     assert_eq!(l2_ids, vec![2001, 2002]);
+}
+
+#[test]
+fn test_columnar_l2_gc_delayed_stale_result_does_not_steal_new_job() {
+    use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
+
+    let files = [
+        (2001, 2, 20, 1, true),
+        (2002, 2, 20, 3, false),
+        (2003, 1, 25, 2, false),
+    ];
+    let mut env = ColumnarGcPeerEnv::new(true, &files);
+    let chan = &env.ctx.global.engines.meta_change_channel;
+    let (_, receiver) = chan.lock().unwrap().take().unwrap();
+
+    // Job 1 runs under schema 10. Hold its result while leadership changes.
+    assert!(env.shard.check_need_columnar_gc(200));
+    env.kv.trigger_compact(env.shard.id_ver());
+    let StoreMsg::GenerateEngineChangeSet(gcs_v10, _) =
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+    else {
+        panic!("expected v10 columnar L2 GC change set");
+    };
+    let v10_out = gcs_v10
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .id;
+
+    // Step down, deactivate, re-elect in a higher term, apply schema 11, and
+    // reactivate with the same L2 inputs.
+    env.kv.set_shard_active(env.shard.id, false);
+    let next_term = env.fsm.peer.term() + 1;
+    env.fsm.peer.raft_group.raft.term = next_term;
+    let mut st = env.fsm.peer.get_store().apply_state();
+    st.applied_index_term = next_term;
+    env.fsm.peer.mut_store().set_applied_state(st);
+
+    let s11 = SchemaBuilder::<IntPk>::new(40)
+        .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
+        .column(2, tidb_query_datatype::FieldTypeTp::LongLong)
+        .schema();
+    let sf11 = env.put_schema(1002, 11, vec![s11]);
+    PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_update_schema_file(sf11);
+    let schema_idx = env.last_idx();
+    env.preprocess_and_apply(schema_idx);
+    env.kv.set_shard_active(env.shard.id, true);
+
+    // Job 2 finishes under schema 11 on the same L2 inputs.
+    assert!(env.shard.check_need_columnar_gc(200));
+    env.kv.trigger_compact(env.shard.id_ver());
+    let StoreMsg::GenerateEngineChangeSet(gcs_v11, _) =
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+    else {
+        panic!("expected v11 columnar L2 GC change set");
+    };
+    let v11_out = gcs_v11
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .id;
+    assert_ne!(v10_out, v11_out);
+
+    // Deliver the delayed v10 result first: it must be rejected without
+    // clearing Job 2's pending state.
+    env.send_gc(gcs_v10);
+    assert_eq!(env.last_idx(), schema_idx);
+
+    // Delivering Job 2's result must still succeed and install the v11 output.
+    env.propose_and_apply(gcs_v11);
+    assert_eq!(env.last_idx(), schema_idx + 1);
+    let levels = env.shard.new_snap_access().get_columnar_levels();
+    let l2_ids: Vec<u64> = levels
+        .into_iter()
+        .filter_map(|(f, l)| (l == 2).then_some(f.id()))
+        .collect();
+    assert_eq!(l2_ids, vec![v11_out]);
+}
+
+#[test]
+fn test_pending_manual_columnar_tick_avoids_inline_refresh() {
+    use kvengine::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR as MMC_COL;
+
+    let mut env = ColumnarGcPeerEnv::new(false, &[]);
+    let mut cs = env.new_cs();
+    let comp = cs.mut_columnar_compaction();
+    (comp.target_level, comp.snap_version) = (0, 30);
+    comp.mut_columnar_change()
+        .mut_columnar_creates()
+        .push(env.put_col((2010, 0, 30, 1, false)));
+    env.propose_and_apply(cs);
+    assert!(!env.shard.has_compaction_priority());
+
+    // Mark a pending manual request without running apply-side refresh.
+    // Leader maintenance ticks must not call `refresh_shard_states` inline on
+    // the Raftstore worker thread.
+    env.set_mm(MMC_COL);
+    let before = env.last_idx();
+    env.tick();
+    assert_eq!(env.last_idx(), before);
+    assert!(!env.shard.has_compaction_priority());
+    assert!(!env.shard.is_compacting());
 }

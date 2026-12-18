@@ -3618,10 +3618,10 @@ impl<'a> PeerMsgHandler<'a> {
                 && store.applied_index() >= self.peer.last_columnar_meta_propose_index
                 && meta.zip(shard).is_some_and(|(m, s)| {
                     let sp = kv.get_gc_safe_point(s.keyspace_id).into_inner();
-                    s.matches_columnar_gc(Some(m), comp, sp)
+                    s.try_begin_columnar_gc_proposal(m, comp, sp)
                 });
             if !valid {
-                kv.meta_committed(&cs, true);
+                kv.reject_pending_columnar_gc(&cs);
                 return;
             }
         }
@@ -3647,7 +3647,9 @@ impl<'a> PeerMsgHandler<'a> {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
-                if err_msg.contains("raft: proposal dropped") {
+                if err_msg.contains("raft: proposal dropped")
+                    && !kvengine::is_columnar_l2_gc(cs.get_columnar_compaction())
+                {
                     // Proposal may dropped due to leader transfer in progress.
                     router.send_store_engine_change_set(cs, cb);
                 } else {
@@ -4588,9 +4590,6 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.has_pending_manual_major_compaction() && !shard.is_compacting() {
-                kv.refresh_shard_states(&shard);
-            }
             if (!self.peer.is_cold()
                 && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
                 || (self.peer.get_store().applied_index_term() == self.peer.term()

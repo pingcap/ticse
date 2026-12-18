@@ -1571,14 +1571,35 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            if cs.has_columnar_compaction() && shard.ver == cs.shard_ver {
-                shard.set_pending_columnar_gc_schema(None);
+            if crate::meta::is_columnar_l2_gc(cs.get_columnar_compaction()) {
+                if shard.ver != cs.shard_ver
+                    || !shard.take_pending_columnar_gc(cs.get_columnar_compaction(), true)
+                {
+                    return Some(());
+                }
+            } else if cs.has_columnar_compaction() && shard.ver == cs.shard_ver {
+                shard.set_pending_columnar_gc(None);
             }
             store_bool(&shard.compacting, false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
         }
+        Some(())
+    }
+
+    /// Release pending state for an unproposed L2 GC only if `cs` still owns
+    /// the shard's pending GC slot.
+    pub fn reject_pending_columnar_gc(&self, cs: &kvenginepb::ChangeSet) -> Option<()> {
+        let shard = self.get_shard(cs.shard_id)?;
+        if shard.ver != cs.shard_ver
+            || !shard.take_pending_columnar_gc(cs.get_columnar_compaction(), false)
+        {
+            return Some(());
+        }
+        store_bool(&shard.compacting, false);
+        self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
+        self.refresh_shard_states(&shard);
         Some(())
     }
 
@@ -1589,7 +1610,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            shard.set_pending_columnar_gc_schema(None);
+            shard.set_pending_columnar_gc(None);
             store_bool(&shard.compacting, false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
