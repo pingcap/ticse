@@ -80,6 +80,10 @@ pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_TIMES: usize = 1000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 
+// PD can route every key in a request to one Region. Use the same batch size
+// as native BR, below TiKV's default limit of 1024 split keys per Region.
+const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
+
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
 pub const REPLICA_NUMS: f64 = 3.0;
@@ -1643,25 +1647,34 @@ impl BuildingWorker {
             "{} worker-{} start split, keys {:?}",
             self.task_ctx.task_id, self.worker_id, split_keys
         );
+        let region_ids =
+            split_regions_in_batches(split_keys, |batch| self.split_region_batch(batch))?;
+        info!(
+            "{} worker-{} finish split, new regions_id {:?}",
+            self.task_ctx.task_id, self.worker_id, region_ids
+        );
+        Ok(region_ids)
+    }
+
+    fn split_region_batch(&self, batch: &[Vec<u8>]) -> Result<Vec<u64>> {
+        let mut region_ids = Vec::new();
+        let mut pending = batch.to_vec();
         let mut retry = 0;
-        let mut split_keys = split_keys.to_owned();
-        let mut new_regions_id = Vec::with_capacity(split_keys.len());
         loop {
-            let mut unprocessed_keys = Vec::with_capacity(split_keys.len());
-            for split_key in &split_keys {
+            let mut unprocessed_keys = Vec::with_capacity(pending.len());
+            for split_key in pending {
                 let region = self
                     .ctx
                     .pd
-                    .get_region_with_retry(split_key, Duration::from_secs(60))?;
-                let start_key = region.get_start_key();
-                if start_key == split_key {
-                    new_regions_id.push(region.get_id());
-                    continue;
+                    .get_region_with_retry(&split_key, Duration::from_secs(60))?;
+                if region.get_start_key() == split_key {
+                    region_ids.push(region.get_id());
+                } else {
+                    unprocessed_keys.push(split_key);
                 }
-                unprocessed_keys.push(split_key.clone());
             }
             if unprocessed_keys.is_empty() {
-                break;
+                return Ok(region_ids);
             }
 
             let result = self
@@ -1680,27 +1693,19 @@ impl BuildingWorker {
                     if retry >= MAX_RETRY_TIMES {
                         return Err(Error::PdError(err));
                     }
-
                     std::thread::sleep(retry_sleep_duration(retry));
+                    pending = unprocessed_keys;
+                    retry += 1;
                 }
-                Ok(regions_id) => {
-                    new_regions_id.extend_from_slice(&regions_id);
+                Ok(ids) => {
+                    region_ids.extend(ids);
                     LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER
                         .with_label_values(&[&self.task_ctx.task_id])
                         .reset();
-                    break;
+                    return Ok(region_ids);
                 }
             }
-            split_keys = unprocessed_keys.clone();
-            retry += 1;
         }
-        new_regions_id.sort();
-        new_regions_id.dedup();
-        info!(
-            "{} worker-{} finish split, new regions_id {:?}",
-            self.task_ctx.task_id, self.worker_id, new_regions_id
-        );
-        Ok(new_regions_id)
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
@@ -2233,6 +2238,19 @@ pub fn verify_regions_boundary(
     Ok(())
 }
 
+fn split_regions_in_batches(
+    split_keys: &[Vec<u8>],
+    mut split_batch: impl FnMut(&[Vec<u8>]) -> Result<Vec<u64>>,
+) -> Result<Vec<u64>> {
+    let mut region_ids = Vec::with_capacity(split_keys.len());
+    for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
+        region_ids.extend(split_batch(batch)?);
+    }
+    region_ids.sort_unstable();
+    region_ids.dedup();
+    Ok(region_ids)
+}
+
 fn retry_sleep_duration(retry: usize) -> Duration {
     let retry = u32::try_from(retry).unwrap_or(u32::MAX);
     let multiplier = 1_u32.checked_shl(retry).unwrap_or(u32::MAX);
@@ -2401,6 +2419,45 @@ mod tests {
         let index_key2 = encode_index_seek_key(table_id, 4, b"");
         let index_prefix2 = range_split_prefix(&index_key2, 0, false);
         assert_ne!(index_prefix, index_prefix2);
+    }
+
+    #[test]
+    fn test_split_regions_batches_partition_boundaries() {
+        // Both index bounds of every partition can fall in a single Region.
+        let keys: Vec<_> = (1..=1257)
+            .flat_map(|id| gen_split_keys(&[], &[make_index_sst(id, 2, b"a")], usize::MAX, true))
+            .collect();
+        assert_eq!(keys.len(), 2514);
+
+        let mut offset = 0;
+        let mut calls = 0;
+        let ids = split_regions_in_batches(&keys, |batch| {
+            assert!(batch.len() <= 1024);
+            assert_eq!(batch, &keys[offset..offset + batch.len()]);
+            offset += batch.len();
+            calls += 1;
+            // Successive splits can report the same Region ID.
+            Ok(vec![calls, 0])
+        })
+        .unwrap();
+        assert_eq!(offset, keys.len());
+        assert_eq!(calls, 10);
+        assert_eq!(ids, (0..=calls).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_split_regions_stops_on_failed_batch() {
+        let keys = vec![vec![1]; 2 * SPLIT_REGIONS_BATCH_SIZE + 1];
+        let mut calls = 0;
+        let result = split_regions_in_batches(&keys, |_| {
+            calls += 1;
+            if calls == 2 {
+                return Err(Error::Canceled);
+            }
+            Ok(vec![1])
+        });
+        assert!(matches!(result, Err(Error::Canceled)));
+        assert_eq!(calls, 2);
     }
 
     #[test]
