@@ -160,6 +160,7 @@ fn test_serde_custom_tikv_config() {
         interval: ReadableDuration::secs(15),
         address: "".to_string(),
         job: "tikv_1".to_owned(),
+        worker_cpu_sample_interval: ReadableDuration::millis(250),
     };
     value.raft_store = RaftstoreConfig {
         prevote: false,

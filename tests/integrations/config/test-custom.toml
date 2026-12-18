@@ -167,6 +167,7 @@ endpoints = ["example.com:443"]
 
 [metric]
 job = "tikv_1"
+worker-cpu-sample-interval = "250ms"
 
 [raftstore]
 prevote = false

@@ -3766,6 +3766,235 @@ def UnifiedReadPool() -> RowPanel:
     return layout.row_panel
 
 
+def CpuBurst() -> RowPanel:
+    layout = Layout(title="CPU Burst")
+    cpu_histogram = "tikv_worker_cpu_usage_ratio"
+    cpu_window = "$__rate_interval"
+    cpu_group = ["instance", "pool"]
+    cpu_samples = expr_sum_increase(
+        cpu_histogram + "_count", range_selector=cpu_window, by_labels=cpu_group
+    )
+    cpu_samples_at_most_90 = expr_sum_increase(
+        cpu_histogram + "_bucket",
+        label_selectors=['le="0.9"'],
+        range_selector=cpu_window,
+        by_labels=cpu_group,
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Peak in the Last 60 Seconds",
+                description="Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_peak_cores"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Peak Sample Time",
+                description="End time of the sample that produced the 60-second peak.",
+                yaxes=yaxes(left_format="dateTimeAsIso"),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_simple("tikv_cpu_peak_timestamp_seconds"), "*", "1000"
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker CPU Samples Above 90%",
+                description="Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_operator(cpu_samples, "-", cpu_samples_at_most_90),
+                            "/",
+                            cpu_samples,
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Worker CPU Sample Count",
+                description="Valid one-second worker observations over $__rate_interval.",
+                targets=[
+                    target(expr=cpu_samples, legend_format="{{instance}} {{pool}}")
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            heatmap_panel(
+                title=f"Worker CPU Distribution · {pool}",
+                description="One observation per worker per second. Bucket bounds show CPU usage ratios. Cell values show estimated sample counts over $__rate_interval for the selected instances.",
+                metric=cpu_histogram + "_bucket",
+                label_selectors=[f'pool="{pool}"'],
+                y_axis=yaxis(format=UNITS.PERCENT_UNIT),
+            )
+            for pool in ["unified-read-pool", "scheduler", "grpc-server"]
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Burst Duration",
+                description="Duration of the most recent detected CPU burst. While the burst is active, this is the elapsed duration covered by samples.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_burst_duration_seconds"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Burst Peak",
+                description="Highest CPU usage in cores within the most recent detected burst.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_burst_peak_cores"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Burst Start and End Time",
+                description="Start and latest covered end of the most recent detected burst.",
+                yaxes=yaxes(left_format="dateTimeAsIso"),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_simple("tikv_cpu_burst_timestamp_seconds"), "*", "1000"
+                        ),
+                        legend_format="{{instance}} {{pool}} {{boundary}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Burst Count",
+                description="Estimated number of CPU bursts that started within $__rate_interval.",
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_cpu_bursts_total",
+                            range_selector=cpu_window,
+                            by_labels=cpu_group,
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Sampled CPU Cores and Capacity",
+                description="CPU cores in the latest complete sample and the CPU capacity used for burst detection.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple(metric),
+                        legend_format=f"{{{{instance}}}} {{{{pool}}}} {label}",
+                    )
+                    for metric, label in [
+                        ("tikv_cpu_sample_cores", "used"),
+                        ("tikv_cpu_sample_capacity_cores", "capacity"),
+                    ]
+                ],
+            ),
+            graph_panel(
+                title="CPU Sample Time",
+                description="End time of the latest sampling interval, including incomplete samples.",
+                yaxes=yaxes(left_format="dateTimeAsIso"),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_simple("tikv_cpu_sample_timestamp_seconds"),
+                            "*",
+                            "1000",
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Sample Completeness",
+                description="1 indicates that the latest sampling interval had complete CPU coverage for the process or pool. 0 indicates incomplete coverage.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_sample_complete"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Sample Worker Counts",
+                description="Registered workers, workers with valid CPU readings, and workers above 90% of one core in the latest sampling interval.",
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_sample_workers"),
+                        legend_format="{{instance}} {{pool}} {{state}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Busiest Worker CPU",
+                description="Highest observed worker CPU usage in the latest sampling interval, expressed as a fraction of one core.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_sample_busiest_worker_ratio"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Missing Worker CPU Samples",
+                description="Estimated number of unavailable one-second worker CPU observations within $__rate_interval.",
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_cpu_samples_missing_total",
+                            range_selector=cpu_window,
+                            by_labels=cpu_group,
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+
+    return layout.row_panel
+
+
 def Yatp() -> RowPanel:
     layout = Layout(title="YATP")
     layout.row(
@@ -11436,9 +11665,15 @@ dashboard = Dashboard(
         Encryption(),
         TTL(),
         TenantStoreLimiter(),
+        CpuBurst(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445
     schemaVersion=14,
     graphTooltip=GRAPH_TOOLTIP_MODE_SHARED_CROSSHAIR,
 ).auto_panel_ids()
+# Allocate IDs for the new row last so existing panel links keep working.
+thread_cpu_index = next(
+    index for index, row in enumerate(dashboard.panels) if row.title == "Thread CPU"
+)
+dashboard.panels.insert(thread_cpu_index + 1, dashboard.panels.pop())

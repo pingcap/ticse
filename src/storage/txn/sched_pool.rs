@@ -23,6 +23,7 @@ use pin_project::pin_project;
 use prometheus::local::*;
 use raftstore::store::{RegionPeerId, WriteStats};
 use tikv_util::{
+    metrics::worker_cpu::{WorkerPool, register_worker, unregister_worker},
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
@@ -180,11 +181,13 @@ impl SchedPool {
             // Safety: by setting `after_start` and `before_stop`, `FuturePool` ensures
             // the tls_engine invariants.
             .after_start(move || {
+                register_worker(WorkerPool::Scheduler);
                 set_tls_engine(engine.lock().unwrap().clone());
                 set_io_type(IoType::ForegroundWrite);
                 TLS_FEATURE_GATE.with(|c| *c.borrow_mut() = feature_gate.clone());
             })
             .before_stop(move || unsafe {
+                unregister_worker();
                 // Safety: we ensure the `set_` and `destroy_` calls use the same engine type.
                 destroy_tls_engine::<E>();
                 tls_flush(&reporter);
@@ -243,6 +246,7 @@ impl SchedPool {
             })
             .worker_threads(max_pool_size)
             .after_start_wrapper(move || {
+                register_worker(WorkerPool::Scheduler);
                 let engine = engine.lock().unwrap().clone();
                 set_tls_engine(engine);
                 set_io_type(IoType::ForegroundWrite);
@@ -251,6 +255,7 @@ impl SchedPool {
                 tikv_util::thread_group::set_properties(props.clone());
             })
             .before_stop_wrapper(|| unsafe {
+                unregister_worker();
                 flush_sched_ticker();
                 destroy_sched_ticker();
                 destroy_tls_engine::<E>();
