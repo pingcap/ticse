@@ -5489,15 +5489,8 @@ impl ColumnarGcPeerEnv {
     }
 
     fn set_pending_gc(&self, ver: i64, fid: u64, cs: &kvenginepb::ChangeSet) {
-        let created_ids = cs
-            .get_columnar_compaction()
-            .get_columnar_change()
-            .get_columnar_creates()
-            .iter()
-            .map(|f| f.id)
-            .collect();
         self.shard
-            .set_pending_columnar_gc(Some((ver, fid, created_ids)));
+            .set_pending_columnar_gc(Some((ver, fid, cs.get_columnar_compaction())));
     }
 
     fn assert_fences_gc(&mut self, gcs: &kvenginepb::ChangeSet, propose: impl FnOnce(&mut Self)) {
@@ -5677,7 +5670,10 @@ fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
         assert_eq!(env.last_idx(), before);
         env.fsm.peer.raft_group.raft.lead_transferee = None;
         // Dropped L2 GC proposals must not be re-enqueued for retry.
-        assert!(store_receiver.try_recv().is_err());
+        assert_eq!(
+            store_receiver.try_recv().unwrap_err(),
+            crossbeam::channel::TryRecvError::Empty
+        );
         assert!(!env.shard.is_compacting());
     }
     PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_update_schema_file(sf11);

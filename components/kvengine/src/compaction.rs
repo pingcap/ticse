@@ -4305,17 +4305,10 @@ impl Engine {
                 {
                     return None;
                 }
-                let created_file_ids = cs
-                    .get_columnar_compaction()
-                    .get_columnar_change()
-                    .get_columnar_creates()
-                    .iter()
-                    .map(|f| f.id)
-                    .collect();
                 shard.set_pending_columnar_gc(Some((
                     schema_version,
                     schema_file_id,
-                    created_file_ids,
+                    cs.get_columnar_compaction(),
                 )));
             }
         }

@@ -889,33 +889,29 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     assert!(!shard.needs_columnar_l2_gc(&shard.get_data(), sp));
     assert!(shard.matches_columnar_gc(Some(&meta), &comp, sp));
     if live > 0 {
-        let created_ids: Vec<u64> = comp
-            .get_columnar_change()
-            .get_columnar_creates()
-            .iter()
-            .map(|f| f.id)
-            .collect();
+        let mut wrong_comp = comp.clone();
+        wrong_comp.mut_columnar_change().mut_columnar_creates()[0].id = u64::MAX;
         assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp - 1));
         engine.set_shard_active(shard.id, false);
         assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
         shard.set_active(true);
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), vec![u64::MAX])));
+        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &wrong_comp)));
         assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
         // Rejecting a non-owning GC result must not clear compacting or pending state.
         shard.compacting.store(true, Ordering::SeqCst);
-        engine.reject_pending_columnar_gc(&cs);
+        assert!(!engine.reject_pending_columnar_gc(&cs));
         assert!(shard.is_compacting());
         assert!(shard.pending_ops.read().unwrap().columnar_gc.is_some());
         shard.compacting.store(false, Ordering::SeqCst);
 
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), created_ids.clone())));
+        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
         assert!(shard.matches_columnar_gc(Some(&meta), &comp, sp));
         // Marking proposed blocks unproposed rejection from clobbering it, while
         // proposed rejection releases it.
         assert!(shard.try_begin_columnar_gc_proposal(&meta, &comp, sp));
         assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
         shard.compacting.store(true, Ordering::SeqCst);
-        engine.reject_pending_columnar_gc(&cs);
+        assert!(!engine.reject_pending_columnar_gc(&cs));
         assert!(shard.is_compacting());
         shard.set_active(false);
         engine.meta_committed(&cs, true);
@@ -923,7 +919,7 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
         assert!(shard.pending_ops.read().unwrap().columnar_gc.is_none());
         shard.set_active(true);
 
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), created_ids)));
+        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
         let mut stale = meta.clone();
         stale.columnar_l2_snap_version = 30.into();
         put_l2_gc_col(&engine, &schema, &mut stale, (2, 30, 40..41, false, ch));

@@ -1010,14 +1010,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.maybe_clear_empty_keyspace_columnar();
             if self.ctx.global.engines.kv.opts.enable_columnar_gc
                 || self
-                    .peer
-                    .get_store()
-                    .shard_meta
-                    .as_ref()
-                    .is_some_and(|meta| {
-                        meta.get_property(MANUAL_MAJOR_COMPACTION)
-                            .is_some_and(|v| !v.is_empty())
-                    })
+                    .ctx
+                    .global
+                    .engines
+                    .kv
+                    .get_shard(region_id)
+                    .is_some_and(|shard| shard.has_pending_manual_major_compaction())
             {
                 self.check_gc_compaction();
             }
@@ -3580,9 +3578,7 @@ impl<'a> PeerMsgHandler<'a> {
         let Some(meta) = store.shard_meta.as_ref() else {
             return;
         };
-        if meta.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
-            != Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
-            || !self.peer.is_leader()
+        if !self.peer.is_leader()
             || self.peer.pending_merge_state.is_some()
             || store.is_applying_snapshot()
             || store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
@@ -3621,7 +3617,12 @@ impl<'a> PeerMsgHandler<'a> {
                     s.try_begin_columnar_gc_proposal(m, comp, sp)
                 });
             if !valid {
-                kv.reject_pending_columnar_gc(&cs);
+                if kv.reject_pending_columnar_gc(&cs) {
+                    self.ctx
+                        .apply_msgs
+                        .msgs
+                        .push(ApplyMsg::TriggerRefreshShardStates);
+                }
                 return;
             }
         }
@@ -4590,6 +4591,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            if shard.has_pending_manual_major_compaction() && !shard.is_compacting() {
+                kv.try_trigger_compact(&shard);
+            }
             if (!self.peer.is_cold()
                 && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
                 || (self.peer.get_store().applied_index_term() == self.peer.term()
