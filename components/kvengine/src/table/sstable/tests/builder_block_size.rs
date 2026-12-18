@@ -118,30 +118,6 @@ fn test_current_block_limit_rechecked_after_old_version_link() {
 }
 
 #[test]
-fn test_block_v1_soft_rotation_remains_retrospective() {
-    let first_key = InnerKey::from_inner_buf(b"a");
-    let second_key = InnerKey::from_inner_buf(b"b");
-    let third_key = InnerKey::from_inner_buf(b"c");
-    let value = Value::new_with_version(b"value", 1);
-    let mut builder = new_builder::<BlockV1Builder>();
-
-    builder.add(first_key, &value, None).unwrap();
-    builder.block_size = builder.current_writer.block_size();
-
-    // Block V1 checks the size accumulated before the pending entry. Therefore
-    // the second entry is retained even though it pushes the block over target.
-    builder.add(second_key, &value, None).unwrap();
-    assert!(builder.current_writer.block_size() > builder.block_size);
-    assert_eq!(builder.current_writer.block_keys.length(), 0);
-
-    // The already-oversized block rotates before the following distinct key.
-    builder.add(third_key, &value, None).unwrap();
-    assert_eq!(builder.current_writer.block_keys.length(), 1);
-    assert_eq!(builder.current_writer.block_keys.get_entry(0), b"a");
-    assert_eq!(builder.current_writer.last_key(), b"c");
-}
-
-#[test]
 fn test_split_old_version_block_rotates_only_after_key_changes() {
     let first_key = InnerKey::from_inner_buf(b"a");
     let second_key = InnerKey::from_inner_buf(b"b");

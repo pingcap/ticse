@@ -322,11 +322,11 @@ impl L0TableCore {
     }
 
     pub fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.smallest.chunk())
+        InnerKey::from_normalized(self.smallest.chunk())
     }
 
     pub fn biggest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.biggest.chunk())
+        InnerKey::from_normalized(self.biggest.chunk())
     }
 
     pub fn snap_version(&self) -> SnapVersion {

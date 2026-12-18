@@ -385,18 +385,14 @@ Retained references outlive iterator movement, cache eviction, and scanner
 destruction. Inline indexes belong to the retained rows. The immutable column
 directory is shared with complete-row reads through the block view.
 
-The executor gathers rows in batches bounded by the scan's scheduling cadence,
-then fills each output column across consecutive rows backed by views. Each
-decoded batch, including the final partial batch, checks the scan's CPU and
-wall-time policy. For each output column, a consecutive run of rows sharing a
-block uses one temporary column reader. The reader resolves the directory entry
-once and prepares decoding metadata only when it encounters a stored value.
-Rows use the inline lookup only for IDs outside the directory. Variable columns
-read adjacent cumulative offsets directly from the block without preparing a
-separate offset array. Later rows reuse the current reader's metadata while
-checking their own state, ordinal, and value bounds. The reader lives on the
-stack for that run; there is no request-owned array of per-column decoders.
-Unrequested columns do not prepare value decoders.
+The executor gathers rows in batches bounded by the scan's scheduling cadence.
+It groups consecutive views backed by the same block and fills each output
+column through `cell` in input order. Rows look up a field in the shared
+directory before consulting their own inline index. Variable columns read
+adjacent cumulative offsets directly from the block. Unrequested columns
+do not prepare value decoders. After each decoded batch, including the final
+partial batch, the scanner checks its CPU and wall-time policy.
+
 Column states distinguish missing, NULL, and a stored value; missing inline
 fields have no entry. Byte-plane values use reusable cell scratch. SQL defaults,
 handles, and virtual columns remain the executor's responsibility. Byte-backed
@@ -418,7 +414,7 @@ state tag and row count. The decoded entries live only in memory.
 
 Cache accounting includes the body, view, shared allocation overhead, and the
 directory arrays. Reads do not change the entry's cache weight. Prepared rows,
-forward cursors, and lookup hints remain request-owned; column readers are temporary.
+forward cursors, and lookup hints remain request-owned.
 Metadata-only cache misses also parse the directory, while field payloads remain
 undecoded until accessed. Disabling cache insertion can reuse existing hits;
 a miss creates a view without inserting it.
@@ -436,6 +432,10 @@ add or finalization invalidates the builder, which the caller must discard.
 
 Metadata access avoids row reconstruction, but a cache miss still loads,
 checks, and decompresses the whole block. The IO unit is unchanged.
+
+Rows carrying a TiDB row-level checksum stay in raw records. RowV2 traversal
+checks the trailer layout and excludes it from the cells. Keeping the original
+bytes preserves both checksums and the row flags during compaction.
 
 ## Configuration and Compatibility
 

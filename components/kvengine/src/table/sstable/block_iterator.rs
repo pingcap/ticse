@@ -5,6 +5,7 @@
 
 use std::{cell::RefCell, fmt, mem, ops::Deref, sync::Arc};
 
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
@@ -74,6 +75,10 @@ pub(super) trait BlockIterator: Send {
     /// navigation, where the cursor can already be positioned at the next key.
     fn key_equals(&self, key: InnerKey<'_>) -> bool;
 
+    /// Compares the next key in this block without moving the cursor or
+    /// decoding the next value. Returns false at the block boundary.
+    fn next_key_equals(&self, key: InnerKey<'_>) -> bool;
+
     /// Returns the first linked old-version number for the current entry.
     ///
     /// `None` means that no old-version link exists. `Some(version)` is always
@@ -118,7 +123,7 @@ pub(super) trait SstBlockIterator: BlockIterator + Sized {
     const FORMAT: BlockFormat;
 
     /// Attaches a query-local cursor to one cached immutable block.
-    fn attach(block: DataBlockHandle) -> table::Result<Self>;
+    fn attach(block: DataBlockHandle, legacy_keyspace: Option<u32>) -> table::Result<Self>;
 
     /// Returns an owning row view when this format supports direct field
     /// reads. The projection count lets the format retain byte access for
@@ -126,6 +131,13 @@ pub(super) trait SstBlockIterator: BlockIterator + Sized {
     fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
         None
     }
+}
+
+#[inline]
+fn key_matches(key: InnerKey<'_>, prefix: InnerKey<'_>, suffix: &[u8]) -> bool {
+    key.len() == prefix.len() + suffix.len()
+        && key.starts_with(&prefix)
+        && &key[prefix.len()..] == suffix
 }
 
 #[inline]
@@ -302,7 +314,7 @@ impl BlockV1Iterator {
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.common_prefix_addr.get(self.b.chunk()))
+        InnerKey::from_normalized(self.common_prefix_addr.get(self.b.chunk()))
     }
 
     fn get_diff_key(&self) -> &[u8] {
@@ -343,15 +355,19 @@ impl BlockV1Iterator {
         self.err = self.load_entry(i as usize).err();
     }
 
+    fn entry_suffix(entry: &[u8]) -> table::Result<&[u8]> {
+        let (length, data) = entry
+            .split_at_checked(mem::size_of::<u16>())
+            .ok_or(table::Error::InvalidFileSize)?;
+        data.get(..LittleEndian::read_u16(length) as usize)
+            .ok_or(table::Error::InvalidFileSize)
+    }
+
     fn load_entry(&mut self, i: usize) -> table::Result<()> {
         let cur_entry_addr = self.get_entry_addr(i)?;
         let entry_data = cur_entry_addr.get(self.b.chunk());
 
-        let diff_key_len = LittleEndian::read_u16(
-            entry_data
-                .get(..mem::size_of::<u16>())
-                .ok_or(table::Error::InvalidFileSize)?,
-        ) as usize;
+        let diff_key_len = Self::entry_suffix(entry_data)?.len();
         let diff_key_start = cur_entry_addr.start + 2;
         let diff_key_end = diff_key_start
             .checked_add(diff_key_len)
@@ -415,8 +431,16 @@ impl BlockV1Iterator {
 impl SstBlockIterator for BlockV1Iterator {
     const FORMAT: BlockFormat = BlockFormat::BlockV1;
 
-    fn attach(block: DataBlockHandle) -> table::Result<Self> {
-        Self::open(block.into_block_v1()?)
+    fn attach(block: DataBlockHandle, legacy_keyspace: Option<u32>) -> table::Result<Self> {
+        let mut iter = Self::open(block.into_block_v1()?)?;
+        if let Some(id) = legacy_keyspace {
+            let prefix = iter.common_prefix_addr.get(&iter.b);
+            if ApiV2::get_u32_keyspace_id_by_key(prefix) != Some(id) {
+                return Err(table::Error::InvalidFileSize);
+            }
+            iter.common_prefix_addr.start += KEYSPACE_PREFIX_LEN;
+        }
+        Ok(iter)
     }
 }
 
@@ -499,12 +523,18 @@ impl BlockIterator for BlockV1Iterator {
     }
 
     fn key_equals(&self, key: InnerKey<'_>) -> bool {
-        let common_prefix = self.get_common_prefix();
-        if common_prefix.len() + self.diff_key_addr.len() != key.len() {
+        key_matches(key, self.get_common_prefix(), self.get_diff_key())
+    }
+
+    fn next_key_equals(&self, key: InnerKey<'_>) -> bool {
+        if !self.has_next() {
             return false;
         }
-        key.slice(0, common_prefix.len()) == common_prefix
-            && &key[common_prefix.len()..] == self.get_diff_key()
+        let suffix = self
+            .get_entry_addr((self.idx + 1) as usize)
+            .and_then(|addr| Self::entry_suffix(addr.get(self.b.chunk())))
+            .unwrap_or_else(|error| panic!("failed to read next Block V1 key: {:?}", error));
+        key_matches(key, self.get_common_prefix(), suffix)
     }
 
     fn first_old_version(&self) -> Option<u64> {
@@ -524,7 +554,10 @@ impl BlockIterator for BlockV1Iterator {
     }
 
     fn value_len(&self) -> usize {
-        self.value().value_len()
+        self.val_addr
+            .len()
+            .checked_sub(self.user_meta_len as usize)
+            .expect("block value is shorter than user metadata")
     }
 
     fn value(&self) -> Value {
@@ -640,7 +673,7 @@ impl SplitColumnsBlockIterator {
     }
 
     fn common_prefix(&self) -> InnerKey<'_> {
-        self.view.common_prefix()
+        InnerKey::from_normalized(self.view.common_prefix())
     }
 
     fn diff_key(&self) -> &[u8] {
@@ -691,7 +724,8 @@ impl SplitColumnsBlockIterator {
 impl SstBlockIterator for SplitColumnsBlockIterator {
     const FORMAT: BlockFormat = BlockFormat::SplitColumnsBlock;
 
-    fn attach(block: DataBlockHandle) -> table::Result<Self> {
+    fn attach(block: DataBlockHandle, legacy_keyspace: Option<u32>) -> table::Result<Self> {
+        debug_assert!(legacy_keyspace.is_none());
         Ok(Self::from_view(block.into_split_columns()?))
     }
 
@@ -812,11 +846,20 @@ impl BlockIterator for SplitColumnsBlockIterator {
     }
 
     fn key_equals(&self, key: InnerKey<'_>) -> bool {
-        let prefix = self.common_prefix();
-        let suffix = self.diff_key();
-        prefix.len() + suffix.len() == key.len()
-            && key.slice(0, prefix.len()) == prefix
-            && &key[prefix.len()..] == suffix
+        key_matches(key, self.common_prefix(), self.diff_key())
+    }
+
+    fn next_key_equals(&self, key: InnerKey<'_>) -> bool {
+        if !self.has_next() {
+            return false;
+        }
+        let suffix = self
+            .view
+            .key_suffix_at(self.current().row + 1)
+            .unwrap_or_else(|error| {
+                panic!("failed to read next SplitColumnsBlock key: {:?}", error)
+            });
+        key_matches(key, self.common_prefix(), suffix)
     }
 
     fn first_old_version(&self) -> Option<u64> {

@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::{
     Arc, Mutex,
@@ -9,8 +21,7 @@ use api_version::ApiV1;
 use futures::executor::block_on;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::storage::{
-    ColumnReader, OwnedKvPairEntry, OwnedRowPairEntry, PointRange, Result as StorageResult,
-    RowBlock,
+    OwnedKvPairEntry, OwnedRowPairEntry, PointRange, Result as StorageResult, RowBlock,
 };
 use tidb_query_datatype::{
     FieldTypeTp,
@@ -289,51 +300,24 @@ fn test_column_error_retains_earliest_successful_prefix() {
     assert_columns_equal(&actual, &expected);
 }
 
-struct BoundTestBlock {
-    block: TestRowBlock,
-    bindings: Mutex<Vec<i64>>,
-}
+struct WrappedTestRow(Arc<TestRowBlock>);
 
-struct TestColumnReader<'a> {
-    block: &'a TestRowBlock,
-    column_id: i64,
-}
-
-impl ColumnReader for TestColumnReader<'_> {
-    fn cell<'a>(
-        &'a mut self,
-        row: usize,
-        scratch: &'a mut Vec<u8>,
-    ) -> StorageResult<Option<RowCell<'a>>> {
-        self.block.cell(row, self.column_id, scratch).map(Some)
+impl RowBlock for WrappedTestRow {
+    fn column_source(&self) -> Option<&dyn RowBlock> {
+        Some(self.0.as_ref())
     }
-}
 
-impl RowBlock for BoundTestBlock {
     fn set_requested_columns(&self, row: usize, columns: &RequestedColumns) {
-        self.block.set_requested_columns(row, columns);
+        self.0.set_requested_columns(row, columns);
     }
 
-    fn with_column_reader(&self, column_id: i64, read: &mut dyn FnMut(&mut dyn ColumnReader)) {
-        self.bindings.lock().unwrap().push(column_id);
-        read(&mut TestColumnReader {
-            block: &self.block,
-            column_id,
-        });
-    }
-
-    fn cell<'a>(&'a self, _: usize, _: i64, _: &'a mut Vec<u8>) -> StorageResult<RowCell<'a>> {
-        panic!("batch reads must use the bound reader")
-    }
-
-    fn cell_with_reader<'a>(
+    fn cell<'a>(
         &'a self,
         row: usize,
-        _: i64,
-        reader: &'a mut dyn ColumnReader,
+        column_id: i64,
         scratch: &'a mut Vec<u8>,
     ) -> StorageResult<RowCell<'a>> {
-        reader.cell(row, scratch).map(Option::unwrap)
+        self.0.cell(row, column_id, scratch)
     }
 
     fn encode_row(&self, _: usize, _: &mut Vec<u8>) -> StorageResult<()> {
@@ -342,37 +326,30 @@ impl RowBlock for BoundTestBlock {
 }
 
 #[test]
-fn test_column_bindings_preserve_source_segments_and_error_prefix() {
+fn test_column_rows_group_by_source_in_scan_order_and_keep_error_prefix() {
     for fail in [false, true] {
         let sources: Vec<_> = (0..2)
             .map(|source| {
-                Arc::new(BoundTestBlock {
-                    block: TestRowBlock {
-                        rows: (0..3)
-                            .map(|row| {
-                                let value = source * 10 + row;
-                                encoded_row(&[(2, Some(value)), (3, None), (4, Some(value))])
-                            })
-                            .collect(),
-                        calls: Mutex::new(Vec::new()),
-                        requested: Mutex::new(Vec::new()),
-                        failures: if fail {
-                            if source == 0 {
-                                vec![(2, 4)]
-                            } else {
-                                vec![(1, 3)]
-                            }
-                        } else {
-                            Vec::new()
-                        },
+                Arc::new(TestRowBlock {
+                    rows: (0..3)
+                        .map(|row| {
+                            let value = source * 10 + row;
+                            encoded_row(&[(2, Some(value)), (3, None), (4, Some(value))])
+                        })
+                        .collect(),
+                    calls: Mutex::new(Vec::new()),
+                    requested: Mutex::new(Vec::new()),
+                    failures: match (fail, source) {
+                        (true, 0) => vec![(1, 4)],
+                        (true, 1) => vec![(0, 3)],
+                        _ => Vec::new(),
                     },
-                    bindings: Mutex::new(Vec::new()),
                 })
             })
             .collect();
-        // The same source reappears after another SST's row. Its binding must
-        // be recreated without changing output order or the successful prefix.
-        let order = [(0, 0), (0, 1), (1, 0), (0, 2), (1, 1)];
+        // Two wrappers share a gapped, reversed run. The block appears again
+        // after a different source, with a failure before the final row's error.
+        let order = [(0, 2), (0, 0), (1, 1), (0, 1), (1, 0)];
         let rows: Vec<_> = order
             .iter()
             .enumerate()
@@ -380,9 +357,9 @@ fn test_column_bindings_preserve_source_segments_and_error_prefix() {
                 indexed_row(
                     table::encode_row_key(7, index as i64),
                     RowValue::from_columns(
-                        sources[source].clone(),
+                        Arc::new(WrappedTestRow(sources[source].clone())),
                         row,
-                        sources[source].block.rows[row].len(),
+                        sources[source].rows[row].len(),
                     ),
                 )
             })
@@ -391,7 +368,7 @@ fn test_column_bindings_preserve_source_segments_and_error_prefix() {
         let mut actual = scan.build_column_vec(rows.len());
         let result = scan.process_kv_batch(&rows, &mut actual);
         let expected_rows = if fail {
-            assert!(result.unwrap_err().to_string().contains("row 2, column 4"));
+            assert!(result.unwrap_err().to_string().contains("row 1, column 4"));
             3
         } else {
             result.unwrap();
@@ -403,20 +380,32 @@ fn test_column_bindings_preserve_source_segments_and_error_prefix() {
             baseline
                 .process_kv_pair(
                     rows[index].key(),
-                    &sources[source].block.rows[row],
+                    &sources[source].rows[row],
                     &mut expected,
                     Some(42),
                 )
                 .unwrap();
         }
         assert_columns_equal(&actual, &expected);
-        assert_eq!(*sources[0].bindings.lock().unwrap(), [2, 2, 3, 3, 4, 4]);
-        let second_bindings = if fail {
-            &[2, 2, 3, 3, 4][..]
-        } else {
-            &[2, 2, 3, 3, 4, 4][..]
-        };
-        assert_eq!(*sources[1].bindings.lock().unwrap(), second_bindings);
+        // Read a column across both wrappers before advancing to the next
+        // column. Stop at the first failing run.
+        assert_eq!(
+            *sources[0].calls.lock().unwrap(),
+            [
+                (2, 2),
+                (0, 2),
+                (2, 3),
+                (0, 3),
+                (2, 4),
+                (0, 4),
+                (1, 2),
+                (1, 3),
+                (1, 4)
+            ]
+        );
+        let second = [(1, 2), (1, 3), (1, 4), (0, 2), (0, 3), (0, 4)];
+        let expected_calls = if fail { &second[..3] } else { &second[..] };
+        assert_eq!(*sources[1].calls.lock().unwrap(), expected_calls);
     }
 }
 

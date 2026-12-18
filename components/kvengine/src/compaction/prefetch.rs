@@ -1361,6 +1361,20 @@ mod tests {
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             let mut iter = table.new_iterator(false, false);
             iter.rewind_async().await;
+            assert!(!iter.is_next_version_sync(), "history is not loaded yet");
+            assert!(iter.next_version_async().await);
+            assert!(!iter.next_version());
+            assert_eq!(iter.version(), 1);
+            assert_eq!(iter.value().get_value(), b"00000000");
+
+            // Adjacent keys reuse the loaded history block through the sync path.
+            iter.next_async().await;
+            assert!(iter.is_next_version_sync());
+            assert!(iter.next_version());
+            assert_eq!(iter.version(), 1);
+            assert_eq!(iter.value().get_value(), b"00000001");
+
+            iter.rewind_async().await;
             let mut entries = 0;
             while iter.valid() {
                 entries += 1;

@@ -322,7 +322,7 @@ fn test_block_cache_rejects_cached_format_mismatch() {
             panic!("format mismatch must not reload the cached block")
         })
         .unwrap();
-    let result = SplitColumnsBlockIterator::attach(block);
+    let result = SplitColumnsBlockIterator::attach(block, None);
     assert!(matches!(
         result,
         Err(table::Error::Other(message)) if message.contains("data-block format mismatch")
@@ -348,7 +348,7 @@ fn test_block_cache_rejects_cached_format_mismatch_async() {
         async { panic!("format mismatch must not reload the cached block") },
     ))
     .unwrap();
-    let result = BlockV1Iterator::attach(block);
+    let result = BlockV1Iterator::attach(block, None);
     assert!(matches!(
         result,
         Err(table::Error::Other(message)) if message.contains("data-block format mismatch")
@@ -381,6 +381,35 @@ fn test_block_cache_reuses_split_block_view() {
     assert_eq!(first.row_count(), 1);
     assert_eq!(second.row_count(), 1);
     assert_eq!(cache.weighted_size(), cached_weight);
+}
+
+#[tokio::test]
+async fn test_raw_block_detaches_shared_storage_only_when_cached() {
+    let key = BlockCacheKey::new(1, 0);
+    for use_async in [false, true] {
+        for enabled in [false, true] {
+            let cache = if enabled {
+                BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16)
+            } else {
+                BlockCache::None
+            };
+            let (file, range, lifetime) = new_tracked_block_file(&new_test_block_v1_body());
+            let slice = file.slice(range);
+            let block = if use_async {
+                cache
+                    .try_get_with_async(key, async { Ok(slice.clone()) })
+                    .await
+                    .unwrap()
+            } else {
+                cache.try_get_with(key, || Ok(slice.clone())).unwrap()
+            };
+            assert_eq!(block, slice);
+            assert_eq!(block.as_ptr() != slice.as_ptr(), enabled);
+            drop((file, slice));
+            assert_eq!(lifetime.upgrade().is_none(), enabled);
+            assert_eq!(cache.get(&key), enabled.then_some(block));
+        }
+    }
 }
 
 #[test]
@@ -458,6 +487,7 @@ fn test_attached_block_iterators_outlive_cache_entries() {
                 Ok(new_test_block_v1_body())
             })
             .unwrap(),
+        None,
     )
     .unwrap();
     let mut split = SplitColumnsBlockIterator::attach(
@@ -469,6 +499,7 @@ fn test_attached_block_iterators_outlive_cache_entries() {
                 || Ok(new_test_split_block_body()),
             )
             .unwrap(),
+        None,
     )
     .unwrap();
     assert!(cache.weighted_size() > 0);
@@ -807,5 +838,34 @@ async fn test_old_version_is_sync_after_old_block_load() {
         assert!(iter.is_next_version_sync());
         assert!(!next_version_async!(iter));
         assert_eq!(iter.value().version, 1);
+    }
+}
+
+#[tokio::test]
+async fn test_adjacent_history_reuses_only_the_immediate_successor() {
+    for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+        let table = build_multi_version_table_with_format_async(format).await;
+        assert!(!table.is_sync());
+        for exhaust_history in [false, true] {
+            let mut iter = table.new_iterator(false, false);
+            iter.rewind_async().await;
+            assert!(!iter.is_next_version_sync());
+            assert!(iter.next_version_async().await);
+            assert_eq!(iter.value().get_value(), b"a2");
+
+            // The old block contains a2, a1 and b2. Only a1 is adjacent to b2.
+            if exhaust_history {
+                assert!(iter.next_version());
+                assert!(!iter.next_version());
+                assert_eq!(iter.value().get_value(), b"a1");
+            }
+            iter.next_async().await;
+            assert_eq!(iter.value().get_value(), b"b3");
+            assert_eq!(iter.is_next_version_sync(), exhaust_history);
+            assert!(next_version_async!(iter));
+            assert_eq!(iter.value().get_value(), b"b2");
+            assert!(!iter.next_version());
+            assert_eq!(iter.value().get_value(), b"b2");
+        }
     }
 }

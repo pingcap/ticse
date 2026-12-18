@@ -175,7 +175,7 @@ impl<BlockIter: SstBlockIterator> TableIterator<BlockIter> {
                 self.fill_cache,
             )
             .await
-            .and_then(BlockIter::attach);
+            .and_then(|block| BlockIter::attach(block, self.t.keyspace_id));
         result.unwrap_or_else(|err| {
             panic!(
                 "failed to load block: {:?}, file: {}, block: {:?}",
@@ -221,7 +221,7 @@ impl<BlockIter: SstBlockIterator> TableIterator<BlockIter> {
                 self.fill_cache,
             )
             .await
-            .and_then(BlockIter::attach)
+            .and_then(|block| BlockIter::attach(block, self.t.keyspace_id))
         {
             Ok(old) => {
                 self.old = Some(old);
@@ -446,6 +446,28 @@ impl<BlockIter: SstBlockIterator> TableIterator<BlockIter> {
         self.old_position_valid && self.old().key_equals(self.key())
     }
 
+    /// A forward scan can reuse the successor of the last history entry
+    /// when the next key's history starts in the same block.
+    fn can_reuse_next_old_key(&self) -> bool {
+        !self.reversed
+            && self.iter_state == IterState::NewVersion
+            && self.old_position_valid
+            && self.old().next_key_equals(self.key())
+    }
+
+    fn advance_old(&mut self) {
+        self.old_mut().next();
+        if let Some(err) = self.old().error().clone() {
+            self.old_position_valid = false;
+            panic!(
+                "failed to navigate old-version block: {:?}, file: {}, block: {:?}",
+                err,
+                self.t.id(),
+                self.old_b_pos
+            );
+        }
+    }
+
     fn get_old_idx(&mut self) -> Arc<Index> {
         if self.old_idx.is_none() {
             let old_idx = self.t.load_old_index(self.fill_cache);
@@ -467,7 +489,7 @@ impl<BlockIter: SstBlockIterator> TableIterator<BlockIter> {
         {
             return self.err.clone();
         }
-        let key = InnerKey::from_inner_buf(self.key_buf.chunk());
+        let key = InnerKey::from_normalized(self.key_buf.chunk());
         self.old
             .as_mut()
             .expect("old-version block must be loaded before seek")
@@ -521,21 +543,9 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
             let Some(first_old_version) = self.current().first_old_version() else {
                 return false;
             };
-            if self.same_old_key() {
-                // If it's the first time call, and the key is the same,
-                // the old version key must be iterated by a previous key, we should not call
-                // next.
+            if self.can_reuse_next_old_key() {
+                self.advance_old();
                 assert_eq!(first_old_version, self.old().value_version(), "{:?}", self);
-                if let Some(err) = self.old().error().clone() {
-                    self.old_position_valid = false;
-                    panic!(
-                        "failed to navigate old-version block: {:?}, file: {}, block: {:?}",
-                        err,
-                        self.t.id(),
-                        self.old_b_pos
-                    );
-                }
-                self.old_position_valid = true;
                 self.iter_state = IterState::OldVersion;
                 return true;
             }
@@ -568,45 +578,14 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
         }
 
         assert!(self.same_old_key(), "{:?}", self);
-        // Keep the last old version positioned when there is no next entry.
-        // `Iterator::next_version` promises that returning false leaves the
-        // iterator valid and on the same key.
-        if !self.old().has_next() {
+        // Exhaustion must leave the last value readable. Probe only the key
+        // so that a different successor never invalidates the current row.
+        if !self.old().next_key_equals(self.key()) {
             self.iter_state = IterState::OldVersionDone;
             return false;
         }
-        self.old_mut().next();
-        let old_error = self.old().error().clone();
-        if let Some(err) = old_error {
-            self.old_position_valid = false;
-            panic!(
-                "failed to navigate old-version block: {:?}, file: {}, block: {:?}",
-                err,
-                self.t.id(),
-                self.old_b_pos
-            );
-        }
-        self.old_position_valid = true;
-        if self.same_old_key() {
-            return true;
-        }
-
-        // The probe reached the next key in this block. Restore the previous
-        // position before reporting that the current key has no more versions.
-        self.old_mut().prev();
-        if let Some(err) = self.old().error().clone() {
-            self.old_position_valid = false;
-            panic!(
-                "failed to restore old-version block position: {:?}, file: {}, block: {:?}",
-                err,
-                self.t.id(),
-                self.old_b_pos
-            );
-        }
-        self.old_position_valid = true;
-        assert!(self.same_old_key(), "{:?}", self);
-        self.iter_state = IterState::OldVersionDone;
-        false
+        self.advance_old();
+        true
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -616,7 +595,7 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
         let Some(current) = self.current.as_ref() else {
             return true;
         };
-        self.same_old_key() || !current.has_old_version()
+        !current.has_old_version() || self.same_old_key() || self.can_reuse_next_old_key()
     }
 
     #[maybe_async]
@@ -642,7 +621,7 @@ impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
     }
 
     fn key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.key_buf.chunk())
+        InnerKey::from_normalized(self.key_buf.chunk())
     }
 
     fn value(&self) -> Value {

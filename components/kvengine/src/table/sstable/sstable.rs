@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, EncryptionState};
@@ -419,8 +419,8 @@ pub struct SsTableCore {
     encryption_ver: u32,
     data_block_format: BlockFormat,
     pub snap_version: SnapVersion,
-    // Legacy table has key with keyspace_id prefix,
-    // We need to prepend it to perform bloom filter get.
+    /// Legacy V1 files store and hash keys with this API V2 prefix. Bounds,
+    /// indexes and data blocks remove it once when opened.
     pub keyspace_id: Option<u32>,
 }
 
@@ -474,6 +474,7 @@ impl SsTableCore {
         let mut old_entries = 0;
         let mut tombs = 0;
         let mut kv_size = None;
+        let mut has_old_kv_size = false;
         let mut in_use_total_blob_size = 0u64;
         let mut blob_eligible_inline_size = None;
         let mut encryption_ver = 0;
@@ -498,6 +499,8 @@ impl SsTableCore {
                 tombs = parse_u32_property(val)?;
             } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(parse_u64_property(val)?);
+            } else if key == PROP_KEY_OLD_KV_SIZE {
+                has_old_kv_size = true;
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = parse_u64_property(val)?;
             } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
@@ -516,7 +519,19 @@ impl SsTableCore {
                 })?;
             }
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        // Only V1 writers predating old_kv_size ever prepended keyspace IDs.
+        // Keep the legacy interpretation when both bounds share a prefix.
+        // A modern inner key can itself start with a valid API V2 prefix.
+        let keyspace_id = if data_block_format == BlockFormat::BlockV1 && !has_old_kv_size {
+            ApiV2::get_u32_keyspace_id_by_key(&smallest_buf)
+                .filter(|&id| ApiV2::get_u32_keyspace_id_by_key(&biggest_buf) == Some(id))
+        } else {
+            None
+        };
+        if keyspace_id.is_some() {
+            smallest_buf.advance(KEYSPACE_PREFIX_LEN);
+            biggest_buf.advance(KEYSPACE_PREFIX_LEN);
+        }
         let core = Self {
             file,
             cache,
@@ -670,7 +685,14 @@ impl SsTableCore {
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
         };
-        Index::new(idx_data)
+        let mut index = Index::new(idx_data)?;
+        if let Some(id) = self.keyspace_id.filter(|_| index.num_blocks() > 0) {
+            if ApiV2::get_u32_keyspace_id_by_key(&index.common_prefix) != Some(id) {
+                return Err(table::Error::InvalidFileSize);
+            }
+            index.common_prefix.advance(KEYSPACE_PREFIX_LEN);
+        }
+        Ok(index)
     }
 
     /// Loads the current-version block index.
@@ -1110,11 +1132,11 @@ impl SsTableCore {
     }
 
     pub fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.smallest_buf.chunk())
+        InnerKey::from_normalized(self.smallest_buf.chunk())
     }
 
     pub fn biggest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.biggest_buf.chunk())
+        InnerKey::from_normalized(self.biggest_buf.chunk())
     }
 
     pub fn compression_type(&self) -> u8 {
@@ -1253,7 +1275,7 @@ impl Index {
     }
 
     fn get_common_prefix(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.common_prefix.chunk())
+        InnerKey::from_normalized(self.common_prefix.chunk())
     }
 
     pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
@@ -1345,7 +1367,7 @@ impl Index {
         let mut buf = BytesMut::new();
         buf.extend_from_slice(self.common_prefix.chunk());
         buf.extend_from_slice(diff_key);
-        OwnedInnerKey::new(buf.freeze())
+        OwnedInnerKey::from_normalized(buf.freeze())
     }
 
     pub(super) fn size(&self) -> usize {
@@ -1581,12 +1603,14 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = || {
             self.report_cache_miss();
-            init().map(CacheItem::from_raw_block)
+            init()
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
-            Self::None => init(),
+            Self::Quick(cache) => cache.0.get_or_insert_with(&key, || {
+                init().map(|block| CacheItem::from_raw_block(into_cache_owned_bytes(block)))
+            }),
+            Self::None => return init(),
         };
         Ok(res?
             .into_raw_block()
@@ -1616,12 +1640,18 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = async {
             self.report_cache_miss();
-            init.await.map(CacheItem::from_raw_block)
+            init.await
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.0.get_or_insert_async(&key, init).await,
+            Self::None => return init.await,
+            Self::Quick(cache) => {
+                let init = async {
+                    init.await
+                        .map(|block| CacheItem::from_raw_block(into_cache_owned_bytes(block)))
+                };
+                cache.0.get_or_insert_async(&key, init).await
+            }
         };
         Ok(res?
             .into_raw_block()
@@ -1898,6 +1928,10 @@ impl NewSsTableCtx {
         self.footer_and_properties_data = Some((footer, props_data));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/block_read.rs"]
+mod block_read_tests;
 
 #[cfg(test)]
 #[path = "tests/sstable_block_format.rs"]
@@ -2321,6 +2355,61 @@ mod tests {
 
         assert!(table.old_entries > 0);
         assert_eq!(table.data_block_format(), BlockFormat::BlockV1);
+    }
+
+    #[maybe_async::test]
+    async fn test_block_v1_strips_only_the_legacy_keyspace_prefix() {
+        for legacy in [false, true] {
+            let id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let mut builder = new_table_builder_for_test(id);
+            if legacy {
+                builder.skip_old_kv_size();
+            }
+            // Both generations store the same logical keys. Only the legacy
+            // writer included the keyspace prefix in its keys and filter.
+            for key in [b"xabc0", b"xabc1"] {
+                let mut stored = if legacy {
+                    ApiV2::get_txn_keyspace_prefix(7)
+                } else {
+                    Vec::new()
+                };
+                stored.extend_from_slice(key);
+                for version in [2, 1] {
+                    builder
+                        .add(
+                            InnerKey::from_normalized(&stored),
+                            &Value::new_with_version(key, version),
+                            None,
+                        )
+                        .unwrap();
+                }
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let file = Arc::new(file::InMemFile::new(id, data.into()).await);
+            let table = SsTable::new(file, new_test_cache(), EncryptionState::Disabled).unwrap();
+            assert_eq!(table.keyspace_id, legacy.then_some(7));
+            assert!(table.filter_size() > 0);
+            let first = InnerKey::from_normalized(b"xabc0");
+            let last = InnerKey::from_normalized(b"xabc1");
+            assert_eq!(table.smallest(), first);
+            assert_eq!(table.biggest(), last);
+            for index in [table.load_index(true), table.load_old_index(true)] {
+                assert_eq!(index.clone_block_key(0).as_ref(), first);
+            }
+
+            let mut iter = table.new_iterator(false, true);
+            iter.seek(last).await;
+            assert!(iter.valid());
+            assert_eq!(iter.key(), last);
+            assert_eq!(iter.version(), 2);
+            let mut owner = Vec::new();
+            let old = table
+                .get(last, 1, farmhash::fingerprint64(&last), &mut owner, 1)
+                .await;
+            assert_eq!(old.version, 1);
+            assert_eq!(old.get_value(), b"xabc1");
+        }
     }
 
     #[maybe_async::both]

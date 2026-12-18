@@ -86,6 +86,11 @@ fn prepare_row_v2(bytes: &[u8], cells: &mut Vec<CellSpan>) -> bool {
     let Ok(row) = RowSlice::from_bytes(bytes) else {
         return false;
     };
+    // Split reconstructs cells only. Keep the original flags and checksum
+    // trailer together in a raw record.
+    if row.has_checksum() {
+        return false;
+    }
     if row
         .for_each_column(|id, value| {
             let (state, value_start, value_len) = if let Some(value) = value {
@@ -3319,3 +3324,7 @@ impl BuilderImpl<SplitColumnsBlockBuilder> {
 #[cfg(test)]
 #[path = "tests/split_columns_block_builder.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/split_columns_encoding.rs"]
+mod encoding_tests;

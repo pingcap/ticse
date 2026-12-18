@@ -763,7 +763,8 @@ disables only the Region-wide fallback, not the hot-span search.
   rejected. Raw retains the input value bytes. BlobRefs have fixed width,
   and tombstones have no payload.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
-  Malformed, non-RowV2, and over-limit rows remain lossless `RawValue` rows.
+  Checksummed RowV2, malformed, non-RowV2, and over-limit rows keep their
+  original bytes in `RawValue` records.
   Tombstones and BlobRefs are separate record kinds and never enter column
   value ordinals.
 - Accumulate per-column inline savings only after row admission. A row

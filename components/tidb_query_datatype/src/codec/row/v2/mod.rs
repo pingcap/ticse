@@ -12,6 +12,7 @@ bitflags! {
     #[derive(Default)]
     struct Flags: u8 {
         const BIG = 1;
+        const CHECKSUM = 2;
     }
 }
 

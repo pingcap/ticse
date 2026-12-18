@@ -30,11 +30,11 @@ use super::{
     split_columns_block_codec::{
         BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
         COLUMN_VALUE_SHIFT, HAS_ROW_SUMMARIES_FLAG, HEADER_BLOB_REFS_OFFSET,
-        HEADER_BLOCK_MODE_OFFSET, HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET,
-        HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET, HEADER_MODE_PARAMETER_OFFSET,
-        HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET, HEADER_OLD_VERSIONS_OFFSET,
-        HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
-        HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+        HEADER_BLOCK_MODE_OFFSET, HEADER_BODY_LEN_OFFSET, HEADER_FLAGS_OFFSET,
+        HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_MAGIC_OFFSET,
+        HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
+        HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET,
+        HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
         HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
         HEADER_VERSION_WIDTH_OFFSET, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind,
         RowV2ColumnValueEncoding, RowV2MaterializationBuffer, SPLIT_COLUMNS_BLOCK_MAGIC,
@@ -107,7 +107,7 @@ fn build_block_with_implicit_columns(rows: &[(Vec<u8>, Vec<u8>)], column_ids: &[
 
 fn open_block_iterator(body: Bytes) -> SplitColumnsBlockIterator {
     let block = DataBlockHandle::prepare(BlockFormat::SplitColumnsBlock, body).unwrap();
-    SplitColumnsBlockIterator::attach(block).unwrap()
+    SplitColumnsBlockIterator::attach(block, None).unwrap()
 }
 
 fn build_block_with_old_versions(rows: &[(Vec<u8>, Vec<u8>, u64)]) -> Vec<u8> {
@@ -1716,7 +1716,7 @@ fn split_row_views_keep_cache_weight_fixed_while_sharing_the_directory() {
             + 20
     );
     let mut iter =
-        SplitColumnsBlockIterator::attach(DataBlockHandle::from_cache_item(cached.clone()))
+        SplitColumnsBlockIterator::attach(DataBlockHandle::from_cache_item(cached.clone()), None)
             .unwrap();
     iter.seek_to_first();
     iter.value_len();
@@ -2907,7 +2907,7 @@ fn split_scans_and_seeks_across_rank_boundaries() {
 }
 
 #[test]
-fn split_column_readers_prepare_variable_layouts_only_for_requested_values() {
+fn split_cells_prepare_variable_layouts_only_for_requested_values() {
     let rows = (0..130usize)
         .map(|row| {
             let mut columns = Vec::new();
@@ -2975,22 +2975,13 @@ fn split_column_readers_prepare_variable_layouts_only_for_requested_values() {
     let RowValue::Columns(previous_row) = &previous else {
         panic!("columnized row must retain its column backing");
     };
-    row.with_column_reader(1, |reader| {
-        for selected in [row, row, previous_row] {
-            assert!(matches!(
-                reader.cell(selected, &mut scratch).unwrap(),
-                RowCell::Value(_)
-            ));
-            assert_eq!(iter.variable_value_preparations(), 1);
-        }
-    });
-    previous_row.with_column_reader(2, |reader| {
+    for (selected, id) in [(row, 1), (previous_row, 1), (previous_row, 2)] {
         assert!(matches!(
-            reader.cell(previous_row, &mut scratch).unwrap(),
+            selected.cell(id, &mut scratch).unwrap(),
             RowCell::Value(_)
         ));
-    });
-    assert_eq!(iter.variable_value_preparations(), 2);
+    }
+    assert_eq!(iter.variable_value_preparations(), 3);
     drop(iter);
     assert!(matches!(
         row.cell(2, &mut scratch).unwrap(),
@@ -3007,7 +2998,7 @@ fn split_column_readers_prepare_variable_layouts_only_for_requested_values() {
 }
 
 #[test]
-fn split_row_views_reuse_column_lookups_across_retained_rows() {
+fn split_cells_match_retained_rows_in_reverse_order() {
     let rows = rows_with_implicit_and_inline_columns();
     let body = build_block_with_implicit_columns(&rows, &[2, 5, 1000]);
     assert_eq!(
@@ -3030,52 +3021,31 @@ fn split_row_views_reuse_column_lookups_across_retained_rows() {
     }
     assert_eq!(iter.column_lookup_counts(), (0, 0));
     let mut scratch = Vec::new();
-    retained[0].with_column_reader(5, |reader| {
-        assert_eq!(
-            reader.cell(&retained[63], &mut scratch).unwrap(),
-            RowCell::Missing
-        );
-        assert_eq!(
-            reader.cell(&retained[64], &mut scratch).unwrap(),
-            RowCell::Null
-        );
-    });
-    assert_eq!(iter.column_lookup_counts(), (1, 0));
-
-    // Each column binding resolves its directory entry once and prepares at
-    // most one value layout. The next binding starts with no query-wide cache.
-    for (id, searches, preparations) in [
-        (5, 2, 1),
-        (5, 3, 2),
-        (2, 4, 3),
-        (2, 5, 4),
-        (1000, 6, 5),
-        (1000, 7, 6),
-        (4, 8, 6),
-        (4, 9, 6),
-        (5, 10, 7),
-    ] {
-        retained[0].with_column_reader(id, |reader| {
-            for (row, (_, encoded)) in retained.iter().zip(&rows).rev() {
-                let expected = Value::decode(encoded);
-                let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
-                let expected_cell = if let Some(value) = expected_row.get(id).unwrap() {
-                    RowCell::Value(value)
-                } else if expected_row.search_in_null_ids(id) {
-                    RowCell::Null
-                } else {
-                    RowCell::Missing
-                };
-                assert_eq!(reader.cell(row, &mut scratch).unwrap(), expected_cell);
-            }
-        });
-        assert_eq!(iter.column_lookup_counts(), (searches, preparations));
+    assert_eq!(
+        retained[63].cell(5, &mut scratch).unwrap(),
+        RowCell::Missing
+    );
+    assert_eq!(retained[64].cell(5, &mut scratch).unwrap(), RowCell::Null);
+    assert_eq!(iter.column_lookup_counts(), (2, 0));
+    for id in [5, 2, 1000, 4] {
+        for (row, (_, encoded)) in retained.iter().zip(&rows).rev() {
+            let expected = Value::decode(encoded);
+            let expected_row = RowSlice::from_bytes(expected.get_value()).unwrap();
+            let expected_cell = if let Some(value) = expected_row.get(id).unwrap() {
+                RowCell::Value(value)
+            } else if expected_row.search_in_null_ids(id) {
+                RowCell::Null
+            } else {
+                RowCell::Missing
+            };
+            assert_eq!(row.cell(id, &mut scratch).unwrap(), expected_cell);
+        }
     }
     assert_eq!(iter.materialization_counts(), (0, 0));
 }
 
 #[test]
-fn split_column_readers_share_block_identity_and_preserve_inline_fallback() {
+fn split_rows_share_block_identity_and_preserve_inline_fallback() {
     let rows = rows_with_implicit_and_inline_columns();
     let mut blocks = Vec::new();
     for selected in [&[][..], &[5][..], &[2, 5, 1000][..]] {
@@ -3100,20 +3070,18 @@ fn split_column_readers_share_block_identity_and_preserve_inline_fallback() {
         );
         let mut scratch = Vec::new();
         for id in [5, 2, 1000, 4] {
-            retained[0].1.with_column_reader(id, |reader| {
-                for (index, row) in &retained {
-                    let value = Value::decode(&rows[*index].1);
-                    let expected = RowSlice::from_bytes(value.get_value()).unwrap();
-                    let expected = if let Some(value) = expected.get(id).unwrap() {
-                        RowCell::Value(value)
-                    } else if expected.search_in_null_ids(id) {
-                        RowCell::Null
-                    } else {
-                        RowCell::Missing
-                    };
-                    assert_eq!(reader.cell(row, &mut scratch).unwrap(), expected);
-                }
-            });
+            for (index, row) in &retained {
+                let value = Value::decode(&rows[*index].1);
+                let expected = RowSlice::from_bytes(value.get_value()).unwrap();
+                let expected = if let Some(value) = expected.get(id).unwrap() {
+                    RowCell::Value(value)
+                } else if expected.search_in_null_ids(id) {
+                    RowCell::Null
+                } else {
+                    RowCell::Missing
+                };
+                assert_eq!(row.cell(id, &mut scratch).unwrap(), expected);
+            }
         }
         blocks.push(retained);
     }
@@ -3123,13 +3091,10 @@ fn split_column_readers_share_block_identity_and_preserve_inline_fallback() {
         let first = &blocks[index][0].1;
         let other = &blocks[index + 1][0].1;
         assert!(!first.shares_source(other));
-        first.with_column_reader(5, |reader| {
-            reader.cell(other, &mut scratch).unwrap_err();
-            assert!(matches!(
-                reader.cell(first, &mut scratch).unwrap(),
-                RowCell::Value(_)
-            ));
-        });
+        assert_eq!(
+            first.cell(5, &mut scratch).unwrap(),
+            other.cell(5, &mut Vec::new()).unwrap()
+        );
     }
 }
 
@@ -3756,6 +3721,43 @@ fn split_columnizes_valid_row_v2_and_keeps_row_v1_raw_in_the_same_block() {
 }
 
 #[test]
+fn split_retains_checksums_verbatim_in_mixed_row_v2_blocks() {
+    let normal = encode_row(vec![Column::new(1, ScalarValue::Bytes(Some(vec![7; 64])))]);
+    let mut rows = Vec::new();
+    for (id, header) in [(1, 1), (256, 0x0a)] {
+        let mut value = encode_row(vec![Column::new(id, ScalarValue::Int(Some(17)))]);
+        value[1] |= 2;
+        value.extend_from_slice(&[header, 1, 2, 3, 4]);
+        if header & 8 != 0 {
+            value.extend_from_slice(&[5, 6, 7, 8]);
+        }
+        let row = RowSlice::from_bytes(&value).unwrap();
+        assert!(row.has_checksum());
+        row.for_each_column(|_, _| {}).unwrap();
+        rows.push((
+            encode_row_key(86, rows.len() as i64),
+            encoded_value(0, &[], 2, &value),
+        ));
+    }
+    rows.extend((2..66).map(|handle| {
+        (
+            encode_row_key(86, handle),
+            encoded_value(0, &[], 2, &normal),
+        )
+    }));
+    let view = SplitColumnsBlockView::open(build_block(&rows).into()).unwrap();
+    assert_eq!(view.row_entry(2).unwrap().kind, RecordKind::RowV2Columns);
+    for (i, (_, encoded)) in rows[..2].iter().enumerate() {
+        let entry = view.row_entry(i).unwrap();
+        assert_eq!(entry.kind, RecordKind::RawValue);
+        assert_eq!(
+            view.raw_value(entry).unwrap(),
+            Value::decode(encoded).get_value()
+        );
+    }
+}
+
+#[test]
 fn split_keeps_row_v2_with_invalid_column_layout_as_raw_value() {
     let mut malformed = encode_row(vec![Column::new(
         1,
@@ -4146,6 +4148,33 @@ fn split_fixed_user_metadata_uses_no_per_row_offsets() {
     let block = build_block(&rows);
     assert_eq!(block[HEADER_USER_META_MODE_OFFSET], USER_META_FIXED);
     assert_round_trip(&block, &rows);
+
+    // A fixed width is shared by all rows and must fit in Value's u8 length.
+    let open = |len| {
+        let start = LittleEndian::read_u32(&block[HEADER_USER_METAS_OFFSET..]) as usize;
+        let end = LittleEndian::read_u32(&block[HEADER_RAW_VALUES_OFFSET..]) as usize;
+        let mut body = block[..start].to_vec();
+        body.resize(start + len, 0xab);
+        body.extend_from_slice(&block[end..]);
+        for offset in [
+            HEADER_RAW_VALUES_OFFSET,
+            HEADER_BLOB_REFS_OFFSET,
+            HEADER_BODY_LEN_OFFSET,
+        ] {
+            let tail = LittleEndian::read_u32(&block[offset..]) as usize - end;
+            LittleEndian::write_u32(&mut body[offset..], (start + len + tail) as u32);
+        }
+        SplitColumnsBlockView::open(body.into())
+    };
+    let max_width = usize::from(u8::MAX);
+    let view = open(rows.len() * max_width).unwrap();
+    let last = view.row_entry(rows.len() - 1).unwrap();
+    assert_eq!(
+        view.user_meta_for_entry(last).unwrap(),
+        [0xab; u8::MAX as usize]
+    );
+    open(rows.len() * max_width - 1).unwrap_err();
+    open(rows.len() * (max_width + 1)).unwrap_err();
 }
 
 #[test]
@@ -4396,18 +4425,15 @@ fn split_row_views_reuse_dictionary_layout_and_preserve_lazy_errors() {
         retained.push((index, row));
     }
     assert_eq!(iter.column_lookup_counts(), (0, 0));
-    retained[0].1.with_column_reader(1, |reader| {
-        assert_eq!(iter.column_lookup_counts(), (1, 0));
-        for (index, row) in &retained {
-            let canonical = Value::decode(&rows[*index].1);
-            let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
-            assert_eq!(
-                reader.cell(row, &mut scratch).unwrap(),
-                RowCell::Value(canonical_row.get(1).unwrap().unwrap())
-            );
-            assert_eq!(iter.column_lookup_counts(), (1, 1));
-        }
-    });
+
+    for (index, row) in &retained {
+        let canonical = Value::decode(&rows[*index].1);
+        let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
+        assert_eq!(
+            row.cell(1, &mut scratch).unwrap(),
+            RowCell::Value(canonical_row.get(1).unwrap().unwrap())
+        );
+    }
 
     // The only column is AllValue, so its dictionary begins at the column area.
     let dictionary_start = LittleEndian::read_u32(&body[HEADER_MODE_SECTION_2_OFFSET..]) as usize;
@@ -4435,31 +4461,24 @@ fn split_row_views_reuse_dictionary_layout_and_preserve_lazy_errors() {
             panic!("dictionary row must retain field access");
         };
         assert_eq!(iter.column_lookup_counts(), (0, 0));
-        row.with_column_reader(1, |reader| {
-            assert_eq!(iter.column_lookup_counts(), (1, 0));
-            for _ in 0..2 {
-                reader.cell(&row, &mut scratch).unwrap_err();
-                assert_eq!(iter.column_lookup_counts(), (1, 1));
-            }
+        row.cell(1, &mut scratch).unwrap_err();
 
-            // The binding retains a rejected header, but a bad per-row index
-            // must not make another row's valid dictionary index unreadable.
-            iter.next();
-            let RowValue::Columns(next) = iter.row_value(0).unwrap().value else {
-                panic!("dictionary row must retain field access");
-            };
-            if bad_header {
-                reader.cell(&next, &mut scratch).unwrap_err();
-            } else {
-                let canonical = iter.value();
-                let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
-                assert_eq!(
-                    reader.cell(&next, &mut scratch).unwrap(),
-                    RowCell::Value(canonical_row.get(1).unwrap().unwrap())
-                );
-            }
-            assert_eq!(iter.column_lookup_counts(), (1, 1));
-        });
+        // An invalid header affects the whole column. A bad per-row index
+        // must not make another row's valid dictionary index unreadable.
+        iter.next();
+        let RowValue::Columns(next) = iter.row_value(0).unwrap().value else {
+            panic!("dictionary row must retain field access");
+        };
+        if bad_header {
+            next.cell(1, &mut scratch).unwrap_err();
+        } else {
+            let canonical = iter.value();
+            let canonical_row = RowSlice::from_bytes(canonical.get_value()).unwrap();
+            assert_eq!(
+                next.cell(1, &mut scratch).unwrap(),
+                RowCell::Value(canonical_row.get(1).unwrap().unwrap())
+            );
+        }
     }
 }
 
@@ -4520,25 +4539,22 @@ fn split_dictionary_preserves_missing_null_empty_and_inline_cells() {
     }
     drop(iter);
     let mut scratch = Vec::new();
-    retained[0].1.with_column_reader(1, |reader| {
-        for (index, row) in &retained {
-            let expected = match index % 4 {
-                0 => RowCell::Missing,
-                1 => RowCell::Null,
-                _ => RowCell::Value(dictionary[index % 3]),
-            };
-            assert_eq!(reader.cell(row, &mut scratch).unwrap(), expected);
-            assert_eq!(row.cell(1, &mut scratch).unwrap(), expected);
-            assert_eq!(
-                row.cell(2, &mut scratch).unwrap(),
-                RowCell::Value(format!("inline-{index}").as_bytes())
-            );
-            assert_eq!(
-                RowValue::Columns(row.clone()).try_as_bytes().unwrap(),
-                Value::decode(&rows[*index].1).get_value()
-            );
-        }
-    });
+    for (index, row) in &retained {
+        let expected = match index % 4 {
+            0 => RowCell::Missing,
+            1 => RowCell::Null,
+            _ => RowCell::Value(dictionary[index % 3]),
+        };
+        assert_eq!(row.cell(1, &mut scratch).unwrap(), expected);
+        assert_eq!(
+            row.cell(2, &mut scratch).unwrap(),
+            RowCell::Value(format!("inline-{index}").as_bytes())
+        );
+        assert_eq!(
+            RowValue::Columns(row.clone()).try_as_bytes().unwrap(),
+            Value::decode(&rows[*index].1).get_value()
+        );
+    }
 }
 
 #[test]
@@ -4647,6 +4663,11 @@ fn split_rejects_nonzero_mode_reserved_bytes_and_unknown_mode() {
 fn split_rejects_row_summary_flags_and_widths_inconsistent_with_block_mode() {
     let rows = rows_with_implicit_and_inline_columns();
     let hybrid = build_block_with_implicit_columns(&rows, &[5]);
+    let mut invalid_rank = hybrid.clone();
+    let first = row_rank_checkpoint(&hybrid, rows.len(), 0);
+    invalid_rank[first] = 1;
+    SplitColumnsBlockView::open(invalid_rank.into()).unwrap_err();
+
     let flags = LittleEndian::read_u16(&hybrid[HEADER_FLAGS_OFFSET..]);
     assert_ne!(flags & HAS_ROW_SUMMARIES_FLAG, 0);
     let mut missing_flag = hybrid.clone();
@@ -5678,4 +5699,84 @@ fn benchmark_split_hot_block_row_reads() {
             view.block_mode(),
         );
     }
+}
+
+fn check_sst_preserves_keyspace_like_user_prefix(format: BlockFormat) {
+    // Only the outer API v2 prefix belongs to the keyspace. All user keys
+    // share a second prefix that looks like a transaction keyspace ID.
+    let outer: Vec<_> = (0..64u8)
+        .map(|suffix| {
+            let mut key = api_version::ApiV2::get_txn_keyspace_prefix(1);
+            key.extend_from_slice(b"xabc");
+            key.push(suffix);
+            key
+        })
+        .collect();
+    let keys: Vec<_> = outer
+        .iter()
+        .map(|key| InnerKey::from_outer_key(key))
+        .collect();
+    let mut builder = super::builder::FormatBuilder::new(
+        format,
+        991,
+        256,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::Crc32c,
+        None,
+    );
+    for &key in &keys {
+        assert!(key.starts_with(b"xabc"));
+        for version in [9, 3] {
+            let value = encoded_value(0, &[], version, &key);
+            builder.add(key, &Value::decode(&value), None).unwrap();
+        }
+    }
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    let table = open_in_memory_sst(991, bytes);
+    assert_eq!(table.smallest(), keys[0]);
+    assert_eq!(table.biggest(), *keys.last().unwrap());
+    for index in [table.load_index(false), table.load_old_index(false)] {
+        assert!(index.num_blocks() > 1);
+        assert_eq!(index.clone_block_key(0).as_ref(), keys[0]);
+    }
+
+    let mut scan = table.new_iterator(false, false);
+    let mut seek = table.new_iterator(true, false);
+    scan.rewind();
+    for &key in &keys {
+        let hash = farmhash::fingerprint64(&key);
+        let mut owner = Vec::new();
+        for (read_ts, version) in [(9, 9), (8, 3)] {
+            let value = table.get(key, read_ts, hash, &mut owner, 1);
+            assert_eq!(value.version, version);
+            assert_eq!(value.get_value(), &*key);
+        }
+        assert!(table.get(key, 2, hash, &mut owner, 1).is_empty());
+
+        seek.seek(key);
+        assert!(seek.valid());
+        assert_eq!(seek.key(), key);
+        assert!(scan.valid());
+        assert_eq!(scan.key(), key);
+        assert_eq!(scan.version(), 9);
+        assert!(scan.next_version());
+        assert_eq!(scan.key(), key);
+        assert_eq!(scan.version(), 3);
+        assert_eq!(scan.value().get_value(), &*key);
+        assert!(!scan.next_version());
+        scan.next();
+    }
+    assert!(!scan.valid());
+}
+
+#[test]
+fn block_v1_preserves_keyspace_like_user_prefix() {
+    check_sst_preserves_keyspace_like_user_prefix(BlockFormat::BlockV1);
+}
+
+#[test]
+fn split_preserves_keyspace_like_user_prefix() {
+    check_sst_preserves_keyspace_like_user_prefix(BlockFormat::SplitColumnsBlock);
 }

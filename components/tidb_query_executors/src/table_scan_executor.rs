@@ -416,49 +416,23 @@ impl TableScanExecutorImpl {
             Some(column_id) => {
                 let output = column.mut_raw();
                 let field_type = &self.schema[index];
-                let mut row_index = 0;
-                while row_index < rows.len() {
-                    let RowValue::Columns(first) = rows[row_index].row_val() else {
+                for (row_index, row) in rows.iter().enumerate() {
+                    let RowValue::Columns(value) = row.row_val() else {
                         unreachable!()
                     };
-                    let mut result = Ok(());
-                    // Rows from overlapping SSTs can alternate sources. Reuse
-                    // the binding only for a consecutive source segment so
-                    // failures retain their original row order and prefix.
-                    first.with_column_reader(column_id, |reader| {
-                        result = (|| {
-                            while row_index < rows.len() {
-                                let row = &rows[row_index];
-                                let RowValue::Columns(value) = row.row_val() else {
-                                    unreachable!()
-                                };
-                                if !first.shares_source(value) {
-                                    break;
-                                }
-                                match reader
-                                    .cell(value, scratch)
-                                    .map_err(|err| (row_index, err.into()))?
-                                {
-                                    RowCell::Value(value) => output
-                                        .begin_concat_extend()
-                                        .write_v2_as_datum(value, field_type)
-                                        .map_err(|err| (row_index, err.into()))?,
-                                    RowCell::Null => output.push(datum::DATUM_DATA_NULL),
-                                    RowCell::Missing => self
-                                        .process_missing_column_field(
-                                            index,
-                                            column_id,
-                                            row.key(),
-                                            output,
-                                        )
-                                        .map_err(|err| (row_index, err))?,
-                                }
-                                row_index += 1;
-                            }
-                            Ok(())
-                        })();
-                    });
-                    result?;
+                    match value
+                        .cell(column_id, scratch)
+                        .map_err(|err| (row_index, err.into()))?
+                    {
+                        RowCell::Value(value) => output
+                            .begin_concat_extend()
+                            .write_v2_as_datum(value, field_type)
+                            .map_err(|err| (row_index, err.into()))?,
+                        RowCell::Null => output.push(datum::DATUM_DATA_NULL),
+                        RowCell::Missing => self
+                            .process_missing_column_field(index, column_id, row.key(), output)
+                            .map_err(|err| (row_index, err))?,
+                    }
                 }
             }
             None => {
@@ -613,11 +587,17 @@ impl ScanExecutorImpl for TableScanExecutorImpl {
         let mut remaining = rows;
         let mut scratch = Vec::new();
         while let Some(row) = remaining.first() {
-            if matches!(row.row_val(), RowValue::Columns(_)) {
-                let end = remaining
+            if let RowValue::Columns(first) = row.row_val() {
+                // Find each source run once for all output columns. A later run
+                // can revisit the same block, so keep scan order for direct
+                // writes and for the successful prefix on a row error.
+                let end = 1 + remaining[1..]
                     .iter()
-                    .position(|row| matches!(row.row_val(), RowValue::Bytes(_)))
-                    .unwrap_or(remaining.len());
+                    .take_while(|row| match row.row_val() {
+                        RowValue::Columns(value) => first.shares_source(value),
+                        RowValue::Bytes(_) => false,
+                    })
+                    .count();
                 self.process_column_rows(&remaining[..end], columns, &mut scratch)?;
                 remaining = &remaining[end..];
             } else {

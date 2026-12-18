@@ -149,6 +149,15 @@ impl EntrySlice {
 /// format-specific builder contract.
 pub struct Builder(BuilderImpl<BlockV1Builder>);
 
+/// Persisted format identifier for an original SST data block.
+pub const BLOCK_FORMAT_V1: u32 = super::BLOCK_V1_FORMAT_ID;
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new(0, 0, NO_COMPRESSION, 0, ChecksumType::default(), None)
+    }
+}
+
 impl Builder {
     // compression_lvl is the compression level for zstd compression only.
     pub fn new(
@@ -1414,6 +1423,10 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
     }
     i
 }
+
+#[cfg(test)]
+#[path = "tests/builder_compatibility.rs"]
+mod builder_compatibility_tests;
 
 #[cfg(test)]
 #[path = "tests/builder_block_size.rs"]

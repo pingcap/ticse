@@ -941,6 +941,12 @@ impl Debug for InnerKey<'_> {
 }
 
 impl<'a> InnerKey<'a> {
+    /// Borrows bytes whose keyspace prefix has already been removed.
+    /// The inner key itself may start with a valid API V2 prefix.
+    pub(crate) fn from_normalized(key: &'a [u8]) -> Self {
+        Self { key }
+    }
+
     pub fn from_inner_buf(key: &'a [u8]) -> Self {
         Self { key }.trim_keyspace()
     }
@@ -997,6 +1003,12 @@ impl Debug for OwnedInnerKey {
 }
 
 impl OwnedInnerKey {
+    /// Takes ownership of normalized inner bytes without stripping a second
+    /// keyspace prefix.
+    pub(crate) fn from_normalized(inner: bytes::Bytes) -> Self {
+        Self { inner }
+    }
+
     pub fn new(mut inner: bytes::Bytes) -> Self {
         if ApiV2::is_txn_key(inner.chunk()) {
             inner = inner.slice(KEYSPACE_PREFIX_LEN..);
@@ -1018,7 +1030,7 @@ impl OwnedInnerKey {
     /// Borrows the normalized inner key without stripping another keyspace
     /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey { key: &self.inner }
+        InnerKey::from_normalized(&self.inner)
     }
 
     pub fn into_inner(self) -> bytes::Bytes {

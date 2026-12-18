@@ -22,7 +22,7 @@ use crate::table::{
 
 #[test]
 fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
-    for row_count in [3usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 65535] {
+    for row_count in [3usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1000, 65535] {
         let states = (0..row_count)
             .map(|row| match row % 4 {
                 0 => CellState::Value,
@@ -81,6 +81,16 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     let (_, ranks, value_count) = encode_states(&nearly_full, StateEncoding::ValueOrNull).unwrap();
     assert_eq!(value_count, u32::from(u16::MAX) - 1);
     assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65472);
+
+    // A NULL before the last checkpoint reduces its stored rank by one.
+    let last = nearly_full.len() - 1;
+    nearly_full.swap(0, last);
+    let (_, ranks, _) = encode_states(&nearly_full, StateEncoding::ValueOrNull).unwrap();
+    assert_eq!(ranks.len(), 2046);
+    assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65471);
+    nearly_full.push(CellState::Absent);
+    encode_states(&nearly_full, StateEncoding::Bitmaps).unwrap_err();
+    assert!(bitmap_state_sizes(nearly_full.len(), 2, 1).is_err());
     encode_states(
         &vec![CellState::Value; u16::MAX as usize + 1],
         StateEncoding::AllValue,
@@ -325,6 +335,10 @@ fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
     assert_eq!(LittleEndian::read_u32(&encoded[4..]), 0);
     assert_eq!(LittleEndian::read_u32(&encoded[8..]), 1);
     assert_eq!(LittleEndian::read_u32(&encoded[12..]), 65537);
+
+    // One distinct empty value needs neither ID bits nor value bytes.
+    let encoded = encode_test_dictionary(&[b"", b""], 3).unwrap();
+    assert_eq!(encoded, [1, 0, 0x80]);
 }
 
 #[test]
