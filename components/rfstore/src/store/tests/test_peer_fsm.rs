@@ -467,8 +467,179 @@ fn test_encryption_paused_peer_tick_enqueues_maintenance(
             .apply_msgs
             .msgs
             .iter()
+<<<<<<< HEAD
             .any(|msg| matches!(msg, ApplyMsg::Maintenance { region_id: id } if *id == region_id))
     );
+=======
+            .enumerate()
+            .map(|(offset, context)| {
+                let mut entry = Entry::default();
+                entry.set_index(first_index + offset as u64);
+                entry.set_term(fsm.peer.term() + 1);
+                entry.set_context(context.clone().into());
+                // Mix the same lock payload with and without permission. The
+                // encrypted case still exercises an opaque payload.
+                let data = if context == &[allow | ProposalContext::ENCRYPTED.bits()] {
+                    b"opaque-uncommitted-payload".to_vec()
+                } else {
+                    lock_payload.clone()
+                };
+                entry.set_data(data.into());
+                entry
+            })
+            .collect();
+        let mut ready = follower_append_ready(&mut fsm, entries);
+        assert_eq!(ready.entries().len(), contexts.len());
+        let preprocessed = fsm.peer.last_applying_idx;
+        fsm.peer
+            .mut_store()
+            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+        assert_eq!(
+            raft_ctx.persist.is_barrier(),
+            expected_barrier,
+            "contexts={contexts:?}, initial_barrier={initial_barrier}"
+        );
+        assert_eq!(fsm.peer.get_store().commit_index(), first_index - 1);
+        assert_eq!(
+            fsm.peer.get_store().last_index(),
+            first_index + contexts.len() as u64 - 1
+        );
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    assert!(!raft_ctx.cfg.io_worker_keyspace_fairness);
+    let mut entry = Entry::default();
+    entry.set_index(fsm.peer.get_store().last_index() + 1);
+    entry.set_term(fsm.peer.term() + 1);
+    let mut ready = follower_append_ready(&mut fsm, vec![entry]);
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+    assert!(raft_ctx.persist.is_barrier());
+    assert!(!raft_ctx.persist.is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_maintenance_commit_keeps_barrier_when_recovery_dependency_exists() {
+    // The failpoint test drives a real follower append and later commit. Test
+    // the barrier decision directly here, without unrelated IO queue work.
+    for has_dependent in [false, true] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+        ctx.cfg.io_worker_keyspace_fairness = true;
+        ctx.cfg.enable_kv_engine_meta_diff = false;
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        cs.mut_flush().version = meta.base_version + meta.data_sequence + 1;
+        cs.mut_flush().mut_l0_create().id = 60;
+
+        let req = engine_meta_request(&fsm, &cs);
+        let entry = Entry {
+            index: fsm.peer.get_store().last_index() + 1,
+            term: fsm.peer.term(),
+            context: (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+                .to_vec()
+                .into(),
+            data: req.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        if has_dependent {
+            ctx.global
+                .engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 100, meta.ver));
+        }
+
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut ctx);
+        let mut peer = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(matches!(
+            peer.preprocess_committed_entry(&mut preprocess_ctx, &entry),
+            PreprocessResult::Ok
+        ));
+        assert_eq!(ctx.persist.is_barrier(), has_dependent);
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_raft_io_reorder_committed_only_ready_and_duplicate_keep_barrier() {
+    ::test_util::init_log_for_test();
+    for fairness in [false, true] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        raft_ctx.cfg.io_worker_keyspace_fairness = fairness;
+        let mut entry = Entry::default();
+        entry.set_index(fsm.peer.get_store().last_index() + 1);
+        entry.set_term(fsm.peer.term() + 1);
+        entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+        entry.set_data(
+            build_engine_meta_change_request(&fsm, "raft-io-reorder-test")
+                .write_to_bytes()
+                .unwrap()
+                .into(),
+        );
+
+        // Persist the uncommitted entry before any metadata preprocessing occurs.
+        let mut ready = follower_append_ready(&mut fsm, vec![entry.clone()]);
+        let ready_number = ready.number();
+        let preprocessed = fsm.peer.last_applying_idx;
+        fsm.peer
+            .mut_store()
+            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
+        let raft = raft_ctx.global.engines.raft.clone();
+        let mut appended = std::mem::take(&mut raft_ctx.persist);
+        raft.write(std::mem::take(appended.unclassified_writes()))
+            .unwrap();
+        fsm.peer.raft_group.advance_append_async(ready);
+        fsm.peer.raft_group.on_persist_ready(ready_number);
+        raft_ctx.persist = PersistBatch::new();
+
+        // A heartbeat commits the old entry without appending it again.
+        let mut heartbeat = raft_proto::eraftpb::Message::default();
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.set_from(2);
+        heartbeat.set_to(fsm.peer.peer_id());
+        heartbeat.set_term(entry.term);
+        heartbeat.set_commit(entry.index);
+        fsm.peer.raft_group.step(heartbeat).unwrap();
+        let mut ready = fsm.peer.raft_group.ready();
+        assert!(ready.entries().is_empty());
+        assert_eq!(ready.committed_entries(), &[entry.clone()]);
+        fsm.peer
+            .handle_raft_committed_entries(&mut raft_ctx, ready.take_committed_entries(), None);
+        assert!(raft_ctx.persist.is_barrier());
+        assert!(!raft_ctx.persist.is_empty());
+
+        // Even a duplicate keeps a prior ordering veto; it must not opt in by
+        // returning early before the committed-entry permission check.
+        raft_ctx.persist = PersistBatch::new();
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(matches!(
+            preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, &entry),
+            PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                ..
+            }
+        ));
+        assert_eq!(raft_ctx.persist.is_barrier(), fairness);
+        mark_shutdown();
+    }
+}
+
+#[test]
+fn test_raft_io_reorder_snapshot_without_parent_is_barrier() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.io_worker_keyspace_fairness = true;
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
     assert_eq!(
         raft_ctx.apply_msgs.msgs.iter().any(
             |msg| matches!(msg, ApplyMsg::CheckSwitchMemTable { region_id: id } if *id == region_id)

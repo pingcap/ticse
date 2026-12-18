@@ -531,8 +531,15 @@ impl PeerStorage {
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
             let mut meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+<<<<<<< HEAD
             if let Some(parent) = &meta.parent {
                 engines.raft.add_dependent(parent.id, meta.id);
+=======
+            if let Some(edge) = RecoveryDependency::from_meta(&meta, meta.id) {
+                if engines.raft.add_dependent(edge.split_dependency()) {
+                    edge.log(store_id, "recovered", "peer_open");
+                }
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
             }
             meta.recover_txn_file_locks_from_kv(&engines.kv);
             meta.fix_table_meta_offset(&engines.kv);

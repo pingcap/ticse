@@ -2,7 +2,11 @@
 
 use std::{
     borrow::Cow,
+<<<<<<< HEAD
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+=======
+    collections::{BTreeMap, HashMap},
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
     fmt::{Display, Formatter},
     fs,
     fs::{create_dir_all, File, OpenOptions},
@@ -51,6 +55,26 @@ pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 const RAFT_INIT_LOG_INDEX: u64 = 5;
 const MIN_RLOG_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16MB
+
+/// Identifies the split that installed a recovery dependency. A retained Region
+/// can be both endpoints again after a later split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitDependency {
+    pub parent_id: u64,
+    pub dependent_id: u64,
+    /// Version of the pre-split parent stored in the child's ShardMeta.parent.
+    pub parent_version: u64,
+}
+
+impl SplitDependency {
+    pub fn new(parent_id: u64, dependent_id: u64, parent_version: u64) -> Self {
+        Self {
+            parent_id,
+            dependent_id,
+            parent_version,
+        }
+    }
+}
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -156,9 +180,15 @@ pub struct RfEngineCore {
     /// A concurrent map for storing all peers' in-memory state.
     pub(crate) peers: dashmap::DashMap<u64, RwLock<PeerData>>,
 
+<<<<<<< HEAD
     /// For each `region_id`, holds a set of peer IDs that depend on this
     /// region’s logs, preventing their early truncation.
     pub(crate) dependants: dashmap::DashMap<u64, RwLock<HashSet<u64>>>,
+=======
+    /// Maps each parent Region to the dependent Region IDs and historical
+    /// parent versions that still require its Raft logs.
+    pub(crate) dependants: papaya::HashMap<u64, RwLock<HashMap<u64, u64>>>,
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
 
     /// A channel sender used to schedule background tasks (e.g., WAL rotation,
     /// truncation).
@@ -660,6 +690,7 @@ impl RfEngineCore {
         }
     }
 
+<<<<<<< HEAD
     /// After split and before the new region is initially flushed, the old
     /// region's raft log can not be truncated, otherwise, it would not be
     /// able to recover the new region. So we can call `add_dependent` after
@@ -705,6 +736,94 @@ impl RfEngineCore {
     pub fn with_dependents(&self, region_id: u64, f: impl FnOnce(&HashSet<u64>)) {
         if let Some(hs) = self.dependants.get(&region_id) {
             f(&hs.read().unwrap());
+=======
+    /// Protects the parent's Raft logs until its dependent has flushed or been
+    /// replaced. Returns true when this split installs a new generation.
+    pub fn add_dependent(&self, edge: SplitDependency) -> bool {
+        let SplitDependency {
+            parent_id: region_id,
+            dependent_id,
+            parent_version,
+        } = edge;
+        let dependants = self.dependants.pin();
+        let bucket = dependants.get_or_insert_with(region_id, RwLock::default);
+        let mut generations = bucket.write().unwrap();
+        if generations
+            .get(&dependent_id)
+            .is_some_and(|&current| current >= parent_version)
+        {
+            return false;
+        }
+        generations.insert(dependent_id, parent_version);
+        let len = generations.len();
+        drop(generations);
+        info!("registered split dependency"; "store_id" => self.get_engine_id(), "edge" => ?edge, "remaining" => len);
+        true
+    }
+
+    /// Captures the installed generation when a tombstone supersedes a
+    /// self-edge whose originating metadata is already gone.
+    pub fn dependent_version(&self, parent_id: u64, dependent_id: u64) -> Option<u64> {
+        let dependants = self.dependants.pin();
+        let generations = dependants.get(&parent_id)?.read().unwrap();
+        generations.get(&dependent_id).copied()
+    }
+
+    /// Releases only the matching historical parent generation. A re-split can
+    /// install a newer self-edge before the previous release runs. Each other
+    /// child gets a fresh Region ID and can have only one split generation for
+    /// this parent.
+    pub fn release_dependent(&self, edge: SplitDependency) -> (usize, bool) {
+        let dependants = self.dependants.pin();
+        let Some(bucket) = dependants.get(&edge.parent_id) else {
+            return (0, false);
+        };
+        let mut generations = bucket.write().unwrap();
+        let Some(&registered_version) = generations.get(&edge.dependent_id) else {
+            return (generations.len(), false);
+        };
+        if edge.parent_version == registered_version {
+            generations.remove(&edge.dependent_id);
+            return (generations.len(), true);
+        }
+
+        let remaining = generations.len();
+        drop(generations);
+        let expected_stale_self_release =
+            edge.parent_id == edge.dependent_id && edge.parent_version < registered_version;
+        if !expected_stale_self_release {
+            error!("kept split dependency after release version mismatch";
+                "store_id" => self.get_engine_id(),
+                "parent_id" => edge.parent_id,
+                "dependent_id" => edge.dependent_id,
+                "release_version" => edge.parent_version,
+                "registered_version" => registered_version,
+            );
+        }
+        debug_assert!(
+            expected_stale_self_release,
+            "unexpected split dependency release: parent {}, dependent {}, release {}, registered {}",
+            edge.parent_id, edge.dependent_id, edge.parent_version, registered_version
+        );
+        (remaining, false)
+    }
+
+    /// For synchronous administrative removal that supersedes every generation.
+    pub fn force_remove_dependent(&self, region_id: u64, dependent_id: u64) -> usize {
+        let dependants = self.dependants.pin();
+        let Some(bucket) = dependants.get(&region_id) else {
+            return 0;
+        };
+        let mut generations = bucket.write().unwrap();
+        generations.remove(&dependent_id);
+        generations.len()
+    }
+
+    pub fn with_dependents(&self, region_id: u64, f: impl FnOnce(&HashMap<u64, u64>)) {
+        let dependants = self.dependants.pin();
+        if let Some(bucket) = dependants.get(&region_id) {
+            f(&bucket.read().unwrap());
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
         }
     }
 
@@ -2193,7 +2312,9 @@ mod tests {
             false
         });
         assert_eq!(count, 2);
+    }
 
+<<<<<<< HEAD
         // Test `add_dependent` and `remove_dependent`.
         engine.add_dependent(1, 1);
         engine.add_dependent(1, 2);
@@ -2222,6 +2343,73 @@ mod tests {
                 .contains(&1)
         );
         assert!(!engine.has_dependents(1));
+=======
+    #[test]
+    fn test_late_release_preserves_resplit_self_edge() {
+        init_logger();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &Config::new(64 * 1024_usize), None, None).unwrap();
+        let first = SplitDependency {
+            parent_id: 1,
+            dependent_id: 1,
+            parent_version: 7,
+        };
+        let next = SplitDependency {
+            parent_version: 8,
+            ..first
+        };
+        assert_eq!(engine.release_dependent(first), (0, false));
+        assert!(engine.add_dependent(first));
+        assert!(!engine.add_dependent(first));
+        let skipped_child = SplitDependency {
+            dependent_id: 2,
+            ..next
+        };
+        assert_eq!(engine.release_dependent(skipped_child), (1, false));
+        assert!(engine.add_dependent(skipped_child));
+        assert_eq!(engine.release_dependent(skipped_child), (1, true));
+        assert!(engine.add_dependent(next));
+        assert!(!engine.add_dependent(first));
+        assert_eq!(engine.release_dependent(first), (1, false));
+        assert_eq!(engine.dependent_version(1, 1), Some(next.parent_version));
+        assert_eq!(engine.release_dependent(next), (0, true));
+        assert_eq!(engine.release_dependent(next), (0, false));
+    }
+
+    #[rstest::rstest]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 1, release 8, registered 7")
+    )]
+    #[case::newer_self_release(1, 8, 7)]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 2, release 7, registered 8")
+    )]
+    #[case::older_child_release(2, 7, 8)]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 2, release 8, registered 7")
+    )]
+    #[case::newer_child_release(2, 8, 7)]
+    fn test_invalid_split_dependency_release(
+        #[case] dependent_id: u64,
+        #[case] release_version: u64,
+        #[case] registered_version: u64,
+    ) {
+        init_logger();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &Config::new(64 * 1024_usize), None, None).unwrap();
+        let registered = SplitDependency::new(1, dependent_id, registered_version);
+        let release = SplitDependency::new(1, dependent_id, release_version);
+        assert!(engine.add_dependent(registered));
+        assert_eq!(engine.release_dependent(release), (1, false));
+        assert_eq!(
+            engine.dependent_version(1, dependent_id),
+            Some(registered_version)
+        );
+        assert_eq!(engine.release_dependent(registered), (0, true));
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
     }
 
     #[test]
