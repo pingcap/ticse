@@ -41,6 +41,7 @@ use crate::{
             CancellationCallback, DiagnosticContext, KeyLockWaitInfo,
             LockManager as LockManagerTrait, LockWaitToken, UpdateWaitForEvent, WaitTimeout,
         },
+        txn::AtomicInMemoryPessimisticLockSetting,
     },
 };
 
@@ -61,7 +62,7 @@ pub struct LockManager {
 
     pipelined: Arc<AtomicBool>,
 
-    in_memory: Arc<AtomicBool>,
+    in_memory: Arc<AtomicInMemoryPessimisticLockSetting>,
 
     wake_up_delay_duration_ms: Arc<AtomicU64>,
     in_memory_peer_size_limit: Arc<AtomicU64>,
@@ -99,7 +100,9 @@ impl LockManager {
             waiter_count: Arc::new(AtomicUsize::new(0)),
             token_allocator: Arc::new(AtomicU64::new(0)),
             pipelined: Arc::new(AtomicBool::new(cfg.pipelined)),
-            in_memory: Arc::new(AtomicBool::new(cfg.in_memory)),
+            in_memory: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                cfg.in_memory.into(),
+            )),
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(
                 cfg.wake_up_delay_duration.as_millis(),
             )),
@@ -392,7 +395,7 @@ mod tests {
             wait_for_lock_timeout: ReadableDuration::millis(3000),
             wake_up_delay_duration: ReadableDuration::millis(100),
             pipelined: false,
-            in_memory: false,
+            in_memory: Some(false),
             in_memory_peer_size_limit: tikv_util::config::ReadableSize::kb(512),
             in_memory_instance_size_limit: tikv_util::config::ReadableSize::mb(100),
         };
@@ -949,7 +952,7 @@ mod tests {
     fn bench_lock_mgr_clone(b: &mut test::Bencher) {
         let lock_mgr = LockManager::new(&Config {
             pipelined: false,
-            in_memory: false,
+            in_memory: Some(false),
             ..Default::default()
         });
         b.iter(|| {

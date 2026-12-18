@@ -157,8 +157,10 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
-- Range end keys are exclusive; keyspace-boundary end keys need special
-  handling.
+- Ranges are half-open in byte order. Handle keyspace ends before decoding
+  row keys. Columnar conversion and scans must [round both integer bounds](src/table/columnar/mod.rs)
+  to the first row at or after each key. A split at `row(h) + 0x00` leaves
+  `h` with the left shard, even when both shards share an SST.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
   v2 that means the outer key, including the keyspace prefix when one exists.
   Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
@@ -744,6 +746,16 @@ Each SSTable contains:
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
 
+Split representation primitives and exact serialized sizes live in
+[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs).
+These helpers encode supplied layouts; column placement policy belongs to the
+builder. Cumulative column offsets and checkpointed key/raw-value ends are
+distinct wire encodings and must not be interchanged.
+Equal-length key suffixes omit their end stream. Each column stores zero,
+one or two bitmaps for one, two or three distinct states among value, NULL
+and missing. Only value bitmaps carry `u16` ranks, omitting checkpoint zero.
+Row ranks remain `u32`. Directory fields derivable from the layout are omitted.
+
 Why:
 
 - Separating old-version blocks reduces read amplification for latest reads;
@@ -1112,7 +1124,10 @@ Fallback behavior:
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+  that task's running slot until the spawned future finishes. Obsolete completion
+  resets the same-version shard's compacting flag and retries the published
+  priority if the shard is ready. This recovers dropped reactivation requests
+  without overwriting a concurrent flush's priority with a stale snapshot.
 
 Why:
 

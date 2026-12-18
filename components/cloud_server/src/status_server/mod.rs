@@ -76,8 +76,7 @@ use rfengine::{
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
-        TERM_KEY,
+        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, StoreMsg, TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
@@ -1688,11 +1687,9 @@ impl StatusServer {
                 } else {
                     shard.outer_end.clone()
                 };
-                let region_snapshot =
-                    RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
-                    region_snapshot,
+                    snap_access.clone(),
                     start_ts,
                     TsSet::default(),
                     TsSet::default(),

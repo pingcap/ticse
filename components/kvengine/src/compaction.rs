@@ -42,8 +42,8 @@ use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::{
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     codec::table::{
-        ID_LEN, TABLE_PREFIX_LEN, decode_common_handle, decode_int_handle, decode_table_id,
-        encode_row_key, encode_row_key_prefix,
+        ID_LEN, TABLE_PREFIX_LEN, decode_common_handle, decode_table_id, encode_row_key,
+        encode_row_key_prefix,
     },
 };
 use tikv_util::{
@@ -84,7 +84,7 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_exclusive_end_int_handle,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_int_handle_range,
             is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
@@ -1761,6 +1761,7 @@ impl Engine {
             );
             return None;
         }
+        fail_point!("before_kvengine_compact");
         store_bool(&shard.compacting, true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
@@ -7570,16 +7571,13 @@ fn shard_table_handle_range(
         };
         Some(TableHandleRange::Common { start, end })
     } else {
-        let start = if bound_start > row_key_prefix.as_slice() {
-            decode_int_handle(bound_start).unwrap()
-        } else {
-            i64::MIN
-        };
-        let end = if bound_end < row_key_prefix_next.as_slice() {
-            decode_exclusive_end_int_handle(bound_end)
-        } else {
-            None
-        };
+        let (start, end) = decode_int_handle_range(
+            bound_start.max(row_key_prefix.as_slice()),
+            bound_end.min(row_key_prefix_next.as_slice()),
+        );
+        if end.is_some_and(|end| start >= end) {
+            return None;
+        }
         Some(TableHandleRange::Int { start, end })
     }
 }
@@ -9341,6 +9339,12 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            // Reactivation can lose its request while the old task owns the slot.
+            // Recomputing priority here could overwrite a concurrent flush's decision.
+            if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                store_bool(&shard.compacting, false);
+                self.engine.try_trigger_compact(&shard);
+            }
             self.schedule_pending_compaction();
             return;
         }
@@ -9628,6 +9632,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_columnar_split_after_int_handle_owns_row_on_left_only() {
+        let table_id = 33;
+        let mut split = ApiV2::get_txn_keyspace_prefix(1);
+        split.extend_from_slice(&encode_row_key(table_id, 10));
+        split.push(0);
+
+        let prefix = ApiV2::get_txn_keyspace_prefix(1);
+        let next_prefix = ApiV2::get_txn_keyspace_prefix(2);
+        assert_eq!(
+            shard_table_handle_range(table_id, &prefix, &split, false),
+            Some(TableHandleRange::Int {
+                start: i64::MIN,
+                end: Some(11),
+            })
+        );
+        assert_eq!(
+            shard_table_handle_range(table_id, &split, &next_prefix, false),
+            Some(TableHandleRange::Int {
+                start: 11,
+                end: None,
+            })
+        );
+    }
+
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
@@ -9823,15 +9852,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_clear_keeps_running_slot_until_finish(#[case] active: bool) {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let id_ver = IdVer::new(42, 7);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(active);
 
         runner.running.insert(
             id_ver,
@@ -9846,10 +9879,44 @@ mod tests {
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
+        // The old future can first run after Clear reset this flag.
+        store_bool(&shard.compacting, true);
         runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+        assert!(!load_bool(&shard.compacting));
+    }
+
+    #[test]
+    fn test_obsolete_completion_preserves_published_priority() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(true);
+        // Keep the background runner from consuming the test priority.
+        engine.pause_compaction(id_ver, u64::MAX);
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: true,
+            },
+        );
+
+        // Like a concurrent flush, publish work independently of Finish. A
+        // state refresh on this empty shard would erase the file-GC candidate.
+        assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
+        runner.compaction_finished(id_ver, 1, None);
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::L0 {
+                file_candidate: Some(42),
+                ..
+            })
+        ));
     }
 
     #[test]

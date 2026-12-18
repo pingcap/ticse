@@ -7,6 +7,9 @@ pub mod builder;
 mod cache_item;
 pub mod iterator;
 pub mod l0table;
+// Consumed by the Split block view and builder in the following PRs.
+#[allow(dead_code)]
+mod split_columns_encoding;
 pub mod sstable;
 mod table_iterator;
 
