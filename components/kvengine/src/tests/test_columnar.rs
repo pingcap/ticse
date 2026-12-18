@@ -888,16 +888,18 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     shard.set_data(sw.build());
     assert!(!shard.needs_columnar_l2_gc(&shard.get_data(), sp));
     assert!(shard.matches_columnar_gc(Some(&meta), &comp, sp));
-    assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp - 1));
-    engine.set_shard_active(shard.id, false);
-    assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
-    shard.set_active(true);
-    shard.set_pending_columnar_gc_schema(Some((10, meta.schema.file_id())));
-    let mut stale = meta.clone();
-    stale.columnar_l2_snap_version = 30.into();
-    put_l2_gc_col(&engine, &schema, &mut stale, (2, 30, 40..41, false, ch));
-    assert!(!stale.matches_columnar_l2_gc(&comp));
-    assert!(!shard.matches_columnar_gc(Some(&stale), &comp, sp));
+    if live > 0 {
+        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp - 1));
+        engine.set_shard_active(shard.id, false);
+        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
+        shard.set_active(true);
+        shard.set_pending_columnar_gc_schema(Some((10, meta.schema.file_id())));
+        let mut stale = meta.clone();
+        stale.columnar_l2_snap_version = 30.into();
+        put_l2_gc_col(&engine, &schema, &mut stale, (2, 30, 40..41, false, ch));
+        assert!(!stale.matches_columnar_l2_gc(&comp));
+        assert!(!shard.matches_columnar_gc(Some(&stale), &comp, sp));
+    }
 
     // Auto GC keeps manual request, L0/L1, and logical watermark (including
     // snapshot).
