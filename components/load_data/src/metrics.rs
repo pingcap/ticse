@@ -85,7 +85,9 @@ pub(crate) struct SplitProgress<'a> {
 
 impl<'a> SplitProgress<'a> {
     pub(crate) fn start(task_id: &'a str, worker_id: u64) -> Self {
-        let worker_id = worker_id.to_string();
+        // prometheus 0.13 hashes concatenated label values without a separator.
+        // A non-digit prefix makes the worker suffix unambiguous.
+        let worker_id = format!("w{worker_id}");
         let timestamp = LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS
             .with_label_values(&[task_id, &worker_id]);
         let progress = Self {
