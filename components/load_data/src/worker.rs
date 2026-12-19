@@ -2217,8 +2217,11 @@ impl RegionSplitter<'_> {
         }
         let progress = SplitProgress::start(self.task_id, self.worker_id);
         let mut region_ids = Vec::with_capacity(split_keys.len());
+        // Batching must not multiply the retry budget for one split.
+        let mut total_retries = 0;
         for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
-            self.split_batch(batch, &mut region_ids, &progress).await?;
+            self.split_batch(batch, &mut region_ids, &progress, &mut total_retries)
+                .await?;
             progress.record();
         }
         self.check_canceled()?;
@@ -2264,9 +2267,10 @@ impl RegionSplitter<'_> {
         batch: &[Vec<u8>],
         region_ids: &mut Vec<u64>,
         progress: &SplitProgress<'_>,
+        total_retries: &mut usize,
     ) -> Result<()> {
         let mut pending = batch.to_vec();
-        let mut retry = 0;
+        let mut batch_retries = 0;
         loop {
             self.check_canceled()?;
             let pending_count = pending.len();
@@ -2284,7 +2288,7 @@ impl RegionSplitter<'_> {
             if unprocessed_keys.is_empty() {
                 // The failure counter is shared across workers. Leave it alone
                 // if this batch never attempted a split.
-                if retry == 0 {
+                if batch_retries == 0 {
                     return Ok(());
                 }
                 break;
@@ -2306,12 +2310,13 @@ impl RegionSplitter<'_> {
                     LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER
                         .with_label_values(&[self.task_id])
                         .inc();
-                    if retry >= MAX_RETRY_TIMES {
+                    if *total_retries >= MAX_RETRY_TIMES {
                         return Err(Error::PdError(err));
                     }
-                    tokio::time::sleep(retry_sleep_duration(retry)).await;
+                    *total_retries += 1;
+                    tokio::time::sleep(retry_sleep_duration(batch_retries)).await;
                     pending = unprocessed_keys;
-                    retry += 1;
+                    batch_retries += 1;
                 }
                 Ok(ids) => {
                     region_ids.extend(ids);
@@ -2515,6 +2520,7 @@ mod tests {
         fail_lookup: bool,
         pending_batch: Option<usize>,
         fail_split: bool,
+        succeed_on_request: Option<usize>,
     }
 
     impl security::GetSecurityManager for SplitPd {}
@@ -2553,7 +2559,7 @@ mod tests {
                 }
                 if self.pending_batch == Some(batch) {
                     std::future::pending().await
-                } else if self.fail_split {
+                } else if self.fail_split && self.succeed_on_request != Some(batch) {
                     Err(pd_client::Error::RegionNotFound(vec![]))
                 } else {
                     // Successive splits can report the same Region ID.
@@ -2645,6 +2651,44 @@ mod tests {
                 SPLIT_REGIONS_BATCH_SIZE
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_split_batches_share_retry_limit_but_restart_backoff() {
+        let pd = SplitPd {
+            fail_split: true,
+            succeed_on_request: Some(3),
+            ..Default::default()
+        };
+        let splitter = pd.splitter("split-retry-budget", &|| false);
+        let keys: Vec<_> = (0..=SPLIT_REGIONS_BATCH_SIZE)
+            .map(|i| i.to_be_bytes().to_vec())
+            .collect();
+        let mut split = Box::pin(splitter.split_regions(&keys));
+
+        // The first batch succeeds on its second retry. The next batch fails.
+        assert!(futures::poll!(&mut split).is_pending());
+        for retry in 0..2 {
+            tokio::time::advance(retry_sleep_duration(retry)).await;
+            assert!(futures::poll!(&mut split).is_pending());
+        }
+        assert_eq!(pd.requests.lock().unwrap().len(), 4);
+
+        // The second batch starts with the initial backoff despite prior failures.
+        tokio::time::advance(retry_sleep_duration(0)).await;
+        assert!(futures::poll!(&mut split).is_pending());
+        assert_eq!(pd.requests.lock().unwrap().len(), 5);
+
+        assert!(matches!(split.await, Err(Error::PdError(_))));
+        let requests = pd.requests.lock().unwrap();
+        // Each batch gets its first attempt. Only retries consume the shared budget.
+        assert_eq!(requests.len(), 2 + MAX_RETRY_TIMES);
+        let (first, second) = keys.split_at(SPLIT_REGIONS_BATCH_SIZE);
+        assert!(requests[..3].iter().all(|request| request == first));
+        assert!(requests[3..].iter().all(|request| request == second));
+        let failures =
+            LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER.with_label_values(&[splitter.task_id]);
+        assert_eq!(failures.get(), (1 + MAX_RETRY_TIMES - 2) as u64);
     }
 
     #[tokio::test(start_paused = true)]
