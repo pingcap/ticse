@@ -60,7 +60,8 @@ jobs:
           # Extract the with-tidb dependencies without requiring a Docker daemon.
           bin=$(mktemp -d "$RUNNER_TEMP/tidb-random.XXXXXX")
           cd "$bin"
-          curl -fsSL --retry 3 -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 -o crane.tar.gz \
+            https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
           echo '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz' | sha256sum -c -
           tar -xzf crane.tar.gz crane
 
@@ -71,16 +72,22 @@ jobs:
           ./crane export "$nextgen/pingcap/tiflash/image@sha256:e4db281abeb897ca67ee858cd34c445bb1b67cad1b6fabf655d940502b2a8e2f" - | tar -xf - tiflash
           ./crane export hub.pingcap.net/kvaas/go-tpc@sha256:00ee67c287b8fa1a7762e658e5935ced67ba1d78f6c85d11f317d40243226adb - | tar -xf - go-tpc
 
+          mkdir "$RUNNER_TEMP/tidb-test"
           cat >> "$GITHUB_ENV" <<EOF
+          TMPDIR=$RUNNER_TEMP/tidb-test
+          PD_PORT=12379
+          TIDB_PORT=14000
+          TIDB_STATUS_PORT=18080
           PD_NEXTGEN_BIN=$bin/pd-server
           TIDB_NEXTGEN_BIN=$bin/tidb-server
           TIFLASH_BIN=$bin/tiflash/tiflash
           TPC_BIN=$bin/go-tpc
+          TIKV_CPU_CORES_QUOTA=4
           TIDB_NEXT_GEN=1
+          TIFLASH_COLUMNAR=true
           ENABLE_TIFLASH_WRITE_NODE=0
           COLUMNAR_WORKLOAD=1
           ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
-          ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD=1
           EOF
       - name: Run random tests
         env:
@@ -96,6 +103,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.test }}-run.log-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/run*.log
+          path: |
+            ${{ runner.temp }}/run*.log
+            ${{ runner.temp }}/tidb-test/tc_*/*.log
     permissions:
       contents: read
