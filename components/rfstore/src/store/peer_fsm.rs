@@ -4597,6 +4597,7 @@ impl<'a> PeerMsgHandler<'a> {
             if (!self.peer.is_cold()
                 && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
                 || (self.peer.get_store().applied_index_term() == self.peer.term()
+                    && shard.get_write_sequence() >= self.peer.last_columnar_meta_propose_index
                     && shard.check_need_columnar_gc(gc_safe_point))
             {
                 kv.trigger_compact(shard.id_ver());
