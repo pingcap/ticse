@@ -19,7 +19,6 @@ use std::{
     fs::File,
     io::Write,
     mem,
-    ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -66,10 +65,8 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
-        LOAD_DATA_INGEST_LAST_PROGRESS_TIMESTAMP_SECONDS,
         LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER, LOAD_DATA_INGEST_SST_FILE_COUNTER,
-        LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS, LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER,
-        LOAD_DATA_WRU_COST_COUNTER, WorkerProgress,
+        LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER, LOAD_DATA_WRU_COST_COUNTER, SplitProgress,
     },
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskScheduler,
@@ -1689,51 +1686,30 @@ impl BuildingWorker {
             new_region_key(&outer_key_prefix, &last_key)
         };
 
-        Self::ingest_with_retry(
-            &self.task_ctx.task_id,
-            self.worker_id,
-            outer_first_key..outer_last_key,
-            |progress| self.ingest_group_to_range(&outer_key_prefix, &sst_metas, progress),
-        )
-    }
-
-    fn ingest_with_retry(
-        task_id: &str,
-        worker_id: u64,
-        target: Range<Vec<u8>>,
-        mut ingest: impl FnMut(&mut IngestProgress<'_>) -> Result<()>,
-    ) -> Result<()> {
-        // One series spans the first scan, all in-flight requests and retry delays.
-        let mut progress = IngestProgress {
-            target,
-            success_ranges: MergeRanges::default(),
-            timestamp: WorkerProgress::start(
-                &LOAD_DATA_INGEST_LAST_PROGRESS_TIMESTAMP_SECONDS,
-                task_id,
-                worker_id,
-            ),
-        };
+        let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded.
         let mut last_error: Option<Error> = None;
         for retry in 0..MAX_RETRY_TIMES {
-            match ingest(&mut progress) {
+            match self.ingest_group_to_range(
+                &outer_key_prefix,
+                &sst_metas,
+                outer_first_key.clone(),
+                outer_last_key.clone(),
+                &mut success_ranges,
+            ) {
                 Ok(_) => {
-                    debug_assert!(
-                        progress
-                            .success_ranges
-                            .covered(&progress.target.start, &progress.target.end)
-                    );
+                    debug_assert!(success_ranges.covered(&outer_first_key, &outer_last_key));
                     LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER
-                        .with_label_values(&[task_id])
+                        .with_label_values(&[&self.task_ctx.task_id])
                         .reset();
                     return Ok(());
                 }
                 Err(err) if Self::is_ingest_error_retryable(&err) => {
                     LOAD_DATA_INGEST_RANEG_GROUP_FAILURES_COUNTER
-                        .with_label_values(&[task_id])
+                        .with_label_values(&[&self.task_ctx.task_id])
                         .inc();
                     warn!(
                         "{} worker-{} ingest_group_to_range failed {:?}, retry {}",
-                        task_id, worker_id, err, retry
+                        self.task_ctx.task_id, self.worker_id, err, retry
                     );
                     last_error = Some(err);
                     std::thread::sleep(retry_sleep_duration(retry));
@@ -1772,18 +1748,19 @@ impl BuildingWorker {
         &self,
         outer_key_prefix: &[u8],
         sst_metas: &[SstMeta],
-        progress: &mut IngestProgress<'_>,
+        outer_first_key: Vec<u8>,
+        outer_last_key: Vec<u8>,
+        success_ranges: &mut MergeRanges,
     ) -> Result<()> {
         let mut regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
-            progress.target.start.clone(),
-            progress.target.end.clone(),
+            outer_first_key.clone(),
+            outer_last_key.clone(),
             usize::MAX,
         ))?;
-        verify_regions_boundary(&progress.target.start, &progress.target.end, &regions)?;
-        if !progress.success_ranges.is_empty() {
+        verify_regions_boundary(&outer_first_key, &outer_last_key, &regions)?;
+        if !success_ranges.is_empty() {
             regions.retain(|region| {
-                !progress
-                    .success_ranges
+                !success_ranges
                     .covered(&region.get_region().start_key, &region.get_region().end_key)
             });
         }
@@ -1797,7 +1774,9 @@ impl BuildingWorker {
         let mut handle_ingest_res =
             |(region, res, ingested_sst): (metapb::Region, Result<()>, usize)| match res {
                 Ok(()) => {
-                    progress.record_success(&region);
+                    let success_start = max(region.get_start_key(), outer_first_key.as_slice());
+                    let success_end = min(region.get_end_key(), outer_last_key.as_slice());
+                    success_ranges.insert(success_start.to_vec(), success_end.to_vec());
                     self.scheduler.add_ingested_regions();
                     let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default().to_string();
                     info!(
@@ -2216,29 +2195,6 @@ pub fn verify_regions_boundary(
     Ok(())
 }
 
-struct IngestProgress<'a> {
-    target: Range<Vec<u8>>,
-    success_ranges: MergeRanges,
-    timestamp: WorkerProgress<'a>,
-}
-
-impl IngestProgress<'_> {
-    fn record_success(&mut self, region: &metapb::Region) {
-        // Edge Regions may extend past the SST group. Check and insert the
-        // same intersection, even when PD returns different Regions on retry.
-        let start = max(&region.start_key, &self.target.start);
-        let end = if region.end_key.is_empty() {
-            &self.target.end
-        } else {
-            min(&region.end_key, &self.target.end)
-        };
-        if start < end && !self.success_ranges.covered(start, end) {
-            self.success_ranges.insert(start.clone(), end.clone());
-            self.timestamp.record();
-        }
-    }
-}
-
 struct RegionSplitter<'a> {
     pd: &'a dyn PdClient,
     task_id: &'a str,
@@ -2259,11 +2215,7 @@ impl RegionSplitter<'_> {
         if split_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let progress = WorkerProgress::start(
-            &LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS,
-            self.task_id,
-            self.worker_id,
-        );
+        let progress = SplitProgress::start(self.task_id, self.worker_id);
         let mut region_ids = Vec::with_capacity(split_keys.len());
         for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
             self.split_batch(batch, &mut region_ids, &progress).await?;
@@ -2302,7 +2254,7 @@ impl RegionSplitter<'_> {
         &self,
         batch: &[Vec<u8>],
         region_ids: &mut Vec<u64>,
-        progress: &WorkerProgress<'_>,
+        progress: &SplitProgress<'_>,
     ) -> Result<()> {
         let mut pending = batch.to_vec();
         let mut retry = 0;
@@ -2381,10 +2333,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::metrics::{
-        LOAD_DATA_INGEST_LAST_PROGRESS_TIMESTAMP_SECONDS as INGEST_PROGRESS,
-        LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS as SPLIT_PROGRESS,
-    };
+    use crate::metrics::LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS as SPLIT_PROGRESS;
 
     #[test]
     fn test_verify_regions_boundary() {
@@ -2610,12 +2559,8 @@ mod tests {
     }
 
     // Reading via with_label_values would recreate a removed series.
-    fn progress_timestamp(
-        metric: &prometheus::GaugeVec,
-        task_id: &str,
-        worker_id: &str,
-    ) -> Option<f64> {
-        let families = metric.collect();
+    fn split_timestamp(task_id: &str, worker_id: &str) -> Option<f64> {
+        let families = SPLIT_PROGRESS.collect();
         families
             .iter()
             .flat_map(|family| family.get_metric())
@@ -2629,92 +2574,6 @@ mod tests {
                 has_label("task_id", task_id) && has_label("worker_id", worker_id)
             })
             .map(|metric| metric.get_gauge().get_value())
-    }
-
-    fn split_timestamp(task_id: &str, worker_id: &str) -> Option<f64> {
-        progress_timestamp(&SPLIT_PROGRESS, task_id, worker_id)
-    }
-
-    fn ingest_timestamp(task_id: &str, worker_id: &str) -> Option<f64> {
-        progress_timestamp(&INGEST_PROGRESS, task_id, worker_id)
-    }
-
-    fn ingest_region(start: &[u8], end: &[u8]) -> metapb::Region {
-        let mut region = metapb::Region::default();
-        region.set_start_key(start.to_vec());
-        region.set_end_key(end.to_vec());
-        region
-    }
-
-    #[test]
-    fn test_ingest_progress_only_counts_new_coverage_across_retries() {
-        let task = "ingest-retry";
-        let left = ingest_region(b"a", b"m");
-        let mut attempts = 0;
-        let start = chrono::Utc::now().timestamp() as f64;
-        let result =
-            BuildingWorker::ingest_with_retry(task, 0, b"b".to_vec()..b"y".to_vec(), |progress| {
-                attempts += 1;
-                if attempts == 1 {
-                    assert!(ingest_timestamp(task, "0").unwrap() >= start);
-                    // Backdate the gauge to distinguish updates within one Unix second.
-                    let timestamp = INGEST_PROGRESS.with_label_values(&[task, "0"]);
-                    timestamp.set(1.0);
-                    progress.record_success(&left);
-                    assert!(timestamp.get() >= start);
-                    timestamp.set(2.0);
-                    // The second Region [m,z) failed after [b,m) succeeded.
-                    return Err(Error::RegionNotFound(2));
-                }
-
-                assert_eq!(ingest_timestamp(task, "0"), Some(2.0));
-                progress.record_success(&left);
-                progress.record_success(&ingest_region(b"c", b"l"));
-                assert_eq!(ingest_timestamp(task, "0"), Some(2.0));
-                // A new Region overlapping [b,m) also covers previously missing keys.
-                progress.record_success(&ingest_region(b"l", b"t"));
-                assert!(ingest_timestamp(task, "0").unwrap() >= start);
-                Err(Error::IngestOverlap("terminal error".to_owned()))
-            });
-        assert!(matches!(result, Err(Error::IngestOverlap(_))));
-        assert_eq!(attempts, 2);
-        assert_eq!(ingest_timestamp(task, "0"), None);
-    }
-
-    #[test]
-    fn test_ingest_progress_visible_while_waiting_and_isolated_by_worker() {
-        let task = "ingest-workers";
-        let target = b"b".to_vec()..b"y".to_vec();
-        let (started, waiting) = std::sync::mpsc::channel();
-        let (release, resume) = std::sync::mpsc::channel();
-        let blocked = std::thread::spawn(move || {
-            BuildingWorker::ingest_with_retry(task, 0, target, |_| {
-                started.send(()).unwrap();
-                resume.recv().unwrap();
-                Err(Error::Canceled)
-            })
-        });
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(ingest_timestamp(task, "0").is_some());
-        INGEST_PROGRESS.with_label_values(&[task, "0"]).set(1.0);
-
-        BuildingWorker::ingest_with_retry(task, 1, b"b".to_vec()..b"y".to_vec(), |progress| {
-            assert!(ingest_timestamp(task, "1").is_some());
-            progress.record_success(&ingest_region(b"a", b"m"));
-            progress.record_success(&ingest_region(b"m", b"z"));
-            let timestamp = INGEST_PROGRESS.with_label_values(&[task, "1"]);
-            timestamp.set(2.0);
-            progress.record_success(&ingest_region(b"m", b"z"));
-            assert_eq!(timestamp.get(), 2.0);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(ingest_timestamp(task, "1"), None);
-        assert_eq!(ingest_timestamp(task, "0"), Some(1.0));
-
-        release.send(()).unwrap();
-        assert!(matches!(blocked.join().unwrap(), Err(Error::Canceled)));
-        assert_eq!(ingest_timestamp(task, "0"), None);
     }
 
     #[tokio::test]

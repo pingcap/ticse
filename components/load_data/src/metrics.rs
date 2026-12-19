@@ -63,13 +63,6 @@ lazy_static! {
         &["task_id", "worker_id"],
     )
     .unwrap();
-    pub static ref LOAD_DATA_INGEST_LAST_PROGRESS_TIMESTAMP_SECONDS: GaugeVec =
-        register_gauge_vec!(
-            "tikv_worker_load_data_ingest_last_progress_timestamp_seconds",
-            "Unix time of ingest start or last increase in confirmed key range coverage",
-            &["task_id", "worker_id"],
-        )
-        .unwrap();
     pub static ref LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER: IntCounter = register_int_counter!(
         "tikv_worker_load_data_get_shard_meta_failures_counter",
         "Total count of worker scaler failures in getting shard meta",
@@ -82,20 +75,20 @@ lazy_static! {
     .unwrap();
 }
 
-/// Owns one worker's progress series for the lifetime of a split or ingest.
-pub(crate) struct WorkerProgress<'a> {
-    metric: &'static GaugeVec,
+/// Owns the series for one active split, including while its PD future is
+/// pending.
+pub(crate) struct SplitProgress<'a> {
     task_id: &'a str,
     worker_id: String,
     timestamp: Gauge,
 }
 
-impl<'a> WorkerProgress<'a> {
-    pub(crate) fn start(metric: &'static GaugeVec, task_id: &'a str, worker_id: u64) -> Self {
+impl<'a> SplitProgress<'a> {
+    pub(crate) fn start(task_id: &'a str, worker_id: u64) -> Self {
         let worker_id = worker_id.to_string();
-        let timestamp = metric.with_label_values(&[task_id, &worker_id]);
+        let timestamp = LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS
+            .with_label_values(&[task_id, &worker_id]);
         let progress = Self {
-            metric,
             task_id,
             worker_id,
             timestamp,
@@ -109,10 +102,9 @@ impl<'a> WorkerProgress<'a> {
     }
 }
 
-impl Drop for WorkerProgress<'_> {
+impl Drop for SplitProgress<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .metric
+        let _ = LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS
             .remove_label_values(&[self.task_id, &self.worker_id]);
     }
 }
