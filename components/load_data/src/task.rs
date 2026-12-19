@@ -25,7 +25,6 @@ use kvengine::{dfs, table::ChecksumType};
 use pd_client::PdClient;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{AsyncSafeRuntime, mpsc::Sender, warn};
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     checkpoint::LocalFileCheckpointStorage,
@@ -185,8 +184,6 @@ pub struct TaskContext {
 pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
     pub states: Arc<RwLock<LoadTaskStates>>,
-    // Shared by all workers so idle GC and explicit cancellation wake pending RPCs.
-    pub(crate) cancel_token: CancellationToken,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     pub io_runtime: Arc<tokio::runtime::Runtime>,
@@ -201,7 +198,6 @@ impl LoadTaskScheduler {
         warn!("{} canceled {}", states.task_id, err);
         states.canceled = true;
         states.error = err.clone();
-        self.cancel_token.cancel();
         drop(states);
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();

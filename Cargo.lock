@@ -6017,7 +6017,6 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
- "tokio-util",
  "workspace-hack",
 ]
 

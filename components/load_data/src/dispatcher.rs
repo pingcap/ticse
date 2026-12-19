@@ -141,13 +141,8 @@ impl Dispatcher {
             .unwrap();
 
         let (sender, receiver) = tikv_util::mpsc::unbounded();
-        let cancel_token = tokio_util::sync::CancellationToken::new();
-        if states.canceled {
-            cancel_token.cancel();
-        }
         let scheduler = LoadTaskScheduler {
             sender,
-            cancel_token,
             states: Arc::new(RwLock::new(states)),
             checkpoint_store: checkpoint_store.clone(),
             thread_handle: None,

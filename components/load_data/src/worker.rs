@@ -53,14 +53,12 @@ use tikv_util::{
     error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
-    retry::try_wait_result_async,
     spawn_anonymous_thread_with,
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
     warn,
 };
 use tokio::runtime;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
@@ -1654,7 +1652,7 @@ impl BuildingWorker {
             pd: self.ctx.pd.as_ref(),
             task_id: &self.task_ctx.task_id,
             worker_id: self.worker_id,
-            cancel: &self.scheduler.cancel_token,
+            is_canceled: &|| self.scheduler.is_canceled(),
         };
         let region_ids = self
             .ctx
@@ -2201,12 +2199,12 @@ struct RegionSplitter<'a> {
     pd: &'a dyn PdClient,
     task_id: &'a str,
     worker_id: u64,
-    cancel: &'a CancellationToken,
+    is_canceled: &'a dyn Fn() -> bool,
 }
 
 impl RegionSplitter<'_> {
     fn check_canceled(&self) -> Result<()> {
-        if self.cancel.is_cancelled() {
+        if (self.is_canceled)() {
             return Err(Error::Canceled);
         }
         Ok(())
@@ -2220,13 +2218,7 @@ impl RegionSplitter<'_> {
         let progress = SplitProgress::start(self.task_id, self.worker_id);
         let mut region_ids = Vec::with_capacity(split_keys.len());
         for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
-            // Poll the batch directly. Dropping it on cancellation also drops
-            // the PD client's in-flight request and its internal retry loop.
-            tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => return Err(Error::Canceled),
-                result = self.split_batch(batch, &mut region_ids, &progress) => result?,
-            }
+            self.split_batch(batch, &mut region_ids, &progress).await?;
             progress.record();
         }
         self.check_canceled()?;
@@ -2235,19 +2227,27 @@ impl RegionSplitter<'_> {
         Ok(region_ids)
     }
 
-    // Keep PdClient::get_region_with_retry's Region-hole backoff interruptible.
-    async fn get_region(&self, key: &[u8]) -> pd_client::Result<metapb::Region> {
+    // Follow PdClient::get_region_with_retry's backoff, checking task state
+    // between lookup attempts as well as between keys.
+    async fn get_region(&self, key: &[u8]) -> Result<metapb::Region> {
+        let start = Instant::now_coarse();
         let mut backoff = ExponentialBackoff::new(
             Duration::from_millis(100),
             Duration::from_secs(1),
             usize::MAX,
         );
-        try_wait_result_async(
-            || self.pd.get_region_async(key),
-            Duration::from_secs(60),
-            || backoff.next_delay().unwrap(),
-        )
-        .await
+        loop {
+            self.check_canceled()?;
+            let result = self.pd.get_region_async(key).await;
+            self.check_canceled()?;
+            match result {
+                Ok(region) => return Ok(region),
+                Err(err) if start.saturating_elapsed() >= Duration::from_secs(60) => {
+                    return Err(Error::PdError(err));
+                }
+                Err(_) => tokio::time::sleep(backoff.next_delay().unwrap()).await,
+            }
+        }
     }
 
     async fn split_batch(
@@ -2263,7 +2263,6 @@ impl RegionSplitter<'_> {
             let pending_count = pending.len();
             let mut unprocessed_keys = Vec::with_capacity(pending_count);
             for split_key in pending {
-                self.check_canceled()?;
                 let region = self.get_region(&split_key).await?;
                 if region.get_start_key() == split_key {
                     region_ids.push(region.get_id());
@@ -2282,6 +2281,7 @@ impl RegionSplitter<'_> {
                 progress.record();
             }
             let result = self.pd.split_regions(unprocessed_keys.clone()).await;
+            // Cancellation during the RPC takes precedence over success or retry.
             self.check_canceled()?;
             match result {
                 Err(err) => {
@@ -2321,7 +2321,10 @@ fn retry_sleep_duration(retry: usize) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    };
 
     use futures::future::BoxFuture;
     use prometheus::core::Collector;
@@ -2492,10 +2495,9 @@ mod tests {
         requests: Mutex<Vec<Vec<Vec<u8>>>>,
         boundary: Mutex<Vec<u8>>,
         first_request_gate: Option<tokio::sync::Notify>,
-        pending_lookup: bool,
+        lookup_gate: Option<tokio::sync::Notify>,
         pending_batch: Option<usize>,
         fail_split: bool,
-        dropped: CancellationToken,
     }
 
     impl security::GetSecurityManager for SplitPd {}
@@ -2507,14 +2509,12 @@ mod tests {
         ) -> BoxFuture<'k, pd_client::Result<metapb::Region>> {
             Box::pin(async move {
                 self.lookups.fetch_add(1, AtomicOrdering::Relaxed);
-                if self.pending_lookup {
-                    let _guard = self.dropped.clone().drop_guard();
-                    std::future::pending().await
-                } else {
-                    let mut region = metapb::Region::default();
-                    region.set_start_key(self.boundary.lock().unwrap().clone());
-                    Ok(region)
+                if let Some(gate) = &self.lookup_gate {
+                    gate.notified().await;
                 }
+                let mut region = metapb::Region::default();
+                region.set_start_key(self.boundary.lock().unwrap().clone());
+                Ok(region)
             })
         }
 
@@ -2532,7 +2532,6 @@ mod tests {
                     }
                 }
                 if self.pending_batch == Some(batch) {
-                    let _guard = self.dropped.clone().drop_guard();
                     std::future::pending().await
                 } else if self.fail_split {
                     Err(pd_client::Error::RegionNotFound(vec![]))
@@ -2548,13 +2547,13 @@ mod tests {
         fn splitter<'a>(
             &'a self,
             task_id: &'a str,
-            cancel: &'a CancellationToken,
+            is_canceled: &'a dyn Fn() -> bool,
         ) -> RegionSplitter<'a> {
             RegionSplitter {
                 pd: self,
                 task_id,
                 worker_id: 0,
-                cancel,
+                is_canceled,
             }
         }
     }
@@ -2586,9 +2585,8 @@ mod tests {
         assert_eq!(keys.len(), 2514);
 
         let pd = SplitPd::default();
-        let cancel = CancellationToken::new();
         let ids = pd
-            .splitter("split-batches", &cancel)
+            .splitter("split-batches", &|| false)
             .split_regions(&keys)
             .await
             .unwrap();
@@ -2600,57 +2598,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_pending_split_stops_later_batches() {
-        let pd = SplitPd {
-            pending_batch: Some(2),
-            ..Default::default()
-        };
-        let cancel = CancellationToken::new();
-        let splitter = pd.splitter("split-cancel", &cancel);
-        let keys = vec![vec![1]; 2 * SPLIT_REGIONS_BATCH_SIZE + 1];
-        let mut split = Box::pin(splitter.split_regions(&keys));
-        assert!(futures::poll!(&mut split).is_pending());
-        assert_eq!(pd.requests.lock().unwrap().len(), 2);
-        assert!(!pd.dropped.is_cancelled());
-        assert!(split_timestamp("split-cancel", "0").is_some());
+    async fn test_cancel_during_split_stops_after_rpc_returns() {
+        for fail_split in [false, true] {
+            let pd = SplitPd {
+                first_request_gate: Some(tokio::sync::Notify::new()),
+                fail_split,
+                ..Default::default()
+            };
+            let canceled = Cell::new(false);
+            let is_canceled = || canceled.get();
+            let splitter = pd.splitter("split-cancel", &is_canceled);
+            let keys = vec![vec![1]; SPLIT_REGIONS_BATCH_SIZE + 1];
+            let mut split = Box::pin(splitter.split_regions(&keys));
+            assert!(futures::poll!(&mut split).is_pending());
+            assert_eq!(pd.requests.lock().unwrap().len(), 1);
 
-        // Cancel from another task so the blocked split must be woken up.
-        let trigger = cancel.clone();
-        let cancel_task = tokio::spawn(async move { trigger.cancel() });
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("split did not wake on cancellation"),
-            result = &mut split => assert!(matches!(result, Err(Error::Canceled))),
+            canceled.set(true);
+            assert!(futures::poll!(&mut split).is_pending());
+            assert!(split_timestamp("split-cancel", "0").is_some());
+            pd.first_request_gate.as_ref().unwrap().notify_one();
+            assert!(matches!(split.await, Err(Error::Canceled)));
+            assert_eq!(split_timestamp("split-cancel", "0"), None);
+            assert_eq!(pd.requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                pd.lookups.load(AtomicOrdering::Relaxed),
+                SPLIT_REGIONS_BATCH_SIZE
+            );
         }
-        cancel_task.await.unwrap();
-        assert_eq!(split_timestamp("split-cancel", "0"), None);
-        assert!(pd.dropped.is_cancelled());
-        assert_eq!(pd.requests.lock().unwrap().len(), 2);
-        assert_eq!(
-            pd.lookups.load(AtomicOrdering::Relaxed),
-            2 * SPLIT_REGIONS_BATCH_SIZE
-        );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_cancel_split_retry_backoff() {
         let pd = SplitPd {
             fail_split: true,
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let splitter = pd.splitter("split-backoff", &cancel);
+        let canceled = Cell::new(false);
+        let is_canceled = || canceled.get();
+        let splitter = pd.splitter("split-backoff", &is_canceled);
         let keys = [vec![1]];
         let mut split = Box::pin(splitter.split_regions(&keys));
-        // The mock returns an error immediately, so the first pause is backoff.
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(pd.requests.lock().unwrap().len(), 1);
 
-        cancel.cancel();
-        assert!(matches!(
-            futures::poll!(&mut split),
-            std::task::Poll::Ready(Err(Error::Canceled))
-        ));
+        canceled.set(true);
+        tokio::time::advance(retry_sleep_duration(0)).await;
+        assert!(matches!(split.await, Err(Error::Canceled)));
         assert_eq!(pd.requests.lock().unwrap().len(), 1);
         assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), 1);
     }
@@ -2658,25 +2651,26 @@ mod tests {
     #[tokio::test]
     async fn test_cancel_split_boundary_lookup() {
         let pd = SplitPd {
-            pending_lookup: true,
+            lookup_gate: Some(tokio::sync::Notify::new()),
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let splitter = pd.splitter("split-lookup", &cancel);
+        let canceled = Cell::new(false);
+        let is_canceled = || canceled.get();
+        let splitter = pd.splitter("split-lookup", &is_canceled);
         let keys = [vec![1], vec![2]];
         let mut split = Box::pin(splitter.split_regions(&keys));
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), 1);
 
-        cancel.cancel();
+        canceled.set(true);
+        pd.lookup_gate.as_ref().unwrap().notify_one();
         assert!(matches!(
             futures::poll!(&mut split),
             std::task::Poll::Ready(Err(Error::Canceled))
         ));
-        assert!(pd.dropped.is_cancelled());
         assert!(matches!(
-            splitter.split_regions(&keys).await,
-            Err(Error::Canceled)
+            futures::poll!(Box::pin(splitter.split_regions(&keys))),
+            std::task::Poll::Ready(Err(Error::Canceled))
         ));
         assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), 1);
         assert!(pd.requests.lock().unwrap().is_empty());
@@ -2690,8 +2684,7 @@ mod tests {
             pending_batch: Some(3),
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let splitter = pd.splitter("split-retry", &cancel);
+        let splitter = pd.splitter("split-retry", &|| false);
         let keys = [vec![1], vec![2]];
         let mut split = Box::pin(splitter.split_regions(&keys));
         let start = chrono::Utc::now().timestamp() as f64;
@@ -2727,12 +2720,11 @@ mod tests {
             ..Default::default()
         };
         let other_pd = SplitPd {
-            pending_lookup: true,
+            lookup_gate: Some(tokio::sync::Notify::new()),
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let worker = pd.splitter("split-workers", &cancel);
-        let mut other = other_pd.splitter("split-workers", &cancel);
+        let worker = pd.splitter("split-workers", &|| false);
+        let mut other = other_pd.splitter("split-workers", &|| false);
         other.worker_id = 1;
         let keys = vec![vec![1]; SPLIT_REGIONS_BATCH_SIZE + 1];
         let mut first = Box::pin(worker.split_regions(&keys));
@@ -2763,8 +2755,7 @@ mod tests {
             fail_split: true,
             ..Default::default()
         };
-        let cancel = CancellationToken::new();
-        let splitter = pd.splitter("split-error", &cancel);
+        let splitter = pd.splitter("split-error", &|| false);
         let keys = [vec![1]];
         let result = splitter.split_regions(&keys).await;
         assert!(matches!(result, Err(Error::PdError(_))));

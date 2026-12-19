@@ -799,8 +799,6 @@ mod tests {
         receiver4.try_recv().unwrap();
 
         assert!(scheduler2.states.read().unwrap().canceled);
-        assert!(scheduler2.cancel_token.is_cancelled());
-        assert!(!scheduler3.cancel_token.is_cancelled());
         assert!(!scheduler3.states.read().unwrap().canceled);
         assert!(running_tasks.len() == 1);
     }
@@ -817,7 +815,6 @@ mod tests {
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(RwLock::new(LoadTaskStates::default())),
-            cancel_token: tokio_util::sync::CancellationToken::new(),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             checkpoint_store: Arc::new(Mutex::new(checkpoint_store)),
             io_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
