@@ -2217,11 +2217,14 @@ impl RegionSplitter<'_> {
         }
         let progress = SplitProgress::start(self.task_id, self.worker_id);
         let mut region_ids = Vec::with_capacity(split_keys.len());
-        // Batching must not multiply the retry budget for one split.
-        let mut total_retries = 0;
+        // Restart the backoff per batch, but share the retry limit across the split.
+        let mut retries_left = MAX_RETRY_TIMES;
         for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
-            self.split_batch(batch, &mut region_ids, &progress, &mut total_retries)
+            let mut backoff =
+                ExponentialBackoff::new(RETRY_SLEEP_DURATION, MAX_SLEEP_DURATION, retries_left);
+            self.split_batch(batch, &mut region_ids, &progress, &mut backoff)
                 .await?;
+            retries_left -= backoff.current_attempts();
             progress.record();
         }
         self.check_canceled()?;
@@ -2267,10 +2270,9 @@ impl RegionSplitter<'_> {
         batch: &[Vec<u8>],
         region_ids: &mut Vec<u64>,
         progress: &SplitProgress<'_>,
-        total_retries: &mut usize,
+        backoff: &mut ExponentialBackoff,
     ) -> Result<()> {
         let mut pending = batch.to_vec();
-        let mut batch_retries = 0;
         loop {
             self.check_canceled()?;
             let pending_count = pending.len();
@@ -2288,7 +2290,7 @@ impl RegionSplitter<'_> {
             if unprocessed_keys.is_empty() {
                 // The failure counter is shared across workers. Leave it alone
                 // if this batch never attempted a split.
-                if batch_retries == 0 {
+                if backoff.current_attempts() == 0 {
                     return Ok(());
                 }
                 break;
@@ -2310,13 +2312,9 @@ impl RegionSplitter<'_> {
                     LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER
                         .with_label_values(&[self.task_id])
                         .inc();
-                    if *total_retries >= MAX_RETRY_TIMES {
-                        return Err(Error::PdError(err));
-                    }
-                    *total_retries += 1;
-                    tokio::time::sleep(retry_sleep_duration(batch_retries)).await;
+                    let delay = backoff.next_delay().map_err(|_| Error::PdError(err))?;
+                    tokio::time::sleep(delay).await;
                     pending = unprocessed_keys;
-                    batch_retries += 1;
                 }
                 Ok(ids) => {
                     region_ids.extend(ids);
@@ -2666,16 +2664,20 @@ mod tests {
             .collect();
         let mut split = Box::pin(splitter.split_regions(&keys));
 
-        // The first batch succeeds on its second retry. The next batch fails.
+        // Advance to the upper bound of each jittered delay. The first batch
+        // succeeds on its second retry, then the next batch fails.
         assert!(futures::poll!(&mut split).is_pending());
-        for retry in 0..2 {
-            tokio::time::advance(retry_sleep_duration(retry)).await;
+        for max_delay_secs in [2, 4] {
+            tokio::time::advance(Duration::from_secs(max_delay_secs)).await;
             assert!(futures::poll!(&mut split).is_pending());
         }
         assert_eq!(pd.requests.lock().unwrap().len(), 4);
 
-        // The second batch starts with the initial backoff despite prior failures.
-        tokio::time::advance(retry_sleep_duration(0)).await;
+        // The second batch restarts at 1–2 seconds, even after prior failures.
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(futures::poll!(&mut split).is_pending());
+        assert_eq!(pd.requests.lock().unwrap().len(), 4);
+        tokio::time::advance(Duration::from_millis(1001)).await;
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(pd.requests.lock().unwrap().len(), 5);
 
@@ -2734,7 +2736,6 @@ mod tests {
         assert_eq!(pd.requests.lock().unwrap().len(), 1);
 
         canceled.set(true);
-        tokio::time::advance(retry_sleep_duration(0)).await;
         assert!(matches!(split.await, Err(Error::Canceled)));
         assert_eq!(failures.get(), 1);
         assert_eq!(pd.requests.lock().unwrap().len(), 1);
@@ -2842,14 +2843,14 @@ mod tests {
         pd.first_request_gate.as_ref().unwrap().notify_one();
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(timestamp.get(), 1.0);
-        tokio::time::advance(retry_sleep_duration(0)).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(pd.requests.lock().unwrap().len(), 2);
         assert_eq!(timestamp.get(), 1.0);
 
         // Only the second boundary is still missing on the third attempt.
         *pd.boundary.lock().unwrap() = keys[0].clone();
-        tokio::time::advance(retry_sleep_duration(1)).await;
+        tokio::time::advance(Duration::from_secs(4)).await;
         assert!(futures::poll!(&mut split).is_pending());
         assert_eq!(pd.requests.lock().unwrap()[2], keys[1..]);
         let failures =
