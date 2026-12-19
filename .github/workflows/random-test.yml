@@ -1,4 +1,3 @@
-# Run a loop of random test to verify that it's functional
 name: Random test
 
 on:
@@ -12,8 +11,18 @@ concurrency:
 
 jobs:
   dev:
-    name: Run random tests
-    runs-on: [self-hosted, cse, ci]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Run random tests
+            test: test_random_all
+            runner: [self-hosted, cse, ci]
+          - name: Run random tests with TiDB
+            test: test_random_with_tidb
+            runner: [self-hosted, cse, ci, amd64]
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"
@@ -44,6 +53,35 @@ jobs:
           [source.aliyun]
           registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
           EOF
+      - name: Prepare TiDB random test
+        if: matrix.test == 'test_random_with_tidb'
+        shell: bash
+        run: |
+          # Extract the with-tidb dependencies without requiring a Docker daemon.
+          bin=$(mktemp -d "$RUNNER_TEMP/tidb-random.XXXXXX")
+          cd "$bin"
+          curl -fsSL --retry 3 -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz' | sha256sum -c -
+          tar -xzf crane.tar.gz crane
+
+          # Pin the master-nextgen images used by scripts/docker-random/Dockerfile.tidb.
+          nextgen=hub-zot.pingcap.net/mirrors/tidbx
+          ./crane export "$nextgen/tikv/pd/image@sha256:72bf48f1e74133efe79f5eaf5326184515320c23dc9d0ff78e9c69a8097c3bbe" - | tar -xf - pd-server
+          ./crane export "$nextgen/pingcap/tidb/images/tidb-server@sha256:0634f874262b2e57a7ed3563cd942708d91390d8b7a3b21e19890ff67573ed39" - | tar -xf - tidb-server
+          ./crane export "$nextgen/pingcap/tiflash/image@sha256:e4db281abeb897ca67ee858cd34c445bb1b67cad1b6fabf655d940502b2a8e2f" - | tar -xf - tiflash
+          ./crane export hub.pingcap.net/kvaas/go-tpc@sha256:00ee67c287b8fa1a7762e658e5935ced67ba1d78f6c85d11f317d40243226adb - | tar -xf - go-tpc
+
+          cat >> "$GITHUB_ENV" <<EOF
+          PD_NEXTGEN_BIN=$bin/pd-server
+          TIDB_NEXTGEN_BIN=$bin/tidb-server
+          TIFLASH_BIN=$bin/tiflash/tiflash
+          TPC_BIN=$bin/go-tpc
+          TIDB_NEXT_GEN=1
+          ENABLE_TIFLASH_WRITE_NODE=0
+          COLUMNAR_WORKLOAD=1
+          ENABLE_COLUMNAR_FULLTEXT_WORKLOAD=1
+          ENABLE_COLUMNAR_MULTI_COLUMN_FULLTEXT_WORKLOAD=1
+          EOF
       - name: Run random tests
         env:
           CARGO_INCREMENTAL: "0"
@@ -52,12 +90,12 @@ jobs:
           OSS_CHAOS_RATIO: "0.0" # Temporary disable as it is not stable
         working-directory: ./
         run: |
-          cargo nextest run --profile random -p tests --test random test_random_all
+          cargo nextest run --profile random -p tests --test random ${{ matrix.test }}
       - name: Upload log on error
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: run.log-attempt-${{ github.run_attempt }}
+          name: ${{ matrix.test }}-run.log-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/run*.log
     permissions:
       contents: read
