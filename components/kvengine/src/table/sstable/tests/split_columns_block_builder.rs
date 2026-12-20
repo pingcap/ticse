@@ -77,7 +77,8 @@ fn test_projection_tracks_uniform_columns_becoming_sparse_across_count_widths() 
 
 #[test]
 fn test_mixed_table_raw_mode_preserves_original_row_v2_bytes() {
-    let row_with_value_bytes = [ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
+    let mut row_with_value_bytes = vec![ROW_V2_VERSION, 0x02, 1, 0, 0, 0, 1, 1, 0, b'x'];
+    row_with_value_bytes.extend([0; 5]);
     let empty_row = [ROW_V2_VERSION, 0, 0, 0, 0, 0];
     let row_with_value = Value::new_with_version(&row_with_value_bytes, 2);
     let empty_row_value = Value::new_with_version(&empty_row, 1);
@@ -105,6 +106,23 @@ fn test_mixed_table_raw_mode_preserves_original_row_v2_bytes() {
     let last_raw = view.row_entry(2).unwrap();
     assert_eq!(last_raw.kind, RecordKind::RawValue);
     assert_eq!(view.raw_value(last_raw).unwrap(), row_with_value_bytes);
+}
+
+#[test]
+fn test_checksum_row_stays_raw_in_a_single_table_block() {
+    let mut row = vec![ROW_V2_VERSION, 0x02, 1, 0, 0, 0, 1, 1, 0, b'x'];
+    row.extend([0; 5]);
+    let mut builder = SplitColumnsBlockBuilder::new();
+    builder.add_entry(
+        &encode_row_key(1, 1),
+        Value::new_with_version(&row, 1),
+        None,
+    );
+    assert!(builder.error.is_none());
+    let mut body = Vec::new();
+    builder.finish_into(&mut body).unwrap();
+    let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
+    assert_eq!(view.raw_value(view.row_entry(0).unwrap()).unwrap(), row);
 }
 
 const ORACLE_COLUMN_IDS: [u32; 4] = [1, 3, 7, 11];

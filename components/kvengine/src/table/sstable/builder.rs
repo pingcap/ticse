@@ -586,7 +586,7 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                     self.block_builder.finish_block_with_preparation(
                         self.sst_fid,
                         self.checksum_type,
-                        self.old_block_uncompressed_size_limit,
+                        usize::MAX,
                     )?;
                     if !matches!(
                         admit(
@@ -679,7 +679,7 @@ impl<B: BlockBuilder> BuilderImpl<B> {
             self.block_builder.finish_block_with_preparation(
                 self.sst_fid,
                 self.checksum_type,
-                self.old_block_uncompressed_size_limit,
+                usize::MAX,
             )?;
         }
         if !self.old_builder.is_empty() {

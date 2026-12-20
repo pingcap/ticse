@@ -85,6 +85,11 @@ fn prepare_row_v2(bytes: &[u8], cells: &mut Vec<CellSpan>) -> bool {
     let Ok(row) = RowSlice::from_bytes(bytes) else {
         return false;
     };
+    // A checksummed RowV2 value carries flags and a trailer that must remain
+    // byte-for-byte intact. Columnizing it would lose both when rebuilding.
+    if bytes.get(1).is_some_and(|flags| flags & 0x02 != 0) {
+        return false;
+    }
     if row
         .for_each_column(|id, value| {
             let (state, value_start, value_len) = if let Some(value) = value {
@@ -1780,30 +1785,9 @@ pub(super) struct SplitColumnsBlockBuilder {
     error: Option<Error>,
     prepared_encoded_body: Option<Vec<u8>>,
     implicit_selected_ids: Vec<u32>,
-    #[cfg(test)]
-    force_columns_only_for_test: bool,
-    #[cfg(test)]
-    force_implicit_columns_for_test: Option<Vec<u32>>,
 }
 
 impl SplitColumnsBlockBuilder {
-    #[cfg(test)]
-    pub(super) fn force_columns_only_for_test(&mut self) {
-        assert!(self.is_empty(), "force column layout before adding rows");
-        self.force_columns_only_for_test = true;
-    }
-
-    /// Fixes the selected columns at seal time. An empty selection keeps all
-    /// fields inline.
-    #[cfg(test)]
-    pub(super) fn force_implicit_columns_for_test(&mut self, ids: &[u32]) {
-        assert!(self.is_empty(), "force implicit columns before adding rows");
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        ids.dedup();
-        self.force_implicit_columns_for_test = Some(ids);
-    }
-
     /// Seed the selector with a row-only candidate without forcing the winner.
     #[cfg(test)]
     fn set_row_baseline_for_test(&mut self) -> Result<()> {
@@ -2193,10 +2177,6 @@ impl SplitColumnsBlockBuilder {
             ])
         };
         let raw_body = body_for(false, raw_value_count, raw_value_bytes, 0, 0)?;
-        #[cfg(test)]
-        let force_columns_only = self.force_columns_only_for_test;
-        #[cfg(not(test))]
-        let force_columns_only = false;
         let mut transformed = None;
         if !projected_block.raw_only {
             if projected_block.columnized {
@@ -2209,7 +2189,7 @@ impl SplitColumnsBlockBuilder {
                 )?;
                 transformed = Some((HybridLayout::ColumnsOnly, dense_body));
             }
-            if row_v2_bytes != 0 && !force_columns_only {
+            if row_v2_bytes != 0 {
                 let sparse_bytes_u32 =
                     u32::try_from(sparse_record_size).map_err(|_| Error::InvalidFileSize)?;
                 let sparse_width = packed_width(u64::from(sparse_bytes_u32), &[2, 4]);
@@ -2230,10 +2210,9 @@ impl SplitColumnsBlockBuilder {
         }
         let (layout, body_size) = match transformed {
             Some((layout, transformed_body))
-                if force_columns_only
-                    || transformed_body
-                        .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
-                        .is_some_and(|size| size <= raw_body) =>
+                if transformed_body
+                    .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
+                    .is_some_and(|size| size <= raw_body) =>
             {
                 (Some(layout), transformed_body)
             }
@@ -2552,31 +2531,6 @@ impl SplitColumnsBlockBuilder {
         self.prepared_encoded_body = None;
         if let Some(error) = &self.error {
             return Err(error.clone());
-        }
-        #[cfg(test)]
-        if let Some(ids) = self.force_implicit_columns_for_test.clone() {
-            let layout = if ids.is_empty() {
-                HybridLayout::RowsOnly
-            } else {
-                HybridLayout::ImplicitMixed
-            };
-            let (size, encoded) = self
-                .encode_layout_candidate(
-                    Some(layout),
-                    &ids,
-                    compression_tp,
-                    compression_lvl,
-                    max_uncompressed_size,
-                )?
-                .ok_or(Error::InvalidFileSize)?;
-            self.estimated_body_size = size;
-            self.soft_estimated_size = self.soft_estimated_size.max(size);
-            self.prepared_encoded_body = Some(encoded);
-            return Ok(());
-        }
-        #[cfg(test)]
-        if self.force_columns_only_for_test {
-            return Ok(());
         }
         if self
             .size_model
