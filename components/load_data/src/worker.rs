@@ -2219,7 +2219,9 @@ impl RegionSplitter<'_> {
         let mut region_ids = Vec::with_capacity(split_keys.len());
         // Restart the backoff per batch, but share the retry limit across the split.
         let mut retries_left = MAX_RETRY_TIMES;
-        for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
+        // The rightmost child inherits the parent ID. Split higher keys first
+        // so a later batch cannot move a previously collected ID to its right.
+        for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE).rev() {
             let mut backoff =
                 ExponentialBackoff::new(RETRY_SLEEP_DURATION, MAX_SLEEP_DURATION, retries_left);
             self.split_batch(batch, &mut region_ids, &progress, &mut backoff)
@@ -2342,6 +2344,7 @@ fn retry_sleep_duration(retry: usize) -> Duration {
 mod tests {
     use std::{
         cell::Cell,
+        collections::BTreeMap,
         sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
@@ -2616,9 +2619,66 @@ mod tests {
             .unwrap();
         let requests = pd.requests.lock().unwrap();
         assert_eq!(requests.len(), 10);
-        assert!(requests.iter().flatten().eq(&keys));
+        assert_eq!(requests[0].len(), 210);
+        assert!(requests.iter().rev().flatten().eq(&keys));
         assert_eq!(ids, (1..=10).collect::<Vec<_>>());
         assert_eq!(split_timestamp("split-batches", "w0"), None);
+    }
+
+    // Map Region start keys to their current IDs, starting with one Region.
+    struct RightDerivePd(Mutex<BTreeMap<Vec<u8>, u64>>);
+
+    impl security::GetSecurityManager for RightDerivePd {}
+
+    impl PdClient for RightDerivePd {
+        fn get_region_async<'k>(
+            &'k self,
+            key: &'k [u8],
+        ) -> BoxFuture<'k, pd_client::Result<metapb::Region>> {
+            Box::pin(async move {
+                let regions = self.0.lock().unwrap();
+                let (start, id) = regions.range(..=key.to_vec()).next_back().unwrap();
+                let mut region = metapb::Region::default();
+                region.set_start_key(start.clone());
+                region.set_id(*id);
+                Ok(region)
+            })
+        }
+
+        fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, pd_client::Result<Vec<u64>>> {
+            Box::pin(async move {
+                assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                let mut regions = self.0.lock().unwrap();
+                for key in &keys {
+                    // Give the left child a new ID and move the old ID to the right.
+                    let new_id = regions.len() as u64 + 1;
+                    let (_, id) = regions.range_mut(..key.clone()).next_back().unwrap();
+                    let parent_id = mem::replace(id, new_id);
+                    assert!(regions.insert(key.clone(), parent_id).is_none());
+                }
+                // PD only reports IDs at boundaries requested in this call.
+                Ok(keys.iter().map(|key| regions[key]).collect())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_split_batches_preserve_right_derived_region_ids_for_scatter() {
+        let pd = RightDerivePd(Mutex::new(BTreeMap::from([(Vec::new(), 1)])));
+        let splitter = RegionSplitter {
+            pd: &pd,
+            task_id: "split-right-derive",
+            worker_id: 0,
+            is_canceled: &|| false,
+        };
+        let keys: Vec<_> = (1..=SPLIT_REGIONS_BATCH_SIZE + 1)
+            .map(|i| i.to_be_bytes().to_vec())
+            .collect();
+        let ids = splitter.split_regions(&keys).await.unwrap();
+        let regions = pd.0.lock().unwrap();
+        let mut expected: Vec<_> = keys.iter().map(|key| regions[key]).collect();
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     #[tokio::test]
@@ -2644,10 +2704,7 @@ mod tests {
             assert!(matches!(split.await, Err(Error::Canceled)));
             assert_eq!(split_timestamp("split-cancel", "w0"), None);
             assert_eq!(pd.requests.lock().unwrap().len(), 1);
-            assert_eq!(
-                pd.lookups.load(AtomicOrdering::Relaxed),
-                SPLIT_REGIONS_BATCH_SIZE
-            );
+            assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), 1);
         }
     }
 
@@ -2685,9 +2742,9 @@ mod tests {
         let requests = pd.requests.lock().unwrap();
         // Each batch gets its first attempt. Only retries consume the shared budget.
         assert_eq!(requests.len(), 2 + MAX_RETRY_TIMES);
-        let (first, second) = keys.split_at(SPLIT_REGIONS_BATCH_SIZE);
-        assert!(requests[..3].iter().all(|request| request == first));
-        assert!(requests[3..].iter().all(|request| request == second));
+        let (lower, higher) = keys.split_at(SPLIT_REGIONS_BATCH_SIZE);
+        assert!(requests[..3].iter().all(|request| request == higher));
+        assert!(requests[3..].iter().all(|request| request == lower));
         let failures =
             LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER.with_label_values(&[splitter.task_id]);
         assert_eq!(failures.get(), (1 + MAX_RETRY_TIMES - 2) as u64);
