@@ -257,7 +257,7 @@ impl Builder {
 
 /// Builds current and old-version SST sections using one statically selected
 /// block encoder. Properties, indexes and file layout are shared.
-struct BuilderImpl<B> {
+pub(super) struct BuilderImpl<B> {
     /// The unique identifier for the SSTable being built.
     sst_fid: u64,
     /// Responsible for constructing the current data block, handling the latest
@@ -503,6 +503,147 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         Ok(())
     }
 
+    /// Adds an entry through a format-specific admission callback.
+    ///
+    /// Split uses this hook to compare a prospective body before committing a
+    /// row. The callback owns the format-specific admission and can request a
+    /// rotation before the row is committed.
+    pub(super) fn add_with_admission<F>(
+        &mut self,
+        inner_key: InnerKey<'_>,
+        val: &Value,
+        blob_ref: Option<BlobRef>,
+        mut admit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut B, &[u8], Value, Option<BlobRef>, usize, bool) -> Result<BlockAdmission>,
+    {
+        let key = inner_key.deref();
+        let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
+        match self.block_builder.last_key_order(key) {
+            Some(Ordering::Equal) => {
+                self.block_builder
+                    .set_last_entry_old_ver_if_zero(val.version);
+                let starts_new_old_key = self
+                    .old_builder
+                    .last_key_order(key)
+                    .is_some_and(|order| order != Ordering::Equal);
+                if matches!(
+                    admit(
+                        &mut self.old_builder.block,
+                        key,
+                        *val,
+                        blob_ref,
+                        self.block_size,
+                        starts_new_old_key,
+                    )?,
+                    BlockAdmission::Rotate
+                ) {
+                    self.old_builder.finish_block_with_preparation(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.old_block_uncompressed_size_limit,
+                    )?;
+                    if !matches!(
+                        admit(
+                            &mut self.old_builder.block,
+                            key,
+                            *val,
+                            blob_ref,
+                            self.block_size,
+                            false,
+                        )?,
+                        BlockAdmission::Added
+                    ) {
+                        return Err(Error::InvalidFileSize);
+                    }
+                }
+                let uncompressed_size = self.old_builder.uncompressed_block_size();
+                if uncompressed_size > self.old_block_uncompressed_size_limit {
+                    return Err(Error::OldVersionBlockTooLarge {
+                        size: uncompressed_size,
+                        limit: self.old_block_uncompressed_size_limit,
+                    });
+                }
+                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
+                self.old_entries += 1;
+            }
+            Some(Ordering::Greater) => {
+                return Err(Error::OutOfOrder(
+                    self.block_builder.last_key().to_vec(),
+                    key.to_vec(),
+                ));
+            }
+            _ => {
+                if matches!(
+                    admit(
+                        &mut self.block_builder.block,
+                        key,
+                        *val,
+                        blob_ref,
+                        self.block_size,
+                        true,
+                    )?,
+                    BlockAdmission::Rotate
+                ) {
+                    self.block_builder.finish_block_with_preparation(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.old_block_uncompressed_size_limit,
+                    )?;
+                    if !matches!(
+                        admit(
+                            &mut self.block_builder.block,
+                            key,
+                            *val,
+                            blob_ref,
+                            self.block_size,
+                            false,
+                        )?,
+                        BlockAdmission::Added
+                    ) {
+                        return Err(Error::InvalidFileSize);
+                    }
+                }
+                if self.old_builder.need_finish_block(self.block_size) {
+                    self.old_builder.finish_block_with_preparation(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.old_block_uncompressed_size_limit,
+                    )?;
+                }
+                self.kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+                self.key_hashes.push(farmhash::fingerprint64(key));
+                if self.smallest.is_empty() {
+                    self.smallest.extend_from_slice(key);
+                }
+                if self.max_ts < val.version {
+                    self.max_ts = val.version;
+                }
+                if val.value_len() == 0 {
+                    self.tombs += 1;
+                }
+            }
+        }
+        if let Some(blob_ref) = value_blob_ref {
+            self.total_blob_size += blob_ref.len as u64;
+        } else if self
+            .min_blob_size
+            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
+        {
+            self.blob_eligible_inline_size += val.value_len() as u64;
+        }
+        if self.is_lock_cf && !val.get_value().is_empty() {
+            if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
+                self.max_lock_ts = self.max_lock_ts.max(ts.into_inner());
+            }
+        }
+        Ok(())
+    }
+
     fn estimated_size(&self) -> usize {
         let mut size = self.block_builder.buf.len()
             + self.old_builder.buf.len()
@@ -541,11 +682,19 @@ impl<B: BlockBuilder> BuilderImpl<B> {
             let last_key = self.block_builder.last_key();
             self.biggest.extend_from_slice(last_key);
             self.block_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+                .finish_block_with_preparation(
+                    self.sst_fid,
+                    self.checksum_type,
+                    self.old_block_uncompressed_size_limit,
+                )?;
         }
         if !self.old_builder.is_empty() {
             self.old_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+                .finish_block_with_preparation(
+                    self.sst_fid,
+                    self.checksum_type,
+                    self.old_block_uncompressed_size_limit,
+                )?;
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         if let Some(encryption_key) = &self.encryption_key {
@@ -846,12 +995,35 @@ pub(super) trait BlockBuilder: Send + Sized {
     /// Rotation happens only before the next distinct key.
     fn estimated_size(&self) -> usize;
 
+    /// Selects the final body layout before the enclosing writer serializes it.
+    /// Builders that compare complete candidates may also prepare the encoded
+    /// body so the writer can reuse it without a second compression pass.
+    fn prepare_finish(
+        &mut self,
+        _compression_tp: u8,
+        _compression_lvl: i32,
+        _max_uncompressed_size: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Takes a body already encoded with the writer's configured compression.
+    fn take_prepared_encoded_body(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Appends the complete body without changing entry state. On error, output
     /// is unspecified; reset or drop the enclosing writer before reuse.
     fn finish_into(&self, dst: &mut Vec<u8>) -> Result<()>;
 
     /// Clears per-block state while retaining reusable allocations.
     fn reset(&mut self);
+}
+
+/// Result of trying to admit an entry into a format-specific block.
+pub(super) enum BlockAdmission {
+    Added,
+    Rotate,
 }
 
 /// Writes block bodies with shared compression, checksums and indexes.
@@ -948,6 +1120,75 @@ impl<B: BlockBuilder> BlockWriter<B> {
         let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
+        self.block.reset();
+        Ok(())
+    }
+
+    /// Finishes a block after allowing a format-specific builder to select its
+    /// final layout and optionally provide an already-compressed body.
+    pub(super) fn finish_block_with_preparation(
+        &mut self,
+        sst_fid: u64,
+        checksum_tp: ChecksumType,
+        max_uncompressed_size: usize,
+    ) -> Result<()> {
+        self.block.prepare_finish(
+            self.compression_tp,
+            self.compression_lvl,
+            max_uncompressed_size,
+        )?;
+        if self.block.uncompressed_size() > max_uncompressed_size {
+            return Err(Error::InvalidFileSize);
+        }
+        let block_start = self.buf.len();
+        let block_addr = BlockAddress::new(
+            sst_fid,
+            u32::try_from(block_start).map_err(|_| Error::InvalidFileSize)?,
+        );
+        self.buf.put_u32_le(0);
+        let encoded_start = self.buf.len();
+        let result = (|| {
+            if let Some(encoded_body) = self.block.take_prepared_encoded_body() {
+                self.buf.extend_from_slice(&encoded_body);
+            } else {
+                let target = if self.compression_tp == NO_COMPRESSION {
+                    &mut self.buf
+                } else {
+                    self.compression_buf.truncate(0);
+                    &mut self.compression_buf
+                };
+                self.block.finish_into(target)?;
+                let body_len = if self.compression_tp == NO_COMPRESSION {
+                    self.buf.len() - encoded_start
+                } else {
+                    self.compression_buf.len()
+                };
+                if body_len != self.block.uncompressed_size() {
+                    return Err(Error::Other(format!(
+                        "block body size changed during finalization: predicted {}, encoded {}",
+                        self.block.uncompressed_size(),
+                        body_len
+                    )));
+                }
+                if self.compression_tp != NO_COMPRESSION {
+                    encode_block_body(
+                        &self.compression_buf,
+                        self.compression_tp,
+                        self.compression_lvl,
+                        &mut self.buf,
+                    )?;
+                }
+            }
+            let checksum = checksum_tp.checksum(&self.buf[encoded_start..]);
+            LittleEndian::write_u32(&mut self.buf[block_start..encoded_start], checksum);
+            Ok::<(), Error>(())
+        })();
+        if let Err(error) = result {
+            self.buf.truncate(block_start);
+            return Err(error);
+        }
+        self.block_keys.append(self.block.first_key());
+        self.block_addrs.push(block_addr);
         self.block.reset();
         Ok(())
     }
