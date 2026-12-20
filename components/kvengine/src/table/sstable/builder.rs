@@ -503,11 +503,6 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         Ok(())
     }
 
-    /// Adds an entry through a format-specific admission callback.
-    ///
-    /// Split uses this hook to compare a prospective body before committing a
-    /// row. The callback owns the format-specific admission and can request a
-    /// rotation before the row is committed.
     pub(super) fn add_with_admission<F>(
         &mut self,
         inner_key: InnerKey<'_>,
@@ -681,20 +676,18 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         if !self.block_builder.is_empty() {
             let last_key = self.block_builder.last_key();
             self.biggest.extend_from_slice(last_key);
-            self.block_builder
-                .finish_block_with_preparation(
-                    self.sst_fid,
-                    self.checksum_type,
-                    self.old_block_uncompressed_size_limit,
-                )?;
+            self.block_builder.finish_block_with_preparation(
+                self.sst_fid,
+                self.checksum_type,
+                self.old_block_uncompressed_size_limit,
+            )?;
         }
         if !self.old_builder.is_empty() {
-            self.old_builder
-                .finish_block_with_preparation(
-                    self.sst_fid,
-                    self.checksum_type,
-                    self.old_block_uncompressed_size_limit,
-                )?;
+            self.old_builder.finish_block_with_preparation(
+                self.sst_fid,
+                self.checksum_type,
+                self.old_block_uncompressed_size_limit,
+            )?;
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         if let Some(encryption_key) = &self.encryption_key {
@@ -1086,42 +1079,8 @@ impl<B: BlockBuilder> BlockWriter<B> {
         self.block.estimated_size()
     }
 
-    // Note: on error, the buffer content is unspecified/invalid.
-    // Callers must reset (or drop) the builder before reusing it.
     pub(super) fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
-        self.block_keys.append(self.block.first_key());
-        self.block_addrs
-            .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
-        self.buf.put_u32_le(0); // checksum place holder.
-        let begin_off = self.buf.len();
-        let buf = if self.compression_tp == NO_COMPRESSION {
-            &mut self.buf
-        } else {
-            self.compression_buf.truncate(0);
-            &mut self.compression_buf
-        };
-        self.block.finish_into(buf)?;
-        debug_assert_eq!(
-            if self.compression_tp == NO_COMPRESSION {
-                self.buf.len() - begin_off
-            } else {
-                self.compression_buf.len()
-            },
-            self.block.uncompressed_size()
-        );
-        if self.compression_tp != NO_COMPRESSION {
-            encode_block_body(
-                &self.compression_buf,
-                self.compression_tp,
-                self.compression_lvl,
-                &mut self.buf,
-            )?;
-        }
-        let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
-        let slice = self.buf.as_mut_slice();
-        LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
-        self.block.reset();
-        Ok(())
+        self.finish_block_with_preparation(sst_fid, checksum_tp, usize::MAX)
     }
 
     /// Finishes a block after allowing a format-specific builder to select its

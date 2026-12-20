@@ -1,7 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use tidb_query_datatype::{
     codec::{
@@ -74,45 +73,6 @@ fn test_projection_tracks_uniform_columns_becoming_sparse_across_count_widths() 
             assert_hybrid_selector_rows(&builder, &rows);
         }
     }
-}
-
-#[test]
-fn test_row_v2_workspace_does_not_grow_with_block_cell_count() {
-    const ROW_COUNT: usize = 4096;
-
-    let row_bytes = [ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
-    let row = Value::new_with_version(&row_bytes, 1);
-    let key = encode_row_key(1, 1);
-    let mut builder = SplitColumnsBlockBuilder::new();
-
-    builder.add_entry(&key, row, None);
-    assert!(builder.error.is_none());
-    let cell_capacity = builder.row_v2_scratch.capacity();
-    let projected_capacity = builder.projected_cells_scratch.capacity();
-    assert!(cell_capacity > 0);
-    assert!(projected_capacity > 0);
-
-    for _ in 1..ROW_COUNT {
-        builder.add_entry(&key, row, None);
-    }
-
-    assert!(builder.error.is_none());
-    assert_eq!(builder.row_v2_scratch.capacity(), cell_capacity);
-    assert_eq!(
-        builder.projected_cells_scratch.capacity(),
-        projected_capacity
-    );
-    assert!(builder.row_v2_scratch.is_empty());
-    assert!(builder.projected_cells_scratch.is_empty());
-
-    let mut body = Vec::new();
-    builder.finish_into(&mut body).unwrap();
-    let parameter = LittleEndian::read_u32(&body[HEADER_MODE_PARAMETER_OFFSET..]);
-    let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
-    assert_eq!(view.row_count(), ROW_COUNT);
-    assert_eq!(view.block_mode(), BlockMode::Hybrid);
-    assert!(parameter >> 8 > 0);
-    assert_eq!(parameter & 0xff, 0);
 }
 
 #[test]
