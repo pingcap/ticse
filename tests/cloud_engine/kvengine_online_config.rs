@@ -9,7 +9,7 @@ use test_cloud_server::ServerCluster;
 
 use crate::alloc_node_id_vec;
 
-fn update_config(status_addr: String, key: &str, value: &str) {
+pub(crate) fn update_config(status_addr: String, key: &str, value: &str) {
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let change = HashMap::from([(key.to_owned(), value.to_owned())]);
@@ -22,16 +22,8 @@ fn update_config(status_addr: String, key: &str, value: &str) {
                 Some(Bytes::from(serde_json::to_vec(&change).unwrap())),
             )
             .await
-<<<<<<< HEAD
             .unwrap();
     });
-=======
-    })
-}
-
-pub(crate) fn update_config(status_addr: String, key: &str, value: &str) {
-    try_update_config(status_addr, key, value).unwrap();
->>>>>>> 424ac4e5c5 (coprocessor: fall back to the coprocessor worker for ANALYZE and CHECKSUM (#7357))
 }
 
 fn get_config(status_addr: String) -> serde_json::Value {

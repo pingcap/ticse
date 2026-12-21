@@ -52,16 +52,10 @@ impl<S: Snapshot> ChecksumContext<S> {
         if remote_ctx.is_some() {
             let mut kv_ranges = Vec::with_capacity(ranges.len());
             for range in &ranges {
-                let kv_range = (
+                kv_ranges.push((
                     Bytes::copy_from_slice(&range.start),
                     Bytes::copy_from_slice(&range.end),
-                );
-<<<<<<< HEAD
-                remote_req.key = format!("checksum:{}", key);
-                remote_req.req_body = Bytes::from(req_body);
-            });
-=======
-                kv_ranges.push(kv_range);
+                ));
             }
             let snapshot = snap
                 .get_kvengine_snap()
@@ -76,8 +70,6 @@ impl<S: Snapshot> ChecksumContext<S> {
             remote_req.key = format!("checksum:{key}");
             remote_req.req_body = Bytes::from(req_body);
         }
-        let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
->>>>>>> 424ac4e5c5 (coprocessor: fall back to the coprocessor worker for ANALYZE and CHECKSUM (#7357))
         let store = CloudStore::new(
             snap,
             start_ts,
