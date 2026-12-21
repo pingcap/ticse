@@ -1612,7 +1612,7 @@ impl BuildingWorker {
             ));
         }
         coarse_split_keys.dedup();
-        let new_regions_id = self.split_regions(&coarse_split_keys)?;
+        let new_regions_id = self.split_regions(&coarse_split_keys, SplitMode::Coarse)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
             error!(
@@ -1643,13 +1643,14 @@ impl BuildingWorker {
         Ok(())
     }
 
-    fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
+    fn split_regions(&self, split_keys: &[Vec<u8>], mode: SplitMode) -> Result<Vec<u64>> {
         info!(
             "{} worker-{} start split, keys {:?}",
             self.task_ctx.task_id, self.worker_id, split_keys
         );
         let splitter = RegionSplitter {
             pd: self.ctx.pd.as_ref(),
+            mode,
             task_id: &self.task_ctx.task_id,
             worker_id: self.worker_id,
             is_canceled: &|| self.scheduler.is_canceled(),
@@ -1674,7 +1675,7 @@ impl BuildingWorker {
             false,
         );
         if !split_keys.is_empty() {
-            self.split_regions(&split_keys)?;
+            self.split_regions(&split_keys, SplitMode::Fine)?;
         }
         let outer_first_key = new_region_key(
             &outer_key_prefix,
@@ -2195,8 +2196,14 @@ pub fn verify_regions_boundary(
     Ok(())
 }
 
+enum SplitMode {
+    Coarse,
+    Fine,
+}
+
 struct RegionSplitter<'a> {
     pd: &'a dyn PdClient,
+    mode: SplitMode,
     task_id: &'a str,
     worker_id: u64,
     is_canceled: &'a dyn Fn() -> bool,
@@ -2224,15 +2231,55 @@ impl RegionSplitter<'_> {
         for batch in split_keys.chunks(SPLIT_REGIONS_BATCH_SIZE).rev() {
             let mut backoff =
                 ExponentialBackoff::new(RETRY_SLEEP_DURATION, MAX_SLEEP_DURATION, retries_left);
+            let batch_start = region_ids.len();
             self.split_batch(batch, &mut region_ids, &progress, &mut backoff)
                 .await?;
             retries_left -= backoff.current_attempts();
             progress.record();
+            if matches!(self.mode, SplitMode::Coarse) {
+                self.complete_scatter_ids(batch, &mut region_ids, batch_start)
+                    .await?;
+            }
         }
         self.check_canceled()?;
         region_ids.sort_unstable();
         region_ids.dedup();
         Ok(region_ids)
+    }
+
+    // PD can omit IDs on a successful resend. A split can also move an
+    // existing boundary's ID to the right child in the same batch.
+    async fn complete_scatter_ids(
+        &self,
+        batch: &[Vec<u8>],
+        region_ids: &mut Vec<u64>,
+        batch_start: usize,
+    ) -> Result<()> {
+        let ids = &mut region_ids[batch_start..];
+        ids.sort_unstable();
+        let unique_ids = ids.chunk_by(|a, b| a == b).count();
+        if unique_ids >= batch.chunk_by(|a, b| a == b).count() {
+            return Ok(());
+        }
+
+        // Scatter is best effort. Keep known IDs if a lookup fails and
+        // never resubmit a successful split just to recover its IDs.
+        for keys in batch.chunk_by(|a, b| a == b) {
+            let key = &keys[0];
+            match self.get_region(key).await {
+                Ok(region) if region.get_start_key() == key => region_ids.push(region.get_id()),
+                Ok(_) => {}
+                Err(Error::Canceled) => return Err(Error::Canceled),
+                Err(err) => {
+                    warn!(
+                        "{} worker-{} failed to refresh scatter IDs: {:?}",
+                        self.task_id, self.worker_id, err
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     // Follow PdClient::get_region_with_retry's backoff, checking task state
@@ -2578,6 +2625,7 @@ mod tests {
         ) -> RegionSplitter<'a> {
             RegionSplitter {
                 pd: self,
+                mode: SplitMode::Coarse,
                 task_id,
                 worker_id: 0,
                 is_canceled,
@@ -2667,6 +2715,7 @@ mod tests {
         let pd = RightDerivePd(Mutex::new(BTreeMap::from([(Vec::new(), 1)])));
         let splitter = RegionSplitter {
             pd: &pd,
+            mode: SplitMode::Coarse,
             task_id: "split-right-derive",
             worker_id: 0,
             is_canceled: &|| false,
@@ -2679,6 +2728,144 @@ mod tests {
         let mut expected: Vec<_> = keys.iter().map(|key| regions[key]).collect();
         expected.sort_unstable();
         assert_eq!(ids, expected);
+    }
+
+    #[tokio::test]
+    async fn test_scatter_keeps_existing_start_after_splitting_its_region() {
+        let keys = gen_split_keys(&[], &[make_index_sst(1, 2, b"a")], usize::MAX, true);
+        assert_eq!(keys.len(), 2);
+        let pd = RightDerivePd(Mutex::new(BTreeMap::from([
+            (Vec::new(), 1),
+            (keys[0].clone(), 2),
+        ])));
+        let splitter = RegionSplitter {
+            pd: &pd,
+            mode: SplitMode::Coarse,
+            task_id: "review-existing",
+            worker_id: 0,
+            is_canceled: &|| false,
+        };
+
+        let ids = splitter.split_regions(&keys).await.unwrap();
+        let regions = pd.0.lock().unwrap();
+        assert_eq!(regions[&keys[1]], 2);
+        assert_eq!(regions[&keys[0]], 3);
+        assert_eq!(ids, vec![2, 3]);
+    }
+
+    // Simulate a split applied before a delayed response. A transport retry is
+    // a new PD request, so the same boundaries now count as already present.
+    struct DelayedReplyPd {
+        inner: RightDerivePd,
+        lookups: AtomicUsize,
+    }
+
+    impl security::GetSecurityManager for DelayedReplyPd {}
+
+    impl PdClient for DelayedReplyPd {
+        fn get_region_async<'k>(
+            &'k self,
+            key: &'k [u8],
+        ) -> BoxFuture<'k, pd_client::Result<metapb::Region>> {
+            self.lookups.fetch_add(1, AtomicOrdering::Relaxed);
+            self.inner.get_region_async(key)
+        }
+
+        fn split_regions_opt(
+            &self,
+            keys: Vec<Vec<u8>>,
+            request_timeout: Duration,
+            retry_limit: usize,
+        ) -> BoxFuture<'_, pd_client::Result<(Vec<u64>, u64)>> {
+            Box::pin(async move {
+                let ids = self.inner.split_regions(keys.clone()).await?;
+                let delay = Duration::from_secs(6);
+                tokio::time::sleep(request_timeout.min(delay)).await;
+                if request_timeout < delay {
+                    assert!(retry_limit > 0);
+                    for key in keys {
+                        let region = self.inner.get_region_async(&key).await?;
+                        assert_eq!(region.get_start_key(), key);
+                    }
+                    return Ok((vec![], 100));
+                }
+                Ok((ids, 100))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_scatter_recovers_ids_when_pd_resend_returns_no_ids() {
+        let keys: Vec<_> = (1..=129)
+            .flat_map(|id| gen_split_keys(&[], &[make_index_sst(id, 2, b"a")], usize::MAX, true))
+            .collect();
+        assert_eq!(keys.len(), 258);
+        let new_pd = || DelayedReplyPd {
+            inner: RightDerivePd(Mutex::new(BTreeMap::from([(Vec::new(), 1)]))),
+            lookups: AtomicUsize::new(0),
+        };
+
+        // The former single call has a 12.9 s timeout. With no existing
+        // boundaries it sends all 258 keys and receives every ID.
+        assert_eq!(
+            new_pd().split_regions(keys.clone()).await.unwrap().len(),
+            258
+        );
+
+        // The new two-key batch has a 5 s timeout and gets a 100% response
+        // from the resend. The remaining 256 keys finish within 12.8 s.
+        let pd = new_pd();
+        let splitter = RegionSplitter {
+            pd: &pd,
+            mode: SplitMode::Coarse,
+            task_id: "review-resend",
+            worker_id: 0,
+            is_canceled: &|| false,
+        };
+        let ids = splitter.split_regions(&keys).await.unwrap();
+        let regions = pd.inner.0.into_inner().unwrap();
+        let mut expected: Vec<_> = keys.iter().map(|key| regions[key]).collect();
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        // Only the two-key batch needs another lookup per key.
+        assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), keys.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn test_fine_split_skips_scatter_lookups() {
+        let pd = SplitPd::default();
+        let mut splitter = pd.splitter("fine-split", &|| false);
+        splitter.mode = SplitMode::Fine;
+        // The mock returns duplicate IDs for the first request.
+        let keys = [vec![1], vec![2]];
+        splitter.split_regions(&keys).await.unwrap();
+        assert_eq!(pd.lookups.load(AtomicOrdering::Relaxed), keys.len());
+        assert_eq!(pd.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_scatter_refresh_preserves_known_ids_and_propagates_cancellation() {
+        let pd = SplitPd {
+            fail_lookup: true,
+            ..Default::default()
+        };
+        let canceled = Cell::new(false);
+        let is_canceled = || canceled.get();
+        let splitter = pd.splitter("scatter-refresh", &is_canceled);
+        let keys = [vec![1], vec![2]];
+        let mut ids = vec![1, 2];
+        splitter
+            .complete_scatter_ids(&keys, &mut ids, 1)
+            .await
+            .unwrap();
+        assert_eq!(ids, [1, 2]);
+        assert!(pd.lookups.load(AtomicOrdering::Relaxed) > 0);
+        canceled.set(true);
+        assert!(matches!(
+            splitter.complete_scatter_ids(&keys, &mut ids, 1).await,
+            Err(Error::Canceled)
+        ));
+        assert!(pd.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
