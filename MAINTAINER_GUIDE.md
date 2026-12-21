@@ -684,6 +684,11 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
 Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
 route, and only the worker merges. For a full-sampling request that asks for
 merged results while a remote worker is active, each batch task keeps one store
@@ -1023,9 +1028,9 @@ interpreted or written as destination PD state. Compatibility identity fields
 are views of the same source identity and must remain consistent with it.
 
 Online packed backup instead captures live leader snapshots for multiple
-keyspaces at one PD timestamp. A commit barrier covers all potential leader
-Stores before capture; membership is revalidated afterward, and changes
-invalidate the attempt. It captures concurrently across leader Stores,
+keyspaces at the minimum timestamp across PD TSO groups. A commit barrier covers
+all potential leader Stores before capture. A membership change detected after
+capture invalidates the attempt. Capture runs concurrently across leader Stores,
 with serial batches within each Store. It resolves locks and flushes new files
 using online PD IDs into canonical cluster DFS paths. Each independently
 published manifest retains all typed file refs. The scheduling worker excludes

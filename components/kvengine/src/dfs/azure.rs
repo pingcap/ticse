@@ -13,32 +13,45 @@
 // limitations under the License.
 
 use std::{
+    convert::TryInto,
     fmt::{Debug, Formatter},
     future::Future,
     io::Write,
-    num::NonZeroU32,
+    num::NonZero,
     path::Path,
     sync::Arc,
     time::Duration,
 };
 
 use async_trait::async_trait;
-use azure_core::{
-    ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
-    Request, RetryOptions,
-    auth::TokenCredential,
-    error::ErrorKind,
-    prelude::{Delimiter, MaxResults, Prefix, Range},
+use azure::{
+    connection_string::container_client_from_connection_string,
+    token_credentials::default_credentials::DefaultAzureCredential,
 };
-use azure_identity::DefaultAzureCredential;
-use azure_storage::{CloudLocation, ConnectionString, EndpointProtocol, StorageCredentials};
-use azure_storage_blobs::prelude::{AccessTier, BlobClient, ClientBuilder, ContainerClient, Tags};
+use azure_core::{
+    Error as AzureError,
+    credentials::{AccessToken, Secret, TokenCredential},
+    error::ErrorKind,
+    http::{
+        ClientOptions, Context, ExponentialRetryOptions, Request, RetryOptions,
+        policies::{Policy, PolicyResult},
+    },
+    time::OffsetDateTime,
+};
+use azure_storage_blob::{
+    BlobClient, BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
+    models::{
+        AccessTier, BlobClientGetPropertiesResultHeaders, BlobClientStartCopyFromUrlOptions,
+        BlobContainerClientListBlobsOptions, BlobTag, BlobTags, BlockBlobClientUploadOptions,
+        HttpRange,
+    },
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use futures::StreamExt;
 use http::StatusCode;
 use tikv_util::time::Instant;
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Mutex};
 
 use crate::dfs::{
     Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options,
@@ -49,58 +62,88 @@ use crate::dfs::{
     get_file_type_from_key,
 };
 
-#[cfg(test)]
-const DEVELOPMENT_STORAGE_CONNECTION_STRING: &str = "UseDevelopmentStorage=true";
 const TAG_DELETED_KEY: &str = "deleted";
 const MAX_DELAY_DURATION: Duration = Duration::from_secs(600);
-const AZURE_CLIENT_ID_ENV: &str = "AZURE_CLIENT_ID";
-const AZURE_START_FROM_QUERY_KEY: &str = "startFrom";
-const AZURE_START_FROM_API_VERSION: &str = "2023-05-03";
 
 #[derive(Clone, Debug)]
-struct AzureListStartFrom(String);
+struct AzureListDelimiter(String);
 
-#[derive(Clone, Debug, Default)]
-struct AzureListStartFromPolicy;
+#[derive(Clone, Debug)]
+struct AzureSynchronousCopy(Option<Secret>);
 
-#[async_trait]
-impl Policy for AzureListStartFromPolicy {
-    async fn send(
-        &self,
-        ctx: &Context,
-        request: &mut Request,
-        next: &[Arc<dyn Policy>],
-    ) -> PolicyResult {
-        if let Some(start_from) = ctx.get::<AzureListStartFrom>() {
-            request
-                .url_mut()
-                .query_pairs_mut()
-                .append_pair(AZURE_START_FROM_QUERY_KEY, &start_from.0);
-            request.insert_header(azure_core::headers::VERSION, AZURE_START_FROM_API_VERSION);
-        }
-        next[0].send(ctx, request, &next[1..]).await
+struct CrossAccountSource {
+    endpoint: String,
+    credential: Arc<dyn TokenCredential>,
+    token: Mutex<Option<AccessToken>>,
+}
+
+impl CrossAccountSource {
+    // The SDK caches destination credentials only. Share a single refresh
+    // across concurrent source copies, using the SDK's five-minute margin.
+    async fn authorization(&self, timeout: Duration) -> azure_core::Result<Secret> {
+        // Waiting for another copy's refresh consumes the same token budget.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out =
+            |_| AzureError::with_message(ErrorKind::Credential, "Azure copy source token timeout");
+        let mut cached = tokio::time::timeout_at(deadline, self.token.lock())
+            .await
+            .map_err(timed_out)?;
+        let refresh_at = OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(5);
+        let token = match cached.as_ref() {
+            Some(token) if token.expires_on > refresh_at => token,
+            _ => {
+                let refresh = self
+                    .credential
+                    .get_token(&["https://storage.azure.com/.default"], None);
+                match tokio::time::timeout_at(deadline, refresh)
+                    .await
+                    .map_err(timed_out)
+                    .flatten()
+                {
+                    Ok(token) => cached.insert(token),
+                    Err(err) => {
+                        // Like the SDK's bearer policy, check expiry again after a failed refresh.
+                        let token = cached
+                            .as_ref()
+                            .filter(|t| t.expires_on > OffsetDateTime::now_utc())
+                            .ok_or(err)?;
+                        warn!(
+                            "Azure copy source token refresh failed, using unexpired cached token"
+                        );
+                        token
+                    }
+                }
+            }
+        };
+        Ok(Secret::new(format!("Bearer {}", token.token.secret())))
     }
 }
 
-#[derive(Clone, Debug)]
-struct AzureCopySourceAuth(String);
-
-#[derive(Clone, Debug, Default)]
-struct AzureCopySourceAuthPolicy;
+#[derive(Debug)]
+struct AzureRequestPolicy;
 
 #[async_trait]
-impl Policy for AzureCopySourceAuthPolicy {
+impl Policy for AzureRequestPolicy {
+    // Match the lifetime bounds generated by the SDK's async_trait declaration.
+    #[allow(elided_lifetimes_in_paths)]
     async fn send(
         &self,
         ctx: &Context,
         request: &mut Request,
         next: &[Arc<dyn Policy>],
     ) -> PolicyResult {
-        if let Some(auth) = ctx.get::<AzureCopySourceAuth>() {
-            request.insert_header(
-                azure_core::headers::HeaderName::from_static("x-ms-copy-source-authorization"),
-                &auth.0,
-            );
+        if let Some(delimiter) = ctx.value::<AzureListDelimiter>() {
+            request
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair("delimiter", &delimiter.0);
+        }
+        if let Some(copy) = ctx.value::<AzureSynchronousCopy>() {
+            // Preserve Copy Blob's synchronous operation and source bearer token.
+            request.insert_header("x-ms-requires-sync", "true");
+            if let Some(auth) = &copy.0 {
+                request.insert_header("x-ms-copy-source-authorization", auth.secret().to_owned());
+            }
         }
         next[0].send(ctx, request, &next[1..]).await
     }
@@ -131,13 +174,12 @@ impl std::ops::Deref for AzureFs {
 }
 
 pub struct AzureFsCore {
-    container_client: Arc<ContainerClient>,
+    container_client: Arc<BlobContainerClient>,
     prefix: String,
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    exotic_endpoint: String,
-    exotic_token_credential: Option<Arc<dyn TokenCredential>>,
+    copy_source: Option<CrossAccountSource>,
 }
 
 impl AzureFsCore {
@@ -176,14 +218,19 @@ impl AzureFsCore {
         }
 
         let retry_options = Self::retry_options(&conn_options);
-        let exotic_endpoint = azure.exotic_endpoint.clone();
-        let container_client = Self::build_container_client(&azure, &retry_options)?;
-        let exotic_token_credential: Option<Arc<dyn TokenCredential>> =
-            if !exotic_endpoint.is_empty() {
-                Some(Arc::new(DefaultAzureCredential::default()))
-            } else {
-                None
-            };
+        let client_id = std::env::var("AZURE_CLIENT_ID").ok();
+        let container_client =
+            Self::build_container_client(&azure, &retry_options, client_id.as_deref())?;
+        let copy_source = if azure.exotic_endpoint.is_empty() {
+            None
+        } else {
+            Some(CrossAccountSource {
+                endpoint: azure.exotic_endpoint,
+                credential: DefaultAzureCredential::new()
+                    .map_err(|e| Error::Other(format!("azure credential initialization: {e}")))?,
+                token: Mutex::default(),
+            })
+        };
 
         if prefix.is_empty() {
             prefix.push_str("default");
@@ -195,191 +242,103 @@ impl AzureFsCore {
             runtime,
             read_only,
             opts: conn_options,
-            exotic_endpoint,
-            exotic_token_credential,
+            copy_source,
         };
         core.ensure_container()?;
         Ok(core)
     }
 
     fn retry_options(opts: &ConnOptions) -> RetryOptions {
-        RetryOptions::exponential(
-            ExponentialRetryOptions::default()
-                .initial_delay(opts.retry_sleep_interval.0)
-                .max_retries(opts.max_retry_count)
-                .max_delay(MAX_DELAY_DURATION),
-        )
+        RetryOptions::exponential(ExponentialRetryOptions {
+            initial_delay: opts
+                .retry_sleep_interval
+                .0
+                .try_into()
+                .unwrap_or(azure_core::time::Duration::MAX),
+            max_retries: opts.max_retry_count,
+            max_delay: MAX_DELAY_DURATION.try_into().unwrap(),
+            ..Default::default()
+        })
     }
 
-    fn client_options(retry_options: &RetryOptions) -> ClientOptions {
-        let mut client_options = ClientOptions::default().retry(retry_options.clone());
-        client_options
-            .per_call_policies_mut()
-            .push(Arc::new(AzureListStartFromPolicy));
-        client_options
-            .per_call_policies_mut()
-            .push(Arc::new(AzureCopySourceAuthPolicy));
-        client_options
+    fn client_options(retry_options: &RetryOptions) -> std::io::Result<ClientOptions> {
+        let mut options = azure::blob_client_options()?;
+        options.retry = retry_options.clone();
+        options.per_call_policies.push(Arc::new(AzureRequestPolicy));
+        Ok(options)
     }
 
     fn build_container_client(
         azure: &AzureConfig,
         retry_options: &RetryOptions,
-    ) -> crate::dfs::Result<Arc<ContainerClient>> {
-        let container = azure.container.clone();
-
-        // Try connection string authentication first.
-        // Skip when endpoint is explicitly set: an explicit endpoint means the
-        // caller wants to reach a different account, so the connection_string
-        // (which encodes the *original* account credentials) must not take effect.
-        if !azure.connection_string.is_empty() && azure.endpoint.is_empty() {
-            let connection_string = ConnectionString::new(azure.connection_string.as_str())
-                .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
-            if connection_string.use_development_storage == Some(true) {
-                let options = Self::client_options(retry_options);
-                let client = Arc::new(
-                    ClientBuilder::emulator()
-                        .client_options(options)
-                        .container_client(container),
-                );
-                return Ok(client);
-            }
-            let account_name = connection_string.account_name.ok_or_else(|| {
-                Error::Other("azure connection string missing account name".to_string())
-            })?;
-            let credentials = connection_string
-                .storage_credentials()
-                .map_err(|e| Error::Other(format!("azure connection string error: {}", e)))?;
-            let cloud_location =
-                Self::cloud_location_from_connection_string(&connection_string, account_name);
-            let options = Self::client_options(retry_options);
-            let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .client_options(options)
-                .container_client(container);
-            return Ok(Arc::new(container_client));
-        }
-
-        // Try account name/key authentication.
-        // Skip when AZURE_CLIENT_ID is set so Managed Identity takes priority:
-        // cross-account operations need a token credential for the Bearer header
-        // in raw_copy_object, and MI provides one while account_key does not.
-        if !azure.account_name.is_empty()
-            && !azure.account_key.is_empty()
-            && std::env::var(AZURE_CLIENT_ID_ENV).is_err()
-        {
-            let credentials = StorageCredentials::access_key(
-                azure.account_name.clone(),
-                azure.account_key.clone(),
-            );
-            let cloud_location = if azure.endpoint.is_empty() {
-                CloudLocation::Public {
-                    account: azure.account_name.clone(),
+        client_id: Option<&str>,
+    ) -> crate::dfs::Result<Arc<BlobContainerClient>> {
+        let result =
+            (|| -> Result<BlobContainerClient, Box<dyn std::error::Error + Send + Sync>> {
+                let options = Self::client_options(retry_options)?;
+                // An explicit endpoint overrides the connection string's original account.
+                if !azure.connection_string.is_empty() && azure.endpoint.is_empty() {
+                    return Ok(container_client_from_connection_string(
+                        &azure.connection_string,
+                        &azure.container,
+                        options,
+                    )?);
                 }
-            } else {
-                CloudLocation::Custom {
-                    account: azure.account_name.clone(),
-                    uri: azure.endpoint.clone(),
+                if azure.account_name.is_empty() {
+                    return Err(
+                        "azure dfs backend requires a connection string or account name".into(),
+                    );
                 }
-            };
-            let options = Self::client_options(retry_options);
-            let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .client_options(options)
-                .container_client(container);
-            return Ok(Arc::new(container_client));
-        }
-
-        // Fallback to managed identity authentication if account_name is provided
-        if !azure.account_name.is_empty() {
-            info!("no credentials provided, attempting Azure Managed Identity authentication");
-
-            let cloud_location = if azure.endpoint.is_empty() {
-                CloudLocation::Public {
-                    account: azure.account_name.clone(),
+                let endpoint = if azure.endpoint.is_empty() {
+                    format!("https://{}.blob.core.windows.net", azure.account_name)
+                } else {
+                    azure.endpoint.clone()
+                };
+                if !azure.account_key.is_empty() {
+                    if client_id.is_none() {
+                        return Err("Azure SharedKey authentication is unsupported; remove account_key and configure Azure identity credentials".into());
+                    }
+                    // Preserve the legacy identity precedence for deployments
+                    // whose configuration still contains an unused account key.
+                    warn!(
+                        "ignoring Azure account_key because AZURE_CLIENT_ID selects identity authentication"
+                    );
                 }
-            } else {
-                info!("using custom endpoint: {}", azure.endpoint);
-                CloudLocation::Custom {
-                    account: azure.account_name.clone(),
-                    uri: azure.endpoint.clone(),
-                }
-            };
-
-            let azure_client_id = std::env::var(AZURE_CLIENT_ID_ENV).ok();
-            if let Some(ref client_id) = azure_client_id {
-                info!(
-                    "AZURE_CLIENT_ID is set, will use user-assigned managed identity: {}",
-                    client_id
-                );
-            } else {
-                info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
-            }
-
-            let credential: Arc<dyn TokenCredential> = Arc::new(DefaultAzureCredential::default());
-            let credentials = StorageCredentials::token_credential(credential);
-
-            let options = Self::client_options(retry_options);
-            let container_client = ClientBuilder::with_location(cloud_location, credentials)
-                .client_options(options)
-                .container_client(container);
-            return Ok(Arc::new(container_client));
-        }
-
-        Err(Error::Other(
-            "azure dfs backend requires one of: connection string, account name/key, or account name (for managed identity)".to_string(),
-        ))
-    }
-
-    fn cloud_location_from_connection_string(
-        connection_string: &ConnectionString<'_>,
-        account_name: &str,
-    ) -> CloudLocation {
-        if let Some(blob_endpoint) = connection_string.blob_endpoint {
-            return CloudLocation::Custom {
-                account: account_name.to_string(),
-                uri: blob_endpoint.to_string(),
-            };
-        }
-        if connection_string.endpoint_suffix.is_some()
-            || connection_string.default_endpoints_protocol.is_some()
-        {
-            let protocol = match connection_string
-                .default_endpoints_protocol
-                .as_ref()
-                .unwrap_or(&EndpointProtocol::Https)
-            {
-                EndpointProtocol::Http => "http",
-                EndpointProtocol::Https => "https",
-            };
-            let endpoint_suffix = connection_string
-                .endpoint_suffix
-                .unwrap_or("core.windows.net");
-            return CloudLocation::Custom {
-                account: account_name.to_string(),
-                uri: format!("{protocol}://{account_name}.blob.{endpoint_suffix}"),
-            };
-        }
-        CloudLocation::Public {
-            account: account_name.to_string(),
-        }
+                let credential: Option<Arc<dyn TokenCredential>> =
+                    Some(DefaultAzureCredential::new()?);
+                Ok(BlobServiceClient::new(
+                    url::Url::parse(&endpoint)?,
+                    credential,
+                    Some(BlobServiceClientOptions {
+                        client_options: options,
+                        ..Default::default()
+                    }),
+                )?
+                .blob_container_client(&azure.container))
+            })();
+        result
+            .map(Arc::new)
+            .map_err(|e| Error::Other(format!("azure client initialization: {e}")))
     }
 
     async fn ensure_container_async(&self) -> crate::dfs::Result<()> {
-        let container_name = self.container_client.container_name().to_string();
+        let container_name = self
+            .container_client
+            .url()
+            .path_segments()
+            .unwrap()
+            .next_back()
+            .unwrap()
+            .to_owned();
         let timeout = self.opts.dispatch_timeout.0;
 
-        match tokio::time::timeout(
-            timeout,
-            self.container_client.get_properties().into_future(),
-        )
-        .await
-        {
+        match tokio::time::timeout(timeout, self.container_client.get_properties(None)).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(err)) if is_status_code(&err, StatusCode::NOT_FOUND) => Err(Error::Other(
                 format!("azure container {} does not exist", container_name),
             )),
             Ok(Err(err)) => Err(Error::Other(format!(
-                "azure container {} check error: {}",
-                container_name, err
+                "azure container {container_name} check error: {err}"
             ))),
             Err(_) => Err(Error::Other(format!(
                 "azure container {} check timeout after {:?}",
@@ -398,24 +357,7 @@ impl AzureFsCore {
     }
 
     fn blob_client(&self, key: &str) -> BlobClient {
-        self.container_client.blob_client(key)
-    }
-
-    fn source_endpoint_url(&self) -> crate::dfs::Result<azure_core::Url> {
-        if !self.exotic_endpoint.is_empty() {
-            return azure_core::Url::parse(self.exotic_endpoint.trim_end_matches('/'))
-                .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {}", e)));
-        }
-
-        self.container_client
-            .service_client()
-            .url()
-            .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {}", e)))
-    }
-
-    fn source_url(&self, source_key: &str) -> crate::dfs::Result<azure_core::Url> {
-        let endpoint = self.source_endpoint_url()?;
-        build_source_url(&endpoint, source_key)
+        azure::blob_client(&self.container_client, key)
     }
 
     async fn raw_copy_object_inner(
@@ -428,36 +370,36 @@ impl AzureFsCore {
         }
         let target_blob = self.blob_client(target_key);
 
-        let is_cross_account = !self.exotic_endpoint.is_empty();
-        let source_url = self.source_url(source_key)?;
-
-        let mut ctx = Context::new();
-        if is_cross_account {
-            debug!(
-                "cross-account copy: {} -> {} via exotic endpoint {}",
-                source_key, target_key, self.exotic_endpoint
-            );
-            if let Some(ref cred) = self.exotic_token_credential {
-                let token = cred
-                    .get_token(&["https://storage.azure.com/.default"])
-                    .await
-                    .map_err(|e| Error::Other(format!("raw_copy_object get_token: {}", e)))?;
-                ctx.insert(AzureCopySourceAuth(format!(
-                    "Bearer {}",
-                    token.token.secret()
-                )));
-            } else {
-                warn!(
-                    "cross-account copy without exotic token credential, source may reject the request"
-                );
-            }
-        }
+        let (source_url, authorization) = if let Some(source) = &self.copy_source {
+            let endpoint = url::Url::parse(source.endpoint.trim_end_matches('/'))
+                .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {e}")))?;
+            let url = build_source_url(&endpoint, source_key)?;
+            let auth = source
+                .authorization(self.opts.dispatch_timeout.0)
+                .await
+                .map_err(|e| Error::Other(format!("raw_copy_object get_token: {e}")))?;
+            (url, Some(auth))
+        } else {
+            let mut endpoint = self.container_client.url().clone();
+            endpoint
+                .path_segments_mut()
+                .map_err(|_| Error::Other("invalid Azure endpoint".into()))?
+                .pop();
+            (build_source_url(&endpoint, source_key)?, None)
+        };
 
         self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
             target_blob
-                .copy_from_url(source_url)
-                .is_synchronous(true)
-                .context(ctx)
+                .start_copy_from_url(
+                    source_url.to_string(),
+                    Some(BlobClientStartCopyFromUrlOptions {
+                        method_options: azure_core::http::ClientMethodOptions {
+                            context: Context::default()
+                                .with_value(AzureSynchronousCopy(authorization)),
+                        },
+                        ..Default::default()
+                    }),
+                )
                 .await
         })
         .await
@@ -471,7 +413,7 @@ impl AzureFsCore {
     {
         match tokio::time::timeout(timeout, fut).await {
             Ok(result) => result,
-            Err(_) => Err(AzureError::message(
+            Err(_) => Err(AzureError::with_message(
                 ErrorKind::Io,
                 format!("azure request timeout after {:?}", timeout),
             )),
@@ -481,11 +423,14 @@ impl AzureFsCore {
     async fn object_size_inner(&self, key: &str) -> crate::dfs::Result<u64> {
         let result = self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                self.blob_client(key).get_properties().await
+                self.blob_client(key).get_properties(None).await
             })
             .await;
         match result {
-            Ok(resp) => Ok(resp.blob.properties.content_length),
+            Ok(resp) => resp
+                .content_length()
+                .map_err(|e| Error::Other(format!("azure content length: {e}")))?
+                .ok_or_else(|| Error::Other("azure response missing content length".into())),
             Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
                 Err(Error::NoSuchKey(key.to_string()))
             }
@@ -497,19 +442,19 @@ impl AzureFsCore {
         &self,
         key: &str,
         opts: GetObjectOptions,
-    ) -> crate::dfs::Result<Option<Range>> {
+    ) -> crate::dfs::Result<Option<HttpRange>> {
         if opts.is_full_range() {
             return Ok(None);
         }
         if let (Some(start_off), Some(end_off)) = (opts.start_off, opts.end_off) {
-            return Ok(Some(Range::new(start_off, end_off)));
+            return Ok(Some((start_off..end_off).into()));
         }
         let range = match (opts.start_off, opts.end_off) {
             (Some(start_off), None) => (start_off..).into(),
             (None, Some(len)) => {
                 let size = self.object_size_inner(key).await?;
                 let start = size.saturating_sub(len);
-                Range::new(start, size)
+                (start..size).into()
             }
             _ => return Ok(None),
         };
@@ -531,64 +476,34 @@ impl AzureFsCore {
         let file_type = get_file_type_from_key(&key);
         let range = self.get_range(&key, opts).await?;
         let blob_client = self.blob_client(&key);
-        let builder = if let Some(range) = range {
-            blob_client.get().range(range)
-        } else {
-            blob_client.get()
-        };
-        let mut stream = builder.into_stream();
-        let mut writer = build_writer()?;
-        let mut read_len = 0;
-        let mut err = None;
-
-        loop {
-            let response = match self
-                .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                    stream.next().await.transpose()
-                })
-                .await
-            {
-                Ok(Some(response)) => response,
-                Ok(None) => break,
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            };
-
-            let content_len = response.blob.properties.content_length;
-            writer.reserve_capacity(content_len);
-            let mut body = response.data;
-            let response_len = {
-                let writer = &mut writer;
-                self.timeout_or_io_err(self.opts.read_body_timeout.0, async move {
-                    let mut response_len = 0;
-                    while let Some(chunk) = body.next().await.transpose()? {
-                        response_len += chunk.len() as u64;
-                        writer.write_all(&chunk).map_err(|err| {
-                            AzureError::message(ErrorKind::Io, format!("write_all: {}", err))
-                        })?;
-                    }
-                    Ok(response_len)
-                })
-                .await
-            };
-            match response_len {
-                Ok(response_len) => {
-                    read_len += response_len;
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-
-        if let Some(err) = err {
+        let options = azure::download_options(
+            range,
+            self.opts.dispatch_timeout.0,
+            self.opts.read_body_timeout.0,
+        );
+        let response = blob_client.download(Some(options)).await.map_err(|err| {
             if is_status_code(&err, StatusCode::NOT_FOUND) {
-                return Err(Error::NoSuchKey(key));
+                Error::NoSuchKey(key.clone())
+            } else {
+                Error::Other(format!("azure get error: {err}"))
             }
-            return Err(Error::Other(format!("azure get error: {}", err)));
+        })?;
+        let mut writer = build_writer()?;
+        if let Some(len) = response.properties.content_length {
+            writer.reserve_capacity(len);
+        }
+        let mut body = response.body;
+        let mut read_len = 0;
+        while let Some(chunk) = body.next().await.transpose().map_err(|err| {
+            if is_status_code(&err, StatusCode::NOT_FOUND) {
+                Error::NoSuchKey(key.clone())
+            } else {
+                Error::Other(format!("azure read body error: {err}"))
+            }
+        })? {
+            writer.reserve_capacity(chunk.len() as u64);
+            writer.write_all(&chunk)?;
+            read_len += chunk.len() as u64;
         }
 
         KVENGINE_DFS_THROUGHPUT
@@ -617,13 +532,15 @@ impl AzureFsCore {
         let data_len = data.len();
         let data_mb = data_len as u32 / (1024 * 1024);
         let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
-        let blob_client = self.blob_client(&key);
-        let mut builder = blob_client.put_block_blob(data);
-        if let Some(access_tier) = access_tier {
-            builder = builder.access_tier(access_tier);
-        }
+        let blob_client = self.blob_client(&key).block_blob_client();
+        let options = BlockBlobClientUploadOptions {
+            tier: access_tier,
+            parallel: NonZero::new(1),
+            partition_size: NonZero::new((data_len as u64).max(1)),
+            ..Default::default()
+        };
         let result = self
-            .timeout_or_io_err(timeout, async { builder.await })
+            .timeout_or_io_err(timeout, blob_client.upload(data.into(), Some(options)))
             .await;
         match result {
             Ok(_) => {
@@ -649,32 +566,37 @@ impl AzureFsCore {
         let blob_client = self.blob_client(key);
         let mut tags = match self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                blob_client.get_tags().await
+                blob_client.get_tags(None).await?.into_model()
             })
             .await
         {
-            Ok(resp) => resp.tags,
-            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Tags::new(),
+            Ok(resp) => resp,
+            Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => BlobTags::default(),
             Err(err) => return Err(Error::Other(format!("azure get tags error: {}", err))),
         };
         if deleted {
             let mut updated = false;
-            for tag in tags.tag_set.tags.iter_mut() {
-                if tag.key == TAG_DELETED_KEY {
-                    tag.value = "true".to_string();
+            for tag in tags.blob_tag_set.get_or_insert_default().iter_mut() {
+                if tag.key.as_deref() == Some(TAG_DELETED_KEY) {
+                    tag.value = Some("true".to_string());
                     updated = true;
                     break;
                 }
             }
             if !updated {
-                tags.insert(TAG_DELETED_KEY, "true");
+                tags.blob_tag_set.get_or_insert_default().push(BlobTag {
+                    key: Some(TAG_DELETED_KEY.into()),
+                    value: Some("true".into()),
+                });
             }
         } else {
-            tags.tag_set.tags.retain(|tag| tag.key != TAG_DELETED_KEY);
+            tags.blob_tag_set
+                .get_or_insert_default()
+                .retain(|tag| tag.key.as_deref() != Some(TAG_DELETED_KEY));
         }
         let result = self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                blob_client.set_tags(tags).await
+                blob_client.set_tags(tags.try_into()?, None).await
             })
             .await;
         match result {
@@ -687,18 +609,13 @@ impl AzureFsCore {
         let blob_client = self.blob_client(key);
         let result = self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                blob_client.get_tags().await
+                blob_client.get_tags(None).await?.into_model()
             })
             .await;
         match result {
-            Ok(resp) => Ok(resp
-                .tags
-                .tag_set
-                .tags
-                .iter()
-                .find(|tag| tag.key == TAG_DELETED_KEY)
-                .map(|tag| tag.value == "true")
-                .unwrap_or(false)),
+            Ok(resp) => Ok(resp.blob_tag_set.unwrap_or_default().iter().any(|tag| {
+                tag.key.as_deref() == Some(TAG_DELETED_KEY) && tag.value.as_deref() == Some("true")
+            })),
             Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => Ok(false),
             Err(err) => Err(Error::Other(format!("azure get tags error: {}", err))),
         }
@@ -719,7 +636,7 @@ impl AzureFsCore {
             Some(AccessTier::Hot) => StorageClass::Standard,
             Some(AccessTier::Cool) => StorageClass::InfrequentAccess,
             Some(AccessTier::Archive) => StorageClass::GlacierInstantRetrieval,
-            None => StorageClass::Default,
+            _ => StorageClass::Default,
         }
     }
 
@@ -911,51 +828,67 @@ impl Dfs for AzureFs {
         let (client, base_prefix) = (&self.container_client, self.prefix.as_str());
         let prefix = format!("{}/{}", base_prefix, prefix.unwrap_or_default());
         let start_from = build_list_start_from(&prefix, start_after);
-        let mut builder = client.list_blobs().prefix(Prefix::new(prefix.clone()));
-        if let Some(request_max_keys) = build_list_request_max_keys(max_keys, start_from.is_some())
-        {
-            if let Some(max_results) = NonZeroU32::new(request_max_keys) {
-                builder = builder.max_results(MaxResults::new(max_results));
-            }
-        }
-        let mut context = Context::new();
-        if let Some(start_from) = &start_from {
-            context.insert(AzureListStartFrom(start_from.clone()));
-        }
-        let mut stream = builder.context(context).into_stream();
+        let options = BlobContainerClientListBlobsOptions {
+            prefix: Some(prefix.clone()),
+            start_from: start_from.clone(),
+            maxresults: build_list_request_max_keys(max_keys, start_from.is_some())
+                .filter(|n| *n > 0)
+                .map(|n| n.min(i32::MAX as u32) as i32),
+            ..Default::default()
+        };
+        let mut stream = client
+            .list_blobs(Some(options))
+            .map_err(list_error)?
+            .into_pages();
         let response = match self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
                 stream.next().await.transpose()
             })
             .await
         {
-            Ok(Some(resp)) => resp,
+            Ok(Some(resp)) => resp.into_model().map_err(list_error)?,
             Ok(None) => return Ok((vec![], false, None)),
             Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
                 return Ok((vec![], false, None));
             }
-            Err(err) => return Err(Error::Other(format!("azure list error: {}", err))),
+            Err(err) => return Err(list_error(err)),
         };
 
         let contents = response
-            .blobs
-            .blobs()
-            .map(|blob| ListObjectContent {
-                key: blob.name.clone(),
-                last_modified: azure_core::date::to_rfc3339(&blob.properties.last_modified),
-                storage_class: AzureFsCore::storage_class_str(
-                    AzureFsCore::storage_class_from_tier(blob.properties.access_tier),
-                )
-                .to_string(),
-                size: blob.properties.content_length,
+            .blob_items
+            .into_iter()
+            .map(|blob| {
+                let properties = blob
+                    .properties
+                    .ok_or_else(|| Error::Other("Azure list missing blob properties".into()))?;
+                Ok(ListObjectContent {
+                    key: blob
+                        .name
+                        .ok_or_else(|| Error::Other("Azure list missing blob name".into()))?,
+                    last_modified: azure_core::time::to_rfc3339(
+                        &properties.last_modified.ok_or_else(|| {
+                            Error::Other("Azure list missing last modified".into())
+                        })?,
+                    ),
+                    storage_class: AzureFsCore::storage_class_str(
+                        AzureFsCore::storage_class_from_tier(properties.access_tier),
+                    )
+                    .to_string(),
+                    size: properties
+                        .content_length
+                        .ok_or_else(|| Error::Other("Azure list missing content length".into()))?,
+                })
             })
-            .collect::<Vec<_>>();
+            .collect::<crate::dfs::Result<Vec<_>>>()?;
 
         let (contents, has_more, next_start_after) = finalize_list_result(
             &prefix,
             start_from.as_deref(),
             max_keys,
-            response.next_marker.is_some(),
+            response
+                .next_marker
+                .as_ref()
+                .is_some_and(|marker| !marker.is_empty()),
             contents,
         );
         Ok((contents, has_more, next_start_after))
@@ -1035,7 +968,7 @@ impl Dfs for AzureFs {
         }
         let result = self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
-                self.blob_client(&key).delete().await
+                self.blob_client(&key).delete(None).await
             })
             .await;
         match result {
@@ -1057,12 +990,19 @@ impl Dfs for AzureFs {
         let delimiter = delimiter.unwrap_or("/");
         let prefix = format!("{}/{}", self.prefix, prefix);
         let mut folders = Vec::new();
-        let builder = self
+        let options = BlobContainerClientListBlobsOptions {
+            prefix: Some(prefix),
+            method_options: azure_core::http::pager::PagerOptions {
+                context: Context::default().with_value(AzureListDelimiter(delimiter.to_owned())),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut stream = self
             .container_client
-            .list_blobs()
-            .prefix(Prefix::new(prefix.clone()))
-            .delimiter(Delimiter::new(delimiter.to_string()));
-        let mut stream = builder.into_stream();
+            .list_blobs(Some(options))
+            .map_err(list_error)?
+            .into_pages();
         let mut err = None;
         loop {
             let response = match self
@@ -1078,13 +1018,45 @@ impl Dfs for AzureFs {
                     break;
                 }
             };
-            folders.extend(response.blobs.prefixes().map(|p| p.name.clone()));
+            // Hierarchy responses interleave Blob and BlobPrefix entries. Parse
+            // one mixed sequence so separated prefixes are not duplicate fields.
+            #[derive(serde::Deserialize, Default)]
+            struct Prefixes {
+                #[serde(rename = "$value", default)]
+                entries: Vec<Entry>,
+            }
+            #[derive(serde::Deserialize)]
+            enum Entry {
+                BlobPrefix {
+                    #[serde(rename = "Name")]
+                    name: String,
+                },
+                #[serde(other)]
+                Other,
+            }
+            #[derive(serde::Deserialize)]
+            struct Hierarchy {
+                #[serde(rename = "Blobs", default)]
+                blobs: Prefixes,
+            }
+            let hierarchy: Hierarchy =
+                azure_core::xml::from_xml(response.body()).map_err(list_error)?;
+            folders.extend(
+                hierarchy
+                    .blobs
+                    .entries
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        Entry::BlobPrefix { name } => Some(name),
+                        Entry::Other => None,
+                    }),
+            );
         }
         if let Some(err) = err {
             if is_status_code(&err, StatusCode::NOT_FOUND) {
                 return Ok(vec![]);
             }
-            return Err(Error::Other(format!("azure list error: {}", err)));
+            return Err(list_error(err));
         }
         Ok(folders)
     }
@@ -1117,11 +1089,17 @@ impl Dfs for AzureFs {
     fn copy_source_is_local(&self) -> bool {
         // Container names are scoped to an account. An external copy endpoint
         // cannot establish that its files are also readable through this client.
-        self.exotic_endpoint.is_empty()
+        self.copy_source.is_none()
     }
 
     fn get_storage_name(&self) -> String {
-        self.container_client.container_name().to_string()
+        self.container_client
+            .url()
+            .path_segments()
+            .unwrap()
+            .next_back()
+            .unwrap()
+            .to_owned()
     }
 
     async fn raw_copy_object(
@@ -1135,25 +1113,24 @@ impl Dfs for AzureFs {
     }
 }
 
+// The SDK includes the full XML on both marker and model decode failures.
+fn list_error(err: AzureError) -> Error {
+    match err.kind() {
+        ErrorKind::DataConversion => Error::Other("invalid Azure listing XML".into()),
+        _ => Error::Other(format!("azure list error: {err}")),
+    }
+}
+
 fn is_status_code(err: &(dyn std::error::Error + 'static), status: StatusCode) -> bool {
     let Some(azure_err) = err.downcast_ref::<AzureError>() else {
         return false;
     };
-    if let Some(http_err) = azure_err.as_http_error() {
-        return http_err.status() == status.as_u16();
-    }
-    match azure_err.kind() {
-        ErrorKind::HttpResponse {
-            status: err_status, ..
-        } => *err_status == status.as_u16(),
-        _ => false,
-    }
+    azure_err
+        .http_status()
+        .is_some_and(|code| u16::from(code) == status.as_u16())
 }
 
-fn build_source_url(
-    endpoint: &azure_core::Url,
-    source_key: &str,
-) -> crate::dfs::Result<azure_core::Url> {
+fn build_source_url(endpoint: &url::Url, source_key: &str) -> crate::dfs::Result<url::Url> {
     let mut base = endpoint.clone();
     if !base.path().ends_with('/') {
         base.set_path(&format!("{}/", base.path()));
@@ -1231,20 +1208,217 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use azure_core::http::{AsyncRawResponse, HttpClient, Request, headers::Headers};
     use bytes::Bytes;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
     use tokio::runtime::Runtime;
 
     use super::{
-        DEVELOPMENT_STORAGE_CONNECTION_STRING, build_list_request_max_keys, build_list_start_from,
-        build_next_start_after, build_source_url, finalize_list_result,
+        AzureFs, Dfs, build_list_request_max_keys, build_list_start_from, build_next_start_after,
+        build_source_url, finalize_list_result,
     };
     use crate::dfs::{
         AzureFsCore, FileType, Options, StorageClass,
         config::{AzureConfig, Config},
         new_dfs_from_config,
     };
+
+    #[tokio::test]
+    async fn test_list_folders_accepts_interleaved_entries_across_pages() {
+        #[derive(Debug, Default)]
+        struct ListingTransport(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl HttpClient for ListingTransport {
+            async fn execute_request(
+                &self,
+                request: &Request,
+            ) -> azure_core::Result<AsyncRawResponse> {
+                let page = self.0.fetch_add(1, Ordering::SeqCst);
+                let query = |name: &str| {
+                    request
+                        .url()
+                        .query_pairs()
+                        .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+                };
+                assert_eq!(query("delimiter").as_deref(), Some("/"));
+                assert_eq!(query("prefix").as_deref(), Some("root/"));
+                assert_eq!(
+                    query("marker").as_deref(),
+                    [None, Some("page-2"), Some("page-3")][page],
+                );
+                let body = [
+                    r#"<EnumerationResults><Blobs>
+                        <BlobPrefix><Name>root/a/</Name></BlobPrefix>
+                        <Blob><Name>root/b.txt</Name><Properties><BlobType>BlockBlob</BlobType></Properties></Blob>
+                        <BlobPrefix><Name>root/c/</Name></BlobPrefix>
+                        <Blob><Name>root/d.txt</Name></Blob>
+                    </Blobs><NextMarker>page-2</NextMarker></EnumerationResults>"#,
+                    r#"<EnumerationResults><Blobs>
+                        <BlobPrefix><Name>root/e/</Name></BlobPrefix>
+                        <BlobPrefix><Name>root/f/</Name></BlobPrefix>
+                        <Blob><Name>root/g.txt</Name></Blob>
+                    </Blobs><NextMarker>page-3</NextMarker></EnumerationResults>"#,
+                    "<EnumerationResults><Blobs/><NextMarker/></EnumerationResults>",
+                ][page];
+                Ok(AsyncRawResponse::from_bytes(
+                    200.into(),
+                    Headers::new(),
+                    body,
+                ))
+            }
+        }
+
+        let transport = Arc::new(ListingTransport::default());
+        let dfs = mock_azure_fs(transport.clone());
+        assert_eq!(
+            dfs.list_folders("", None).await.unwrap(),
+            ["root/a/", "root/c/", "root/e/", "root/f/"],
+        );
+        assert_eq!(transport.0.load(Ordering::SeqCst), 3);
+    }
+
+    fn mock_azure_fs(transport: Arc<dyn HttpClient>) -> AzureFs {
+        use azure::connection_string::container_client_from_connection_string;
+        use azure_core::http::{ExponentialRetryOptions, RetryOptions, Transport};
+
+        // Exercise the retry wrappers that can hide range validation failures.
+        let mut options =
+            AzureFsCore::client_options(&RetryOptions::exponential(ExponentialRetryOptions {
+                max_retries: 1,
+                ..Default::default()
+            }))
+            .unwrap();
+        options.transport = Some(Transport::new(transport));
+        let container_client = container_client_from_connection_string(
+            "AccountName=account;SharedAccessSignature=sv=1&sig=test",
+            "container",
+            options,
+        )
+        .unwrap();
+        AzureFs {
+            core: Arc::new(AzureFsCore {
+                container_client: Arc::new(container_client),
+                prefix: "root".to_owned(),
+                runtime: None,
+                read_only: false,
+                opts: Default::default(),
+                copy_source: None,
+            }),
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedResponse(u16, Headers, &'static str);
+
+    #[async_trait::async_trait]
+    impl HttpClient for FixedResponse {
+        async fn execute_request(&self, _: &Request) -> azure_core::Result<AsyncRawResponse> {
+            Ok(AsyncRawResponse::from_bytes(
+                self.0.into(),
+                self.1.clone(),
+                self.2,
+            ))
+        }
+    }
+
+    #[test]
+    fn test_blob_client_preserves_legacy_slash_prefixed_keys() {
+        let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), "")));
+        let client = dfs.core.blob_client("/prod/ab/file.sst");
+        assert_eq!(client.url(), dfs.core.blob_client("prod/ab/file.sst").url());
+    }
+
+    #[tokio::test]
+    async fn test_download_rejects_short_ranges_and_accepts_eof() {
+        for (range, body, valid) in [
+            ("bytes 0-1/4", "ab", false),
+            ("bytes 1-3/4", "bcd", false),
+            ("bytes 0-3/4", "ab", false),
+            ("bytes 0-3/4", "abcde", false),
+            ("bytes 0-3/4", "abcd", true),
+        ] {
+            let mut headers = Headers::new();
+            headers.insert("content-range", range);
+            let dfs = mock_azure_fs(Arc::new(FixedResponse(206, headers, body)));
+            let result = dfs
+                .get_object("root/key".into(), String::new(), Default::default())
+                .await;
+            if valid {
+                assert_eq!(result.unwrap(), body);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("incomplete Azure blob range")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_errors_omit_xml_from_pager_and_model() {
+        let malformed = "<EnumerationResults><NextMarker>private</EnumerationResults>";
+        for body in [
+            malformed,
+            "<EnumerationResults><Blobs><Blob><Name>private</Name><Properties><Content-Length>bad</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+        ] {
+            let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), body)));
+            let err = dfs.list("", None, None).await.unwrap_err();
+            assert!(matches!(err, super::Error::Other(msg) if msg == "invalid Azure listing XML"));
+        }
+        let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), malformed)));
+        let err = dfs.list_folders("", None).await.unwrap_err();
+        assert!(matches!(err, super::Error::Other(msg) if msg == "invalid Azure listing XML"));
+    }
+
+    #[tokio::test]
+    async fn test_download_policy_bounds_stalled_headers_and_response_bodies() {
+        #[derive(Debug)]
+        struct StalledDownload {
+            headers: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl HttpClient for StalledDownload {
+            async fn execute_request(&self, _: &Request) -> azure_core::Result<AsyncRawResponse> {
+                if self.headers {
+                    std::future::pending().await
+                } else {
+                    let mut headers = Headers::new();
+                    headers.insert("content-range", "bytes 0-3/4");
+                    Ok(AsyncRawResponse::new(
+                        206.into(),
+                        headers,
+                        Box::pin(futures::stream::pending()),
+                    ))
+                }
+            }
+        }
+
+        for headers in [true, false] {
+            let mut dfs = mock_azure_fs(Arc::new(StalledDownload { headers }));
+            let opts = &mut Arc::get_mut(&mut dfs.core).unwrap().opts;
+            opts.dispatch_timeout.0 = std::time::Duration::from_millis(10);
+            opts.read_body_timeout.0 = opts.dispatch_timeout.0;
+            let get = dfs.get_object("root/key".into(), String::new(), Default::default());
+            let err = tokio::time::timeout(std::time::Duration::from_secs(1), get)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(if headers {
+                    "dispatch timeout"
+                } else {
+                    "body timeout"
+                }),
+                "{}",
+                err
+            );
+        }
+    }
 
     const REAL_AZURE_ENV: &str = "TEST_REAL_AZURE";
 
@@ -1255,7 +1429,8 @@ mod tests {
             backend: "azure".to_string(),
             prefix: format!("azurite-{}", suffix),
             azure: AzureConfig {
-                connection_string: DEVELOPMENT_STORAGE_CONNECTION_STRING.to_string(),
+                connection_string: std::env::var("AZURITE_CONNECTION_STRING")
+                    .expect("set AZURITE_CONNECTION_STRING to a SAS connection string"),
                 container: format!("azurite-{}", suffix),
                 ..Default::default()
             },
@@ -1265,12 +1440,52 @@ mod tests {
 
     fn create_azurite_container(cfg: &Config) {
         let retry_options = AzureFsCore::retry_options(&cfg.conn_options);
-        let container_client = AzureFsCore::build_container_client(&cfg.azure, &retry_options)
-            .expect("build azurite container client");
+        let client_id = std::env::var("AZURE_CLIENT_ID").ok();
+        let container_client =
+            AzureFsCore::build_container_client(&cfg.azure, &retry_options, client_id.as_deref())
+                .expect("build azurite container client");
         let runtime = Runtime::new().unwrap();
         runtime.block_on(async {
-            container_client.create().await.unwrap();
+            container_client.create(None).await.unwrap();
         });
+    }
+
+    #[test]
+    fn test_account_key_authentication_is_rejected() {
+        let config = AzureConfig {
+            account_name: "account".to_owned(),
+            account_key: "secret-key".to_owned(),
+            ..Default::default()
+        };
+        let error = AzureFsCore::build_container_client(&config, &Default::default(), None)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("SharedKey authentication is unsupported")
+        );
+        assert!(!error.to_string().contains("secret-key"));
+    }
+
+    #[test]
+    fn test_identity_selection_ignores_unused_account_key() {
+        let config = AzureConfig {
+            account_name: "account".to_owned(),
+            account_key: "unused-secret-key".to_owned(),
+            container: "container".to_owned(),
+            ..Default::default()
+        };
+        // Match the legacy check for presence, including an empty environment value.
+        for client_id in ["client-id", ""] {
+            let client =
+                AzureFsCore::build_container_client(&config, &Default::default(), Some(client_id))
+                    .unwrap();
+            assert_eq!(
+                client.url().as_str(),
+                "https://account.blob.core.windows.net/container"
+            );
+        }
     }
 
     #[test]
@@ -1313,9 +1528,96 @@ mod tests {
         assert_eq!(build_list_request_max_keys(Some(0), true), Some(0));
     }
 
+    #[tokio::test]
+    async fn test_concurrent_copies_share_source_token_refresh() {
+        use azure_core::credentials::TokenRequestOptions;
+
+        use super::{AccessToken, CrossAccountSource, OffsetDateTime, TokenCredential};
+
+        #[derive(Debug)]
+        struct Credential(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl TokenCredential for Credential {
+            async fn get_token(
+                &self,
+                scopes: &[&str],
+                _: Option<TokenRequestOptions<'_>>,
+            ) -> azure_core::Result<AccessToken> {
+                assert_eq!(scopes, ["https://storage.azure.com/.default"]);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(AccessToken::new(
+                    "fresh",
+                    OffsetDateTime::now_utc() + azure_core::time::Duration::hours(1),
+                ))
+            }
+        }
+
+        let credential = Arc::new(Credential(AtomicUsize::new(0)));
+        let source = CrossAccountSource {
+            endpoint: "https://source.blob.core.windows.net".into(),
+            credential: credential.clone(),
+            token: Default::default(),
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        for expected_calls in 1..=2 {
+            let (a, b) =
+                tokio::try_join!(source.authorization(timeout), source.authorization(timeout))
+                    .unwrap();
+            assert_eq!(a.secret(), "Bearer fresh");
+            assert_eq!(a, b);
+            assert_eq!(credential.0.load(Ordering::SeqCst), expected_calls);
+            source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_copy_refresh_timeout_reuses_only_unexpired_tokens() {
+        use azure_core::credentials::TokenRequestOptions;
+
+        use super::{AccessToken, CrossAccountSource, OffsetDateTime, TokenCredential};
+
+        #[derive(Debug)]
+        struct StalledCredential;
+
+        #[async_trait::async_trait]
+        impl TokenCredential for StalledCredential {
+            async fn get_token(
+                &self,
+                _: &[&str],
+                _: Option<TokenRequestOptions<'_>>,
+            ) -> azure_core::Result<AccessToken> {
+                std::future::pending().await
+            }
+        }
+
+        let source = CrossAccountSource {
+            endpoint: String::new(),
+            credential: Arc::new(StalledCredential),
+            token: Default::default(),
+        };
+        let timeout = std::time::Duration::from_millis(10);
+        let mut cached = source.token.lock().await;
+        let error = source.authorization(timeout).await.unwrap_err();
+        assert_eq!(error.to_string(), "Azure copy source token timeout");
+        *cached = Some(AccessToken::new(
+            "cached",
+            OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(3),
+        ));
+        drop(cached);
+        assert_eq!(
+            source.authorization(timeout).await.unwrap().secret(),
+            "Bearer cached"
+        );
+        source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
+        let error = source.authorization(timeout).await.unwrap_err();
+        assert_eq!(error.to_string(), "Azure copy source token timeout");
+    }
+
     #[test]
     fn test_build_source_url() {
-        let url = |s| azure_core::Url::parse(s).unwrap();
+        let url = |s| url::Url::parse(s).unwrap();
         assert_eq!(
             build_source_url(
                 &url("https://acct.blob.core.windows.net"),
@@ -1573,6 +1875,34 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(range_fetched, Bytes::from_static(b"2345"));
+
+        // Cross the range boundary and verify synchronous copy against the emulator.
+        let large_key = format!("{}/objects/large", dfs.get_prefix());
+        let large_data = Bytes::from(vec![42; 17 * 1024 * 1024 + 1]);
+        runtime
+            .block_on(dfs.put_object(large_key.clone(), large_data.clone(), "large".to_string()))
+            .unwrap();
+        let large_fetched = runtime
+            .block_on(dfs.get_object(
+                large_key.clone(),
+                "large".to_string(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(large_fetched, large_data);
+        let copied_key = format!("{}/objects/copied", dfs.get_prefix());
+        let source = format!("{}/{}", dfs.get_storage_name(), large_key);
+        runtime
+            .block_on(dfs.raw_copy_object(&source, &copied_key, None, None))
+            .unwrap();
+        let copied = runtime
+            .block_on(dfs.get_object(
+                copied_key,
+                "copied".to_string(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(copied, large_data);
 
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let hook_calls_clone = Arc::clone(&hook_calls);

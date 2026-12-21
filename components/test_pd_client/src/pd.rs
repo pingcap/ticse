@@ -1333,6 +1333,7 @@ pub struct TestPdClient {
     keyspace_watchers: RwLock<Vec<UnboundedSender<Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
     keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
+    fixed_min_tso: RwLock<Option<TimeStamp>>,
 }
 
 struct SchedulingDenyRule {
@@ -1368,6 +1369,7 @@ impl TestPdClient {
             keyspace_watchers: Default::default(),
             scheduling_deny_rules: Default::default(),
             keyspace_group_tso: Default::default(),
+            fixed_min_tso: Default::default(),
         }
     }
 
@@ -2019,6 +2021,12 @@ impl TestPdClient {
                 old, ts
             );
         }
+    }
+
+    /// Makes GetMinTS return the given timestamp until this method is called
+    /// again.
+    pub fn set_fixed_min_tso(&self, ts: TimeStamp) {
+        *self.fixed_min_tso.wl() = Some(ts);
     }
 
     /// Maps a keyspace to a TSO group, enabling keyspace-group TSO mode.
@@ -2766,23 +2774,21 @@ impl PdClient for TestPdClient {
     }
 
     fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+        if let Some(ts) = *self.fixed_min_tso.rl() {
+            return Box::pin(ok(ts));
+        }
         let group_mode_min = {
             let guard = self.keyspace_group_tso.read().unwrap();
             guard.as_ref().map(|group_tso| {
-                // The min of the last allocated ts over all groups, matching
-                // pd-cse GetMinTS semantics. No group allocates here: any
-                // future allocation from an existing group is strictly
-                // greater, so the result is a safe resolved-ts candidate.
+                // PD allocates one timestamp from each group before taking the minimum.
                 let min = group_tso
                     .groups
                     .values()
-                    .map(|counter| counter.load(Ordering::SeqCst))
+                    .map(|counter| counter.fetch_add(1, Ordering::SeqCst) + 1)
                     .min()
-                    .unwrap_or(0);
-                group_tso
-                    .min_tso_floor
-                    .fetch_max(min, Ordering::SeqCst)
-                    .max(min)
+                    .expect("group 0 is always present");
+                group_tso.min_tso_floor.fetch_max(min, Ordering::SeqCst);
+                min
             })
         };
         match group_mode_min {
@@ -3805,14 +3811,13 @@ mod tests {
         assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1003);
         assert_eq!(pd_client.get_tso_for_keyspace(999).into_inner(), 1004);
 
-        // `get_min_tso` returns the cross-group min without allocating.
+        // Each minimum query allocates in both the slow and the fast group.
         let m = block_on(pd_client.get_min_tso()).unwrap();
-        assert_eq!(m.into_inner(), 502);
+        assert_eq!(m.into_inner(), 503);
         let m_next = block_on(pd_client.get_min_tso()).unwrap();
-        assert_eq!(m_next.into_inner(), 502);
-        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 503);
-        let m_next = block_on(pd_client.get_min_tso()).unwrap();
-        assert_eq!(m_next.into_inner(), 503);
+        assert_eq!(m_next.into_inner(), 504);
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 505);
+        assert_eq!(pd_client.get_tso_for_keyspace(999).into_inner(), 1007);
     }
 
     #[test]
@@ -3830,10 +3835,10 @@ mod tests {
     fn test_keyspace_group_tso_new_group_below_min_tso_floor_panics() {
         let pd_client = TestPdClient::new(1, false);
         pd_client.set_group_tso(0, 1000);
-        // Publishes a min-ts floor of 1000.
+        // The allocation publishes a min-ts floor of 1001.
         assert_eq!(
             block_on(pd_client.get_min_tso()).unwrap().into_inner(),
-            1000
+            1001
         );
         // A new group's future allocations must exceed every min-ts already
         // handed out.

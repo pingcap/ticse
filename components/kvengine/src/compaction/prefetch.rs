@@ -1396,7 +1396,7 @@ mod tests {
             let mut entries = 0;
             while iter.valid() {
                 entries += 1;
-                iter.next_all_version_async().await.unwrap();
+                table::next_all_version_async(iter.as_mut()).await.unwrap();
             }
             assert_eq!(
                 entries, 2000,

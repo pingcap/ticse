@@ -1745,9 +1745,11 @@
 ## Enabling this will improve performance, but slightly increase the transaction failure rate
 # pipelined = true
 
-## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
-## Enabling this will improve performance, but slightly increase the transaction failure rate.
-## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
+## In-memory pessimistic locking only takes effect when `pessimistic-txn.pipelined` is true.
+## If omitted, enable automatically once the reported cluster version reaches 26.3.11.
+## Set false to explicitly disable it, or true to retain the historical 6.0.0 version gate.
+## Enabling this improves performance, but may slightly increase the transaction failure rate.
+## The following is an explicit override, not the default:
 # in-memory = false
 
 [gc]

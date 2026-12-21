@@ -10,7 +10,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -1259,7 +1259,7 @@ impl Shard {
     /// disagrees with its outer start, or that spans more than one keyspace,
     /// also returns no key because an inner key cannot be converted back to an
     /// unambiguous outer key.
-    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Option<ApproxSplitKey> {
         // Allow several overlapping L0s in addition to stable levels. The byte
         // cap also prevents a single large index from consuming unbounded work.
         self.approx_split_with_index_budget(
@@ -1279,7 +1279,7 @@ impl Shard {
         &self,
         start_key: &[u8],
         end_key: &[u8],
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         self.approx_split_with_index_budget(
             start_key,
             end_key,
@@ -1296,7 +1296,7 @@ impl Shard {
         end_key: &[u8],
         max_index_files: usize,
         max_index_bytes: u64,
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         self.approx_split_with_index_budget(
             start_key,
             end_key,
@@ -1313,14 +1313,14 @@ impl Shard {
         max_index_files: usize,
         max_index_bytes: u64,
         allow_region_fallback: bool,
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         // `keyspace_id` is cached when the range is created, but range bounds
         // can be replaced by merge/recovery code. Re-derive the ID before
         // using `to_outer_key`, and reject ranges whose exclusive end belongs
         // to another keyspace.
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
         if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
-            return Ok(None);
+            return None;
         }
 
         let data = self.get_data();
@@ -1340,7 +1340,7 @@ impl Shard {
             cmp::min(end_key, data.outer_end.as_ref())
         };
         if !range_end.is_empty() && range_start >= range_end {
-            return Ok(None);
+            return None;
         }
 
         let range = DataBound::new(
@@ -1349,7 +1349,7 @@ impl Shard {
             false,
         );
         if range.lower_bound >= range.upper_bound {
-            return Ok(None);
+            return None;
         }
 
         let region_range = data.data_bound();
@@ -1360,7 +1360,7 @@ impl Shard {
             .filter(|table| table.is_sst_file() && (table.level == 0 || table.cf == WRITE_CF as i8))
         {
             if table.overlap_bound(range) {
-                return Ok(None);
+                return None;
             }
             if table.overlap_bound(region_range) {
                 region_metadata_complete = false;
@@ -1398,7 +1398,7 @@ impl Shard {
         let last = sst_start_keys.partition_point(|key| key.as_ref() < range.upper_bound);
         if first < last {
             let outer_key = self.to_outer_key(sst_start_keys[first + (last - first) / 2].as_ref());
-            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+            return Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key)));
         }
 
         let mut fallback = fallback_range.and_then(|_| {
@@ -1454,7 +1454,7 @@ impl Shard {
                             &last_index_err,
                         );
                         let outer_key = self.to_outer_key(inner.as_ref());
-                        return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+                        return Some(ApproxSplitKey::Block(Key::from_raw(&outer_key)));
                     }
                     if let Some(inner) = region_key {
                         fallback = Some(ApproxSplitKey::Block(Key::from_raw(
@@ -1471,7 +1471,7 @@ impl Shard {
             }
         }
         Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
-        Ok(fallback)
+        fallback
     }
 
     fn report_half_split_index_errors(
@@ -3972,7 +3972,6 @@ impl fmt::Debug for ShardData {
             .field("schema_version", &self.schema_version)
             .field("restore_version", &self.restore_version)
             .field("schema_file", &self.schema_file_id())
-            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -5059,9 +5058,20 @@ impl LevelHandler {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone)]
 pub struct Properties {
     m: Arc<RwLock<HashMap<String, Bytes>>>,
+}
+
+impl fmt::Debug for Properties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep formatting non-blocking, as with RwLock's Debug implementation.
+        match self.m.try_read() {
+            Ok(m) => fmt::Debug::fmt(&*m, f),
+            Err(TryLockError::Poisoned(err)) => fmt::Debug::fmt(&*err.into_inner(), f),
+            Err(TryLockError::WouldBlock) => f.write_str("<locked>"),
+        }
+    }
 }
 
 impl Properties {
@@ -6141,18 +6151,15 @@ mod tests {
         assert!(
             shard
                 .approx_split_with_index_budget(b"b", b"y", 1, bytes, false)
-                .unwrap()
                 .is_none()
         );
         assert!(
             shard
                 .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1, false)
-                .unwrap()
                 .is_none()
         );
-        let Some(ApproxSplitKey::Block(key)) = shard
-            .approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
-            .unwrap()
+        let Some(ApproxSplitKey::Block(key)) =
+            shard.approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
         else {
             panic!("the second index should be usable within both budgets");
         };
@@ -6168,13 +6175,11 @@ mod tests {
             assert!(
                 shard
                     .approx_split_with_index_budget(b"b", b"c", files, byte_limit, true)
-                    .unwrap()
                     .is_none()
             );
         }
-        let Some(ApproxSplitKey::Block(key)) = shard
-            .approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
-            .unwrap()
+        let Some(ApproxSplitKey::Block(key)) =
+            shard.approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
         else {
             panic!("Region fallback should use the remaining index budget");
         };
@@ -6519,6 +6524,22 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties_debug_prints_map_without_lock_details() {
+        let properties = Properties::new();
+        assert_eq!(format!("{:?}", properties), "{}");
+
+        properties.set(TERM_KEY, b"term-value");
+        assert_eq!(format!("{:?}", properties), r#"{"term": b"term-value"}"#);
+    }
+
+    #[test]
+    fn test_properties_debug_does_not_wait_for_write_lock() {
+        let properties = Properties::new();
+        let _guard = properties.m.write().unwrap();
+        assert_eq!(format!("{:?}", properties), "<locked>");
     }
 
     #[test]

@@ -327,10 +327,9 @@ impl CloudReader {
                 return Ok(record);
             }
         }
-        let mut data_iter = self
-            .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
-            .await;
+        let mut data_iter =
+            self.snapshot
+                .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
         let mut next_key = Vec::with_capacity(raw_key.len() + 1);
         next_key.extend_from_slice(&raw_key);
         next_key.push(0);
@@ -734,8 +733,7 @@ impl CloudReader {
         let mut res = vec![];
         let mut cursor = self
             .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
-            .await;
+            .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
         cursor.seek(&raw_key).await?;
 
         let mut checkpointed_entries = 0;
@@ -1106,8 +1104,7 @@ impl CloudReader {
     pub async fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
         let mut it = self
             .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
-            .await;
+            .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
         it.rewind().await?;
         let mut checkpointed_entries = 0;
         loop {
@@ -1138,8 +1135,7 @@ impl CloudReader {
         let mut writes = vec![];
         let mut extra_iter = self
             .snapshot
-            .new_iterator(EXTRA_CF, false, false, None, true)
-            .await;
+            .new_iterator(EXTRA_CF, false, false, None, true);
         extra_iter.seek(&raw_key).await?;
         let mut checkpointed_entries = 0;
         loop {

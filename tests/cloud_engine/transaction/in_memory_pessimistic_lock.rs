@@ -35,20 +35,19 @@ fn prewrite_and_commit(
     )
 }
 
-/// Test basic in-memory pessimistic lock functionality.
-///
-/// This test verifies that pessimistic locks can be acquired and the
-/// transaction can successfully commit when pipelined and in_memory modes are
-/// enabled.
+/// Auto follows a shared gate update without restarting or changing
+/// configuration.
 #[test]
 fn test_basic_in_memory_pessimistic_lock() {
     test_util::init_log_for_test();
 
-    // Setup: 3-node cluster with in-memory locks enabled
+    // Start with the default Auto policy and a historically compatible reported
+    // version.
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
     });
+    cluster.get_pd_client().reset_version("8.5.4+branch-HEAD");
+    let gate = cluster.get_pure_pd_client().feature_gate().clone();
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
 
@@ -56,60 +55,64 @@ fn test_basic_in_memory_pessimistic_lock() {
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
-    // Step 1: Acquire pessimistic lock on a key
-    let key = i_to_key(1);
-    let value = i_to_val(1);
-    let start_ts = client.get_ts();
-    let for_update_ts = client.get_ts();
-    let lock_ttl = 5000;
+    for (version, in_memory) in [("8.5.4+branch-HEAD", false), ("26.3.11", true)] {
+        gate.set_version(version).unwrap();
+        // Acquire an ordinary pessimistic lock under the current automatic threshold.
+        let key = i_to_key(1);
+        let value = i_to_val(1);
+        let start_ts = client.get_ts();
+        let for_update_ts = client.get_ts();
+        let lock_ttl = 5000;
 
-    let (_, key_errors) = client
-        .kv_pessimistic_lock(
-            key.clone().into(),
-            vec![key.clone().into()],
-            start_ts,
-            lock_ttl,
-            for_update_ts,
-            None,
-        )
-        .expect("pessimistic lock should succeed");
-    assert!(key_errors.is_empty(), "No key errors expected");
+        let (_, key_errors) = client
+            .kv_pessimistic_lock(
+                key.clone().into(),
+                vec![key.clone().into()],
+                start_ts,
+                lock_ttl,
+                for_update_ts,
+                None,
+            )
+            .expect("pessimistic lock should succeed");
+        assert!(key_errors.is_empty(), "No key errors expected");
 
-    // Check the state of the in-memory pessimistic locks
-    let region = client.get_region_by_key(&i_to_key(1));
-    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
-    {
-        let pessimistic_locks = txn_ext.pessimistic_locks.read();
-        let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
-        assert!(!has_remain);
-        assert_eq!(locks.len(), 1);
-        let (key, lock) = &locks[0];
-        assert_eq!(key, &Key::from_raw(&i_to_key(1)));
-        assert_eq!(lock.ts, start_ts);
-        assert_eq!(lock.for_update_ts, for_update_ts);
-        assert_eq!(lock.primary, i_to_key(1));
+        // Check the state of the in-memory pessimistic locks
+        let region = client.get_region_by_key(&i_to_key(1));
+        let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+        {
+            let pessimistic_locks = txn_ext.pessimistic_locks.read();
+            let (locks, has_remain) = pessimistic_locks.scan_locks(None, None, |_, _| true, 10);
+            assert!(!has_remain);
+            assert_eq!(locks.len(), usize::from(in_memory));
+            if let Some((key, lock)) = locks.first() {
+                assert_eq!(key, &Key::from_raw(&i_to_key(1)));
+                assert_eq!(lock.ts, start_ts);
+                assert_eq!(lock.for_update_ts, for_update_ts);
+                assert_eq!(lock.primary, i_to_key(1));
+            }
+        }
+
+        assert!(TryWaiter::timeout_dur(Duration::from_secs(5)).try_wait(|| {
+            let (locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+            !has_remain && locks.len() == usize::from(!in_memory)
+        }));
+
+        // Complete the transaction through the existing prewrite and commit path.
+        let mutations = vec![new_put_mutation(key.clone(), value.clone())];
+        let commit_ts = prewrite_and_commit(&mut client, start_ts, &mutations, start_ts)
+            .expect("commit should succeed");
+
+        // Verify committed data and lock cleanup in both modes.
+        must_unlocked(&mut client, &key);
+        must_written_with_properties(&mut client, &key, start_ts, commit_ts, WriteType::Put);
+
+        let read_ts = client.get_ts();
+        let val = client
+            .get_key_version(&key, read_ts.into_inner())
+            .expect("get should succeed")
+            .expect("value should exist");
+        assert_eq!(val, value, "value should match");
     }
-
-    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
-    assert!(!has_remain);
-    assert!(storage_locks.is_empty());
-
-    // Step 2: Prewrite and commit should work
-    let mutations = vec![new_put_mutation(key.clone(), value.clone())];
-    let commit_ts = prewrite_and_commit(&mut client, start_ts, &mutations, start_ts)
-        .expect("commit should succeed");
-
-    // Step 3: Verify commit succeeded
-    must_unlocked(&mut client, &key);
-    must_written_with_properties(&mut client, &key, start_ts, commit_ts, WriteType::Put);
-
-    // Step 4: Verify value can be read
-    let read_ts = client.get_ts();
-    let val = client
-        .get_key_version(&key, read_ts.into_inner())
-        .expect("get should succeed")
-        .expect("value should exist");
-    assert_eq!(val, value, "value should match");
 
     cluster.stop();
 }
@@ -125,7 +128,7 @@ fn test_transfer_leader_with_in_memory_pessimistic_locks() {
     // Setup: 3-node cluster with in-memory locks enabled
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -228,7 +231,7 @@ fn test_delete_lock_proposed_after_proposing_locks_impl(transfer_msg_count: usiz
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
         // Match the original failpoint scenario: keep ordinary heartbeat
         // elections from racing the two explicit transfer messages.
         cfg.raft_store.raft_heartbeat_ticks = 20;
@@ -372,7 +375,7 @@ fn test_delete_lock_proposed_before_proposing_locks() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
         cfg.raft_store.raft_heartbeat_ticks = 20;
         cfg.raft_store.raft_election_timeout_ticks = 50;
         cfg.server.grpc_keepalive_time = ReadableDuration::secs(5);
@@ -505,7 +508,7 @@ fn test_leader_drop_with_pessimistic_lock() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -582,7 +585,7 @@ fn test_read_lock_after_become_follower() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -777,7 +780,7 @@ fn test_split_with_in_memory_pessimistic_locks() {
     // Setup: 3-node cluster with in-memory locks enabled
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -908,7 +911,7 @@ fn test_in_memory_lock_status() {
     // Setup: 3-node cluster with in-memory locks enabled
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -989,7 +992,7 @@ fn test_new_lock_after_transfer() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1054,7 +1057,7 @@ fn test_multiple_locks_multiple_regions() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1139,7 +1142,7 @@ fn test_scan_lock_returns_in_memory_pessimistic_locks() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1222,7 +1225,7 @@ fn test_scan_lock_merges_storage_and_in_memory_locks() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1336,7 +1339,7 @@ fn test_scan_lock_merge_with_limit() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1442,7 +1445,7 @@ fn test_merge_status_with_in_memory_pessimistic_locks() {
     // Setup: 3-node cluster with in-memory locks enabled
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -1520,7 +1523,7 @@ fn test_propose_in_memory_pessimistic_locks_when_merging() {
 
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1670,7 +1673,7 @@ fn test_pessimistic_rollback_in_memory() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1757,7 +1760,7 @@ fn test_prewrite_conflict_with_in_memory_lock() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1845,7 +1848,7 @@ fn test_check_txn_status_in_memory() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1917,7 +1920,7 @@ fn test_resolve_lock_in_memory() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -1992,7 +1995,7 @@ fn test_concurrent_lock_acquisition() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -2061,7 +2064,7 @@ fn test_lock_conflict_in_memory() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -2174,7 +2177,7 @@ fn test_memory_limit_enforcement() {
     let peer_size_limit = tikv_util::config::ReadableSize::kb(1);
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
         // Set a very small limit - 1KB per region
         cfg.pessimistic_txn.in_memory_peer_size_limit = peer_size_limit;
         // Keep instance limit reasonable
@@ -2238,7 +2241,7 @@ fn test_lock_table_check_epoch() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -2336,7 +2339,7 @@ fn test_pessimistic_lock_check_valid() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -2423,7 +2426,7 @@ fn test_memory_pessimistic_locks_status_after_transfer_leader_failure() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
         cfg.raft_store.reactive_memory_lock_tick_interval =
             tikv_util::config::ReadableDuration::millis(200);
         cfg.raft_store.reactive_memory_lock_timeout_tick = 3;
@@ -2578,7 +2581,7 @@ fn test_concurrent_write_after_transfer_leader_invalidates_locks() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();

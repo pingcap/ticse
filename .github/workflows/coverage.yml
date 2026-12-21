@@ -20,7 +20,7 @@ jobs:
       LINDERA_CACHE: /opt/lindera-cache
     steps:
       - name: Check out Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install AWS CLI
         run: |
           set -euo pipefail
@@ -76,13 +76,13 @@ jobs:
         run: ./scripts/coverage/upload_to_minio.sh
       - name: Upload Coverage Report Artifact
         if: steps.check-duplicate.outputs.run != 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_STAGE_DIR }}
       - name: Upload Raw Coverage HTML Artifact
         if: steps.check-duplicate.outputs.run != 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-html-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_OUTPUT_DIR }}

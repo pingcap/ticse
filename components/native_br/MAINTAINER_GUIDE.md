@@ -323,15 +323,10 @@ The cache:
   an incremental scan with `min_mod_revision` from the local snapshot revision
   and then watches from the scan revision.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
-
-Why use several explicit PD paths?
-- Keyspace metadata spans several logical features (rules, labels, groups).
-- The code enumerates known prefixes to ensure completeness without
-  relying on external PD helpers.
+Incremental scans use a single etcd revision and merge changed keys into the
+last backup. They replace the contents of `affinity_groups/` and
+`region_label/affinity_group/` at that revision to drop deleted groups and label
+rules.
 
 ### Backup naming and conflict avoidance
 
@@ -396,8 +391,8 @@ conflicting references.
 
 `pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default
 keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
-Online pack and online snapshot restore allocate their timestamp with
-`PdClient::get_tso()` from the default TSO group.
+Online pack and online snapshot restore require `GetMinTS` and select the minimum
+timestamp across TSO groups. Concurrent attempts can select the same timestamp.
 Boundary preparation, scheduling-guard installation, and operator drain run
 concurrently across keyspaces before selecting the shared timestamp. The final
 pre-T Region scan supplies both the version baseline and initial capture targets;
@@ -450,7 +445,7 @@ flushed before publication. The resolver enforces its deadline while joining
 shard tasks and aborts and drains them on failure before engine/cache teardown;
 an in-progress synchronous operation may extend that drain past the deadline.
 Each keyspace publishes its independent manifest at
-`packed_backup/online/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
+`packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
 prefix. The filename uses the full shared PD TSO, so keyspace-local listings
 sort by backup time. The attempt UUID also owns the GC leases, isolating cleanup
 and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and
@@ -547,7 +542,7 @@ schema preparation, and encryption-config synchronization.
 `storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
 during initialization. After PD acknowledges `put_store` and before starting
 Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
-obtains `T = backup_ts` from the same group before scanning Store membership.
+reads the cross-group minimum `T = backup_ts` before scanning Store membership.
 A Store that registers after the scan therefore starts serving with a commit
 lower bound greater than T, including when it later becomes a Region leader.
 [TikvServer::new](../cloud_server/src/tikv_server.rs) ·
@@ -604,6 +599,12 @@ It uses etcd transactions to guarantee atomic bootstrap:
 
 After bootstrap, keyspace metadata is written in batches because etcd
 lacks a true bulk put API.
+
+PD backup and restore preserve `affinity_groups/` and
+`region_label/affinity_group/` metadata verbatim, including group ranges and
+`balance_policy`. If target store IDs change during a full TiKV restore, PD
+automatically expires unreachable targets and relearns them from the restored
+replica layout during Region patrol according to each group's `balance_policy`.
 
 Design rationale:
 - The check protects against accidental restore into a live PD cluster.
@@ -764,19 +765,21 @@ Lock resolution has these paths:
   native_br prioritizes restored user-visible data plus a clean LOCK CF.
 
 Transaction status checks are expensive and cached:
-- `TxnStatus` caches commit_ts per transaction using a DashMap.
-  The cache key stays at `start_ts`: it stores transaction outcome only,
-  not the final write shape of each scanned lock.
-- It reads primary lock and writes using `CloudReader` on snapshots.
-- For async commit, it inspects secondary locks to compute commit_ts.
+- Ordinary pessimistic locks that never reached prewrite are deleted without
+  looking up the primary or writing an MVCC record, as in online commit.
+  Ordinary and txn-file prewrites for one `start_ts` share a primary. A
+  `OnceCell` keyed by `start_ts` shares its lookup across shards and caches
+  the outcome on success. A failed lookup can be retried.
+- With a still-locked async primary, a secondary's recorded commit or rollback
+  determines the outcome. A 2PC prewrite or a missing secondary record leaves
+  the search open. Only a complete set of async prewrites allows restore to
+  infer the commit timestamp from the maximum `min_commit_ts`.
 
 Committed-lock materialization for ordinary `txn_types::Lock` values is a
 separate step from status lookup:
 - Once restore proves a lock is committed, it must still validate
   `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
 - Restore mirrors online commit semantics for the final write record.
-  In particular, a committed leftover pessimistic lock is restored as
-  `WriteType::Lock`, not rejected or silently dropped.
 - Restore also preserves the commit metadata that still matters offline:
   `last_change_ts`, `versions_to_last_change`, `txn_source`, and the
   overlapped-rollback marker when the lock already recorded that `commit_ts`.

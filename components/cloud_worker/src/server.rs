@@ -1481,7 +1481,7 @@ async fn handle_remote_coprocessor_internal(
         }
         tikv_util::cooperative_checkpoint().await;
         fail::fail_point!("worker_cop_before_process");
-        let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+        let snap = RegionSnapshot::from_snapshot(snap_access, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
         // Calculate the remaining duration of the request timeout for cop processing
