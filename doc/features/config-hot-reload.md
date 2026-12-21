@@ -26,7 +26,7 @@ route uses the status server's certificate policy, like `POST /config`.
 | 200 | `reloaded` | Every changed field was applied. | Done when `applied_sha256` matches. |
 | 200 | `unchanged` | The file already matches the running config. | Done when `applied_sha256` matches. |
 | 400 | `invalid_request` | Malformed request or digest. | Fix the request. |
-| 400 | `invalid_config` | Parse error, unknown field, or failed validation. | Fix the file. Nothing was applied. |
+| 400 | `invalid_config` | Parse error, unknown field, or failed validation. Exception: a misspelled field in the flattened `raftstore` table is ignored, as at a cold start. | Fix the file. Nothing was applied. |
 | 409 | `restart_required` | `fields` changed but cannot change at runtime. | Restart the Pod. Nothing was applied. |
 | 409 | `runtime_state_uncertain` | An update failed during dispatch, recorded a change without a manager, or left the controller unable to confirm runtime state. | Restart the Pod. |
 | 412 | `config_content_mismatch` | The mounted file is not the expected content yet. | Retry later. |
@@ -37,6 +37,9 @@ Successful responses list `changed_fields` and `overridden_fields`: file
 settings masked by a command-line flag or an environment variable, with the
 source kind. Responses never contain config values. `applied_sha256` appears
 only on success.
+
+Known gap: lowering a nonzero `kvengine.ia.mem-cap` returns `reloaded`, but the
+IA read-memory admission limit only drops after a restart.
 
 ## Rollout protocol
 
@@ -71,7 +74,7 @@ through the file and `PUT /config/reload`.
 If the methods are mixed, reload compares the file with the controller's
 snapshot, which includes earlier POST updates. Reload can revert a confirmed
 runtime update. For a queued POST update, a file with the same value can
-return `unchanged` even while the worker still has work pending. Changing
+return `unchanged` even if the worker has not applied it yet or failed to apply it. Changing
 that queued field through reload returns `restart_required`. A POST that
 changes a module without a registered manager still records the change. Every
 subsequent reload of a valid file with the expected digest then returns
