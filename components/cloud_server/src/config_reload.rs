@@ -134,6 +134,11 @@ impl ReloadContext {
             return Err(ResolutionError::UnknownFields);
         }
         let supplied: toml::Value = toml::from_str(contents).map_err(|_| ResolutionError::Parse)?;
+        // The live-config comparison serializes floats as JSON, which writes
+        // nan and inf alike as null, so a switch between them would be missed.
+        if has_non_finite_float(&supplied) {
+            return Err(ResolutionError::Validation);
+        }
         let mut file_fields = BTreeSet::new();
         supplied_fields(&supplied, "", &mut file_fields);
         let mut override_stages = Vec::new();
@@ -289,6 +294,15 @@ fn observe_overrides(
         }
     }
     Ok(())
+}
+
+fn has_non_finite_float(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Float(f) => !f.is_finite(),
+        toml::Value::Array(values) => values.iter().any(has_non_finite_float),
+        toml::Value::Table(table) => table.values().any(has_non_finite_float),
+        _ => false,
+    }
 }
 
 fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String>) {
@@ -497,6 +511,25 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn test_reload_rejects_non_finite_floats_without_applying_any() {
+        let (context, controller, dir) = reload_fixture(false);
+        let current = controller.get_current();
+        for value in ["inf", "nan"] {
+            let changed = format!(
+                "memory-usage-high-water = {value}\n{}",
+                file_in(&dir, "[split]\nqps-threshold = 12345\n")
+            );
+            std::fs::write(&context.config_path, &changed).unwrap();
+            assert_eq!(
+                context.reload(&controller, &sha256(changed.as_bytes())),
+                ReloadOutcome::InvalidConfig,
+                "{value}"
+            );
+            assert_eq!(controller.get_current(), current);
+        }
     }
 
     #[test]
