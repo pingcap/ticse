@@ -1008,7 +1008,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
-            if self.ctx.global.engines.kv.opts.enable_columnar_gc
+            if self.ctx.global.engines.kv.opts.enable_columnar_gc()
                 || self
                     .ctx
                     .global

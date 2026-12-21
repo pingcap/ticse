@@ -2803,7 +2803,7 @@ impl Shard {
     }
 
     fn check_need_columnar_gc_inner(&self, meta: Option<&ShardMeta>, gc_safe_point: u64) -> bool {
-        if !self.opt.enable_columnar_gc
+        if !self.opt.enable_columnar_gc()
             || !self.ready_to_compact()
             || self.is_compacting()
             || self.has_compaction_priority()
@@ -2874,7 +2874,8 @@ impl Shard {
     }
 
     pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
-        !data.has_unconverted_l0s()
+        self.opt.enable_columnar_gc()
+            && !data.has_unconverted_l0s()
             && self
                 .can_gc_columnar_l2_files(data, gc_safe_point)
                 .is_some_and(|(rows, tombs)| {

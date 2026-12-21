@@ -5327,7 +5327,7 @@ impl ColumnarGcPeerEnv {
         append_peer(&mut region, 2, 2);
         append_peer(&mut region, 3, 3);
         let (engines, _tmp) =
-            new_test_engines_with_options(&region, |opt| opt.enable_columnar_gc = enable_gc);
+            new_test_engines_with_options(&region, |opt| opt.set_enable_columnar_gc(enable_gc));
         let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
         let mut ctx = new_test_raft_ctx(engines, None);
         fsm.peer.raft_group.raft.r.state = Leader;

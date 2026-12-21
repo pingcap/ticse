@@ -786,7 +786,7 @@ fn setup_l2_gc(
 ) -> (TestEngine, Arc<crate::Shard>, Schema, crate::ShardMeta) {
     let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |o| {
         o.set_build_columnar(true);
-        o.enable_columnar_gc = true;
+        o.set_enable_columnar_gc(true);
         o.enable_watch_gc_states = true;
         o.set_build_fts_index(false);
     });

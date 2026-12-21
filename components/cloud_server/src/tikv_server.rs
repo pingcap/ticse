@@ -1593,7 +1593,7 @@ impl TikvServer {
             });
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
-        kv_opts.enable_columnar_gc = conf.kvengine.enable_columnar_gc;
+        kv_opts.set_enable_columnar_gc(conf.kvengine.enable_columnar_gc);
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.enable_columnar_sync_keyspace_metrics =
             conf.kvengine.enable_columnar_sync_keyspace_metrics;

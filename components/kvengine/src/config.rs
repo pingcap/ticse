@@ -218,7 +218,6 @@ pub struct Config {
     pub build_columnar: bool,
     /// Rewrite the entire columnar L2 when its tombstone fraction reaches
     /// `compaction-tombs-ratio` and the GC safe point covers all L2 files.
-    #[online_config(skip)]
     pub enable_columnar_gc: bool,
     /// Export per-keyspace row-to-columnar sync byte counters. Enable only
     /// when the number of keyspaces is small enough. Requires restart.
