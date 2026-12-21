@@ -290,8 +290,7 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
+    /// Additional data directories in file hash order, after the primary dir.
     #[online_config(skip)]
     pub extra_dirs: Vec<String>,
 
@@ -417,6 +416,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.extra_dirs.iter().any(|dir| dir.trim().is_empty()) {
+            return Err("kvengine.extra-dirs cannot contain an empty path".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {

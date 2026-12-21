@@ -575,6 +575,13 @@
 ## original slot and can run alongside the configured number of local jobs.
 # num-local-compactors = 1
 
+## Additional KV data directories in file hash order, after storage.data-dir/db.
+## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
+## value clears it. Paths and order are immutable after the first startup.
+## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
+## separate volume for each directory, including storage.data-dir.
+# extra-dirs = []
+
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true

@@ -122,8 +122,8 @@ use crate::{
     server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{
-        CommandLineOverrides, initial_logger, initial_metric, report_advertise_addr_probe_failures,
-        validate_and_persist_config,
+        CommandLineOverrides, initial_logger, initial_metric, is_kubernetes_environment,
+        report_advertise_addr_probe_failures, validate_and_persist_config,
     },
     status_server::StatusServer,
     transport::ServerTransport,
@@ -143,7 +143,6 @@ const PD_WORKER_PENDING_CAPACITY: usize = 40960;
 // delayed resolve attempts.
 const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
-const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
@@ -1733,7 +1732,7 @@ impl TikvServer {
     // It is used to avoid the situation that the local disk is not mounted before
     // pod start.
     fn check_disk_capacity_on_k8s(data_dir: &str) {
-        if env::var(ENV_K8S_HOST).is_err() {
+        if !is_kubernetes_environment() {
             // It is not running on K8S, skip disk capacity check.
             return;
         }

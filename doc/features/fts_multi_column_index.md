@@ -506,7 +506,6 @@ names, starting with `NoScore` support.
 - `components/kvengine/src/table/fts/compact/l0.rs`
 - `components/kvengine/src/table/fts/delta_cache.rs`
 - `components/kvengine/src/table/fts/reader/misc.rs`
-- `components/kvengine/src/table/fts/reader/brute_force.rs`
 - `components/kvengine/src/table/fts/reader/brute_force_cond.rs`
 - `components/kvengine/src/table/fts/reader/index_columnar.rs`
 - `components/kvengine/src/read.rs`

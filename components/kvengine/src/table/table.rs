@@ -395,6 +395,27 @@ impl Value {
         offset + user_meta.len()
     }
 
+    /// Resizes `dst` for one canonical encoded value, writes its preamble, and
+    /// returns the payload region for the caller to fill.
+    pub(super) fn prepare_encoded_value<'a>(
+        dst: &'a mut Vec<u8>,
+        meta: u8,
+        version: u64,
+        user_meta: &[u8],
+        value_len: usize,
+    ) -> &'a mut [u8] {
+        assert!(user_meta.len() <= u8::MAX as usize);
+        assert!(value_len <= u32::MAX as usize);
+        let encoded_len = VALUE_VERSION_OFF
+            .checked_add(VALUE_VERSION_LEN)
+            .and_then(|len| len.checked_add(user_meta.len()))
+            .and_then(|len| len.checked_add(value_len))
+            .expect("encoded Value length must fit usize");
+        dst.resize(encoded_len, 0);
+        let value_offset = Self::encode_preamble(dst, meta, version, user_meta);
+        &mut dst[value_offset..]
+    }
+
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
         assert!(!is_blob_ref(meta));
         let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
