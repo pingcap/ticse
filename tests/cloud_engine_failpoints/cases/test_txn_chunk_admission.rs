@@ -152,11 +152,11 @@ impl Fixture {
         stream
     }
 
-    fn post_data(&self, data: &[u8], api_version: u32, chunked: bool) -> TcpStream {
+    fn post_data(&self, data: &[u8], chunked: bool) -> TcpStream {
         self.runtime.block_on(async {
             let mut stream = TcpStream::connect(&self.addr).await.unwrap();
             let framing = if chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", data.len()) };
-            stream.write_all(format!("POST /txn_chunk?keyspace_id=1&api_version={api_version} HTTP/1.1\r\nHost: {}\r\n{framing}\r\nConnection: close\r\n\r\n", self.addr).as_bytes()).await.unwrap();
+            stream.write_all(format!("POST /txn_chunk?keyspace_id=1 HTTP/1.1\r\nHost: {}\r\n{framing}\r\nConnection: close\r\n\r\n", self.addr).as_bytes()).await.unwrap();
             if chunked {
                 for byte in data {
                     stream.write_all(&[b'1', b'\r', b'\n', *byte, b'\r', b'\n']).await.unwrap();
@@ -265,31 +265,26 @@ fn test_txn_chunk_buffered_http_uploads_and_declared_length_admission() {
     fixture.response(fixture.connect("GET", "keyspace_id=1"), StatusCode::OK);
     drop(spare_permit);
 
-    for version in [1, 2] {
-        let mut data = Vec::new();
-        for i in 0..20 {
-            let key = format!("key{i:04}");
-            data.put_u16_le(key.len() as u16);
-            data.extend_from_slice(key.as_bytes());
-            data.push(kvengine::table::OP_PUT);
-            if version == 2 {
-                data.push((i % 3) as u8);
-            }
-            data.put_u32_le(100);
-            data.extend_from_slice(&[42; 100]);
-        }
-        data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
-        for chunked in [false, true] {
-            fixture.response(fixture.post_data(&data, version, chunked), StatusCode::OK);
-            fixture.wait_for(|| reserved() == 0.0);
-            let mut mismatch = data.clone();
-            *mismatch.last_mut().unwrap() ^= 1;
-            fixture.response(
-                fixture.post_data(&mismatch, version, chunked),
-                StatusCode::BAD_REQUEST,
-            );
-            fixture.wait_for(|| reserved() == 0.0);
-        }
+    let mut data = Vec::new();
+    for i in 0..20 {
+        let key = format!("key{i:04}");
+        data.put_u16_le(key.len() as u16);
+        data.extend_from_slice(key.as_bytes());
+        data.push(kvengine::table::OP_PUT);
+        data.put_u32_le(100);
+        data.extend_from_slice(&[42; 100]);
+    }
+    data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
+    for chunked in [false, true] {
+        fixture.response(fixture.post_data(&data, chunked), StatusCode::OK);
+        fixture.wait_for(|| reserved() == 0.0);
+        let mut mismatch = data.clone();
+        *mismatch.last_mut().unwrap() ^= 1;
+        fixture.response(
+            fixture.post_data(&mismatch, chunked),
+            StatusCode::BAD_REQUEST,
+        );
+        fixture.wait_for(|| reserved() == 0.0);
     }
 }
 
@@ -367,15 +362,11 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     let fixture = Fixture::with_config(2, 1, Duration::from_millis(500), |config| {
         config.memory_upper_threshold = tikv_util::config::ReadableSize(4000).into();
     });
-    // Empty chunks fit, with or without a declared length, in both API versions.
-    for api_version in [1, 2] {
-        for chunked in [false, true] {
-            fixture.response(
-                fixture.post_data(&[0; 4], api_version, chunked),
-                StatusCode::OK,
-            );
-            fixture.wait_for(|| reserved() == 0.0);
-        }
+    // Empty chunks fit, with or without a declared length, for the supported
+    // format.
+    for chunked in [false, true] {
+        fixture.response(fixture.post_data(&[0; 4], chunked), StatusCode::OK);
+        fixture.wait_for(|| reserved() == 0.0);
     }
     // Declared lengths do not reserve the whole request. Reception, not the
     // header, causes a memory rejection when actual bytes exceed the budget.
@@ -388,7 +379,7 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     large.extend_from_slice(&[42; 5000]);
     large.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&large));
     fixture.response(
-        fixture.post_data(&large, 1, false),
+        fixture.post_data(&large, false),
         StatusCode::SERVICE_UNAVAILABLE,
     );
     assert_eq!(rejected("memory_receive"), before_receive + 1.0);
@@ -404,7 +395,7 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     data.extend_from_slice(&[42; 2000]);
     data.put_u32_le(kvengine::table::ChecksumType::Crc32.checksum(&data));
     let response = fixture.response(
-        fixture.post_data(&data, 1, true),
+        fixture.post_data(&data, true),
         StatusCode::SERVICE_UNAVAILABLE,
     );
     assert!(response.ends_with("memory_build"), "{}", response);
