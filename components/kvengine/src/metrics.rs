@@ -183,7 +183,7 @@ lazy_static! {
     .unwrap();
     pub static ref LEADER_CACHE_PUBLISHED_SIZE: HistogramVec = register_histogram_vec!(
         "kv_engine_leader_cache_published_bytes",
-        "Size of entries published during voluntary leader preparation",
+        "Size of leader prefetch entries confirmed resident immediately after insertion",
         &["kind"],
         exponential_buckets(128.0, 4.0, 8).unwrap()
     )

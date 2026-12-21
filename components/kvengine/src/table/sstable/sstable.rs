@@ -1530,7 +1530,9 @@ impl QuickBlockCache {
             return;
         };
         let size = item.payload_size();
-        if entry.insert(item).is_ok() {
+        // quick_cache also returns success when an overweight item is discarded.
+        // Count only entries we can confirm without waiting on a cache shard.
+        if entry.insert(item).is_ok() && matches!(self.0.try_contains_key(&key), Ok(true)) {
             crate::metrics::LEADER_CACHE_PUBLISHED_SIZE
                 .with_label_values(&[kind])
                 .observe(size as f64);
@@ -2960,6 +2962,31 @@ mod tests {
                 .unwrap();
             assert!(v.is_empty())
         }
+    }
+
+    #[test]
+    fn test_handoff_counts_only_resident_cache_entries() {
+        use crate::{cache_transfer::CacheTransfer, metrics::LEADER_CACHE_PUBLISHED_SIZE};
+
+        let BlockCache::Quick(cache) = new_test_cache() else {
+            unreachable!()
+        };
+        let permit = CacheTransfer::new(50 << 20).try_receive(1).unwrap();
+        // Isolate the histogram from other prefetch tests running in parallel.
+        let kind = "test_residency";
+        let published = LEADER_CACHE_PUBLISHED_SIZE.with_label_values(&[kind]);
+        let before = published.get_sample_count();
+        let key = BlockCacheKey::new(42, 0);
+        let item = |len| CacheItem::from_raw_block(Bytes::from(vec![0; len]));
+
+        // The test cache holds only 1 KiB. An overweight block is discarded.
+        cache.publish_transfer(&permit, key, item(2048), kind);
+        assert!(!cache.0.contains_key(&key));
+        assert_eq!(published.get_sample_count(), before);
+
+        cache.publish_transfer(&permit, key, item(128), kind);
+        assert!(cache.0.contains_key(&key));
+        assert_eq!(published.get_sample_count(), before + 1);
     }
 
     #[test]

@@ -31,7 +31,10 @@ use txn_types::Key;
 
 #[cfg(feature = "testexport")]
 use crate::table::sstable::BlockCacheKey;
-use crate::{Engine, IdVer, WRITE_CF, table::InnerKey};
+use crate::{
+    CF_LEVELS, Engine, IdVer, Shard, WRITE_CF,
+    table::{InnerKey, sstable::SsTable},
+};
 
 const MAGIC: &[u8] = b"CKH1";
 const KEYS_PER_REGION: usize = 4;
@@ -389,6 +392,18 @@ impl CacheTransfer {
     }
 }
 
+// Keep only the matching SST handles across credit waits. Holding the shard or
+// its data snapshot here would also pin unrelated memtables during a flush.
+fn handoff_tables(shard: Arc<Shard>, key: InnerKey<'_>) -> impl Iterator<Item = (usize, SsTable)> {
+    let data = shard.get_data();
+    let tables: [_; CF_LEVELS[WRITE_CF]] = std::array::from_fn(|i| {
+        let level = &data.cfs[WRITE_CF].levels[i];
+        let sst = level.get_table(key)?;
+        (sst.smallest() <= key).then(|| (level.level, sst.clone()))
+    });
+    IntoIterator::into_iter(tables).flatten()
+}
+
 impl Engine {
     /// Begin a bounded local prefetch without waiting for I/O in Raft.
     pub fn prefetch_handoff_keys(&self, region: IdVer, hints: Vec<u8>) {
@@ -418,12 +433,9 @@ impl Engine {
                     continue;
                 }
                 let key = InnerKey::from_outer_key(&raw);
-                let data = shard.get_data();
-                for level in &data.cfs[WRITE_CF].levels {
-                    if let Some(sst) = level.get_table(key).filter(|sst| sst.smallest() <= key) {
-                        if sst.prefetch_point(key, level.level, &mut permit).is_err() {
-                            break;
-                        }
+                for (level, sst) in handoff_tables(shard, key) {
+                    if sst.prefetch_point(key, level, &mut permit).is_err() {
+                        break;
                     }
                 }
             }
@@ -471,6 +483,40 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_keeps_matching_tables_without_pinning_retired_memtables() {
+        use crate::{
+            shard::{ShardCfBuilder, ShardDataBuilder},
+            table::sstable::test_util::build_test_table_with_kvs,
+            test_engine::new_test_engine,
+        };
+
+        let (engine, _tx) = new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let mut cf = ShardCfBuilder::new(WRITE_CF);
+        for (level, key) in [(1, "k"), (2, "z"), (3, "k")] {
+            cf.add_table(
+                build_test_table_with_kvs(&[(key.into(), "v".into())]),
+                level,
+            );
+        }
+        let mut cfs = shard.get_data().cfs.clone();
+        cfs[WRITE_CF] = cf.build();
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_cfs(cfs);
+        shard.set_data(builder.build());
+
+        let old = Arc::downgrade(&shard.get_writable_mem_table().core);
+        let tables = handoff_tables(shard.clone(), InnerKey::from_inner_buf(b"k"));
+
+        // Replace the generation while prefetch still owns the selected tables.
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![shard.get_writable_mem_table().new_empty_like()]);
+        shard.set_data(builder.build());
+        assert!(old.upgrade().is_none());
+        assert!(tables.map(|(level, _)| level).eq([1, 3]));
+    }
 
     #[test]
     fn test_handoff_hint_order_uses_only_three_fresh_samples() {

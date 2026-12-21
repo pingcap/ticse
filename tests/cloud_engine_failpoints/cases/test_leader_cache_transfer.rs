@@ -137,6 +137,8 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     assert!(!source_kv.test_has_hint(&region, &Key::from_raw(&key(17))));
     batch.mut_context().set_not_fill_cache(false);
     read_until_sampled(&source_kv, &region, 17, || read(&batch));
+    let point = source_kv.test_point_block_key(region.id, &key(17)).unwrap();
+    let target_kv = engine(&cluster, &target);
 
     let ts = client.get_ts();
     let lock = key(1);
@@ -162,11 +164,14 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
             .unwrap()
     });
     assert!(cluster.wait_leader(region.id, target, Duration::from_secs(3)));
-    client.must_locked_with_properties(&lock, &lock, ts, txn_types::LockType::Pessimistic);
+    // The first Get must be able to fill the sampled block on its own.
+    assert!(!target_kv.test_block_resident(&point));
     assert_eq!(
-        client.get_key_version(&key(0), u64::MAX).unwrap(),
-        Some(value(0))
+        client.get_key_version(&key(17), u64::MAX).unwrap(),
+        Some(expected)
     );
+    assert!(target_kv.test_block_resident(&point));
+    client.must_locked_with_properties(&lock, &lock, ts, txn_types::LockType::Pessimistic);
     let _ = resume.send(());
     drop(guard);
 
@@ -223,7 +228,16 @@ fn test_leader_cache_transfer_preloads_sampled_points() {
         assert!(kv.kv_get(&req).unwrap().has_region_error());
         start_transfer(&cluster, &region, from, to);
 
-        // Get directly from the successor as soon as it accepts the request.
+        // Isolate the warm first Get on the first transfer. In subsequent
+        // rounds, race the successor's readiness against prefetch as usual.
+        let wait_for_prefetch = round == 0;
+        if wait_for_prefetch {
+            must_wait(
+                || dst.test_block_resident(&point),
+                2,
+                || "waiting for the sampled block before the first Get".to_owned(),
+            );
+        }
         let start = Instant::now();
         let resp = loop {
             let resp = kv.kv_get(&req).unwrap();
@@ -243,6 +257,9 @@ fn test_leader_cache_transfer_preloads_sampled_points() {
         assert_eq!(resp.get_value(), value(i));
         let details = resp.get_exec_details_v2().get_ru_v2();
         assert_eq!(details.get_storage_processed_keys_get(), 1);
+        if wait_for_prefetch {
+            assert_eq!(details.get_kv_engine_cache_miss(), 0);
+        }
 
         // Only prefetch can populate the witness. A rejected hint leaves it cold.
         if busy.is_some() {
