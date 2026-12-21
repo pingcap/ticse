@@ -887,53 +887,46 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     sw.set_columnar_levels(cl);
     shard.set_data(sw.build());
     assert!(!shard.needs_columnar_l2_gc(&shard.get_data(), sp));
-    assert!(shard.matches_columnar_gc(Some(&meta), &comp, sp));
+    let matches_gc = |m: &crate::ShardMeta, s: u64| shard.matches_columnar_gc(Some(m), &comp, s);
+    assert!(matches_gc(&meta, sp));
     if live > 0 {
         let mut wrong_comp = comp.clone();
         wrong_comp.mut_columnar_change().mut_columnar_creates()[0].id = u64::MAX;
-        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp - 1));
+        assert!(!matches_gc(&meta, sp - 1));
         engine.set_shard_active(shard.id, false);
-        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
+        assert!(!matches_gc(&meta, sp));
         shard.set_active(true);
         shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &wrong_comp)));
-        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
+        assert!(!matches_gc(&meta, sp));
         // Rejecting a non-owning GC result must not clear compacting or pending state.
         shard.compacting.store(true, Ordering::SeqCst);
-        assert!(!engine.reject_pending_columnar_gc(&cs));
-        assert!(shard.is_compacting());
+        assert!(!engine.reject_pending_columnar_gc(&cs) && shard.is_compacting());
         assert!(shard.pending_ops.read().unwrap().columnar_gc.is_some());
-        shard.compacting.store(false, Ordering::SeqCst);
 
         shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
-        assert!(shard.matches_columnar_gc(Some(&meta), &comp, sp));
+        assert!(matches_gc(&meta, sp));
         // Marking proposed blocks unproposed rejection from clobbering it, while
         // proposed rejection releases it.
-        assert!(shard.try_begin_columnar_gc_proposal(&meta, &comp, sp));
-        assert!(!shard.matches_columnar_gc(Some(&meta), &comp, sp));
-        shard.compacting.store(true, Ordering::SeqCst);
-        assert!(!engine.reject_pending_columnar_gc(&cs));
-        assert!(shard.is_compacting());
+        assert!(shard.try_begin_columnar_gc_proposal(&meta, &comp, sp) && !matches_gc(&meta, sp));
+        assert!(!engine.reject_pending_columnar_gc(&cs) && shard.is_compacting());
         shard.set_active(false);
         engine.meta_committed(&cs, true);
-        assert!(!shard.is_compacting());
-        assert!(shard.pending_ops.read().unwrap().columnar_gc.is_none());
+        assert!(!shard.is_compacting() && shard.pending_ops.read().unwrap().columnar_gc.is_none());
         shard.set_active(true);
 
         shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
         let mut stale = meta.clone();
         stale.columnar_l2_snap_version = 30.into();
         put_l2_gc_col(&engine, &schema, &mut stale, (2, 30, 40..41, false, ch));
-        assert!(!stale.matches_columnar_l2_gc(&comp));
-        assert!(!shard.matches_columnar_gc(Some(&stale), &comp, sp));
+        assert!(!stale.matches_columnar_l2_gc(&comp) && !matches_gc(&stale, sp));
     }
 
     // Auto GC keeps manual request, L0/L1, and logical watermark (including
     // snapshot).
-    let (k, v) = (
+    shard.set_property(
         crate::MANUAL_MAJOR_COMPACTION,
         crate::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
     );
-    shard.set_property(k, v);
     cs.sequence = shard.get_meta_sequence() + 1;
     meta.seq = cs.sequence - 1;
     meta.apply_change_set(&cs);
@@ -1019,31 +1012,30 @@ fn test_columnar_empty_manual_major_eligibility_and_switch(
     shard.set_active(true);
     shard.set_property(k, v);
     shard.refresh_states();
-    assert!(shard.get_compaction_priority().is_none());
-    assert!(shard.matches_empty_manual_columnar_completion(&meta));
+    let check_empty = |m: &crate::ShardMeta| shard.matches_empty_manual_columnar_completion(m);
+    assert!(shard.get_compaction_priority().is_none() && check_empty(&meta));
 
     // Disabled switch, zero watermark, unconverted L0, and unflushed memtable all
     // defer.
     engine.opts.set_build_columnar(false);
-    assert!(!shard.matches_empty_manual_columnar_completion(&meta));
+    assert!(!check_empty(&meta));
     engine.opts.set_build_columnar(true);
     meta.columnar_l2_snap_version = 0.into();
-    assert!(!shard.matches_empty_manual_columnar_completion(&meta));
+    assert!(!check_empty(&meta));
     meta.columnar_l2_snap_version = 20.into();
     meta.unconverted_l0s.push(999);
-    assert!(!shard.matches_empty_manual_columnar_completion(&meta));
+    assert!(!check_empty(&meta));
     meta.unconverted_l0s.clear();
-    let mut lock_wb = WriteBatch::new(shard.id);
-    lock_wb.set_sequence(shard.get_write_sequence() + 1);
-    lock_wb.put(LOCK_CF, b"lk1", b"lv1", 0, &[0; 16], 0);
-    engine.write(&mut lock_wb, &[]);
-    assert!(shard.get_data().mem_tbls.iter().any(|t| t.size() > 0));
-    assert!(shard.matches_empty_manual_columnar_completion(&meta));
-    let mut wb = WriteBatch::new(shard.id);
-    wb.set_sequence(shard.get_write_sequence() + 1);
-    wb.put(WRITE_CF, b"k1", b"v1", 10, &[0; 16], 10);
-    engine.write(&mut wb, &[]);
-    assert!(!shard.matches_empty_manual_columnar_completion(&meta));
+    let write_mem = |cf: usize, key: &[u8], val: &[u8], ts: u64| {
+        let mut wb = WriteBatch::new(shard.id);
+        wb.set_sequence(shard.get_write_sequence() + 1);
+        wb.put(cf, key, val, ts as u8, &[0; 16], ts);
+        engine.write(&mut wb, &[]);
+    };
+    write_mem(LOCK_CF, b"lk1", b"lv1", 0);
+    assert!(shard.get_data().mem_tbls.iter().any(|t| t.size() > 0) && check_empty(&meta));
+    write_mem(WRITE_CF, b"k1", b"v1", 10);
+    assert!(!check_empty(&meta));
 
     if vec_p || fts_p {
         let mut b = ShardDataBuilder::new(shard.get_data());
@@ -1059,16 +1051,15 @@ fn test_columnar_empty_manual_major_eligibility_and_switch(
         shard.set_data(b.build());
         engine.opts.set_build_columnar(false);
         shard.refresh_states();
-        let pri = shard.get_compaction_priority();
         assert!(matches!(
-            pri,
+            shard.get_compaction_priority(),
             Some(CompactionPriority::ColumnarMajor {
                 is_manual: true,
                 ..
             })
         ));
         engine.try_trigger_compact(&shard);
-        assert!(!shard.is_compacting() && !shard.matches_empty_manual_columnar_completion(&meta));
+        assert!(!shard.is_compacting() && !check_empty(&meta));
     }
 }
 

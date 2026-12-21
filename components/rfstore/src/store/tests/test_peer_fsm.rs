@@ -5302,6 +5302,14 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     mark_shutdown();
 }
 
+type ColSpec = (u64, usize, u64, i64, bool);
+
+const L2_GC_FILES: [ColSpec; 3] = [
+    (2001, 2, 20, 1, true),
+    (2002, 2, 20, 3, false),
+    (2003, 1, 25, 2, false),
+];
+
 struct ColumnarGcPeerEnv {
     fsm: PeerFsm,
     ctx: RaftContext,
@@ -5309,6 +5317,7 @@ struct ColumnarGcPeerEnv {
     kv: kvengine::Engine,
     shard: Arc<kvengine::Shard>,
     schema: Schema,
+    meta_rx: tikv_util::mpsc::Receiver<StoreMsg>,
 }
 
 impl Drop for ColumnarGcPeerEnv {
@@ -5319,7 +5328,7 @@ impl Drop for ColumnarGcPeerEnv {
 }
 
 impl ColumnarGcPeerEnv {
-    fn new(enable_gc: bool, files: &[(u64, usize, u64, i64, bool)]) -> Self {
+    fn new(enable_gc: bool, files: &[ColSpec]) -> Self {
         use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
 
         ::test_util::init_log_for_test();
@@ -5335,6 +5344,8 @@ impl ColumnarGcPeerEnv {
         ctx.cfg.maintenance_tick_interval = ctx.cfg.raft_base_tick_interval;
         fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
         let kv = ctx.global.engines.kv.clone();
+        let chan = &ctx.global.engines.meta_change_channel;
+        let (_, meta_rx) = chan.lock().unwrap().take().unwrap();
         let shard = kv.get_shard(fsm.peer.region().get_id()).unwrap();
         let schema = SchemaBuilder::<IntPk>::new(40)
             .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
@@ -5346,6 +5357,7 @@ impl ColumnarGcPeerEnv {
             kv,
             shard,
             schema,
+            meta_rx,
         };
         env.put_schema(1001, 10, vec![env.schema.clone()]);
 
@@ -5353,15 +5365,14 @@ impl ColumnarGcPeerEnv {
         let sm = scs.mut_update_schema_meta();
         (sm.keyspace_id, sm.file_id, sm.version) = (env.shard.keyspace_id, 1001, 10);
         env.propose_and_apply(scs);
-        env.apply_col_files(files, vec![40]);
+        env.apply_col_files(2, 20, files, vec![40]);
         env.fsm.peer.last_columnar_meta_propose_index = 0;
 
         env.kv.opts.set_build_columnar(true);
         env.kv.set_shard_active(env.shard.id, true);
         let mut gs = txn_types::GcState::default(env.shard.keyspace_id);
         (gs.is_keyspace_level_gc, gs.gc_safe_point) = (true, 200.into());
-        let mut gm = collections::HashMap::default();
-        gm.insert(env.shard.keyspace_id, gs);
+        let gm = std::iter::once((env.shard.keyspace_id, gs)).collect();
         let states = txn_types::ClusterGcStates::new(gm, tikv_util::time::Instant::now());
         env.kv.update_cluster_gc_states_cache(states);
         env
@@ -5387,7 +5398,7 @@ impl ColumnarGcPeerEnv {
         SchemaFile::open(Arc::new(InMemFile::new(id, sb))).unwrap()
     }
 
-    fn put_col(&self, spec: (u64, usize, u64, i64, bool)) -> kvenginepb::ColumnarCreate {
+    fn put_col(&self, spec: ColSpec) -> kvenginepb::ColumnarCreate {
         use kvengine::table::fts::{IntPk, test_util::new_columnar};
 
         let (id, lvl, snap, k, del) = spec;
@@ -5397,17 +5408,17 @@ impl ColumnarGcPeerEnv {
             .finish_as_bytes();
         self.put_file(id, b.clone(), kvengine::dfs::FileType::Columnar);
         let mem = Arc::new(InMemFile::new(id, b));
-        let f =
-            kvengine::table::columnar::ColumnarFile::open(mem, None, Default::default()).unwrap();
-        f.to_columnar_create(lvl)
+        kvengine::table::columnar::ColumnarFile::open(mem, None, Default::default())
+            .unwrap()
+            .to_columnar_create(lvl)
     }
 
-    fn apply_col_files(&mut self, files: &[(u64, usize, u64, i64, bool)], table_ids: Vec<i64>) {
+    fn apply_col_files(&mut self, lvl: u32, snap: u64, files: &[ColSpec], tids: Vec<i64>) {
         let mut acs = self.new_cs();
         let ac = acs.mut_columnar_compaction();
-        (ac.target_level, ac.snap_version) = (2, 20);
-        if !table_ids.is_empty() {
-            ac.set_columnar_table_ids(table_ids);
+        (ac.target_level, ac.snap_version) = (lvl, snap);
+        if !tids.is_empty() {
+            ac.set_columnar_table_ids(tids);
         }
         for &spec in files {
             ac.mut_columnar_change()
@@ -5488,6 +5499,46 @@ impl ColumnarGcPeerEnv {
         self.preprocess_and_apply(self.last_idx());
     }
 
+    fn run_gc(&self) -> (kvenginepb::ChangeSet, u64) {
+        assert!(self.shard.check_need_columnar_gc(200));
+        self.kv.trigger_compact(self.shard.id_ver());
+        let StoreMsg::GenerateEngineChangeSet(cs, _) =
+            self.meta_rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected columnar L2 GC change set");
+        };
+        let out_id = cs
+            .get_columnar_compaction()
+            .get_columnar_change()
+            .get_columnar_creates()[0]
+            .id;
+        (cs, out_id)
+    }
+
+    fn apply_schema_v11(&mut self) -> u64 {
+        use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
+        use tidb_query_datatype::FieldTypeTp::LongLong;
+
+        let s11 = SchemaBuilder::<IntPk>::new(40)
+            .column(1, LongLong)
+            .column(2, LongLong)
+            .schema();
+        let sf11 = self.put_schema(1002, 11, vec![s11]);
+        PeerMsgHandler::new(&mut self.fsm, &mut self.ctx).on_update_schema_file(sf11);
+        let idx = self.last_idx();
+        self.preprocess_and_apply(idx);
+        idx
+    }
+
+    fn l2_ids(&self) -> Vec<u64> {
+        self.shard
+            .new_snap_access()
+            .get_columnar_levels()
+            .into_iter()
+            .filter_map(|(f, l)| (l == 2).then_some(f.id()))
+            .collect()
+    }
+
     fn set_pending_gc(&self, ver: i64, fid: u64, cs: &kvenginepb::ChangeSet) {
         self.shard
             .set_pending_columnar_gc(Some((ver, fid, cs.get_columnar_compaction())));
@@ -5542,16 +5593,30 @@ fn test_columnar_l2_gc_and_empty_manual_peer_ordering() {
 
     // In-flight row manual request blocks empty columnar completion.
     env.set_mm(MMC_COL);
-    let mut handler = PeerMsgHandler::new(&mut env.fsm, &mut env.ctx);
-    handler.on_manual_major_compact(true, false, Callback::None);
+    PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_manual_major_compact(
+        true,
+        false,
+        Callback::None,
+    );
     let after_row = env.last_idx();
     env.tick();
     assert_eq!(env.last_idx(), after_row);
     env.sync();
     env.set_mm(MMC_OFF);
 
+    // Pending manual request without apply-side refresh must not call
+    // `refresh_shard_states` inline on leader maintenance ticks.
+    env.apply_col_files(0, 30, &[(2010, 0, 30, 1, false)], vec![]);
+    assert!(!env.shard.has_compaction_priority());
+    env.set_mm(MMC_COL);
+    let before = env.last_idx();
+    env.tick();
+    assert_eq!(env.last_idx(), before);
+    assert!(!env.shard.has_compaction_priority() && !env.shard.is_compacting());
+    env.set_mm(MMC_OFF);
+
     // on_generate_engine_change_set rejects L2 GC when shard_meta has advanced.
-    env.apply_col_files(&[(2001, 2, 20, 1, true)], vec![]);
+    env.apply_col_files(2, 20, &[(2001, 2, 20, 1, true)], vec![]);
     let gcs = env.gc_change_set(2001);
     env.set_pending_gc(10, 1001, &gcs);
     let promo = env.put_col((2005, 2, 30, 8, false));
@@ -5581,9 +5646,8 @@ fn test_columnar_l2_gc_proposal_fence() {
 
     // In-flight normal write, row flush, and row compaction do not advance the
     // columnar meta fence.
-    let mut flush_cs = env.new_cs();
+    let (mut flush_cs, mut compact_cs) = (env.new_cs(), env.new_cs());
     flush_cs.mut_flush().set_version(100);
-    let mut compact_cs = env.new_cs();
     compact_cs.mut_compaction();
     env.send_cmd(pessimistic_lock_request(&env.fsm));
     env.send_gc(flush_cs);
@@ -5622,10 +5686,11 @@ fn test_columnar_l2_gc_proposal_fence() {
                 cmd.set_custom_request(builder.build());
                 e.send_cmd(cmd);
             } else {
-                e.send_msg(PeerMsg::CasualMessage(CasualMessage::IngestFiles {
+                let msg = CasualMessage::IngestFiles {
                     cs: ics,
                     callback: Callback::None,
-                }));
+                };
+                e.send_msg(PeerMsg::CasualMessage(msg));
             }
         });
     }
@@ -5635,32 +5700,10 @@ fn test_columnar_l2_gc_proposal_fence() {
 #[case::first(false)]
 #[case::dropped_no_retry(true)]
 fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
-    use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
+    let mut env = ColumnarGcPeerEnv::new(true, &L2_GC_FILES);
+    let (gcs, _) = env.run_gc();
+    assert!(kvengine::is_columnar_l2_gc(gcs.get_columnar_compaction()));
 
-    let files = [
-        (2001, 2, 20, 1, true),
-        (2002, 2, 20, 3, false),
-        (2003, 1, 25, 2, false),
-    ];
-    let mut env = ColumnarGcPeerEnv::new(true, &files);
-    let chan = &env.ctx.global.engines.meta_change_channel;
-    let (_, receiver) = chan.lock().unwrap().take().unwrap();
-    assert!(env.shard.check_need_columnar_gc(200));
-    env.kv.trigger_compact(env.shard.id_ver());
-    let StoreMsg::GenerateEngineChangeSet(gcs, _) =
-        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
-    else {
-        panic!("expected columnar L2 GC change set");
-    };
-    let comp = gcs.get_columnar_compaction();
-    assert!(kvengine::is_columnar_l2_gc(comp));
-    assert!(!comp.get_columnar_change().get_columnar_creates().is_empty());
-
-    let s11 = SchemaBuilder::<IntPk>::new(40)
-        .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
-        .column(2, tidb_query_datatype::FieldTypeTp::LongLong)
-        .schema();
-    let sf11 = env.put_schema(1002, 11, vec![s11]);
     let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
     env.ctx.global.router.store_sender = store_sender;
     let before = env.last_idx();
@@ -5676,47 +5719,20 @@ fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
         );
         assert!(!env.shard.is_compacting());
     }
-    PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_update_schema_file(sf11);
-    let schema_idx = env.last_idx();
+    let schema_idx = env.apply_schema_v11();
     assert_eq!(schema_idx, before + 1);
-    env.preprocess_and_apply(schema_idx);
 
     env.send_gc(gcs);
     assert_eq!(env.last_idx(), schema_idx);
-    let levels = env.shard.new_snap_access().get_columnar_levels();
-    let l2_ids: Vec<u64> = levels
-        .into_iter()
-        .filter_map(|(f, l)| (l == 2).then_some(f.id()))
-        .collect();
-    assert_eq!(l2_ids, vec![2001, 2002]);
+    assert_eq!(env.l2_ids(), vec![2001, 2002]);
 }
 
 #[test]
 fn test_columnar_l2_gc_delayed_stale_result_does_not_steal_new_job() {
-    use kvengine::table::fts::{IntPk, test_util::SchemaBuilder};
-
-    let files = [
-        (2001, 2, 20, 1, true),
-        (2002, 2, 20, 3, false),
-        (2003, 1, 25, 2, false),
-    ];
-    let mut env = ColumnarGcPeerEnv::new(true, &files);
-    let chan = &env.ctx.global.engines.meta_change_channel;
-    let (_, receiver) = chan.lock().unwrap().take().unwrap();
+    let mut env = ColumnarGcPeerEnv::new(true, &L2_GC_FILES);
 
     // Job 1 runs under schema 10. Hold its result while leadership changes.
-    assert!(env.shard.check_need_columnar_gc(200));
-    env.kv.trigger_compact(env.shard.id_ver());
-    let StoreMsg::GenerateEngineChangeSet(gcs_v10, _) =
-        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
-    else {
-        panic!("expected v10 columnar L2 GC change set");
-    };
-    let v10_out = gcs_v10
-        .get_columnar_compaction()
-        .get_columnar_change()
-        .get_columnar_creates()[0]
-        .id;
+    let (gcs_v10, v10_out) = env.run_gc();
 
     // Step down, deactivate, re-elect in a higher term, apply schema 11, and
     // reactivate with the same L2 inputs.
@@ -5727,68 +5743,20 @@ fn test_columnar_l2_gc_delayed_stale_result_does_not_steal_new_job() {
     st.applied_index_term = next_term;
     env.fsm.peer.mut_store().set_applied_state(st);
 
-    let s11 = SchemaBuilder::<IntPk>::new(40)
-        .column(1, tidb_query_datatype::FieldTypeTp::LongLong)
-        .column(2, tidb_query_datatype::FieldTypeTp::LongLong)
-        .schema();
-    let sf11 = env.put_schema(1002, 11, vec![s11]);
-    PeerMsgHandler::new(&mut env.fsm, &mut env.ctx).on_update_schema_file(sf11);
-    let schema_idx = env.last_idx();
-    env.preprocess_and_apply(schema_idx);
+    let schema_idx = env.apply_schema_v11();
     env.kv.set_shard_active(env.shard.id, true);
 
     // Job 2 finishes under schema 11 on the same L2 inputs.
-    assert!(env.shard.check_need_columnar_gc(200));
-    env.kv.trigger_compact(env.shard.id_ver());
-    let StoreMsg::GenerateEngineChangeSet(gcs_v11, _) =
-        receiver.recv_timeout(Duration::from_secs(10)).unwrap()
-    else {
-        panic!("expected v11 columnar L2 GC change set");
-    };
-    let v11_out = gcs_v11
-        .get_columnar_compaction()
-        .get_columnar_change()
-        .get_columnar_creates()[0]
-        .id;
+    let (gcs_v11, v11_out) = env.run_gc();
     assert_ne!(v10_out, v11_out);
 
-    // Deliver the delayed v10 result first: it must be rejected without
-    // clearing Job 2's pending state.
+    // Deliver the delayed v10 result first: it must be rejected without clearing
+    // Job 2's slot.
     env.send_gc(gcs_v10);
     assert_eq!(env.last_idx(), schema_idx);
 
     // Delivering Job 2's result must still succeed and install the v11 output.
     env.propose_and_apply(gcs_v11);
     assert_eq!(env.last_idx(), schema_idx + 1);
-    let levels = env.shard.new_snap_access().get_columnar_levels();
-    let l2_ids: Vec<u64> = levels
-        .into_iter()
-        .filter_map(|(f, l)| (l == 2).then_some(f.id()))
-        .collect();
-    assert_eq!(l2_ids, vec![v11_out]);
-}
-
-#[test]
-fn test_pending_manual_columnar_tick_avoids_inline_refresh() {
-    use kvengine::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR as MMC_COL;
-
-    let mut env = ColumnarGcPeerEnv::new(false, &[]);
-    let mut cs = env.new_cs();
-    let comp = cs.mut_columnar_compaction();
-    (comp.target_level, comp.snap_version) = (0, 30);
-    comp.mut_columnar_change()
-        .mut_columnar_creates()
-        .push(env.put_col((2010, 0, 30, 1, false)));
-    env.propose_and_apply(cs);
-    assert!(!env.shard.has_compaction_priority());
-
-    // Mark a pending manual request without running apply-side refresh.
-    // Leader maintenance ticks must not call `refresh_shard_states` inline on
-    // the Raftstore worker thread.
-    env.set_mm(MMC_COL);
-    let before = env.last_idx();
-    env.tick();
-    assert_eq!(env.last_idx(), before);
-    assert!(!env.shard.has_compaction_priority());
-    assert!(!env.shard.is_compacting());
+    assert_eq!(env.l2_ids(), vec![v11_out]);
 }
