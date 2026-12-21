@@ -644,7 +644,7 @@ fn test_remote_statistics_keep_selected_worker() {
         engine,
     ));
     let handle = read_pool.handle();
-    let mut endpoint = Endpoint::new(
+    let mut endpoint = Endpoint::<TestKvEngine>::new(
         &Config::default(),
         handle.clone(),
         ConcurrencyManager::new(1.into()),
