@@ -4188,14 +4188,13 @@ impl UpdateGuard<'_> {
     pub fn reload(
         mut self,
         candidate: &TikvConfig,
-        mut restart_only_changes: Vec<String>,
+        restart_only_changes: Vec<String>,
     ) -> Result<Vec<String>, ReloadError> {
         if self.state.runtime_state_uncertain {
             return Err(ReloadError::RuntimeStateUncertain);
         }
         let controller = self.controller;
         let current = controller.get_current();
-        restart_only_changes.extend(changed_serde_omitted_settings(&current, candidate));
         let changed =
             reload::changed_fields(&current, candidate).map_err(|_| ReloadError::Invalid)?;
         if changed.is_empty() && restart_only_changes.is_empty() {
@@ -4246,23 +4245,6 @@ impl UpdateGuard<'_> {
         }
         Ok(changed)
     }
-}
-
-/// Returns the changed raft client backoffs, which a runtime consumer reads
-/// but serde omits, so the reload comparison cannot see them. Other
-/// serde-omitted fields, such as `cluster_id`, are runtime bookkeeping.
-fn changed_serde_omitted_settings(current: &TikvConfig, candidate: &TikvConfig) -> Vec<String> {
-    let (current, candidate) = (&current.server, &candidate.server);
-    let mut changed = vec![];
-    if current.raft_client_max_backoff != candidate.raft_client_max_backoff {
-        changed.push("server.raft-client-max-backoff".to_owned());
-    }
-    if current.raft_client_initial_reconnect_backoff
-        != candidate.raft_client_initial_reconnect_backoff
-    {
-        changed.push("server.raft-client-initial-reconnect-backoff".to_owned());
-    }
-    changed
 }
 
 #[cfg(test)]
@@ -5235,30 +5217,13 @@ mod tests {
         let cases = [
             case("unchanged candidate", |_| {}, Ok(vec![])),
             case(
-                "equivalent raft backoffs",
+                "test-only raft backoffs are ignored",
                 |cfg| {
-                    cfg.server.raft_client_max_backoff = ReadableDuration::millis(5000);
-                    cfg.server.raft_client_initial_reconnect_backoff =
-                        ReadableDuration::millis(1000);
+                    cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
+                    cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7);
                 },
                 Ok(vec![]),
             ),
-            Case {
-                restart_only: vec!["server.raft-client-max-backoff", "memory-usage-limit"],
-                ..case(
-                    "both raft backoffs mixed with caller-reported changes",
-                    |cfg| {
-                        cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
-                        cfg.server.raft_client_initial_reconnect_backoff =
-                            ReadableDuration::secs(7);
-                    },
-                    restart(&[
-                        "memory-usage-limit",
-                        "server.raft-client-initial-reconnect-backoff",
-                        "server.raft-client-max-backoff",
-                    ]),
-                )
-            },
             case(
                 "serde-omitted runtime bookkeeping",
                 |cfg| cfg.server.cluster_id += 1,
