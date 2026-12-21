@@ -842,7 +842,7 @@ impl ObjectStorageService {
             ok(())
         })
         .await?;
-        let tagging: Tagging = quick_xml::de::from_slice(&body_content).unwrap();
+        let tagging: Tagging = quick_xml::de::from_reader(body_content.as_slice()).unwrap();
         info!("Put object {} tag {:?}", file, tagging);
         // Only support replace tagging for now. TODO: Support append tags.
         ctx.insert_tagging(file, tagging);
@@ -1103,8 +1103,9 @@ impl ObjectStorageService {
         .await?;
 
         // Parse the XML body to get the parts list
-        let complete_request: CompleteMultipartUpload = quick_xml::de::from_slice(&body_content)
-            .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
+        let complete_request: CompleteMultipartUpload =
+            quick_xml::de::from_reader(body_content.as_slice())
+                .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
 
         // Get the completed parts from the upload
         let parts = ctx.complete_multipart_upload(&upload_id)?;
