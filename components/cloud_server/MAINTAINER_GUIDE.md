@@ -961,7 +961,14 @@ Key behaviors.
   empty comma-separated entries, such as `"stream-recv,"`, are rejected even
   alongside `all`. The selection is represented by a bitset and atomically
   replaced on online updates.
-  Stream placement is selected at creation, so changes apply to new streams.
+  Each stream uses one task snapshot for both directions and codec selection.
+  Each response carries `graceful_reconnect` while a new stream would use
+  different task placement or a different codec path. Repeating the hint lets
+  clients skip it while another stream is draining. Streams without a keyspace
+  ID do not request a reconnect. A proxy preserves the target's hint and only
+  checks its own `heavy-codec` setting.
+  The client half-closes the old stream. Normal request EOF lets the response
+  task drain outstanding work before closing the sink.
   `handle_batch_commands` accepts request and response `CodecMethod` strategies
   and routes both directions through `CodecHandle::codec_stream` only when
   heavy codec is enabled at RPC entry. The dispatcher
