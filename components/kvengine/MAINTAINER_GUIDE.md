@@ -1776,6 +1776,15 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

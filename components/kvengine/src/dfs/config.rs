@@ -151,8 +151,11 @@ impl Config {
 #[serde(rename_all = "kebab-case")]
 pub struct AzureConfig {
     // Local fields — never overwritten at runtime by S3Override.
+    /// SAS connection string; AccountKey and UseDevelopmentStorage are
+    /// unsupported.
     pub connection_string: String,
     pub account_name: String,
+    /// Retained to reject legacy SharedKey configuration explicitly.
     pub account_key: String,
     pub container: String,
     pub endpoint: String,
