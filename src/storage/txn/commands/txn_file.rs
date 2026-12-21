@@ -440,6 +440,7 @@ impl TxnFileCommand {
             // next key has that key as a prefix.
             last_key.push(0);
             start = Key::from_raw(&last_key);
+            fail::fail_point!("txn::txn_file_after_memory_lock_scan_batch");
             super::check_command_batch_reschedule(LOCK_SCAN_BATCH_SIZE).await;
         }
     }

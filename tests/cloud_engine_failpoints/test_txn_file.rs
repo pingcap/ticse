@@ -30,11 +30,11 @@ use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
     client::{ClusterClient, ClusterClientOptions, RequestOptions, TxnMutations, TxnWriteMethod},
     oss::prepare_dfs,
-    util::Mutation,
+    util::{Mutation, scan_locks_from_storage},
 };
 use test_pd_client::PdWrapper;
-use tikv_util::time::Instant;
-use txn_types::{Lock, LockType, TimeStamp};
+use tikv_util::{defer, time::Instant};
+use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::cases::cfg_notify_once;
 
@@ -110,6 +110,252 @@ fn test_txn_file_resolve_lock_retries_after_stale_missing_snapshot() {
     assert_eq!(client.get_key_version(&key, u64::MAX).unwrap(), Some(value));
 
     fail::remove(before_schedule_fp);
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_txn_file_latch_blocks_conflicting_memory_lock_between_batches() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("txn-file-memory-lock-between-batches");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.pessimistic_txn.pipelined = true;
+        conf.pessimistic_txn.in_memory = Some(true);
+        conf.storage.scheduler_worker_pool_size = 4;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+
+    let left = txn_file_key(0);
+    let right = txn_file_key(100);
+    let gap = txn_file_key(5);
+    let region = client.get_region_by_key(&left);
+    assert_eq!(client.get_region_id(&right), region.id);
+    let mut ctx = client.new_rpc_ctx(region.id, &left).unwrap();
+    ctx.set_max_execution_duration_ms(60_000);
+    let rpc = client.get_kv_client(ctx.get_peer().get_store_id());
+    let make_lock_request = |keys: &[Vec<u8>], start_ts: TimeStamp, for_update_ts: TimeStamp| {
+        let mut req = kvrpcpb::PessimisticLockRequest::new();
+        req.set_context(ctx.clone());
+        req.set_mutations(
+            keys.iter()
+                .map(|key| {
+                    let mut mutation = kvrpcpb::Mutation::new();
+                    mutation.set_op(kvrpcpb::Op::PessimisticLock);
+                    mutation.set_key(key.clone());
+                    mutation
+                })
+                .collect(),
+        );
+        req.set_primary_lock(keys[0].clone());
+        req.set_start_version(start_ts.into_inner());
+        req.set_for_update_ts(for_update_ts.into_inner());
+        req.set_lock_ttl(120_000);
+        req.set_wait_timeout(-1);
+        req
+    };
+    let timeout = |secs| grpcio::CallOption::default().timeout(Duration::from_secs(secs));
+
+    // Seed 65 memory-only locks inside the sparse file range so the scan
+    // must continue past its first 64-key batch.
+    let initial_keys = (10..=74).map(txn_file_key).collect::<Vec<_>>();
+    let initial_ts = client.get_ts();
+    let initial_for_update_ts = client.get_ts();
+    let resp = rpc
+        .kv_pessimistic_lock_opt(
+            &make_lock_request(&initial_keys, initial_ts, initial_for_update_ts),
+            timeout(10),
+        )
+        .unwrap();
+    assert!(
+        !resp.has_region_error() && resp.get_errors().is_empty(),
+        "{:?}",
+        resp
+    );
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    {
+        let locks = txn_ext.pessimistic_locks.read();
+        assert_eq!(locks.len(), initial_keys.len());
+        for key in &initial_keys {
+            let (lock, deleted) = locks.get(&Key::from_raw(key)).unwrap();
+            assert_eq!(lock.start_ts, initial_ts);
+            assert!(!deleted);
+        }
+    }
+    let (persisted, _) = scan_locks_from_storage(&cluster, &region, None, None, 1);
+    assert!(persisted.is_empty());
+
+    let file_ts = client.get_ts();
+    let file_keys = [left.clone(), right.clone()];
+    let value = Bytes::from_static(b"file-value");
+    let file_muts = block_on(TxnMutations::build(
+        file_keys
+            .iter()
+            .map(|key| Mutation {
+                key: Bytes::from(key.clone()),
+                value: value.clone(),
+                op: kvrpcpb::Op::Put,
+                ..Default::default()
+            })
+            .collect(),
+        vec![],
+        TxnWriteMethod::FileBased,
+        client.txn_file_helper(),
+    ))
+    .unwrap();
+    let mut prewrite = kvrpcpb::PrewriteRequest::new();
+    prewrite.set_context(ctx.clone());
+    prewrite.set_primary_lock(left.clone());
+    prewrite.set_start_version(file_ts.into_inner());
+    prewrite.set_lock_ttl(120_000);
+    prewrite.set_min_commit_ts(file_ts.into_inner() + 1);
+    file_muts.set_prewrite_req(&mut prewrite);
+    assert!(prewrite.get_mutations().is_empty());
+    assert!(!prewrite.get_txn_file_chunks().is_empty());
+
+    let gap_ts = client.get_ts();
+    let gap_for_update_ts = client.get_ts();
+    let gap_request = make_lock_request(std::slice::from_ref(&gap), gap_ts, gap_for_update_ts);
+    let contender_ts = client.get_ts();
+    let contender_for_update_ts = client.get_ts();
+    let contender_request = make_lock_request(
+        std::slice::from_ref(&left),
+        contender_ts,
+        contender_for_update_ts,
+    );
+    let timer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    thread::scope(|scope| {
+        let (arrival, scan_guard) = cfg_notify_once("txn::txn_file_after_memory_lock_scan_batch");
+        let prewrite_rpc = rpc.clone();
+        let file = scope.spawn(move || prewrite_rpc.kv_prewrite_opt(&prewrite, timeout(60)));
+        let resume = timer
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), arrival).await })
+            .expect("file prewrite should reach the scan batch boundary")
+            .unwrap();
+
+        // A key behind the scan cursor may be locked if it is absent from
+        // the file. This also proves the read guard has been released.
+        let resp = rpc
+            .kv_pessimistic_lock_opt(&gap_request, timeout(10))
+            .unwrap();
+        assert!(
+            !resp.has_region_error() && resp.get_errors().is_empty(),
+            "{:?}",
+            resp
+        );
+        {
+            let locks = txn_ext.pessimistic_locks.read();
+            let (lock, deleted) = locks.get(&Key::from_raw(&gap)).unwrap();
+            assert_eq!(lock.start_ts, gap_ts);
+            assert!(!deleted);
+            assert_eq!(locks.len(), initial_keys.len() + 1);
+        }
+        assert!(!file.is_finished());
+        assert!(
+            cluster
+                .get_snap(node_ids[0], &left)
+                .get_lock_txn_file(file_ts.into_inner())
+                .is_none()
+        );
+
+        // A key in the file must wait on the scheduler latch even though
+        // the scan has also passed that key.
+        let latch_fp = "txn_scheduler_acquire_fail";
+        let (latch_tx, latch_rx) = std::sync::mpsc::channel();
+        fail::cfg_callback(latch_fp, move || {
+            let _ = latch_tx.send(());
+        })
+        .unwrap();
+        defer!(fail::remove(latch_fp));
+        let contender_rpc = rpc.clone();
+        let contender = scope
+            .spawn(move || contender_rpc.kv_pessimistic_lock_opt(&contender_request, timeout(60)));
+        latch_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("conflicting request should wait on the txn-file latch");
+        assert!(!contender.is_finished());
+        assert!(
+            txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&Key::from_raw(&left))
+                .is_none()
+        );
+
+        // Complete prewrite. The woken contender must see the applied file
+        // lock and return a key error instead of adding its own memory lock.
+        resume.send(()).unwrap();
+        drop(scan_guard);
+        let resp = file.join().unwrap().unwrap();
+        assert!(
+            !resp.has_region_error() && resp.get_errors().is_empty(),
+            "{:?}",
+            resp
+        );
+        let resp = contender.join().unwrap().unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(resp.get_errors().len(), 1, "{:?}", resp);
+        let err = &resp.get_errors()[0];
+        assert!(err.has_locked(), "{:?}", err);
+        let lock = err.get_locked();
+        assert_eq!(lock.get_key(), left.as_slice());
+        assert_eq!(lock.get_lock_version(), file_ts.into_inner());
+        assert!(lock.get_is_txn_file(), "{:?}", lock);
+        assert!(
+            txn_ext
+                .pessimistic_locks
+                .read()
+                .get(&Key::from_raw(&left))
+                .is_none()
+        );
+    });
+
+    // Finish all transactions and verify the file values and lock cleanup.
+    let mut commit = kvrpcpb::CommitRequest::new();
+    commit.set_context(ctx);
+    commit.set_keys(vec![left.clone()].into());
+    commit.set_start_version(file_ts.into_inner());
+    commit.set_commit_version(client.get_ts().into_inner());
+    commit.set_is_txn_file(true);
+    let resp = rpc.kv_commit_opt(&commit, timeout(10)).unwrap();
+    assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
+    for (keys, start_ts, for_update_ts) in [
+        (initial_keys, initial_ts, initial_for_update_ts),
+        (vec![gap], gap_ts, gap_for_update_ts),
+    ] {
+        let errors = client
+            .kv_pessimistic_rollback(keys, start_ts, for_update_ts)
+            .unwrap();
+        assert!(errors.is_empty(), "{:?}", errors);
+    }
+    assert!(txn_ext.pessimistic_locks.read().is_empty());
+    assert!(
+        cluster
+            .get_snap(node_ids[0], &left)
+            .get_lock_txn_file(file_ts.into_inner())
+            .is_none()
+    );
+    let read_ts = client.get_ts().into_inner();
+    for key in file_keys {
+        assert_eq!(
+            client.get_key_version(&key, read_ts).unwrap(),
+            Some(value.to_vec())
+        );
+    }
     cluster.stop();
     oss.shutdown();
 }
