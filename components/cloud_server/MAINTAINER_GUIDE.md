@@ -496,13 +496,13 @@ IO metrics flusher.
   Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
-### Kubernetes disk capacity check
-On Kubernetes, startup checks disk capacity for the data dir.
-If capacity is too low, startup fails fast.
-
-Why this exists.
-- Prevents booting a pod before volumes are properly mounted.
-- Avoids silent data loss from running on ephemeral filesystem.
+### Kubernetes data volumes
+Before persisting the immutable directory layout, [startup](src/setup.rs)
+checks that extra directories use distinct disks, separate from the primary
+data directory, KV database and container root. The local device resolver
+groups partitions by parent disk when Linux sysfs exposes that mapping and
+otherwise uses the filesystem device number. The primary data directory
+retains its minimum capacity check before engine initialization.
 
 ### Panic regions and blacklist escalation
 cloud_server uses panic region files to build a blacklist.
