@@ -216,6 +216,8 @@ fn main() {
     config.logger_compatible_adjust();
 
     if is_config_check {
+        config.override_from_env();
+        config.adjust_dfs_config();
         validate_and_persist_config(&mut config, false);
         ensure_no_unrecognized_config(&unrecognized_keys);
         println!("config check successful");

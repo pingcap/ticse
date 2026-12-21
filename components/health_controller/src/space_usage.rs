@@ -167,7 +167,10 @@ impl DiskUsageChecker {
             }
         };
         // Check the disk space of kv engine.
-        let (disk_cap, disk_avail) = match disk::get_disks_stats(&self.kvdb_paths) {
+        let (disk_cap, disk_avail) = match disk::get_disks_stats_with_observer(
+            &self.kvdb_paths,
+            crate::metrics::report_kv_disk_space,
+        ) {
             Err(e) => {
                 error!(
                     "get disk stat for kv store failed";
