@@ -7,6 +7,7 @@ mod test_cdc;
 mod test_cold_region;
 mod test_columnar;
 mod test_drop_table;
+mod test_fts;
 mod test_jepsen;
 mod test_load_data;
 mod test_native_br;
@@ -45,7 +46,7 @@ use kvengine::{
     dfs::{self, Dfs, FileType},
     table::{
         file::InMemFile,
-        schema_file::{SchemaFile, build_schema_file},
+        schema_file::{Schema, SchemaFile, build_schema_file},
     },
 };
 use kvproto::metapb::Store;
@@ -112,6 +113,7 @@ pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
 
 lazy_static::lazy_static! {
     pub static ref WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref FTS_QUERY_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TXN_FILE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MOVE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MERGE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -639,37 +641,45 @@ async fn create_new_keyspace(
             locked,
         )
         .await;
-    // Setup schema file to stores
-    // TODO: support tables with schema enabled created dynamically.
-    let keyspace_meta = keyspace_manager.get_keyspace_meta(new_keyspace).unwrap();
-    let stores = pd_client.get_all_stores(true).unwrap();
-    if !keyspace_meta.schemas().is_empty() {
-        let schema_version = 10;
-        let schema_data: Bytes =
-            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0).into();
-        let schema_file_id = pd_client.alloc_id().unwrap();
-        fs.create(
-            schema_file_id,
-            schema_data.clone(),
-            dfs::Options::default().with_type(FileType::Schema),
-        )
-        .await
-        .unwrap();
-        let schema_file =
-            SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
-        // Setup schema file to stores.
-        broadcast_schema_file_request_and_check(
-            &stores,
-            new_keyspace,
-            &schema_file,
-            Duration::from_secs(30),
-        )
-        .await;
-    }
+    let schemas = keyspace_manager
+        .get_keyspace_meta(new_keyspace)
+        .unwrap()
+        .schemas();
+    install_schemas(pd_client, fs, new_keyspace, schemas).await;
     KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
     TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
 
     (new_keyspace, lock)
+}
+
+async fn install_schemas(
+    pd_client: &TestPdClient,
+    fs: &dyn Dfs,
+    keyspace_id: u32,
+    schemas: Vec<Schema>,
+) {
+    if schemas.is_empty() {
+        return;
+    }
+    let schema_version = 10;
+    let data: Bytes = build_schema_file(keyspace_id, schema_version, schemas, 0).into();
+    let file_id = pd_client.alloc_id().unwrap();
+    fs.create(
+        file_id,
+        data.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+    )
+    .await
+    .unwrap();
+    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(file_id, data))).unwrap();
+    let stores = pd_client.get_all_stores(true).unwrap();
+    broadcast_schema_file_request_and_check(
+        &stores,
+        keyspace_id,
+        &schema_file,
+        Duration::from_secs(30),
+    )
+    .await;
 }
 
 pub fn gen_row_key_suffix(i: usize) -> Vec<u8> {
