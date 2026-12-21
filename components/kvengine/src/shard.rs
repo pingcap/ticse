@@ -130,7 +130,7 @@ pub struct Shard {
 
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
-    pub(crate) compacting: AtomicBool, // for statistics only
+    compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
@@ -2268,6 +2268,11 @@ impl Shard {
 
     pub fn is_compacting(&self) -> bool {
         load_bool(&self.compacting)
+    }
+
+    /// Sets the compaction status reported in shard statistics.
+    pub(crate) fn set_compacting(&self, compacting: bool) {
+        store_bool(&self.compacting, compacting);
     }
 
     /// Check whether to trigger GC-related compaction.

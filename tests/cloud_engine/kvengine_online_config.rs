@@ -45,6 +45,51 @@ fn get_config(status_addr: String) -> serde_json::Value {
 }
 
 #[test]
+fn test_compaction_demand_metrics_are_exported_in_both_routing_modes() {
+    use std::num::NonZeroUsize;
+
+    let nodes = alloc_node_id_vec(2);
+    let local_first = nodes[1];
+    let cluster = ServerCluster::new(nodes.clone(), move |node, cfg| {
+        cfg.kvengine.num_local_compactors = (node == local_first).then_some(NonZeroUsize::MIN);
+        cfg.dfs.remote_compactor_addr.clear();
+        cfg.server.simplify_metrics = true;
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let client = hyper::Client::new();
+        for node in nodes {
+            for encoding in ["identity", "gzip"] {
+                let req = hyper::Request::get(format!("http://{}/metrics", cluster.status_addr(node)))
+                    .header(hyper::header::ACCEPT_ENCODING, encoding)
+                    .body(hyper::Body::empty())
+                    .unwrap();
+                let response = client.request(req).await.unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::OK);
+                let gzip = response.headers().get(hyper::header::CONTENT_ENCODING)
+                    .is_some_and(|header| header == "gzip");
+                assert_eq!(gzip, encoding == "gzip");
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                if gzip {
+                    assert!(body.starts_with(&[0x1f, 0x8b]));
+                    continue;
+                }
+                let metrics = std::str::from_utf8(&body).unwrap();
+                let series: Vec<_> = metrics.lines()
+                    .filter(|line| line.starts_with("tikv_server_pending_tasks") || line.starts_with("tikv_server_running_tasks"))
+                    .collect();
+                assert_eq!(series, [
+                    r#"tikv_server_pending_tasks{workload_type="compaction"} 0"#,
+                    r#"tikv_server_pending_tasks_oldest_age_seconds{workload_type="compaction"} 0"#,
+                    r#"tikv_server_running_tasks{location="local",workload_type="compaction"} 0"#,
+                    r#"tikv_server_running_tasks{location="remote",workload_type="compaction"} 0"#,
+                ]);
+            }
+        }
+    });
+}
+
+#[test]
 fn test_online_compaction_route_is_applied_and_persisted() {
     let nodes = alloc_node_id_vec(1);
     let node = nodes[0];

@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -57,6 +58,9 @@ pub struct Options {
 
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
+    /// Enables local-first background compaction with the requested local
+    /// limit.
+    pub num_local_compactors: Option<NonZeroUsize>,
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
@@ -171,6 +175,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
+            num_local_compactors: None,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),
