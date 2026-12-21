@@ -1806,7 +1806,7 @@ impl Shard {
                     .map(|f| !f.tables_with_columnar().is_empty())
                     .unwrap_or(false)
                     && !shard_data.columnar_table_ids.is_empty()
-                    && shard_data.has_selectable_columnar_major_files()
+                    && !shard_data.get_all_columnar_files().is_empty()
             }
         }
     }
@@ -1840,21 +1840,24 @@ impl Shard {
                     return;
                 }
             }
-            *self.compaction_priority.write().unwrap() = if !is_columnar {
-                Some(CompactionPriority::Major {
-                    score: 2.0,
-                    is_manual: true,
-                })
-            } else {
-                Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add: vec![],
-                    table_ids_to_clear: vec![],
-                    is_manual: true,
-                    schema_version: data.schema_file.as_ref().unwrap().get_version(),
-                })
-            };
-            return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            if !is_columnar || data.has_selectable_columnar_major_files() {
+                *self.compaction_priority.write().unwrap() = if !is_columnar {
+                    Some(CompactionPriority::Major {
+                        score: 2.0,
+                        is_manual: true,
+                    })
+                } else {
+                    Some(CompactionPriority::ColumnarMajor {
+                        table_ids_to_add: vec![],
+                        table_ids_to_clear: vec![],
+                        is_manual: true,
+                        schema_version: data.schema_file.as_ref().unwrap().get_version(),
+                    })
+                };
+                return;
+            }
+        }
+        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
             .expect("check destroy-range readiness")
         {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
@@ -2792,6 +2795,14 @@ impl Shard {
     /// Schedule one rewrite of the shard's entire L2, using cached file
     /// properties.
     pub fn check_need_columnar_gc(&self, gc_safe_point: u64) -> bool {
+        self.check_need_columnar_gc_inner(None, gc_safe_point)
+    }
+
+    pub fn check_need_columnar_gc_with_meta(&self, meta: &ShardMeta, gc_safe_point: u64) -> bool {
+        self.check_need_columnar_gc_inner(Some(meta), gc_safe_point)
+    }
+
+    fn check_need_columnar_gc_inner(&self, meta: Option<&ShardMeta>, gc_safe_point: u64) -> bool {
         if !self.opt.enable_columnar_gc
             || !self.ready_to_compact()
             || self.is_compacting()
@@ -2801,8 +2812,28 @@ impl Shard {
             return false;
         }
         let data = self.get_data();
-        if !self.needs_columnar_l2_gc(&data, gc_safe_point) {
+        if meta.is_some_and(|m| {
+            m.ver != self.ver
+                || !m.schema.is_valid()
+                || m.schema.file_ver() != data.schema_version
+                || data.schema_file_id() != Some(m.schema.file_id())
+                || m.columnar_l2_snap_version != data.col_levels.l2_snap_version
+                || m.columnar_table_ids != data.columnar_table_ids
+        }) || !self.needs_columnar_l2_gc(&data, gc_safe_point)
+        {
             return false;
+        }
+        if let Some(m) = meta {
+            let l2 = &data.col_levels.levels[2].files;
+            let mut meta_l2 = m
+                .files
+                .iter()
+                .filter(|(_, fm)| fm.is_columnar_file() && fm.level == 2);
+            if meta_l2.clone().count() != l2.len()
+                || !meta_l2.all(|(id, _)| l2.iter().any(|f| f.id() == *id))
+            {
+                return false;
+            }
         }
         let mut priority = self.compaction_priority.write().unwrap();
         if priority.is_some() {
@@ -2934,6 +2965,7 @@ impl Shard {
             || self.opt.ignore_columnar_table_load
             || !self.ready_to_compact()
             || self.is_compacting()
+            || self.has_compaction_priority()
             || meta.ver != self.ver
             || !meta.schema.is_valid()
             || !meta.unconverted_l0s.is_empty()

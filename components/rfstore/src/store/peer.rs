@@ -4256,6 +4256,10 @@ impl Peer {
                 || cs.has_clear_columnar_with_restore_version()
                 || cs.has_columnar_compaction()
                 || cs.has_ingest_files()
+                || cs.has_destroy_range()
+                || cs.has_truncate_ts()
+                || cs.has_trim_over_bound()
+                || cs.has_restore_shard()
         });
         let is_urgent = is_request_urgent(&req);
 
