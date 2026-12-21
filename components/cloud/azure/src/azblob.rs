@@ -1,14 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{env, io, str::FromStr, sync::Arc};
+// Modifications Copyright 2022 PingCAP, Inc.
+
+use std::{env, io, num::NonZero, sync::Arc};
 
 use async_trait::async_trait;
-use azure_core::new_http_client;
-use azure_identity::{ClientSecretCredential, TokenCredentialOptions};
-use azure_storage::{
-    CloudLocation, ConnectionString, ConnectionStringBuilder, EndpointProtocol, StorageCredentials,
+use azure_core::credentials::Secret;
+use azure_identity::ClientSecretCredential;
+use azure_storage_blob::{
+    BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
+    models::{AccessTier, BlockBlobClientUploadOptions},
 };
-use azure_storage_blobs::prelude::*;
-use bytes::Bytes;
 use cloud::blob::{
     BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty, none_to_empty,
 };
@@ -18,12 +19,13 @@ use futures_util::{
     stream,
 };
 pub use kvproto::brpb::{AzureBlobStorage as InputConfig, CloudDynamic};
-use oauth2::{ClientId, ClientSecret};
 use tikv_util::{
     debug,
     stream::{RetryError, retry},
 };
 use tokio::time::{Duration, timeout};
+
+use crate::token_credentials::default_credentials::DefaultAzureCredential;
 
 const ENV_CLIENT_ID: &str = "AZURE_CLIENT_ID";
 const ENV_TENANT_ID: &str = "AZURE_TENANT_ID";
@@ -37,9 +39,9 @@ const ENV_SHARED_KEY: &str = "AZURE_STORAGE_KEY";
 /// client_secret:  $AZURE_CLIENT_SECRET,
 #[derive(Clone, Debug)]
 struct CredentialInfo {
-    client_id: ClientId,
+    client_id: String,
     tenant_id: String,
-    client_secret: ClientSecret,
+    client_secret: Secret,
 }
 
 #[derive(Clone)]
@@ -86,8 +88,7 @@ impl Config {
             env::var(ENV_CLIENT_SECRET).ok(),
         ) {
             if !(client_id.is_empty() || tenant_id.is_empty() || client_secret.is_empty()) {
-                let client_id = ClientId::new(client_id);
-                let client_secret = ClientSecret::new(client_secret);
+                let client_secret = Secret::new(client_secret);
                 return Some(CredentialInfo {
                     client_id,
                     tenant_id,
@@ -155,44 +156,34 @@ impl Config {
         }
     }
 
-    pub fn parse_plaintext_account_url(&self) -> Option<String> {
-        if let (Some(account_name), Some(shared_key)) =
-            (self.account_name.as_ref(), self.shared_key.as_ref())
+    // Backup requests supply both fields. Only send the process credential to
+    // the public Blob endpoint derived from a valid storage account name.
+    fn identity_endpoint(&self) -> io::Result<url::Url> {
+        let account = self.get_account_name()?;
+        if !(3..=24).contains(&account.len())
+            || !account
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         {
-            let blob_endpoint = match self.bucket.endpoint.as_ref() {
-                Some(s) => s.to_string(),
-                None => format!("https://{}.blob.core.windows.net", account_name),
-            };
-            Some(
-                ConnectionStringBuilder::new()
-                    .account_name(account_name)
-                    .account_key(shared_key)
-                    .blob_endpoint(&blob_endpoint)
-                    .build(),
-            )
-        } else {
-            None
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Azure storage account name",
+            ));
         }
-    }
-
-    pub fn parse_env_plaintext_account_url(&self) -> Option<String> {
-        if let (Some(account_name), Some(shared_key)) =
-            (self.env_account_name.as_ref(), self.env_shared_key.as_ref())
+        let endpoint = url::Url::parse(&format!("https://{account}.blob.core.windows.net"))
+            .map_err(io::Error::other)?;
+        if self
+            .bucket
+            .endpoint
+            .as_ref()
+            .is_some_and(|requested| url::Url::parse(requested).as_ref() != Ok(&endpoint))
         {
-            let blob_endpoint = match self.bucket.endpoint.as_ref() {
-                Some(s) => s.to_string(),
-                None => format!("https://{}.blob.core.windows.net", account_name),
-            };
-            Some(
-                ConnectionStringBuilder::new()
-                    .account_name(account_name)
-                    .account_key(shared_key)
-                    .blob_endpoint(&blob_endpoint)
-                    .build(),
-            )
-        } else {
-            None
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected the account's Azure Blob endpoint",
+            ));
         }
+        Ok(endpoint)
     }
 }
 
@@ -231,10 +222,12 @@ impl RetryError for RequestError {
 }
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
+// Match restore's read budget (2 MiB at 8 KiB/s), independent of slow uploads.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(256);
 
 /// A helper for uploading a large file to Azure storage.
 struct AzureUploader {
-    client_builder: Arc<dyn ContainerBuilder>,
+    container_client: Arc<BlobContainerClient>,
     name: String,
 
     storage_class: AccessTier,
@@ -243,9 +236,9 @@ struct AzureUploader {
 impl AzureUploader {
     /// Creates a new uploader with a given target location and upload
     /// configuration.
-    fn new(client_builder: Arc<dyn ContainerBuilder>, config: &Config, name: String) -> Self {
+    fn new(container_client: Arc<BlobContainerClient>, config: &Config, name: String) -> Self {
         AzureUploader {
-            client_builder,
+            container_client,
             name,
 
             storage_class: Self::parse_storage_class(none_to_empty(
@@ -255,7 +248,11 @@ impl AzureUploader {
     }
 
     fn parse_storage_class(storage_class: String) -> AccessTier {
-        AccessTier::from_str(storage_class.as_str()).unwrap_or(AccessTier::Hot)
+        match storage_class.as_str() {
+            "Cool" => AccessTier::Cool,
+            "Archive" => AccessTier::Archive,
+            _ => AccessTier::Hot,
+        }
     }
 
     /// Executes the upload process.
@@ -267,6 +264,7 @@ impl AzureUploader {
         // upload the entire data.
         let mut data = Vec::with_capacity(est_len as usize);
         reader.read_to_end(&mut data).await?;
+        let data = azure_core::Bytes::from(data);
         retry(|| self.upload(&data)).await?;
         Ok(())
     }
@@ -275,16 +273,17 @@ impl AzureUploader {
     ///
     /// This should be used only when the data is known to be short, and thus
     /// relatively cheap to retry the entire upload.
-    async fn upload(&self, data: &[u8]) -> Result<(), RequestError> {
+    async fn upload(&self, data: &azure_core::Bytes) -> Result<(), RequestError> {
         let timeout_res = timeout(Self::get_timeout(), async {
-            self.client_builder
-                .get_client()
-                .await
-                .map_err(|e| e.to_string())?
-                .blob_client(&self.name)
-                .put_block_blob(data.to_vec())
-                .access_tier(self.storage_class)
-                .await?;
+            let blob = crate::blob_client(&self.container_client, &self.name).block_blob_client();
+            let options = BlockBlobClientUploadOptions {
+                tier: Some(self.storage_class.clone()),
+                // Preserve a single Put Blob request rather than SDK-managed block uploads.
+                parallel: NonZero::new(1),
+                partition_size: NonZero::new((data.len() as u64).max(1)),
+                ..Default::default()
+            };
+            blob.upload(data.clone().into(), Some(options)).await?;
             Ok(())
         })
         .await;
@@ -318,46 +317,12 @@ impl AzureUploader {
     }
 }
 
-// If use azure AD to access the azure blob, wrap the client builder.
-#[async_trait]
-trait ContainerBuilder: 'static + Send + Sync {
-    async fn get_client(&self) -> io::Result<Arc<ContainerClient>>;
-}
-
-struct SharedKeyContainerBuilder {
-    container_client: Arc<ContainerClient>,
-}
-
-#[async_trait]
-impl ContainerBuilder for SharedKeyContainerBuilder {
-    async fn get_client(&self) -> io::Result<Arc<ContainerClient>> {
-        Ok(self.container_client.clone())
-    }
-}
-
-struct TokenCredContainerBuilder {
-    container_client: Arc<ContainerClient>,
-}
-
-impl TokenCredContainerBuilder {
-    fn new(container_client: Arc<ContainerClient>) -> Self {
-        Self { container_client }
-    }
-}
-
-#[async_trait]
-impl ContainerBuilder for TokenCredContainerBuilder {
-    async fn get_client(&self) -> io::Result<Arc<ContainerClient>> {
-        Ok(self.container_client.clone())
-    }
-}
-
 const STORAGE_NAME: &str = "azure";
 
 #[derive(Clone)]
 pub struct AzureStorage {
     config: Config,
-    client_builder: Arc<dyn ContainerBuilder>,
+    container_client: Arc<BlobContainerClient>,
 }
 
 impl AzureStorage {
@@ -370,51 +335,41 @@ impl AzureStorage {
     }
 
     pub fn new(config: Config) -> io::Result<AzureStorage> {
-        // priority: explicit shared key > env Azure AD > env shared key
-        if let Some(connection_string) = config.parse_plaintext_account_url() {
-            let bucket = (*config.bucket.bucket).to_owned();
-            let container_client =
-                container_client_from_connection_string(&connection_string, bucket)?;
-            let client_builder = Arc::new(SharedKeyContainerBuilder { container_client });
-            Ok(AzureStorage {
-                config,
-                client_builder,
-            })
-        } else if let Some(credential_info) = config.credential_info.as_ref() {
-            let bucket = (*config.bucket.bucket).to_owned();
-            let account_name = config.get_account_name()?;
-            let http_client = new_http_client();
-            let cred = ClientSecretCredential::new(
-                http_client,
-                credential_info.tenant_id.clone(),
-                credential_info.client_id.to_string(),
-                credential_info.client_secret.secret().to_owned(),
-                TokenCredentialOptions::default(),
-            );
-            let credentials = StorageCredentials::token_credential(Arc::new(cred));
-            let container_client =
-                Arc::new(ClientBuilder::new(account_name, credentials).container_client(bucket));
-            let client_builder = Arc::new(TokenCredContainerBuilder::new(container_client));
-            // get token later
-            Ok(AzureStorage {
-                config,
-                client_builder,
-            })
-        } else if let Some(connection_string) = config.parse_env_plaintext_account_url() {
-            let bucket = (*config.bucket.bucket).to_owned();
-            let container_client =
-                container_client_from_connection_string(&connection_string, bucket)?;
-            let client_builder = Arc::new(SharedKeyContainerBuilder { container_client });
-            Ok(AzureStorage {
-                config,
-                client_builder,
-            })
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "credential info not found".to_owned(),
-            ))
+        // An explicit key used to take precedence over identity credentials;
+        // an environment key did not take precedence over a client secret.
+        if config.shared_key.is_some()
+            || (config.credential_info.is_none() && config.env_shared_key.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Azure SharedKey authentication is unsupported; remove shared_key/AZURE_STORAGE_KEY and configure Azure identity credentials",
+            ));
         }
+        let info = config.credential_info.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "credential info not found")
+        })?;
+        let endpoint = config.identity_endpoint()?;
+        let credential = ClientSecretCredential::new(
+            &info.tenant_id,
+            info.client_id.clone(),
+            info.client_secret.clone(),
+            None,
+        )
+        .map_err(io::Error::other)?;
+        let client = BlobServiceClient::new(
+            endpoint,
+            Some(DefaultAzureCredential::environment_only(credential)),
+            Some(BlobServiceClientOptions {
+                client_options: crate::blob_client_options()?,
+                ..Default::default()
+            }),
+        )
+        .map_err(io::Error::other)?
+        .blob_container_client(&config.bucket.bucket);
+        Ok(AzureStorage {
+            config,
+            container_client: Arc::new(client),
+        })
     }
 
     fn maybe_prefix_key(&self, key: &str) -> String {
@@ -432,90 +387,18 @@ impl AzureStorage {
         let name = self.maybe_prefix_key(name);
         debug!("read file from Azure storage"; "key" => %name);
         let t = async move {
-            let blob_client = self.client_builder.get_client().await?.blob_client(name);
-
-            let builder = if let Some(r) = range {
-                blob_client.get().range(r)
-            } else {
-                blob_client.get()
-            };
-
-            let mut stream = builder.into_stream();
-            let mut data = Vec::new();
-            while let Some(value) = stream.next().await {
-                let response = value
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e)))?;
-                let chunk =
-                    response.data.collect().await.map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e))
-                    })?;
-                data.extend_from_slice(&chunk);
-            }
-            Ok(Bytes::from(data))
+            let blob_client = crate::blob_client(&self.container_client, &name);
+            let options =
+                crate::download_options(range.map(Into::into), DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT);
+            let response = blob_client
+                .download(Some(options))
+                .await
+                .map_err(io::Error::other)?;
+            response.body.collect().await.map_err(io::Error::other)
         };
         let k = stream::once(t);
         let t = k.boxed().into_async_read();
         Box::new(t)
-    }
-}
-
-fn container_client_from_connection_string(
-    connection_string: &str,
-    container_name: String,
-) -> io::Result<Arc<ContainerClient>> {
-    let connection_string = ConnectionString::new(connection_string)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e)))?;
-    if connection_string.use_development_storage == Some(true) {
-        return Ok(Arc::new(
-            ClientBuilder::emulator().container_client(container_name),
-        ));
-    }
-    let account_name = connection_string.account_name.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "account name cannot be empty to access azure blob storage",
-        )
-    })?;
-    let credentials = connection_string
-        .storage_credentials()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e)))?;
-    let cloud_location = cloud_location_from_connection_string(&connection_string, account_name);
-    let container_client =
-        ClientBuilder::with_location(cloud_location, credentials).container_client(container_name);
-    Ok(Arc::new(container_client))
-}
-
-fn cloud_location_from_connection_string(
-    connection_string: &ConnectionString<'_>,
-    account_name: &str,
-) -> CloudLocation {
-    if let Some(blob_endpoint) = connection_string.blob_endpoint {
-        return CloudLocation::Custom {
-            account: account_name.to_string(),
-            uri: blob_endpoint.to_string(),
-        };
-    }
-    if connection_string.endpoint_suffix.is_some()
-        || connection_string.default_endpoints_protocol.is_some()
-    {
-        let protocol = match connection_string
-            .default_endpoints_protocol
-            .as_ref()
-            .unwrap_or(&EndpointProtocol::Https)
-        {
-            EndpointProtocol::Http => "http",
-            EndpointProtocol::Https => "https",
-        };
-        let endpoint_suffix = connection_string
-            .endpoint_suffix
-            .unwrap_or("core.windows.net");
-        return CloudLocation::Custom {
-            account: account_name.to_string(),
-            uri: format!("{protocol}://{account_name}.blob.{endpoint_suffix}"),
-        };
-    }
-    CloudLocation::Public {
-        account: account_name.to_string(),
     }
 }
 
@@ -534,7 +417,7 @@ impl BlobStorage for AzureStorage {
         let name = self.maybe_prefix_key(name);
         debug!("save file to Azure storage"; "key" => %name);
 
-        let uploader = AzureUploader::new(self.client_builder.clone(), &self.config, name);
+        let uploader = AzureUploader::new(self.container_client.clone(), &self.config, name);
 
         uploader.run(&mut reader, content_length).await
     }
@@ -550,7 +433,289 @@ impl BlobStorage for AzureStorage {
 
 #[cfg(test)]
 mod tests {
+    use azure_core::http::ClientOptions;
+
     use super::*;
+    use crate::connection_string::container_client_from_connection_string;
+
+    #[tokio::test]
+    async fn test_upload_preserves_single_put_and_sas_for_large_and_empty_objects() {
+        use std::sync::Mutex;
+
+        use azure_core::http::{
+            AsyncRawResponse, Body, HttpClient, Method, Request, Transport, headers::Headers,
+        };
+
+        #[derive(Debug, Default)]
+        struct RecordingTransport(Mutex<Vec<Request>>);
+
+        #[async_trait]
+        impl HttpClient for RecordingTransport {
+            async fn execute_request(
+                &self,
+                request: &Request,
+            ) -> azure_core::Result<AsyncRawResponse> {
+                self.0.lock().unwrap().push(request.clone());
+                Ok(AsyncRawResponse::from_bytes(201.into(), Headers::new(), ""))
+            }
+        }
+
+        for size in [0, 4 * 1024 * 1024 + 1, 17 * 1024 * 1024] {
+            let transport = Arc::new(RecordingTransport::default());
+            let container = container_client_from_connection_string(
+                "AccountName=account;SharedAccessSignature=sv=1&sig=test;BlobEndpoint=https://storage.example",
+                "container",
+                ClientOptions {
+                    transport: Some(Transport::new(transport.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let uploader = AzureUploader {
+                container_client: Arc::new(container),
+                name: "nested path/数据+?#%/blob".to_owned(),
+                storage_class: AccessTier::Hot,
+            };
+            let data = vec![42; size];
+            // An inaccurate estimate must not trigger multipart uploads.
+            uploader.run(&mut data.as_slice(), 0).await.unwrap();
+            let requests = transport.0.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = &requests[0];
+            assert_eq!(request.method(), Method::Put);
+            assert!(request.url().query_pairs().all(|(name, _)| name != "comp"));
+            assert_eq!(
+                request.headers().get_optional_str(&"x-ms-blob-type".into()),
+                Some("BlockBlob")
+            );
+            assert!(
+                request
+                    .headers()
+                    .get_optional_str(&"authorization".into())
+                    .is_none()
+            );
+            assert!(
+                request
+                    .url()
+                    .query_pairs()
+                    .any(|(name, value)| name == "sig" && value == "test")
+            );
+            match request.body() {
+                Body::Bytes(body) => assert_eq!(body.as_ref(), data.as_slice()),
+                Body::SeekableStream(_) => panic!("expected buffered upload"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_key_credentials_are_rejected() {
+        for (from_env, with_identity) in [(false, false), (false, true), (true, false)] {
+            let mut config = identity_config();
+            if !with_identity {
+                config.credential_info = None;
+            }
+            if from_env {
+                config.env_shared_key = Some(StringNonEmpty::static_str("secret-key"));
+            } else {
+                config.shared_key = Some(StringNonEmpty::static_str("secret-key"));
+            }
+            let error = AzureStorage::new(config).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(!error.to_string().contains("secret-key"));
+        }
+    }
+
+    fn identity_config() -> Config {
+        Config {
+            bucket: BucketConf::default(StringNonEmpty::static_str("container")),
+            account_name: Some(StringNonEmpty::static_str("account")),
+            shared_key: None,
+            credential_info: Some(CredentialInfo {
+                client_id: "client-id".to_owned(),
+                tenant_id: "tenant-id".to_owned(),
+                client_secret: "client-secret".into(),
+            }),
+            env_account_name: None,
+            env_shared_key: None,
+        }
+    }
+
+    #[test]
+    fn test_backup_identity_is_bound_to_the_account_endpoint() {
+        for (account, endpoint, allowed) in [
+            ("acct1", "https://acct1.blob.core.windows.net/", true),
+            ("acct1", "https://other.blob.core.windows.net", false),
+            (
+                "acct1",
+                "https://acct1.blob.core.windows.net.example.org",
+                false,
+            ),
+            ("acct1", "http://acct1.blob.core.windows.net", false),
+            ("acct1", "https://acct1.blob.core.windows.net:8443", false),
+            ("example.org/path", "", false),
+        ] {
+            let mut input = InputConfig::default();
+            input.set_bucket("container".into());
+            input.set_account_name(account.into());
+            input.set_endpoint(endpoint.into());
+            for mut config in [
+                Config::from_input(input.clone()).unwrap(),
+                Config::from_cloud_dynamic(&cloud_dynamic_from_input(input)).unwrap(),
+            ] {
+                config.credential_info = identity_config().credential_info;
+                let result = AzureStorage::new(config);
+                if allowed {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_client_secret_takes_precedence_over_environment_key() {
+        let mut config = identity_config();
+        config.env_shared_key = Some(StringNonEmpty::static_str("unused-secret-key"));
+        let storage = AzureStorage::new(config).unwrap();
+        assert_eq!(
+            storage.container_client.url().as_str(),
+            "https://account.blob.core.windows.net/container",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_backup_reader_releases_stalled_range_worker() {
+        use std::sync::Mutex;
+
+        use azure_core::http::{
+            AsyncRawResponse, HttpClient, Request, Transport, headers::Headers,
+        };
+        use tokio::sync::oneshot;
+
+        #[derive(Debug)]
+        struct StalledBody(Mutex<Option<oneshot::Sender<()>>>);
+
+        #[async_trait]
+        impl HttpClient for StalledBody {
+            async fn execute_request(
+                &self,
+                request: &Request,
+            ) -> azure_core::Result<AsyncRawResponse> {
+                assert_eq!(request.url().path(), "/container/backup%2Fdir%2F%2Ffile");
+                let mut headers = Headers::new();
+                // One byte beyond the first range forces an SDK background worker.
+                headers.insert("content-range", "bytes 0-16777215/16777217");
+                let guard = self.0.lock().unwrap().take().unwrap();
+                let body = stream::once(async move {
+                    let _guard = guard;
+                    std::future::pending().await
+                });
+                Ok(AsyncRawResponse::new(206.into(), headers, Box::pin(body)))
+            }
+        }
+
+        let (guard, dropped) = oneshot::channel();
+        let transport = StalledBody(Mutex::new(Some(guard)));
+        let mut options = crate::blob_client_options().unwrap();
+        options.transport = Some(Transport::new(Arc::new(transport)));
+        let container = container_client_from_connection_string(
+            "AccountName=account;SharedAccessSignature=sv=1&sig=test",
+            "container",
+            options,
+        )
+        .unwrap();
+        let mut config = identity_config();
+        config.bucket.prefix = Some(StringNonEmpty::static_str("/backup/"));
+        let storage = AzureStorage {
+            config,
+            container_client: Arc::new(container),
+        };
+        let mut reader = storage.get("dir//file/");
+        timeout(Duration::from_secs(1), reader.read(&mut [0]))
+            .await
+            .expect_err("the stalled read should hit the outer timeout");
+        drop(reader);
+        timeout(DOWNLOAD_TIMEOUT, dropped)
+            .await
+            .expect("range worker retained the response")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn test_upload_survives_sdk_read_timeout_and_obeys_operation_deadline() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::oneshot,
+        };
+
+        for elapsed in [
+            Duration::from_secs(61),
+            CONNECTION_TIMEOUT + Duration::from_secs(1),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (received_tx, received_rx) = oneshot::channel();
+            let (respond_tx, respond_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut buffer = [0; 1024];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.ends_with(b"\r\n\r\ndata") {
+                        break;
+                    }
+                }
+                received_tx.send(()).unwrap();
+                if respond_rx.await.unwrap() {
+                    socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            });
+            let container = container_client_from_connection_string(
+                &format!("BlobEndpoint=http://{address};SharedAccessSignature=sv=1&sig=test"),
+                "container",
+                crate::blob_client_options().unwrap(),
+            )
+            .unwrap();
+            let uploader = AzureUploader {
+                container_client: Arc::new(container),
+                name: "file".to_owned(),
+                storage_class: AccessTier::Hot,
+            };
+            let upload = tokio::spawn(async move {
+                uploader
+                    .upload(&azure_core::Bytes::from_static(b"data"))
+                    .await
+                    .map_err(io::Error::from)
+            });
+
+            // Wait for a real HTTP request before advancing only Tokio's clock.
+            timeout(Duration::from_secs(5), received_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::pause();
+            tokio::time::advance(elapsed).await;
+            tokio::task::yield_now().await;
+            tokio::time::resume();
+            let should_succeed = elapsed < CONNECTION_TIMEOUT;
+            respond_tx.send(should_succeed).unwrap();
+            let result = timeout(Duration::from_secs(5), upload)
+                .await
+                .unwrap()
+                .unwrap();
+            if should_succeed {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            }
+            server.await.unwrap();
+        }
+    }
 
     #[test]
     fn test_url_of_backend() {
@@ -634,31 +799,50 @@ mod tests {
         let mut input = InputConfig::default();
         input.set_account_name("devstoreaccount1".to_owned());
         input.set_bucket("test".to_owned());
-        input.set_shared_key("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==".to_owned());
         input.set_endpoint("http://127.0.0.1:10000/devstoreaccount1".to_owned());
         input.set_prefix("backup 01/prefix/".to_owned());
 
-        let storage = AzureStorage::from_input(input).unwrap();
+        let connection = env::var("AZURITE_CONNECTION_STRING")
+            .expect("set AZURITE_CONNECTION_STRING to a SAS connection string");
+        let storage = AzureStorage {
+            config: Config::from_input(input).unwrap(),
+            container_client: Arc::new(
+                container_client_from_connection_string(
+                    &connection,
+                    "test",
+                    crate::blob_client_options().unwrap(),
+                )
+                .unwrap(),
+            ),
+        };
         assert_eq!(storage.maybe_prefix_key("t"), "backup 01/prefix/t");
-        let mut magic_contents = String::new();
-        for _ in 0..4096 {
-            // 4 KiB
-            magic_contents
-                .push_str("qwertyuiopasdfghjklzxcvbnmQWERTYUIOPASDFGHJKLZXCVBNM1234567890\n");
+        // Exercise empty objects, the SDK's former 4 MiB upload boundary, and
+        // downloads spanning multiple 16 MiB ranges. Reuse the key to check overwrite.
+        for size in [0, 4, 4 * 1024 * 1024 + 1, 32 * 1024 * 1024 + 1] {
+            let contents: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let upload = contents.clone();
+            let stream = stream::once(async move { Ok(upload) })
+                .boxed()
+                .into_async_read();
+            let name = "nested path/数据+?#%/blob";
+            storage
+                .put(name, PutResource(Box::new(stream)), size as u64)
+                .await
+                .unwrap();
+            let mut actual = Vec::new();
+            storage.get(name).read_to_end(&mut actual).await.unwrap();
+            assert_eq!(actual, contents);
+            if size > 4 {
+                actual.clear();
+                let offset = size - 4;
+                storage
+                    .get_part(name, offset as u64, 4)
+                    .read_to_end(&mut actual)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, contents[offset..]);
+            }
         }
-        let size = magic_contents.len() as u64;
-        let stream = stream::once(async move { Ok(magic_contents) })
-            .boxed()
-            .into_async_read();
-        storage
-            .put("t", PutResource(Box::new(stream)), size)
-            .await
-            .unwrap();
-
-        let mut reader = storage.get("t");
-        let mut buf = Vec::new();
-        let get_size = reader.read_to_end(&mut buf).await.unwrap() as u64;
-        assert_eq!(get_size, size);
     }
 
     #[test]

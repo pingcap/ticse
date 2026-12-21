@@ -54,6 +54,10 @@ const MASTER_KEY_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(5);
 const MASTER_KEY_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MASTER_KEY_DECRYPT_TIMEOUT: Duration = Duration::from_secs(15);
 
+// The legacy OpenSSL binding initialized a missing AES-CTR IV to zero.
+// Keep the same bytes for existing exported keys with the new binding.
+const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
+
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
@@ -1124,8 +1128,13 @@ impl MasterKeyCore {
         let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; plain_text_len];
         rng.fill_bytes(&mut plain_text[..]);
-        let cipher_text =
-            symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
+        let cipher_text = symm::encrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&KEY_WRAP_ZERO_IV),
+            &plain_text,
+        )
+        .unwrap();
         EncryptionKey::new(cipher_text, plain_text, key_type)
     }
 
@@ -1170,8 +1179,13 @@ impl MasterKeyCore {
             }
         }
         let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
+        let plain_text = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &self.master_key,
+            Some(&KEY_WRAP_ZERO_IV),
+            &cipher_text,
+        )
+        .unwrap();
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -2551,6 +2565,33 @@ mod tests {
     }
 
     #[test]
+    fn test_aes_256_ctr_zero_iv_matches_legacy_none_iv_ciphertext() {
+        let key = [0x11; 32];
+        let data = b"compatibility-check-for-none-vs-zero-iv";
+        // Generated with openssl 0.10.72 using AES-256-CTR and a None IV.
+        // Keep this fixture to verify compatibility without calling the now-invalid
+        // API.
+        let legacy_cipher_text = [
+            0x43, 0x83, 0x62, 0xb8, 0x78, 0x70, 0x46, 0x22, 0xcf, 0x09, 0x95, 0x1c, 0xf1, 0x49,
+            0x6a, 0x5d, 0x20, 0x93, 0xcc, 0x25, 0x60, 0x97, 0x02, 0x4b, 0x46, 0x78, 0x86, 0x76,
+            0xbb, 0xf6, 0x68, 0x78, 0xbe, 0xaf, 0x6c, 0x08, 0xcc, 0xc6, 0xeb,
+        ];
+
+        let cipher_text = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&KEY_WRAP_ZERO_IV), data)
+            .expect("encrypt with zero iv");
+        assert_eq!(cipher_text, legacy_cipher_text);
+
+        let plain_text = symm::decrypt(
+            Cipher::aes_256_ctr(),
+            &key,
+            Some(&KEY_WRAP_ZERO_IV),
+            &legacy_cipher_text,
+        )
+        .expect("decrypt legacy ciphertext with zero iv");
+        assert_eq!(plain_text, data);
+    }
+
+    #[test]
     fn test_generate_data_key_id_fits_header_width() {
         let data_key_id = generate_data_key_id();
         assert!(data_key_id <= MAX_DATA_KEY_ID);
@@ -3439,7 +3480,7 @@ mod tests {
         let rewrapped_cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &rewrap_master_key.export(),
-            None,
+            Some(&KEY_WRAP_ZERO_IV),
             &data_key.plain_text,
         )
         .unwrap();
