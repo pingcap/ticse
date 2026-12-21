@@ -82,6 +82,7 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::DATA_CFS;
 use futures::prelude::*;
 use hex;
+use kvengine::cache_transfer::PointSamples;
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{ApiVersion, CommandPri, Context, GetRequest, IsolationLevel, KeyRange, LockInfo},
@@ -159,6 +160,14 @@ fn force_get_read_pool() -> bool {
     false
 }
 
+// Batch reads sample individual results. Single Get samples before dispatch
+// so only selected requests clone the sampler handle.
+fn sample_batch_point(samples: Option<&PointSamples>, region: u64, key: &Key, eligible: bool) {
+    if let Some(samples) = samples.filter(|s| eligible && s.should_sample()) {
+        samples.record(region, key);
+    }
+}
+
 /// [`Storage`](Storage) implements transactional KV APIs and raw KV APIs on a
 /// given [`Engine`]. An [`Engine`] provides low level KV functionality.
 /// [`Engine`] has multiple implementations. When a TiKV server is running, a
@@ -185,7 +194,7 @@ fn force_get_read_pool() -> bool {
 /// keys, which are saved directly to the engine without memcomparable- encoding
 /// and appending timestamp.
 pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
-    point_samples: Option<Arc<kvengine::cache_transfer::PointSamples>>,
+    point_samples: Option<Arc<PointSamples>>,
 
     // TODO: Too many Arcs, would be slow when clone.
     engine: E,
@@ -1093,12 +1102,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 if let Some(query_guard) = query_guard {
                                     query_guard.record();
                                 }
-                                if let Some(samples) = point_samples
-                                    .as_deref()
-                                    .filter(|s| fill_cache && v.is_ok() && s.should_sample())
-                                {
-                                    samples.record(peer.region_id, &key);
-                                }
+                                sample_batch_point(
+                                    point_samples.as_deref(),
+                                    peer.region_id,
+                                    &key,
+                                    fill_cache && v.is_ok(),
+                                );
                                 metrics::tls_collect_read_flow(
                                     peer,
                                     Some(key.as_encoded()),
@@ -1185,7 +1194,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             new_read_resource_tag(&ctx, load_based_split_enabled, || batch_get_cpu_tag(&keys));
         let resource_tag = self.resource_tag_factory.new_tag_from_infos(tag_infos);
         let concurrency_manager = self.concurrency_manager.clone();
-        let point_samples = self.point_samples.clone();
+        let fill_cache = !ctx.get_not_fill_cache();
+        let point_samples = self.point_samples.as_ref().filter(|_| fill_cache).cloned();
         let api_version = self.api_version;
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
@@ -1245,7 +1255,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             start_ts.into_inner(),
                             bypass_locks,
                             access_locks,
-                            !ctx.get_not_fill_cache(),
+                            fill_cache,
                             false,
                             runtime_config,
                         );
@@ -1260,11 +1270,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 .zip(keys)
                                 .enumerate()
                                 .filter(|&(i, (ref v, ref key))| {
-                                    if let Some(samples) = point_samples.as_deref().filter(|s| {
-                                        !ctx.get_not_fill_cache() && v.is_ok() && s.should_sample()
-                                    }) {
-                                        samples.record(peer.region_id, key);
-                                    }
+                                    sample_batch_point(point_samples.as_deref(), peer.region_id, key, v.is_ok());
                                     metrics::tls_collect_read_flow(
                                         peer,
                                         Some(key.as_encoded()),

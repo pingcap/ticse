@@ -18,7 +18,7 @@
 use std::{
     cell::Cell,
     collections::HashSet,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -40,12 +40,12 @@ const MAGIC: &[u8] = b"CKH1";
 const KEYS_PER_REGION: usize = 4;
 const HOT_KEYS_PER_REGION: usize = 2 * KEYS_PER_REGION;
 const MAX_KEY_BYTES: usize = 256;
-// Older CKH1 receivers accept this envelope and consume its first four keys.
+// Extra hints for hot Regions must fit the same message budget.
 const MAX_HINT_BYTES: usize = MAGIC.len() + KEYS_PER_REGION * (MAX_KEY_BYTES + 2);
 const SAMPLE_AGE: Duration = Duration::from_secs(10);
-/// Lifetime of speculative work and the interval for resending hints to the
-/// same peer.
-pub const HANDOFF_WINDOW: Duration = Duration::from_millis(500);
+// Time spent waiting for credit does not count against this limit.
+const PREFETCH_WORK_LIMIT: Duration = Duration::from_millis(500);
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const MAX_ITEM_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
@@ -305,13 +305,25 @@ impl HandoffPermit {
         Instant::now() >= self.deadline
     }
 
-    // Pace the blocking worker before issuing the read. Waiters recheck the
-    // balance on wake, so delayed timers cannot release another burst.
-    pub(crate) fn charge_read(&mut self, size: usize) -> bool {
+    /// Return true only when the worker may issue the file read. Probe for
+    /// a miss after taking the turn and after every wait, outside the budget
+    /// lock. A hit, contention or shutdown consumes no credit.
+    pub(crate) fn charge_read_if(
+        &mut self,
+        size: usize,
+        mut missing: impl FnMut() -> bool,
+    ) -> bool {
         let start = Instant::now();
         let _turn = self.budget.read_turn.lock();
-        let mut state = self.budget.state.lock();
-        while !state.stopped && !tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
+        loop {
+            if !missing() {
+                self.deadline += start.elapsed();
+                return false;
+            }
+            let mut state = self.budget.state.lock();
+            if state.stopped || tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
+                return false;
+            }
             let now = Instant::now();
             match state.charge_or_wait(size, now) {
                 Ok(cost) => {
@@ -326,11 +338,10 @@ impl HandoffPermit {
                     // Also notice memory pressure on very slow configurations.
                     self.budget
                         .shutdown
-                        .wait_for(&mut state, wait.min(HANDOFF_WINDOW));
+                        .wait_for(&mut state, wait.min(MEMORY_CHECK_INTERVAL));
                 }
             }
         }
-        false
     }
 }
 
@@ -387,7 +398,7 @@ impl CacheTransfer {
             budget: Arc::clone(&self.budget),
             region,
             unused: budget.reservation,
-            deadline: now + HANDOFF_WINDOW,
+            deadline: now + PREFETCH_WORK_LIMIT,
         })
     }
 }
@@ -417,7 +428,7 @@ impl Engine {
         self.fs.get_runtime().spawn_blocking(move || {
             fail::fail_point!("leader_cache_before_prefetch");
             for mut encoded in hint_keys(&hints[MAGIC.len()..]) {
-                if permit.expired() {
+                if permit.expired() || engine.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(raw) = decode_bytes(&mut encoded, false) else {
@@ -435,6 +446,7 @@ impl Engine {
                 let key = InnerKey::from_outer_key(&raw);
                 for (level, sst) in handoff_tables(shard, key) {
                     if sst.prefetch_point(key, level, &mut permit).is_err() {
+                        crate::metrics::LEADER_CACHE_READ_ERRORS.inc();
                         break;
                     }
                 }
@@ -462,13 +474,7 @@ impl Engine {
     /// Resolve the physical data block for a point in a compacted test Region.
     pub fn test_point_block_key(&self, region: u64, key: &[u8]) -> Option<BlockCacheKey> {
         let key = InnerKey::from_outer_key(key);
-        let shard = self.get_shard(region)?;
-        let data = shard.get_data();
-        let sst = data.cfs[WRITE_CF]
-            .levels
-            .iter()
-            .filter_map(|l| l.get_table(key))
-            .find(|sst| sst.smallest() <= key)?;
+        let (_, sst) = handoff_tables(self.get_shard(region)?, key).next()?;
         let index = sst.try_load_index(true).unwrap();
         let addr = index.get_block_addr(index.point_block_pos(key)?);
         Some(BlockCacheKey::new(addr.origin_fid, addr.origin_off))
@@ -485,7 +491,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handoff_keeps_matching_tables_without_pinning_retired_memtables() {
+    fn test_handoff_keeps_matching_tables_without_pinning_retired_memtables() {
         use crate::{
             shard::{ShardCfBuilder, ShardDataBuilder},
             table::sstable::test_util::build_test_table_with_kvs,
@@ -539,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_hints_expand_only_for_current_read_hot_peers() {
+    fn test_handoff_hints_expand_only_for_current_read_hot_peers() {
         let transfer = CacheTransfer::new(1);
         let samples = transfer.samples.as_ref().unwrap();
         let mut region = Region::default();
@@ -572,7 +578,7 @@ mod tests {
         samples.update_reported_read_peers(std::iter::empty());
         check(1, 4, Duration::from_secs(12));
 
-        // Four long encoded keys fill the envelope accepted by an older peer.
+        // Four long encoded keys fit even when the Region qualifies for eight hints.
         samples.update_reported_read_peers(std::iter::once(region.id));
         populate(216);
         check(216, 4, interval);
@@ -582,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn handoff_hints_skip_keys_outside_the_region_after_split() {
+    fn test_handoff_hints_skip_keys_outside_the_region_after_split() {
         let transfer = CacheTransfer::new(1);
         let samples = transfer.samples.as_ref().unwrap();
         let mut region = Region::default();
@@ -604,13 +610,16 @@ mod tests {
     }
 
     #[test]
-    fn region_admission_shares_credit_and_caps_blocking_workers() {
+    fn test_region_admission_shares_credit_and_caps_blocking_workers() {
         for (rate, workers) in [(50 << 20, 20), (2 << 30, MAX_HANDOFF_WORKERS)] {
             let transfer = CacheTransfer::new(rate);
+            // Reject duplicates while there is capacity, then reclaim the full budget.
+            let first = transfer.try_receive(0).unwrap();
+            assert!(transfer.try_receive(0).is_none());
+            drop(first);
             let mut permits: Vec<_> = (0..workers)
                 .map(|id| transfer.try_receive(id as u64).unwrap())
                 .collect();
-            assert!(transfer.try_receive(0).is_none());
             assert!(transfer.try_receive(1000).is_none());
             drop(permits.pop());
             assert!(transfer.try_receive(1000).is_some());
@@ -619,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn admitted_reads_share_one_burst_and_pay_for_small_operations() {
+    fn test_admitted_reads_share_one_burst_and_pay_for_small_operations() {
         let mut budget = HandoffBudget::new(50 << 20);
         let start = budget.updated;
         for id in 0..20 {
@@ -653,24 +662,105 @@ mod tests {
     }
 
     #[test]
-    fn pacing_keeps_an_admitted_region_live_until_its_reads_finish() {
+    fn test_cache_hit_after_queueing_spends_no_credit() {
+        let transfer = CacheTransfer::new(50 << 20);
+        let mut permit = transfer.try_receive(1).unwrap();
+        let reserved = permit.unused;
+        assert!(!permit.charge_read_if(4096, || {
+            assert!(transfer.budget.read_turn.is_locked());
+            assert!(transfer.budget.state.try_lock().is_some());
+            false
+        }));
+        assert_eq!(permit.unused, reserved);
+        assert_eq!(transfer.spent_credit(), 0.0);
+    }
+
+    #[test]
+    fn test_reuse_foreground_fills_during_credit_wait() {
+        use crate::{
+            table::{
+                file::File,
+                sstable::{
+                    BlockCacheKey,
+                    test_util::{build_test_table_file, new_test_cache, new_test_local_file},
+                },
+            },
+            tests::ReadMode,
+        };
+
+        let file = build_test_table_file(&[("k".into(), "v".into())], ReadMode::Sync);
+        let (_dir, file) = new_test_local_file(file.id(), &file.read_all().unwrap());
+
+        // A small point at L3 reads only the index and data block. Make each
+        // of them the first miss in turn and fill it during the credit wait.
+        for fill_data in [false, true] {
+            let cache = new_test_cache();
+            let table = SsTable::new(
+                file.clone(),
+                cache.clone(),
+                cloud_encryption::EncryptionState::Disabled,
+            )
+            .unwrap();
+            if fill_data {
+                table.try_load_index(true).unwrap();
+            }
+            let transfer = CacheTransfer::new(50 << 20);
+            let mut permit = transfer.try_receive(1).unwrap();
+            let reserved = permit.unused;
+            // Hold the first file read until the foreground has populated the cache.
+            let mut state = transfer.budget.state.lock();
+            state.spent = state.bytes_per_second as f64 * 10.0;
+            let initial = state.updated;
+            drop(state);
+            let bg = table.clone();
+            let worker = std::thread::spawn(move || {
+                bg.prefetch_point(InnerKey::from_inner_buf(b"k"), 3, &mut permit)
+                    .unwrap();
+                permit
+            });
+            while transfer.budget.state.lock().updated == initial {
+                assert!(initial.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            let addr = table.try_load_index(true).unwrap().get_block_addr(0);
+            let block = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+            if fill_data {
+                let key = InnerKey::from_inner_buf(b"k");
+                table
+                    .get(key, 1, farmhash::fingerprint64(&key), &mut Vec::new(), 3)
+                    .unwrap();
+            }
+            assert_eq!(cache.contains_block(&block), fill_data);
+            transfer.budget.state.lock().spent = 0.0;
+            transfer.budget.shutdown.notify_one();
+            let permit = worker.join().unwrap();
+            assert!(cache.contains_block(&block));
+            assert_eq!(
+                reserved - permit.unused,
+                if fill_data { 0 } else { MIN_READ_CHARGE }
+            );
+        }
+    }
+
+    #[test]
+    fn test_pacing_keeps_an_admitted_region_live_until_its_reads_finish() {
         let transfer = CacheTransfer::new(128 << 10);
         let mut permit = transfer.try_receive(1).unwrap();
         let start = Instant::now();
         // Each small file read costs half a second of credit at this rate.
-        assert!(permit.charge_read(4096));
-        assert!(permit.charge_read(4096));
-        assert!(start.elapsed() >= HANDOFF_WINDOW);
+        assert!(permit.charge_read_if(4096, || true));
+        assert!(permit.charge_read_if(4096, || true));
+        assert!(start.elapsed() >= PREFETCH_WORK_LIMIT);
         assert!(!permit.expired());
-        assert!(permit.charge_read(4096));
+        assert!(permit.charge_read_if(4096, || true));
         assert!(!permit.expired());
     }
 
     #[test]
-    fn oversized_read_spends_the_full_cost_and_shutdown_wakes_its_successor() {
+    fn test_oversized_read_spends_the_full_cost() {
         let transfer = CacheTransfer::new(1);
         let mut permit = transfer.try_receive(1).unwrap();
-        assert!(permit.charge_read(MAX_ITEM_BYTES));
+        assert!(permit.charge_read_if(MAX_ITEM_BYTES, || true));
         let mut state = transfer.budget.state.lock();
         let now = state.updated;
         assert_eq!(
@@ -678,25 +768,31 @@ mod tests {
             Err(Duration::from_secs(MAX_ITEM_BYTES as u64))
         );
         assert!(!state.reserve(2, now + Duration::from_secs(1)));
-        drop(state);
+    }
 
-        let worker = std::thread::spawn(move || permit.charge_read(1));
-        // The worker holds the turn until its read is funded or shutdown wakes it.
-        let timeout = Instant::now() + Duration::from_secs(5);
-        while transfer.budget.read_turn.try_lock().is_some() {
-            assert!(
-                Instant::now() < timeout,
-                "worker did not enter the read limiter"
-            );
-            std::thread::yield_now();
-        }
+    #[test]
+    fn test_shutdown_wakes_credit_waiters_and_stops_admission() {
+        let transfer = CacheTransfer::new(50 << 20);
+        let mut permit = transfer.try_receive(1).unwrap();
+        let budget = transfer.budget.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            // stop() can acquire the lock only once the waiter releases it.
+            let mut state = budget.state.lock();
+            tx.send(()).unwrap();
+            let wait = budget.shutdown.wait_for(&mut state, Duration::from_secs(5));
+            assert!(!wait.timed_out());
+            assert!(state.stopped);
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
         transfer.stop();
-        assert!(!worker.join().unwrap());
+        worker.join().unwrap();
+        assert!(!permit.charge_read_if(1, || true));
         assert!(transfer.try_receive(2).is_none());
     }
 
     #[test]
-    fn contended_admission_is_counted_without_waiting_for_the_budget() {
+    fn test_contended_admission_is_counted_without_waiting_for_the_budget() {
         let transfer = CacheTransfer::new(50 << 20);
         let skipped = crate::metrics::LEADER_CACHE_BUDGET_SKIPPED.with_label_values(&["contended"]);
         let before = skipped.get();

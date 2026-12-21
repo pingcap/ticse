@@ -200,7 +200,7 @@ impl Engine {
             fs: fs.clone(),
             cache_transfer: crate::cache_transfer::CacheTransfer::new(match &cache {
                 BlockCache::None => 0,
-                BlockCache::Quick(_) => config.handoff_read_bandwidth(),
+                BlockCache::Quick(_) => config.leader_transfer_cache_read_bandwidth.0,
             }),
             cache,
             fd_cache,

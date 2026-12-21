@@ -5220,10 +5220,10 @@ impl Peer {
             return;
         }
 
-        if !self.accept_transfer_probe(msg) {
+        if !msg.context.is_empty() {
             return;
         }
-        if msg.context.is_empty() && !extra.is_empty() {
+        if !extra.is_empty() {
             ctx.global.engines.kv.prefetch_handoff_keys(
                 kvengine::IdVer::new(self.region_id, self.region().get_region_epoch().version),
                 extra,

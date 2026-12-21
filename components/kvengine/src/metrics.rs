@@ -181,6 +181,11 @@ lazy_static! {
         "Local SST file bytes requested by leader-transfer prefetch"
     )
     .unwrap();
+    pub static ref LEADER_CACHE_READ_ERRORS: IntCounter = register_int_counter!(
+        "kv_engine_leader_cache_read_errors_total",
+        "SST read or decode errors during leader-transfer prefetch"
+    )
+    .unwrap();
     pub static ref LEADER_CACHE_PUBLISHED_SIZE: HistogramVec = register_histogram_vec!(
         "kv_engine_leader_cache_published_bytes",
         "Size of leader prefetch entries confirmed resident immediately after insertion",

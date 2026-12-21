@@ -149,10 +149,6 @@ impl SsTable {
         level: usize,
         permit: &mut HandoffPermit,
     ) -> Result<()> {
-        use std::{cell::LazyCell, os::unix::fs::FileExt};
-
-        use crate::table::file::{InMemFile, LocalFile};
-
         let BlockCache::Quick(cache) = &self.cache else {
             return Ok(());
         };
@@ -167,60 +163,38 @@ impl SsTable {
         } else {
             self.file.clone()
         };
-        let backing = file.clone().as_any();
-        let local_fd = backing
-            .downcast_ref::<LocalFile>()
-            .map(|local| LazyCell::new(move || local.open_for_prefetch()));
-        if local_fd.is_none() && !backing.is::<InMemFile>() {
+        let backing = file.as_any();
+        let source = if let Some(local) = backing.downcast_ref::<file::LocalFile>() {
+            PrefetchSource::Local(local, None)
+        } else if let Some(mem) = backing.downcast_ref::<file::InMemFile>() {
+            PrefetchSource::Memory(mem)
+        } else {
             return Ok(());
-        }
+        };
         let Ok(encryption) = self
             .encryption_state
             .cached_key_for_header(self.encryption_ver)
         else {
             return Ok(());
         };
-        let read = |permit: &mut HandoffPermit, offset: u32, size: usize| -> Result<Bytes> {
-            if size == 0
-                || size > MAX_ITEM_BYTES
-                || permit.expired()
-                || (local_fd.is_none() && tikv_util::sys::memory_usage_reaches_high_water(&mut 0))
-            {
-                return Err(table::Error::Other("skipping speculative read".into()));
-            }
-            let fd = if let Some(local) = &local_fd {
-                let fd = local.as_ref().map_err(Clone::clone)?;
-                if !permit.charge_read(size) {
-                    return Err(table::Error::Other("skipping speculative read".into()));
-                }
-                Some(fd)
-            } else {
-                None
-            };
-            let mut bytes = vec![0; size];
-            if let Some(fd) = fd {
-                fd.read_exact_at(&mut bytes, u64::from(offset))
-                    .table_ctx(self.id(), "local.prefetch.read")?;
-            } else {
-                file.read_at(&mut bytes, u64::from(offset))?;
-            }
-            Ok(Bytes::from(bytes))
+        let mut reader = PrefetchReader {
+            source,
+            cache,
+            permit,
         };
         if self.should_read_filter(level) {
-            let id = self.filter_cache_key();
-            let filter = match cache.0.try_peek(&id) {
-                Ok(Some(item)) => item,
-                Ok(None) => {
-                    let raw = read(permit, self.filter_offset(), self.filter_size() as usize)?;
+            let filter = reader.load(
+                self.filter_cache_key(),
+                self.filter_offset(),
+                self.filter_size() as usize,
+                "filter",
+                |raw| {
                     validate_checksum(self.id(), &raw, &self.footer)?;
                     let payload = SsTableCore::parse_filter_payload(raw.slice(4..))?;
-                    let item = CacheItem::from_filter(self.decode_filter(&payload)?);
-                    cache.publish_transfer(permit, id, item.clone(), "filter");
-                    item
-                }
-                _ => return Ok(()),
-            };
-            let Some(filter) = filter.into_filter() else {
+                    Ok(CacheItem::from_filter(self.decode_filter(&payload)?))
+                },
+            )?;
+            let Some(filter) = filter.and_then(CacheItem::into_filter) else {
                 return Ok(());
             };
             let mut hash = farmhash::fingerprint64(&key);
@@ -229,22 +203,14 @@ impl SsTable {
                 return Ok(());
             }
         }
-        let id = self.index_cache_key();
-        let index = match cache.0.try_peek(&id) {
-            Ok(Some(item)) => item,
-            Ok(None) => {
-                let raw = read(
-                    permit,
-                    self.index_offset(),
-                    self.current_index_size() as usize,
-                )?;
-                let item = CacheItem::from_index(self.decode_prefetch_index(raw)?);
-                cache.publish_transfer(permit, id, item.clone(), "index");
-                item
-            }
-            _ => return Ok(()),
-        };
-        let Some(index) = index.into_index() else {
+        let index = reader.load(
+            self.index_cache_key(),
+            self.index_offset(),
+            self.current_index_size() as usize,
+            "index",
+            |raw| self.decode_prefetch_index(raw).map(CacheItem::from_index),
+        )?;
+        let Some(index) = index.and_then(CacheItem::into_index) else {
             return Ok(());
         };
         let Some(pos) = index.point_block_pos(key) else {
@@ -252,12 +218,10 @@ impl SsTable {
         };
         let (addr, len) = self.data_block_addr_len(DataBlockSection::Current, &index, pos)?;
         let id = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        if !matches!(cache.0.try_contains_key(&id), Ok(false)) {
-            return Ok(());
-        }
-        let raw = read(permit, addr.curr_off, len)?;
-        let block = self.decode_prefetch_block(raw, addr, encryption)?;
-        cache.publish_transfer(permit, id, CacheItem::from_raw_block(block), "block");
+        reader.load(id, addr.curr_off, len, "block", |raw| {
+            self.decode_prefetch_block(raw, addr, encryption)
+                .map(CacheItem::from_raw_block)
+        })?;
         Ok(())
     }
 
@@ -1508,6 +1472,77 @@ type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, B
 #[derive(Clone)]
 pub struct QuickBlockCache(Arc<QuickBlockCacheInner>);
 
+enum PrefetchSource<'a> {
+    // Open lazily on the first miss and reuse the handle for this point.
+    Local(&'a file::LocalFile, Option<Arc<std::fs::File>>),
+    Memory(&'a file::InMemFile),
+}
+
+struct PrefetchReader<'a> {
+    source: PrefetchSource<'a>,
+    cache: &'a QuickBlockCache,
+    permit: &'a mut HandoffPermit,
+}
+
+impl PrefetchReader<'_> {
+    /// Return the cached or decoded item. Contention and resource limits skip
+    /// this section without blocking the foreground or reporting an I/O error.
+    fn load(
+        &mut self,
+        key: BlockCacheKey,
+        offset: u32,
+        size: usize,
+        kind: &'static str,
+        decode: impl FnOnce(Bytes) -> Result<CacheItem>,
+    ) -> Result<Option<CacheItem>> {
+        use std::os::unix::fs::FileExt;
+
+        let cache = &self.cache.0;
+        // Only a confirmed miss permits I/O. Retain any item found after
+        // waiting so a foreground index or filter fill can serve this lookup.
+        let mut cached = None;
+        let mut missing = || {
+            let Ok(item) = cache.try_peek(&key) else {
+                return false;
+            };
+            cached = item;
+            cached.is_none()
+        };
+        if !missing() {
+            return Ok(cached);
+        }
+        if size == 0 || size > MAX_ITEM_BYTES || self.permit.expired() {
+            return Ok(None);
+        }
+        let mut bytes;
+        match &mut self.source {
+            PrefetchSource::Local(file, fd) => {
+                let fd = match fd {
+                    Some(fd) => fd,
+                    None => fd.insert(file.open_for_prefetch()?),
+                };
+                if !self.permit.charge_read_if(size, missing) {
+                    return Ok(cached);
+                }
+                bytes = vec![0; size];
+                fd.read_exact_at(&mut bytes, u64::from(offset))
+                    .table_ctx(file.id(), "local.prefetch.read")?;
+            }
+            PrefetchSource::Memory(file) => {
+                if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
+                    return Ok(None);
+                }
+                bytes = vec![0; size];
+                file.read_at(&mut bytes, u64::from(offset))?;
+            }
+        }
+        let item = decode(Bytes::from(bytes))?;
+        self.cache
+            .publish_transfer(self.permit, key, item.clone(), kind);
+        Ok(Some(item))
+    }
+}
+
 impl QuickBlockCache {
     /// A concurrent foreground initializer or a resident entry takes priority.
     fn publish_transfer(
@@ -2048,6 +2083,16 @@ pub(crate) mod test_util {
             ChecksumType::default(),
             None,
         )
+    }
+
+    pub(crate) fn new_test_local_file(
+        id: u64,
+        data: &[u8],
+    ) -> (tempfile::TempDir, Arc<file::LocalFile>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = super::new_filename(id, dir.path());
+        std::fs::write(&path, data).unwrap();
+        (dir, Arc::new(file::LocalFile::open(id, path).unwrap()))
     }
 
     pub(crate) fn new_test_cache() -> BlockCache {
@@ -3008,10 +3053,7 @@ mod tests {
             builder.add(key, &Value::decode(&value), None).unwrap();
             let mut buf = Vec::new();
             builder.finish(0, &mut buf).unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("42.sst");
-            std::fs::write(&path, buf).unwrap();
-            let file = Arc::new(file::LocalFile::open(42, path).unwrap());
+            let (_dir, file) = new_test_local_file(42, &buf);
             let table = SsTable::new(
                 file.clone(),
                 BlockCache::new(BlockCacheType::Quick, 1 << 20, 4096),

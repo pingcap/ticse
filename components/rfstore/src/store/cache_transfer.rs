@@ -15,12 +15,13 @@
 //! A readiness reply belongs to the current transfer destination. Cache hints
 //! are optional envelope data and never participate in the lock fence.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use kvengine::cache_transfer::HANDOFF_WINDOW;
 use raft_proto::eraftpb::Message;
 
 use super::{Peer, RaftContext, peer::TRANSFER_LEADER_COMMAND_REPLY_CTX};
+
+const HINT_RESEND_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct TransferTarget {
@@ -55,7 +56,7 @@ impl Peer {
         transfer.select(target, term);
         if transfer
             .last_hints
-            .is_some_and(|t| t.elapsed() < HANDOFF_WINDOW)
+            .is_some_and(|t| t.elapsed() < HINT_RESEND_INTERVAL)
         {
             return;
         }
@@ -84,22 +85,6 @@ impl Peer {
             .as_ref()
             .is_some_and(|t| t.accepts(msg, self.term()))
     }
-
-    /// Older sources send a CWT1 probe and accept an empty readiness reply.
-    pub(super) fn accept_transfer_probe(&self, msg: &Message) -> bool {
-        if msg.context.is_empty() {
-            return true;
-        }
-        let Some(ticket) = msg.get_context().strip_prefix(b"CWT1\x01") else {
-            return false;
-        };
-        if ticket.len() != 32 {
-            return false;
-        }
-        let epoch = self.region().get_region_epoch();
-        ticket[16..24] == epoch.version.to_le_bytes()
-            && ticket[24..] == epoch.conf_ver.to_le_bytes()
-    }
 }
 
 #[cfg(test)]
@@ -107,7 +92,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retargeting_rejects_both_replies_from_the_previous_peer() {
+    fn test_retargeting_rejects_both_replies_from_the_previous_peer() {
         let mut intent = TransferTarget::default();
         intent.select(2, 10);
         intent.select(3, 10);

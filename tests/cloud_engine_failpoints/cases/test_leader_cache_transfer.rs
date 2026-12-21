@@ -49,7 +49,7 @@ fn engine(cluster: &ServerCluster, peer: &Peer) -> kvengine::Engine {
 
 fn setup(configure: impl Fn(&mut TikvConfig)) -> (ServerClusterExt, Region) {
     let cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, cfg| {
-        cfg.kvengine.leader_transfer_cache_read_bandwidth = Some(ReadableSize::mb(50));
+        cfg.kvengine.leader_transfer_cache_read_bandwidth = ReadableSize::mb(50);
         configure(cfg);
     })
     .build_ext();
@@ -179,7 +179,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     let node = cluster.get_server_node_id(source.store_id).unwrap();
     cluster.stop_node_force(node, true);
     cluster.start_node(node, |_, cfg| {
-        cfg.kvengine.leader_transfer_cache_read_bandwidth = Some(ReadableSize(0))
+        cfg.kvengine.leader_transfer_cache_read_bandwidth = ReadableSize(0)
     });
     cluster.transfer_leader(region.id, source);
 }

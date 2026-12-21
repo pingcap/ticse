@@ -2075,11 +2075,11 @@ Why:
 - Avoids compaction backlog explosions during heavy writes.
 
 Leader-transfer prefetch admits Regions against one Store budget before spawning
-workers. Each local file read spends at least 64 KiB of credit before issue;
-cache hits and memory-backed SSTs are free. Admitted workers wait their turn
-for credit off Raft. Waiting for credit does not consume their useful-work
-deadline. Engine shutdown wakes waiting workers. Only a single indivisible
-read may exceed a full bucket; subsequent reads repay its cost.
+workers. Workers recheck the cache after taking their turn and after each
+credit wait, reusing foreground fills before charging for I/O. Each local file
+read costs at least 64 KiB. Cache hits and memory-backed SSTs are free.
+Waiting for credit extends the work deadline. Shutdown wakes waiting workers.
+A single read may exceed a full bucket and subsequent reads repay its cost.
 
 ### 25.2 DFS Load Limiter
 

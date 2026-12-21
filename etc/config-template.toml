@@ -579,9 +579,8 @@
 
 ## Local prefetch bandwidth per Store, in bytes per second. Set to "50MiB"
 ## for 50 MiB/s and 5 MiB of burst credit. Each local file read uses at least
-## 64 KiB of credit. Admitted Regions finish at the shared rate. Zero disables
-## sampling and prefetch. A legacy positive concurrency setting selects
-## 50 MiB/s if no bandwidth is set. Requires a restart.
+## 64 KiB of credit. Zero disables sampling and prefetch. Requires a block
+## cache and a restart.
 # leader-transfer-cache-read-bandwidth = "0B"
 
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
