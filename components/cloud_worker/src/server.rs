@@ -63,7 +63,10 @@ use tikv::{
     coprocessor::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
-        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
+        remote_dispatcher::{
+            COP_READ_BYTES_HEADER, COP_READ_KEYS_HEADER, decode_remote_cop_request,
+            large_topn_paging_size,
+        },
     },
     server::status_server::StatusServer,
 };
@@ -1160,6 +1163,7 @@ async fn handle_remote_coprocessor(
     } else {
         timeout
     };
+    let permit_start = Instant::now_coarse();
     let res = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
@@ -1176,6 +1180,8 @@ async fn handle_remote_coprocessor(
     };
     match res {
         Ok(Ok(permit)) => {
+            // Stop before submitting to the pool. Its queue wait is tracked separately.
+            let permit_wait_duration = permit_start.saturating_elapsed();
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1204,6 +1210,7 @@ async fn handle_remote_coprocessor(
                             mem_data,
                             snap_data,
                             handle_start,
+                            permit_wait_duration,
                             timeout,
                             deadline,
                             tag,
@@ -1338,6 +1345,7 @@ async fn handle_remote_coprocessor_internal(
     mem_data: Bytes,
     snap_data: Bytes,
     handle_start: Instant,
+    permit_wait_duration: Duration,
     timeout: Duration,
     deadline: Deadline,
     tag: String,
@@ -1478,7 +1486,7 @@ async fn handle_remote_coprocessor_internal(
         }
         tikv_util::cooperative_checkpoint().await;
         fail::fail_point!("worker_cop_before_process");
-        let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+        let snap = RegionSnapshot::from_snapshot(snap_access, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
         // Calculate the remaining duration of the request timeout for cop processing
@@ -1552,7 +1560,6 @@ async fn handle_remote_coprocessor_internal(
         }
 
         let finish_time = Instant::now_coarse();
-        let permit_wait_duration = snap_start.saturating_duration_since(handle_start);
         let snap_duration = prefetch_start.saturating_duration_since(snap_start);
         let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
@@ -1584,10 +1591,7 @@ async fn handle_remote_coprocessor_internal(
         });
         // process_duration includes queue and asynchronous IO waits. Report
         // cumulative queue wait and active poll times separately.
-        let pool_details = response
-            .get_exec_details_v2()
-            .get_remote_coprocessor_details()
-            .get_worker_pool_task_details();
+        let pool_details = remote_details.get_worker_pool_task_details();
         let queue_wait_duration = Duration::from_nanos(pool_details.get_total_queue_wait_nanos());
         let poll_wall_duration = Duration::from_nanos(pool_details.get_poll_wall_nanos());
         let poll_cpu_duration = Duration::from_nanos(pool_details.get_poll_cpu_nanos());
@@ -1626,9 +1630,19 @@ async fn handle_remote_coprocessor_internal(
         }
         fail::fail_point!("worker_cop_before_encode_response");
         match make_coprocessor_response(&response, &ctx.memory_limiter) {
-            Ok(response) => {
+            Ok(mut response) => {
                 if let Some(control) = &control {
                     control.check()?;
+                }
+                if req_type == REQ_TYPE_DAG {
+                    response.headers_mut().insert(
+                        COP_READ_KEYS_HEADER,
+                        HeaderValue::from(result.scan_stats.read_keys),
+                    );
+                    response.headers_mut().insert(
+                        COP_READ_BYTES_HEADER,
+                        HeaderValue::from(result.scan_stats.read_bytes),
+                    );
                 }
                 outcome.record_success();
                 Ok(response)

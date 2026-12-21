@@ -204,13 +204,15 @@ impl Drop for Guard {
             if cur_record.is_empty() {
                 return;
             }
+            let key = &tag.summary_key;
+            key.hash_value();
             let mut records = ls.summary_records.lock().unwrap();
-            if let Some(record) = records.get(&tag) {
+            if let Some(record) = records.get(key) {
                 record.merge(&cur_record);
             } else {
                 // See MAX_SUMMARY_RECORDS_LEN.
                 if records.len() < MAX_SUMMARY_RECORDS_LEN {
-                    records.insert(tag, cur_record);
+                    records.insert(key.clone(), cur_record);
                 }
             }
         })
@@ -236,22 +238,13 @@ impl ResourceTagFactory {
     }
 
     pub fn new_tag(&self, context: &kvproto::kvrpcpb::Context) -> ResourceMeteringTag {
-        let tag_infos = TagInfos::from_rpc_context(context);
-        ResourceMeteringTag {
-            infos: Arc::new(tag_infos),
-            resource_tag_factory: self.clone(),
-        }
+        self.new_tag_from_infos(TagInfos::from_rpc_context(context))
     }
 
-    /// Creates a tag with raw outer key ranges for a read request.
-    pub fn new_tag_with_key_ranges(
-        &self,
-        context: &kvproto::kvrpcpb::Context,
-        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> ResourceMeteringTag {
-        let tag_infos = TagInfos::from_rpc_context_with_key_ranges(context, raw_key_ranges);
+    /// Creates a metering tag from the request's prepared identity.
+    pub fn new_tag_from_infos(&self, infos: TagInfos) -> ResourceMeteringTag {
         ResourceMeteringTag {
-            infos: Arc::new(tag_infos),
+            infos: Arc::new(infos),
             resource_tag_factory: self.clone(),
         }
     }
@@ -339,103 +332,42 @@ impl<T: futures::Stream> futures::Stream for InTags<T> {
     }
 }
 
-/// This structure is the actual internal data of [ResourceMeteringTag], and all
-/// internal data comes from the request's [Context] and the request itself.
-///
-/// The contents are immutable, and their hash is computed once on first hashing
-/// or equality comparison so unused tags do not hash their payloads and summary
-/// map lookups and growth do not repeatedly hash potentially large raw key
-/// ranges. Equality ignores cache initialization state and still compares all
-/// contents, so hash collisions do not merge distinct tags.
-///
-/// [Context]: kvproto::kvrpcpb::Context
-#[derive(Debug, Clone)]
-pub struct TagInfos {
-    // Initializing this cache never changes the tag's identity.
+/// Read CPU attribution for load-based splitting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReadCpuTag {
+    #[default]
+    Excluded,
+    Point,
+    /// Raw outer-key bounds of a forward scan. An empty end is unbounded.
+    Span(Box<[u8]>, Box<[u8]>),
+}
+
+impl HeapSize for ReadCpuTag {
+    fn approximate_heap_size(&self) -> usize {
+        match self {
+            Self::Excluded | Self::Point => 0,
+            Self::Span(start, end) => start.len() + end.len(),
+        }
+    }
+}
+
+/// Returns whether the raw outer-key bounds identify exactly one key.
+pub fn is_raw_point_range(start: &[u8], end: &[u8]) -> bool {
+    (!start.is_empty() && start == end)
+        || (end.len() == start.len() + 1 && end[start.len()] == 0 && end.starts_with(start))
+}
+
+/// Identity used to aggregate summaries across reads served by the same peer.
+#[derive(Clone, Debug)]
+pub(crate) struct SummaryTagKey {
     cached_hash: OnceLock<u64>,
     store_id: u64,
     region_id: u64,
     peer_id: u64,
-    /// Raw outer-key spans for read requests. Non-empty `(k, k)` represents an
-    /// exact point. Other pairs represent forward `[start, end)` ranges, with
-    /// an empty end meaning unbounded. `(empty, empty)` retains the unbounded
-    /// range meaning, so an API v1 empty-key point is indistinguishable here.
-    raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     extra_attachment: Arc<Vec<u8>>,
 }
 
-impl TagInfos {
-    /// Creates immutable tag information without hashing its contents yet.
-    #[inline]
-    pub fn new(
-        store_id: u64,
-        region_id: u64,
-        peer_id: u64,
-        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-        extra_attachment: Arc<Vec<u8>>,
-    ) -> Self {
-        Self {
-            cached_hash: OnceLock::new(),
-            store_id,
-            region_id,
-            peer_id,
-            raw_key_ranges,
-            extra_attachment,
-        }
-    }
-
-    /// Creates tag information from the request context without key ranges.
-    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
-        Self::from_rpc_context_with_key_ranges(context, vec![])
-    }
-
-    /// Creates tag information with raw outer key ranges for a read request.
-    pub fn from_rpc_context_with_key_ranges(
-        context: &kvproto::kvrpcpb::Context,
-        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Self {
-        let peer = context.get_peer();
-        Self::new(
-            peer.get_store_id(),
-            context.get_region_id(),
-            peer.get_id(),
-            raw_key_ranges,
-            Arc::new(Vec::from(context.get_resource_group_tag())),
-        )
-    }
-
-    /// Returns the store that served the request.
-    #[inline]
-    pub fn store_id(&self) -> u64 {
-        self.store_id
-    }
-
-    /// Returns the request's Region ID.
-    #[inline]
-    pub fn region_id(&self) -> u64 {
-        self.region_id
-    }
-
-    /// Returns the request's peer ID.
-    #[inline]
-    pub fn peer_id(&self) -> u64 {
-        self.peer_id
-    }
-
-    /// Returns the raw outer-key spans retained for hot-range statistics.
-    #[inline]
-    pub fn raw_key_ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
-        &self.raw_key_ranges
-    }
-
-    /// Returns the shared resource group tag from the request context.
-    #[inline]
-    pub fn extra_attachment(&self) -> &Arc<Vec<u8>> {
-        &self.extra_attachment
-    }
-
-    /// Returns the lazily cached XXH3 hash of all identity fields.
-    #[inline]
+impl SummaryTagKey {
     fn hash_value(&self) -> u64 {
         *self.cached_hash.get_or_init(|| {
             let mut hasher = Xxh3::new();
@@ -443,7 +375,6 @@ impl TagInfos {
                 self.store_id,
                 self.region_id,
                 self.peer_id,
-                &self.raw_key_ranges,
                 &self.extra_attachment,
             )
                 .hash(&mut hasher);
@@ -452,9 +383,131 @@ impl TagInfos {
     }
 }
 
+impl PartialEq for SummaryTagKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.store_id == other.store_id
+            && self.region_id == other.region_id
+            && self.peer_id == other.peer_id
+            && self.hash_value() == other.hash_value()
+            && self.extra_attachment == other.extra_attachment
+    }
+}
+
+impl Eq for SummaryTagKey {}
+
+impl Hash for SummaryTagKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash_value());
+    }
+}
+
+/// Request identity and read CPU attribution carried by [ResourceMeteringTag].
+#[derive(Debug, Clone)]
+pub struct TagInfos {
+    cached_hash: OnceLock<u64>,
+    pub(crate) summary_key: SummaryTagKey,
+    read_cpu_tag: ReadCpuTag,
+}
+
+impl TagInfos {
+    /// Creates tag information without hashing the request identity.
+    pub fn new(
+        store_id: u64,
+        region_id: u64,
+        peer_id: u64,
+        read_cpu_tag: ReadCpuTag,
+        extra_attachment: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            cached_hash: OnceLock::new(),
+            summary_key: SummaryTagKey {
+                cached_hash: OnceLock::new(),
+                store_id,
+                region_id,
+                peer_id,
+                extra_attachment,
+            },
+            read_cpu_tag,
+        }
+    }
+
+    /// Creates a tag excluded from read CPU attribution.
+    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
+        Self::from_rpc_context_with_read_cpu_tag(context, ReadCpuTag::Excluded)
+    }
+
+    /// Creates a tag with the request's read CPU attribution.
+    pub fn from_rpc_context_with_read_cpu_tag(
+        context: &kvproto::kvrpcpb::Context,
+        read_cpu_tag: ReadCpuTag,
+    ) -> Self {
+        let peer = context.get_peer();
+        Self::new(
+            peer.get_store_id(),
+            context.get_region_id(),
+            peer.get_id(),
+            read_cpu_tag,
+            Arc::new(Vec::from(context.get_resource_group_tag())),
+        )
+    }
+
+    fn from_summary_key(summary_key: SummaryTagKey) -> Arc<Self> {
+        Arc::new(Self {
+            cached_hash: OnceLock::from(summary_key.hash_value()),
+            summary_key,
+            read_cpu_tag: ReadCpuTag::Excluded,
+        })
+    }
+
+    /// Returns the store that served the request.
+    #[inline]
+    pub fn store_id(&self) -> u64 {
+        self.summary_key.store_id
+    }
+
+    /// Returns the request's Region ID.
+    #[inline]
+    pub fn region_id(&self) -> u64 {
+        self.summary_key.region_id
+    }
+
+    /// Returns the request's peer ID.
+    #[inline]
+    pub fn peer_id(&self) -> u64 {
+        self.summary_key.peer_id
+    }
+
+    /// Returns the read CPU attribution.
+    #[inline]
+    pub fn read_cpu_tag(&self) -> &ReadCpuTag {
+        &self.read_cpu_tag
+    }
+
+    /// Returns the shared resource group tag from the request context.
+    #[inline]
+    pub fn extra_attachment(&self) -> &Arc<Vec<u8>> {
+        &self.summary_key.extra_attachment
+    }
+
+    /// Returns the lazily cached XXH3 hash of all identity fields, reusing the
+    /// summary identity hash.
+    #[inline]
+    fn hash_value(&self) -> u64 {
+        *self.cached_hash.get_or_init(|| {
+            let summary_hash = self.summary_key.hash_value();
+            if matches!(self.read_cpu_tag, ReadCpuTag::Excluded) {
+                return summary_hash;
+            }
+            let mut hasher = Xxh3::new();
+            (summary_hash, &self.read_cpu_tag).hash(&mut hasher);
+            hasher.finish()
+        })
+    }
+}
+
 impl Default for TagInfos {
     fn default() -> Self {
-        Self::new(0, 0, 0, vec![], Arc::default())
+        Self::new(0, 0, 0, ReadCpuTag::Excluded, Arc::default())
     }
 }
 
@@ -463,12 +516,9 @@ impl PartialEq for TagInfos {
         // Check the inexpensive IDs before initializing either payload hash.
         // A different hash rejects unequal tags without comparing their payloads.
         // Matching hashes still need a full comparison to handle collisions.
-        self.store_id == other.store_id
-            && self.region_id == other.region_id
-            && self.peer_id == other.peer_id
+        self.summary_key == other.summary_key
             && self.hash_value() == other.hash_value()
-            && self.raw_key_ranges == other.raw_key_ranges
-            && self.extra_attachment == other.extra_attachment
+            && self.read_cpu_tag == other.read_cpu_tag
     }
 }
 
@@ -482,7 +532,7 @@ impl Hash for TagInfos {
 
 impl HeapSize for TagInfos {
     fn approximate_heap_size(&self) -> usize {
-        self.raw_key_ranges.approximate_heap_size() + self.extra_attachment.approximate_heap_size()
+        self.read_cpu_tag.approximate_heap_size() + self.extra_attachment().approximate_heap_size()
     }
 }
 
@@ -509,20 +559,16 @@ mod tests {
         context.mut_peer().set_id(3);
         context.set_region_id(2);
         context.set_resource_group_tag(b"resource-group".to_vec());
-        let ranges = vec![(b"start".to_vec(), b"end".to_vec())];
-        let tag = TagInfos::from_rpc_context_with_key_ranges(&context, ranges.clone());
-        let same = TagInfos::new(
-            1,
-            2,
-            3,
-            ranges.clone(),
-            Arc::new(b"resource-group".to_vec()),
-        );
+        let span = ReadCpuTag::Span(b"start".as_slice().into(), b"end".as_slice().into());
+        let tag = TagInfos::from_rpc_context_with_read_cpu_tag(&context, span.clone());
+        let same = TagInfos::new(1, 2, 3, span.clone(), Arc::new(b"resource-group".to_vec()));
         assert_eq!(tag.store_id(), 1);
         assert_eq!(tag.region_id(), 2);
         assert_eq!(tag.peer_id(), 3);
-        assert_eq!(tag.raw_key_ranges(), ranges.as_slice());
+        assert_eq!(tag.read_cpu_tag(), &span);
         assert_eq!(tag.extra_attachment().as_slice(), b"resource-group");
+        assert!(tag.summary_key.cached_hash.get().is_none());
+        assert!(same.summary_key.cached_hash.get().is_none());
         assert!(tag.cached_hash.get().is_none());
         assert!(same.cached_hash.get().is_none());
         for (store_id, region_id, peer_id) in [(4, 2, 3), (1, 4, 3), (1, 2, 4)] {
@@ -530,7 +576,7 @@ mod tests {
                 store_id,
                 region_id,
                 peer_id,
-                ranges.clone(),
+                span.clone(),
                 tag.extra_attachment().clone(),
             );
             assert_ne!(tag, different);
@@ -540,6 +586,8 @@ mod tests {
         }
         let unhashed_clone = tag.clone();
         assert_eq!(tag, same);
+        assert!(tag.summary_key.cached_hash.get().is_some());
+        assert!(same.summary_key.cached_hash.get().is_some());
         assert!(tag.cached_hash.get().is_some());
         assert!(same.cached_hash.get().is_some());
         let hash = hash_tag(&tag);
@@ -553,14 +601,52 @@ mod tests {
         assert_eq!(tag, same);
         assert_eq!(
             TagInfos::from_rpc_context(&context),
-            TagInfos::new(1, 2, 3, vec![], Arc::new(b"resource-group".to_vec()))
+            TagInfos::new(
+                1,
+                2,
+                3,
+                ReadCpuTag::Excluded,
+                Arc::new(b"resource-group".to_vec())
+            )
         );
-
         let mut records = HashMap::default();
         records.insert(Arc::new(tag), 1);
         *records.entry(Arc::new(same)).or_insert(0) += 1;
         assert_eq!(records.len(), 1);
         assert_eq!(*records.values().next().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_read_cpu_tag_identity_keeps_summary_separate() {
+        let context = kvproto::kvrpcpb::Context::default();
+        let new_tag = |read_tag| {
+            Arc::new(TagInfos::from_rpc_context_with_read_cpu_tag(
+                &context, read_tag,
+            ))
+        };
+        let excluded = new_tag(ReadCpuTag::Excluded);
+        let point = new_tag(ReadCpuTag::Point);
+        let span = new_tag(ReadCpuTag::Span(Box::new([1]), Box::new([3])));
+        let second_span = new_tag(ReadCpuTag::Span(Box::new([2]), Box::new([4])));
+        let mut records = RawRecords::default();
+        for tag in [
+            excluded.clone(),
+            point.clone(),
+            new_tag(ReadCpuTag::Point),
+            span.clone(),
+            second_span.clone(),
+        ] {
+            records.records.entry(tag).or_default().cpu_time += 1;
+        }
+        assert_eq!(records.records.len(), 4);
+        assert_eq!(records.records[&point].cpu_time, 2);
+        assert_ne!(hash_tag(&excluded), hash_tag(&point));
+        assert_ne!(hash_tag(&point), hash_tag(&span));
+        assert_eq!(span.summary_key, second_span.summary_key);
+        assert_eq!(
+            TagInfos::from_summary_key(span.summary_key.clone()),
+            excluded
+        );
     }
 
     #[test]
@@ -570,11 +656,17 @@ mod tests {
         let mut records = HashMap::default();
         records.insert(Arc::new(tag.clone()), 0);
         let different_tags = [
-            TagInfos::new(1, 0, 0, vec![], Arc::default()),
-            TagInfos::new(0, 1, 0, vec![], Arc::default()),
-            TagInfos::new(0, 0, 1, vec![], Arc::default()),
-            TagInfos::new(0, 0, 0, vec![(vec![1], vec![2])], Arc::default()),
-            TagInfos::new(0, 0, 0, vec![], Arc::new(vec![1])),
+            TagInfos::new(1, 0, 0, ReadCpuTag::Excluded, Arc::default()),
+            TagInfos::new(0, 1, 0, ReadCpuTag::Excluded, Arc::default()),
+            TagInfos::new(0, 0, 1, ReadCpuTag::Excluded, Arc::default()),
+            TagInfos::new(
+                0,
+                0,
+                0,
+                ReadCpuTag::Span(Box::new([1]), Box::new([2])),
+                Arc::default(),
+            ),
+            TagInfos::new(0, 0, 0, ReadCpuTag::Excluded, Arc::new(vec![1])),
         ];
         for (i, different) in IntoIterator::into_iter(different_tags).enumerate() {
             // Force a fingerprint collision; equality must still check each field.
@@ -621,7 +713,7 @@ mod tests {
                 1,
                 2,
                 3,
-                vec![(vec![1; size], vec![2; size])],
+                ReadCpuTag::Span(vec![1; size].into(), vec![2; size].into()),
                 Arc::new(vec![3; size]),
             ));
             assert!(tag.cached_hash.get().is_none());
@@ -648,7 +740,13 @@ mod tests {
         std::thread::spawn(|| {
             let resource_tag_factory = ResourceTagFactory::new_for_test();
             let tag = ResourceMeteringTag {
-                infos: Arc::new(TagInfos::new(1, 2, 3, vec![], Arc::new(b"12345".to_vec()))),
+                infos: Arc::new(TagInfos::new(
+                    1,
+                    2,
+                    3,
+                    ReadCpuTag::Excluded,
+                    Arc::new(b"12345".to_vec()),
+                )),
                 resource_tag_factory,
             };
             {
@@ -684,7 +782,7 @@ mod tests {
                     1,
                     2,
                     3,
-                    vec![],
+                    ReadCpuTag::Excluded,
                     Arc::new(b"block-read-only".to_vec()),
                 )),
                 resource_tag_factory,
@@ -716,11 +814,14 @@ mod tests {
                     let records = ls.summary_records.lock().unwrap();
                     if expected == 0 {
                         assert!(records.is_empty());
+                        assert!(tag.infos.summary_key.cached_hash.get().is_none());
                     } else {
                         assert_eq!(records.len(), 1);
+                        assert!(tag.infos.summary_key.cached_hash.get().is_some());
+                        assert!(tag.infos.cached_hash.get().is_none());
                         assert_eq!(
                             records
-                                .get(&tag.infos)
+                                .get(&tag.infos.summary_key)
                                 .unwrap()
                                 .kv_engine_block_read_count
                                 .load(Relaxed),

@@ -222,10 +222,8 @@ impl PrefetchBuffer {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
             None => {
-                // Start from the first read, not the head of the level, so a
-                // merge that begins mid-level skips the tables before it.
-                // `ConcatIterator::seek` rewinds its target table first, so
-                // that read is the table's block 0.
+                // Start from the first requested segment. A seek may skip
+                // earlier tables and blocks in the level.
                 self.cursor = Some(target_index);
                 for i in 0..self.window.len() {
                     self.spawn_fetch(target_index + i);
@@ -894,8 +892,8 @@ impl File for PrefetchedFile {
         self.size
     }
 
-    /// Routes `TableIterator` onto `next_async` and `SsTableCore` onto
-    /// `read_async`, which is what makes segment reads happen at all.
+    /// A cache-only table cursor requests missing ranges from the compaction
+    /// driver, which fills them through `read_async` in stream order.
     fn is_sync(&self) -> bool {
         false
     }
@@ -910,12 +908,27 @@ impl File for PrefetchedFile {
         )))
     }
 
+    async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
+        if off >= self.meta_off {
+            return self.read_table_meta(off, length);
+        }
+        let buffer = self.buffer_for_offset(off);
+        let mut buffer = buffer.lock().await;
+        buffer.read(self.file_id, off, length).await
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         Err(Error::CompactionStreaming(format!(
             "sync read_at on streamed input {}: offset {offset}, length {}",
             self.file_id,
             buf.len()
         )))
+    }
+
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let data = self.read_async(offset, buf.len()).await?;
+        buf.copy_from_slice(&data);
+        Ok(())
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -927,21 +940,6 @@ impl File for PrefetchedFile {
         }
         let begin = (off - self.meta_off) as usize;
         Ok(self.meta.slice(begin..begin + length))
-    }
-
-    async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
-        if off >= self.meta_off {
-            return self.read_table_meta(off, length);
-        }
-        let buffer = self.buffer_for_offset(off);
-        let mut buffer = buffer.lock().await;
-        buffer.read(self.file_id, off, length).await
-    }
-
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let data = self.read_async(offset, buf.len()).await?;
-        buf.copy_from_slice(&data);
-        Ok(())
     }
 
     fn mmap(&self) -> Result<MmapData> {
@@ -992,9 +990,8 @@ mod tests {
     use crate::{
         WRITE_CF,
         dfs::InMemFs,
-        next_all_version_async,
         table::{
-            InnerKey, Iterator, Value,
+            self, InnerKey, Iterator, Value,
             sstable::{BlockCache, test_util::new_table_builder_for_test},
         },
     };
@@ -1375,11 +1372,31 @@ mod tests {
 
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             let mut iter = table.new_iterator(false, false);
-            iter.rewind_async().await;
+            // A bare cursor never calls the streamed file's sync read on a miss.
+            assert!(matches!(iter.rewind(), Err(Error::NotReady(_))));
+            table::with_not_ready_retry(|| iter.rewind()).await.unwrap();
+
+            assert!(
+                table::with_not_ready_retry(|| iter.next_version())
+                    .await
+                    .unwrap()
+            );
+            assert!(!iter.next_version().unwrap());
+            assert_eq!(iter.version(), 1);
+            assert_eq!(iter.value().get_value(), b"00000000");
+
+            // Adjacent keys reuse the loaded history block through the sync path.
+            table::with_not_ready_retry(|| iter.next()).await.unwrap();
+
+            assert!(iter.next_version().unwrap());
+            assert_eq!(iter.version(), 1);
+            assert_eq!(iter.value().get_value(), b"00000001");
+
+            table::with_not_ready_retry(|| iter.rewind()).await.unwrap();
             let mut entries = 0;
             while iter.valid() {
                 entries += 1;
-                next_all_version_async!(iter);
+                table::next_all_version_async(iter.as_mut()).await.unwrap();
             }
             assert_eq!(
                 entries, 2000,

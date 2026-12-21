@@ -24,6 +24,7 @@ impl<E: Engine> Endpoint<E> {
         mut request: coppb::Request,
         peer: Option<String>,
         remote_ctx: RemoteContext,
+        worker_addr: Arc<str>,
     ) -> future::BoxFuture<'static, TracedResponse> {
         let deadline = Deadline::from_now(max_execution_duration(
             request.get_context(),
@@ -37,11 +38,16 @@ impl<E: Engine> Endpoint<E> {
             .iter_mut()
             .map(|task| Self::make_store_batch_request(&request, task))
             .map(|(request, id)| {
-                let future = self.prepare_analyze_batch_task(request, peer.clone(), deadline);
+                let future = self.prepare_analyze_batch_task(
+                    request,
+                    peer.clone(),
+                    deadline,
+                    Arc::clone(&worker_addr),
+                );
                 async move { (id, future.await) }
             })
             .collect();
-        let top = self.prepare_analyze_batch_task(request, peer, deadline);
+        let top = self.prepare_analyze_batch_task(request, peer, deadline, worker_addr);
         let batch = async move {
             record_network_in_bytes(grpc_req_size);
             let (top, children) = collect_store_batch_task_responses(
@@ -114,9 +120,10 @@ impl<E: Engine> Endpoint<E> {
         request: coppb::Request,
         peer: Option<String>,
         deadline: Deadline,
+        worker_addr: Arc<str>,
     ) -> future::BoxFuture<'static, AnalyzeBatchTask<E::Snap>> {
         let previous = get_tls_tracker_token();
-        let (tracker_guard, parsed) = self.parse_store_batch_task(request, peer);
+        let (tracker_guard, parsed) = self.parse_store_batch_task(request, peer, Some(worker_addr));
         let parsed = match parsed {
             Ok(mut parsed) => {
                 // Every task of the batch shares the batch's deadline.
@@ -159,8 +166,7 @@ impl<E: Engine> Endpoint<E> {
                 Ok((RequestExecution::RemoteAnalyze(handler), buckets_version)) => {
                     (handler, buckets_version)
                 }
-                // Analyze is never cached, so only an online change that removes
-                // the worker after the batch route checked it builds a handler.
+                // The batch expects a prepared Analyze request from every task.
                 Ok((RequestExecution::Handler(_), _)) => {
                     let error = Error::Other("remote Analyze worker is unavailable".to_owned());
                     return Ok(make_error_response(error).into());

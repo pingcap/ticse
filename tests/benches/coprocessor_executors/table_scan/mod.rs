@@ -9,7 +9,6 @@ use criterion::{BatchSize, black_box, measurement::Measurement};
 use futures::executor::block_on;
 use kvengine::{Engine as KvEngine, WRITE_CF, test_engine::KEYSPACE_ID};
 use kvproto::{coprocessor::KeyRange, kvrpcpb};
-use rfstore::store::RegionSnapshot;
 use test_coprocessor::{ColumnBuilder, TYPE_LONG, TYPE_VAR_CHAR, Table, TableBuilder};
 use tidb_query_common::storage::scanner::ScanRescheduleOptions;
 use tidb_query_datatype::{
@@ -36,7 +35,6 @@ const HEAVY_SEEK_SCAN_ROWS: usize = 7;
 const HEAVY_SEEK_STRIDE_ROWS: usize = 8;
 const HEAVY_SEEK_BATCH_SIZE: usize = 1024;
 
-type KvengineBenchStore = CloudStore<RegionSnapshot>;
 type KvengineBenchWriteStore = Storage<TestKvEngine, MockLockManager, ApiV2>;
 
 struct KvengineTableScanFixture {
@@ -238,9 +236,8 @@ fn build_kvengine_executor(
         .engine
         .get_snap_access(1)
         .unwrap();
-    let region_snapshot = RegionSnapshot::from_snapshot(kvengine_snap.clone(), None, None);
-    let store = KvengineBenchStore::new(
-        region_snapshot,
+    let store = CloudStore::new(
+        kvengine_snap.clone(),
         u64::MAX,
         TsSet::default(),
         TsSet::default(),

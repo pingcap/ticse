@@ -1,10 +1,18 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    future::ready,
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use codec::prelude::NumberEncoder;
 use futures::{StreamExt, executor::block_on};
+use hyper::service::{make_service_fn, service_fn};
 use kvengine::{
     STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
@@ -47,7 +55,10 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::{
-    coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
+    coprocessor::{
+        Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        remote_dispatcher::decode_remote_cop_request,
+    },
     server::config::RpcWorkerTasks,
 };
 use tikv_util::{
@@ -61,7 +72,8 @@ use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
 use crate::{
-    alloc_node_id, alloc_node_id_vec, rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
+    alloc_node_id, alloc_node_id_vec, kvengine_online_config::update_config,
+    rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
 };
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
@@ -227,14 +239,16 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         // The worker reports its pool task in the remote details, leaving the
         // top-level field to the store that relays the response.
         assert!(!details.has_read_pool_task_details());
+        assert!(details.has_remote_coprocessor_details());
         let remote = details.get_remote_coprocessor_details();
         assert_eq!(remote.has_worker_pool_task_details(), fairness);
-        assert_eq!(
-            remote.get_worker_admission_wait_nanos()
-                + remote.get_worker_snapshot_wall_nanos()
-                + remote.get_worker_prefetch_wall_nanos()
-                + remote.get_worker_process_wall_nanos(),
-            remote.get_worker_handle_wall_nanos(),
+        // Initial queueing after the permit is part of handle time only.
+        let stages = remote.get_worker_admission_wait_nanos()
+            + remote.get_worker_snapshot_wall_nanos()
+            + remote.get_worker_prefetch_wall_nanos()
+            + remote.get_worker_process_wall_nanos();
+        assert!(
+            stages <= remote.get_worker_handle_wall_nanos(),
             "{:?}",
             remote
         );
@@ -414,21 +428,89 @@ fn test_analyze(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-// The tests above build the worker request themselves. This one sends Analyze
-// to the store, which builds the request for its worker. The snapshot in that
-// request lists only the shard's files, so the request must also carry the
-// memtable rows, or a table that is not flushed yet has no rows (#4854).
+struct RecordingCopProxy {
+    url: String,
+    request_types: Arc<Mutex<Vec<i64>>>,
+}
+
+impl RecordingCopProxy {
+    fn start(runtime: &tokio::runtime::Runtime, worker_id: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_uri: hyper::Uri = tikv_worker_cop_url(worker_id).parse().unwrap();
+        let request_types = Arc::new(Mutex::new(Vec::new()));
+
+        let recorded = request_types.clone();
+        let client = hyper::Client::new();
+        let proxy = service_fn(move |req: hyper::Request<hyper::Body>| {
+            let recorded = recorded.clone();
+            let client = client.clone();
+            let worker_uri = worker_uri.clone();
+            async move {
+                let (mut parts, body) = req.into_parts();
+                let body = hyper::body::to_bytes(body).await?;
+                let (request_bytes, ..) = decode_remote_cop_request(&body).unwrap();
+                let mut cop_request = Request::default();
+                cop_request.merge_from_bytes(request_bytes).unwrap();
+                recorded.lock().unwrap().push(cop_request.get_tp());
+
+                parts.uri = worker_uri;
+                parts.headers.remove(http::header::HOST);
+                client
+                    .request(hyper::Request::from_parts(parts, hyper::Body::from(body)))
+                    .await
+            }
+        });
+        let make_proxy = make_service_fn(move |_| ready(Ok::<_, Infallible>(proxy.clone())));
+        let server = {
+            let _guard = runtime.enter();
+            hyper::Server::from_tcp(listener).unwrap().serve(make_proxy)
+        };
+        runtime.spawn(server);
+
+        Self {
+            url: format!("http://{addr}/coprocessor"),
+            request_types,
+        }
+    }
+
+    fn take_request_types(&self) -> Vec<i64> {
+        std::mem::take(&mut *self.request_types.lock().unwrap())
+    }
+}
+
+// The store builds the worker requests. Their snapshots list only the shard's
+// files, so the requests also need to carry the unflushed rows (#4854).
 #[test]
 fn test_remote_analyze_counts_unflushed_rows() {
-    let worker_ids = alloc_node_id_vec(1);
-    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    let worker_ids = alloc_node_id_vec(2);
+    let proxy_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dedicated_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[0]);
+    let ordinary_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[1]);
+    let node = alloc_node_id();
     // With the default write buffer, the rows below stay in the memtable.
-    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
-        conf.kvengine.remote_worker_addr = worker_url.clone();
+    let mut cluster = ServerClusterBuilder::new(vec![node], |_, conf| {
+        conf.kvengine.remote_worker_addr = dedicated_worker.url.clone();
+        conf.kvengine.remote_coprocessor_addr = ordinary_worker.url.clone();
+        // These requests must offload even with the scan-size threshold out of reach.
+        conf.kvengine.remote_coprocessor_min_blocks_size = ReadableSize::gb(1).0 as usize;
+        conf.kvengine.remote_coprocessor_load_aware = false;
     })
     .pd_server_cnt(1)
     .build_ext();
-    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    cluster.start_tikv_workers(
+        worker_ids,
+        TikvWorkerOptions {
+            // The harness uses this size to budget memory for the last worker.
+            kv_target_file_size: ReadableSize::mb(1),
+            ..Default::default()
+        },
+    );
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
 
@@ -449,14 +531,55 @@ fn test_remote_analyze_counts_unflushed_rows() {
     // TiDB analyzes at the maximum timestamp unless
     // `tidb_enable_analyze_snapshot` is on.
     req.set_start_ts(u64::MAX);
-    req.set_ranges(vec![range].into());
+    req.set_ranges(vec![range.clone()].into());
     req.set_data(analyze.write_to_bytes().unwrap());
-    let resp = client.simple_cop_request(req);
-    assert!(!resp.has_region_error(), "{:?}", resp);
-    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
-    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
-    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
-    assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
+    let mut checksum = Request::default();
+    checksum.set_tp(REQ_TYPE_CHECKSUM);
+    checksum.set_start_ts(client.get_ts().into_inner());
+    checksum.set_ranges(vec![range].into());
+    checksum.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+
+    // Check worker receipt and row counts across the online route changes.
+    let status_addr = cluster.status_addr(node);
+    let expected_requests = [REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM];
+    for (route_to_clear, dedicated_requests, ordinary_requests) in [
+        (None, &expected_requests[..], &[][..]),
+        (
+            Some("kvengine.remote-worker-addr"),
+            &[],
+            &expected_requests[..],
+        ),
+        (Some("kvengine.remote-coprocessor-addr"), &[], &[]),
+    ] {
+        if let Some(route) = route_to_clear {
+            update_config(status_addr.clone(), route, "");
+        }
+        let resp = client.simple_cop_request(req.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
+
+        let resp = client.simple_cop_request(checksum.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut checksum_resp = tipb::ChecksumResponse::default();
+        checksum_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(checksum_resp.get_total_kvs(), 3);
+
+        assert_eq!(
+            dedicated_worker.take_request_types(),
+            dedicated_requests,
+            "dedicated worker after clearing {route_to_clear:?}"
+        );
+        assert_eq!(
+            ordinary_worker.take_request_types(),
+            ordinary_requests,
+            "ordinary worker after clearing {route_to_clear:?}"
+        );
+    }
+    drop(proxy_runtime);
 }
 
 #[test]
@@ -514,12 +637,9 @@ fn test_remote_coprocessor_offloads_heavy_response_decode() {
     // from its run time.
     let remote = resp.get_exec_details_v2().get_remote_coprocessor_details();
     assert!(remote.get_response_decode_wait_nanos() > 0, "{:?}", remote);
-    assert!(remote.get_response_decode_wall_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
 }
 
-// A DAG that the store offloads to its worker reports the offload in its
-// execution details: the dispatch measured by the store and the handling
-// measured by the worker. A DAG executed locally reports neither.
 #[test]
 fn test_remote_dag_reports_remote_coprocessor_details() {
     let worker_ids = alloc_node_id_vec(1);
@@ -530,6 +650,7 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
         conf.kvengine.remote_coprocessor_min_blocks_size = 0;
         // An idle store would otherwise keep the DAG local.
         conf.kvengine.remote_coprocessor_load_aware = false;
+        conf.readpool.unified.keyspace_fairness.enabled = true;
     })
     .pd_server_cnt(1)
     .build_ext();
@@ -561,22 +682,36 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
         3
     );
     let details = resp.get_exec_details_v2();
+    // The worker sample must survive the endpoint adding the store's own task.
+    assert!(
+        details.get_read_pool_task_details().get_poll_count() > 0,
+        "{:?}",
+        details
+    );
     assert!(details.has_remote_coprocessor_details(), "{:?}", details);
     let remote = details.get_remote_coprocessor_details();
     assert!(remote.get_request_bytes() > 0, "{:?}", remote);
-    assert!(remote.get_response_bytes() > 0, "{:?}", remote);
-    assert!(remote.get_prepare_wall_nanos() > 0, "{:?}", remote);
-    assert!(remote.get_dispatch_wall_nanos() > 0, "{:?}", remote);
-    assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
-    // Encoding always runs inline within the prepare phase, and a small
-    // response is decoded inline after the dispatch.
-    assert!(remote.get_request_encode_wall_nanos() > 0, "{:?}", remote);
+    // The decoder sees the serialized worker response, including metadata.
     assert!(
-        remote.get_prepare_wall_nanos() >= remote.get_request_encode_wall_nanos(),
+        remote.get_response_body_bytes() > resp.get_data().len() as u64,
         "{:?}",
         remote
     );
-    assert!(remote.get_response_decode_wall_nanos() > 0, "{:?}", remote);
+    assert_eq!(
+        details.get_ru_v2().get_coprocessor_response_bytes(),
+        resp.get_data().len() as u64
+    );
+    assert!(remote.get_dispatch_wall_nanos() > 0, "{:?}", remote);
+    assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
+    assert!(remote.get_lock_check_wall_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_memtable_export_wall_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_prepare_wall_nanos()
+            >= remote.get_lock_check_wall_nanos() + remote.get_memtable_export_wall_nanos(),
+        "{:?}",
+        remote
+    );
+    assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
     assert!(remote.has_worker_pool_task_details(), "{:?}", remote);
     assert!(
         remote.get_worker_pool_task_details().get_poll_count() > 0,
@@ -3344,7 +3479,8 @@ impl<'a> DagTest<'a> {
                         .1;
                     }
 
-                    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                    assert!(snap_access.value_cache().is_none());
+                    let snap = RegionSnapshot::from_snapshot(snap_access, None);
 
                     let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
                         RegionSnapshot,

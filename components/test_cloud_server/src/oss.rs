@@ -854,7 +854,7 @@ impl ObjectStorageService {
             ok(())
         })
         .await?;
-        let tagging: Tagging = quick_xml::de::from_slice(&body_content).unwrap();
+        let tagging: Tagging = quick_xml::de::from_reader(body_content.as_slice()).unwrap();
         info!("Put object {} tag {:?}", file, tagging);
         // Only support replace tagging for now. TODO: Support append tags.
         ctx.insert_tagging(file, tagging);
@@ -1115,8 +1115,9 @@ impl ObjectStorageService {
         .await?;
 
         // Parse the XML body to get the parts list
-        let complete_request: CompleteMultipartUpload = quick_xml::de::from_slice(&body_content)
-            .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
+        let complete_request: CompleteMultipartUpload =
+            quick_xml::de::from_reader(body_content.as_slice())
+                .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
 
         // Get the completed parts from the upload
         let parts = ctx.complete_multipart_upload(&upload_id)?;
@@ -1437,8 +1438,8 @@ mod tests {
     #[test]
     fn test_oss_basic() {
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
+        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
+        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let runtime = s3fs.get_runtime();
@@ -1814,8 +1815,8 @@ mod tests {
         const OBJECT_SIZE: usize = 64 * 1024;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
+        oss.set_max_read_bytes_per_sec(512 * 1024);
+        oss.set_max_write_bytes_per_sec(256 * 1024);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let mut data = vec![0u8; OBJECT_SIZE];

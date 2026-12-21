@@ -229,7 +229,7 @@ impl FtsIndexColumnarReader {
         .map_err(|e| Error::Other(e.to_string()))?;
         self.block.reset();
         let score_column_idx = self.output_schema.columns.len() - 1;
-        // The hit batch keeps L2 mappings alive while we copy keys into the
+        // The hit batch keeps key mappings alive while we copy keys into the
         // column buffer. The block then owns the handle data.
         for (pk, version, score) in hits.iter_by_pk() {
             if Pk::IS_INT {

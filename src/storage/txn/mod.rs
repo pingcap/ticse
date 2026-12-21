@@ -18,7 +18,11 @@ mod async_batch_resolve_lock;
 #[cfg(feature = "debug-trace-txn-tasks")]
 pub mod debug;
 
-use std::{error::Error as StdError, io::Error as IoError};
+use std::{
+    error::Error as StdError,
+    io::Error as IoError,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::kvrpcpb::LockInfo;
@@ -51,6 +55,56 @@ use crate::storage::{
     mvcc::Error as MvccError,
     types::{MvccInfo, PessimisticLockResults, PrewriteResult, SecondaryLocksStatus, TxnStatus},
 };
+
+/// The configured intent for in-memory pessimistic locking, before version
+/// gating.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum InMemoryPessimisticLockSetting {
+    /// Enable automatically once the cluster reaches the default-enable
+    /// version.
+    Auto = 0,
+    /// Keep in-memory pessimistic locking disabled.
+    Disabled = 1,
+    /// Use the historical explicit-enable version requirement.
+    Enabled = 2,
+}
+
+impl From<Option<bool>> for InMemoryPessimisticLockSetting {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            None => Self::Auto,
+            Some(false) => Self::Disabled,
+            Some(true) => Self::Enabled,
+        }
+    }
+}
+
+/// Shares configuration intent without caching the effective locking mode.
+pub struct AtomicInMemoryPessimisticLockSetting(AtomicU8);
+
+impl AtomicInMemoryPessimisticLockSetting {
+    /// Creates a shared setting from configuration intent.
+    pub fn new(setting: InMemoryPessimisticLockSetting) -> Self {
+        Self(AtomicU8::new(setting as u8))
+    }
+
+    /// Reads configuration intent; the scheduler applies version gating
+    /// separately.
+    pub fn load(&self) -> InMemoryPessimisticLockSetting {
+        match self.0.load(Ordering::Relaxed) {
+            0 => InMemoryPessimisticLockSetting::Auto,
+            1 => InMemoryPessimisticLockSetting::Disabled,
+            2 => InMemoryPessimisticLockSetting::Enabled,
+            _ => unreachable!("invalid in-memory pessimistic lock setting"),
+        }
+    }
+
+    /// Updates configuration intent for subsequent mode selections.
+    pub fn store(&self, setting: InMemoryPessimisticLockSetting) {
+        self.0.store(setting as u8, Ordering::Relaxed);
+    }
+}
 
 /// Process result of a command.
 #[allow(clippy::large_enum_variant)]
@@ -207,6 +261,12 @@ impl Error {
     pub fn from_mvcc<T: Into<MvccError>>(err: T) -> Self {
         let err = err.into();
         Error::from(ErrorInner::Mvcc(err))
+    }
+}
+
+impl From<kvengine::table::Error> for ErrorInner {
+    fn from(err: kvengine::table::Error) -> Self {
+        Self::Mvcc(err.into())
     }
 }
 

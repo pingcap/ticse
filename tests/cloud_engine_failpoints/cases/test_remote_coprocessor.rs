@@ -2538,6 +2538,50 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64, fa
 }
 
 #[test]
+fn test_http_worker_admission_excludes_pool_queue_wait() {
+    // Occupy the sole pool thread while another request can still get a permit.
+    let fixture =
+        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Memtable, 4, 1, REQ_TYPE_DAG);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let _guard = FailpointGuard::new().cfg_callback("worker_cop_before_execute", move || {
+        entered.send(()).unwrap();
+        OperationGate::wait(&paused);
+    });
+    let first = fixture.send(1);
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let queued = fixture.send(2);
+    must_wait(
+        || worker_gauge("tikv_unified_read_pool_running_tasks") == 2.0,
+        5,
+        || "second request did not reach the worker pool".to_owned(),
+    );
+    // Keep the request queued across several ticks of the worker's coarse clock.
+    sleep(Duration::from_millis(40));
+    gate.release();
+    fixture.finish(first);
+    let response = fixture.finish(queued);
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    let stages = remote.get_worker_admission_wait_nanos()
+        + remote.get_worker_snapshot_wall_nanos()
+        + remote.get_worker_prefetch_wall_nanos()
+        + remote.get_worker_process_wall_nanos();
+    let gap = Duration::from_nanos(remote.get_worker_handle_wall_nanos().saturating_sub(stages));
+    assert!(gap >= Duration::from_millis(10), "{:?}", remote);
+    assert!(
+        remote
+            .get_worker_pool_task_details()
+            .get_total_queue_wait_nanos()
+            > 0,
+        "{:?}",
+        remote
+    );
+}
+
+#[test]
 fn test_http_worker_admission_keeps_keyspaces_separate() {
     use std::sync::{
         Arc,

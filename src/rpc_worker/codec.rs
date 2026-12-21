@@ -25,7 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cpu_time::ThreadTime;
 use futures::{
+    FutureExt,
     channel::oneshot,
     future,
     stream::{self, Stream, StreamExt},
@@ -45,7 +47,7 @@ use super::pool::{
     RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolInner, get_keyspace_metrics,
 };
 use crate::{
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
     server::{
         config::RpcWorkerRuntimeConfig, metrics::RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC,
     },
@@ -53,6 +55,18 @@ use crate::{
 
 // Accumulated inline codec bytes between cooperative scheduling checks.
 const CODEC_CHECKPOINT_BYTES: usize = 256 * 1024;
+
+/// Attribution carried from a request to its offloaded codec task.
+#[derive(Clone)]
+pub struct CodecTaskMetering {
+    /// The originating request's resource metering tag.
+    pub resource_tag: ResourceMeteringTag,
+    /// The originating read-pool task's CPU recorder, if the task records its
+    /// poll CPU. A worker adds the codec's thread CPU time to it before
+    /// returning the result. The recorder combines it with the request's own
+    /// poll CPU, including when the request times out during decoding.
+    pub cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
+}
 
 /// A shared semaphore that applies online limit changes during acquisition.
 ///
@@ -538,6 +552,18 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         }
     }
 
+    /// Runs a synchronous codec on the caller if the keyspace can acquire
+    /// shared execution capacity immediately. An uncharged body cannot wait.
+    pub(crate) fn try_run_inline<T>(
+        &self,
+        keyspace_id: u32,
+        codec: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let ctx = self.registry.get(keyspace_id);
+        let (_permit, _) = ctx.heavy_codec_limiter.acquire().now_or_never()?;
+        Some(codec())
+    }
+
     /// Runs a codec over stream inputs and returns outputs with processed
     /// bytes.
     ///
@@ -662,15 +688,16 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// `codec`. Dropping it closes the oneshot receiver so queued workers and
     /// workers waiting for execution capacity can cancel before running.
     ///
-    /// A worker attaches `resource_tag` while it runs the codec, so resource
-    /// metering charges the CPU to the request that owns the input. Inline and
-    /// fallback execution run on the caller under the caller's own tag.
+    /// A worker attaches the metering tag while it runs the codec and adds the
+    /// codec's CPU time to the metering CPU recorder, if any. Inline and
+    /// fallback execution run in the caller's polls, which the caller's own
+    /// accounting already covers.
     pub fn dispatch_codec<C, I, O>(
         &self,
         keyspace_id: Option<u32>,
         codec_type: RpcTaskType,
         task_id: Option<u64>,
-        resource_tag: Option<ResourceMeteringTag>,
+        metering: Option<CodecTaskMetering>,
         input: I,
         codec: C,
     ) -> impl Future<Output = Result<(O, usize), RpcWorkerError>> + Send + 'static
@@ -683,7 +710,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             keyspace_id,
             codec_type,
             task_id,
-            resource_tag,
+            metering,
             None,
             input,
             &codec,
@@ -718,7 +745,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         keyspace_id: Option<u32>,
         codec_type: RpcTaskType,
         task_id: Option<u64>,
-        resource_tag: Option<ResourceMeteringTag>,
+        metering: Option<CodecTaskMetering>,
         stream_ctx: Option<&mut StreamCodecContext<O>>,
         input: I,
         codec: &C,
@@ -760,7 +787,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             )
             .map(|mut h| h.get()),
         );
-        Either::Right(self.spawn_codec::<_, _, C>(keyspace_ctx, task_id, resource_tag, codec))
+        Either::Right(self.spawn_codec::<_, _, C>(keyspace_ctx, task_id, metering, codec))
     }
 
     /// Acquires keyspace backlog capacity before upgrading the pool handle.
@@ -773,7 +800,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         &self,
         ctx: Arc<KeyspaceContext>,
         task_id: Option<u64>,
-        resource_tag: Option<ResourceMeteringTag>,
+        metering: Option<CodecTaskMetering>,
         mut guard: CodecGuard<I, O>,
     ) -> impl Future<Output = Result<Option<(O, usize)>, RpcWorkerError>> + Send + 'static
     where
@@ -799,21 +826,33 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                 ctx.heavy_codec_backlog_limiter.acquire().await
             };
             let permit = (ctx, permit);
-            // Only a worker passes the tag. Fallback runs on the caller under
-            // the caller's own tag, if any, and tags cannot nest.
-            let run_codec =
-                move |guard: CodecGuard<I, O>, resource_tag: Option<ResourceMeteringTag>| async move {
-                    guard
-                        .codec(waited_permit_duration, move |input| {
-                            // Shared execution capacity has been acquired. Release the
-                            // keyspace backlog permit and context before running the codec.
-                            drop(permit);
-                            // Detach before the result is delivered to the caller.
-                            let _tag_guard = resource_tag.as_ref().map(ResourceMeteringTag::attach);
-                            C::codec(input)
-                        })
-                        .await
-                };
+            // Only the worker receives metering. Fallback uses the caller's
+            // own tag and CPU accounting.
+            let run_codec = move |guard: CodecGuard<I, O>, metering: Option<CodecTaskMetering>| async move {
+                guard
+                    .codec(waited_permit_duration, move |input| {
+                        // Shared execution capacity has been acquired. Release the
+                        // keyspace backlog permit and context before running the codec.
+                        drop(permit);
+                        let Some(CodecTaskMetering {
+                            resource_tag,
+                            cpu_recorder,
+                        }) = metering
+                        else {
+                            return C::codec(input);
+                        };
+                        // Detach before the result is delivered to the caller.
+                        let _tag_guard = resource_tag.attach();
+                        let Some(cpu_recorder) = cpu_recorder else {
+                            return C::codec(input);
+                        };
+                        let timer = ThreadTime::now();
+                        let result = C::codec(input);
+                        cpu_recorder.observe_poll_cpu_time(timer.elapsed());
+                        result
+                    })
+                    .await
+            };
 
             let Some(pool) = this.upgrade() else {
                 RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
@@ -859,7 +898,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             }
             // If an accepted worker was already dropped, send returns the
             // future. Dropping it releases the guard and reports cancellation.
-            let _ = fut_tx.send(run_codec(guard, resource_tag));
+            let _ = fut_tx.send(run_codec(guard, metering));
             match sync_result {
                 Some(rx) => rx
                     .await
@@ -899,7 +938,7 @@ fn account_codec_bytes(processed_bytes: &mut usize, new_processed_bytes: usize) 
 /// Updates the caller's byte window immediately and returns a checkpoint future
 /// that borrows no state. The scheduling check runs when that future is polled.
 #[inline]
-fn codec_check_reschedule(
+pub fn codec_check_reschedule(
     processed_bytes: &mut usize,
     new_processed_bytes: usize,
 ) -> impl Future<Output = ()> + Send + 'static {
@@ -966,7 +1005,7 @@ mod tests {
                 "test-codec-guard-{}",
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             );
-            let handle = create_keyspace_metrics(&pool_name)
+            let handle = create_keyspace_metrics(&pool_name, |_| None)
                 .get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(42));
             Self { pool_name, handle }
         }
@@ -2016,8 +2055,17 @@ mod tests {
         }
     }
 
+    /// Counts the CPU samples recorded for a request.
+    #[derive(Debug, Default)]
+    struct CpuSampleCounter(AtomicUsize);
+    impl ReadPoolTaskPollCpuRecorder for CpuSampleCounter {
+        fn observe_poll_cpu_time(&self, _: Duration) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[test]
-    fn test_offloaded_codec_is_charged_to_the_request_resource_tag() {
+    fn test_offloaded_codec_is_charged_to_the_request() {
         let (_, registration, tag_factory, recorder) =
             resource_metering::init_recorder(10, true, true);
         let _stop_recorder = tikv_util::DeferContext::new(move || recorder.stop_worker());
@@ -2038,33 +2086,43 @@ mod tests {
 
         let (control, rpc) = pool(1, 1);
         let handle = rpc.codec_handle();
-        // A worker runs the codec under the request's tag.
+        let cpu_samples = Arc::new(CpuSampleCounter::default());
+        let metering = CodecTaskMetering {
+            resource_tag: new_tag(b"request"),
+            cpu_recorder: Some(cpu_samples.clone()),
+        };
+        // A worker runs the codec under the request's tag and records its CPU
+        // for the request.
         let offloaded = handle.dispatch_codec(
             Some(42),
-            RpcTaskType::ClientDecode,
+            RpcTaskType::RemoteCopDecode,
             None,
-            Some(new_tag(b"request")),
+            Some(metering.clone()),
             7,
             MeteredCodec,
         );
         drive(&control, offloaded).unwrap();
         assert_eq!(control.0.lock().submissions.len(), 1);
+        assert_eq!(cpu_samples.0.load(Ordering::SeqCst), 1);
 
-        // A rejected submission runs on the caller, which keeps its own tag.
-        // Attaching the request's tag there would nest tags and panic.
+        // A rejected submission runs on the caller, which keeps its own tag
+        // and records the CPU in its own polls. Attaching the request's tag
+        // there would nest tags and panic, and recording the CPU again would
+        // count it twice.
         let caller = new_tag(b"caller").attach();
         control.0.lock().reject_next = true;
         let fallback = handle.dispatch_codec(
             Some(42),
-            RpcTaskType::ClientDecode,
+            RpcTaskType::RemoteCopDecode,
             None,
-            Some(new_tag(b"request")),
+            Some(metering),
             11,
             MeteredCodec,
         );
         drive(&control, fallback).unwrap();
         drop(caller);
         assert_eq!(control.0.lock().submissions.len(), 2);
+        assert_eq!(cpu_samples.0.load(Ordering::SeqCst), 1);
 
         collector.wait_for(b"request", 7);
         collector.wait_for(b"caller", 11);
@@ -2986,7 +3044,7 @@ mod tests {
         {
             let name = format!("test-codec-permit-wait-{backlog_wait}-{execution_wait}");
             let (mut backend, control) = backend();
-            backend.metrics = Some(create_keyspace_metrics(&name));
+            backend.metrics = Some(create_keyspace_metrics(&name, |_| None));
             let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
             let handle = rpc.codec_handle();
             let ctx = handle.registry.get(42);
@@ -3080,7 +3138,7 @@ mod tests {
             let label = key.label();
             let name = format!("test-codec-admission-{label}");
             let (mut backend, control) = backend();
-            backend.metrics = Some(create_keyspace_metrics(&name));
+            backend.metrics = Some(create_keyspace_metrics(&name, |_| None));
             backend.resolver = Arc::new(move |_| key);
             let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
             let handle = rpc.codec_handle();
@@ -3367,7 +3425,7 @@ mod tests {
     #[test]
     fn test_codec_metadata_and_resolver_do_not_retain_the_backend() {
         let (mut backend, control) = backend();
-        let metrics = create_keyspace_metrics("test-codec-metadata-lifetime");
+        let metrics = create_keyspace_metrics("test-codec-metadata-lifetime", |_| None);
         backend.metrics = Some(metrics.clone());
         backend.resolver = Arc::new(|_| KeyspaceMetricsKey::Tail);
         let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));

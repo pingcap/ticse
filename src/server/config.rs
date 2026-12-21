@@ -246,7 +246,7 @@ pub struct RpcWorkerConfig {
     /// shared by all streams and both encoding and decoding. Further
     /// submissions wait when the limit is reached; tasks waiting for
     /// admission are not bounded by this limit. Slots are released before
-    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 64.
+    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 16.
     pub heavy_codec_backlog_limit_per_keyspace: usize,
 }
 
@@ -256,7 +256,7 @@ impl Default for RpcWorkerConfig {
             tasks: RpcWorkerTasks::empty(),
             heavy_codec_threshold: ReadableSize::mb(8),
             heavy_codec_max_concurrency: None,
-            heavy_codec_backlog_limit_per_keyspace: 64,
+            heavy_codec_backlog_limit_per_keyspace: 16,
         }
     }
 }
@@ -264,8 +264,8 @@ impl Default for RpcWorkerConfig {
 /// Shared RPC worker settings that can change online.
 ///
 /// Clones share the same state, updated by the server configuration manager.
-/// Stream placement is read when each task is spawned, so online changes
-/// apply to streams created afterwards. Codec settings are read per message.
+/// Stream placement and eligibility for heavy codec are selected at stream
+/// creation. Eligible streams read the offload settings for each message.
 #[derive(Clone, Debug)]
 pub struct RpcWorkerRuntimeConfig {
     tasks: Arc<AtomicU8>,
@@ -325,14 +325,8 @@ impl RpcWorkerRuntimeConfig {
     #[inline]
     pub fn should_offload_codec(&self, size: usize) -> bool {
         size > 0
-            && self.heavy_codec_enabled()
+            && self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
             && size as u64 >= self.heavy_codec_threshold.load(Ordering::Relaxed)
-    }
-
-    /// Returns whether heavy-codec dispatch is enabled.
-    #[inline]
-    pub fn heavy_codec_enabled(&self) -> bool {
-        self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
     }
 
     #[inline]
@@ -425,7 +419,7 @@ pub struct Config {
     /// Close idle gRPC connections after this duration. 0 disables it.
     #[online_config(skip)]
     pub grpc_connection_idle_time: ReadableDuration,
-    // When the coprocessor response reached this value, we update paging_size to return early.
+    // Response-size threshold for asking a resumable coprocessor DAG to finish its page.
     pub cop_max_resp_size: ReadableSize,
     // Deprecated for nextgen.
     #[online_config(skip)]
@@ -866,6 +860,12 @@ impl ConfigManager for ServerConfigManager {
 
         info!("server configuration changed"; "change" => ?c);
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Changes are published to the shared config or to atomics, which
+        // consumers read on use. `snap_max_*` have no readers either way.
+        change.clone()
     }
 }
 

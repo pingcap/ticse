@@ -11,7 +11,7 @@ use tikv_util::{
     defer,
 };
 
-use super::{i_to_key, i_to_keyspace_key, i_to_val};
+use super::{FailpointGuard, cfg_notify_once, i_to_key, i_to_keyspace_key, i_to_val};
 use crate::cases::alloc_node_id;
 
 #[test]
@@ -80,6 +80,57 @@ fn test_resume_failed_compaction() {
     cluster.stop();
 }
 
+#[test]
+fn test_reactivated_shard_resumes_after_obsolete_compaction() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(4);
+        // Completion must resume compaction without the periodic retry.
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::secs(3600);
+    });
+
+    // Accumulate flushed L0 files before allowing the first compaction to start.
+    let trigger_guard = FailpointGuard::new().cfg("before_engine_trigger_compact", "return");
+    let mut client = cluster.new_client();
+    let region_id = client.get_region_id(&[]);
+    for i in 0..10 {
+        client.put_kv(i * 100..(i + 1) * 100, i_to_key, i_to_val);
+    }
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let kv = cluster.get_kvengine(node_id);
+    assert!(kv.get_shard_stat(region_id).compaction_score > 1.0);
+
+    // Hold the old task before it sets compacting, then discard its result.
+    let (mut started, _start_guard) = cfg_notify_once("before_kvengine_compact");
+    let _failure_guard = FailpointGuard::new().cfg("kvengine_compact", "1*return");
+    drop(trigger_guard);
+    kv.trigger_compact(kv.get_shard(region_id).unwrap().id_ver());
+    let mut resume = None;
+    must_wait(
+        || {
+            resume = started.try_recv().ok();
+            resume.is_some()
+        },
+        10,
+        || "first compaction did not start".to_string(),
+    );
+
+    // Clear and the reactivation request are queued before the old Finish.
+    // The runner drops that request while the old task still occupies its slot.
+    kv.set_shard_active(region_id, false);
+    kv.set_shard_active(region_id, true);
+    resume.unwrap().send(()).unwrap();
+
+    must_wait(
+        || kv.get_shard_stat(region_id).compaction_score == 0.0,
+        10,
+        || "reactivated shard did not resume after obsolete compaction".to_string(),
+    );
+    client.verify_data_with_ref_store();
+    cluster.stop();
+}
+
 // A failed file-GC compaction must be atomic: it drops nothing on failure and
 // the leader tick keeps retrying until it succeeds. `kvengine_compact` fails
 // every compaction (it returns before the priority match, so file-GC is
@@ -87,6 +138,9 @@ fn test_resume_failed_compaction() {
 // is set, then drops once it is removed.
 #[test]
 fn test_resume_failed_file_gc_compaction() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -159,6 +213,9 @@ fn test_resume_failed_file_gc_compaction() {
 // file-GC off permanently.
 #[test]
 fn test_file_gc_skipped_on_critical_low_space() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);

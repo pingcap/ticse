@@ -592,6 +592,7 @@ mod tests {
             .env("DFS_BACKEND", "s3")
             .env("DFS_S3_ENDPOINT", "memory")
             .env("DFS_S3_BUCKET", "environment-bucket")
+            .env("KVENGINE_EXTRA_DIRS", " /disk2, /disk1 ")
             .env("DFS_S3_SECRET_KEY", "environment-secret")
             .env("CSE_MASTER_KEY_CIPHER_TEXT", "environment-cipher")
             .env("CSE_MASTER_KEY_ID", "environment-key")
@@ -651,7 +652,7 @@ mod tests {
         tikv_util::sys::register_memory_usage_throttling_level(125);
         let dir = PathBuf::from(std::env::var_os("CSE_RELOAD_TEST_DIR").unwrap());
         let text = format!(
-            "log-file = 'private-log-file'\n[storage]\ndata-dir = {:?}\n[dfs]\ns3-endpoint = ''\ns3-bucket = ''\ns3-secret-key = 'file-secret'\n[security]\nca-path = 'file-ca'\ncert-path = 'file-cert'\nkey-path = 'file-key'\n[security.master-key]\ncipher-text = 'file-cipher'\nkey-id = 'file-key'\nvendor = 'test'\nregion = 'file-region'\n[rfengine]\nenable-compact-rate-limiter = false\n",
+            "log-file = 'private-log-file'\n[storage]\ndata-dir = {:?}\n[dfs]\ns3-endpoint = ''\ns3-bucket = ''\ns3-secret-key = 'file-secret'\n[security]\nca-path = 'file-ca'\ncert-path = 'file-cert'\nkey-path = 'file-key'\n[security.master-key]\ncipher-text = 'file-cipher'\nkey-id = 'file-key'\nvendor = 'test'\nregion = 'file-region'\n[rfengine]\nenable-compact-rate-limiter = false\n[kvengine]\nextra-dirs = ['file-dir']\n",
             dir.join("data").display().to_string()
         );
         let file = TikvConfig::from_toml_str(&text, Path::new("mounted.toml"), None).unwrap();
@@ -662,10 +663,12 @@ mod tests {
         assert_eq!(resolved.config.security.cert_path, cert);
         assert_eq!(resolved.config.security.key_path, cert);
         assert_eq!(resolved.config.dfs.s3_endpoint, "memory");
+        assert_eq!(resolved.config.kvengine.extra_dirs, ["/disk2", "/disk1"]);
         assert_ne!(resolved.config.kvengine.ia, IaConfig::disabled());
         assert!(resolved.config.rfengine.enable_compact_rate_limiter);
         for field in [
             "dfs.s3-endpoint",
+            "kvengine.extra-dirs",
             "dfs.s3-bucket",
             "dfs.s3-secret-key",
             "security.ca-path",
@@ -737,5 +740,14 @@ mod tests {
             124
         );
         assert_eq!(tikv_util::sys::memory_usage_throttling_level(), 125);
+
+        // Reading last_tikv.toml must not reapply today's environment.
+        let mut previous = resolved.config.clone();
+        previous.kvengine.extra_dirs.reverse();
+        tikv::config::persist_config(&previous).unwrap();
+        assert_eq!(
+            context.resolve(&text).err(),
+            Some(ResolutionError::CriticalConfig)
+        );
     }
 }
