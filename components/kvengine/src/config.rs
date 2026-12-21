@@ -41,10 +41,11 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
 /// old_entries)` that triggers a file-level GC compaction.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
-// already pays. We cap file-GC compaction at 15x, slightly above that
+// already pays. We cap file-GC byte overlap at 15x, slightly above that
 // baseline, to keep reclaim work conservative and avoid high write
 // amplification from thin-spread reclaimable data.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
@@ -126,10 +127,16 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
+    /// Above its byte-overlap budget, an L1 merge qualifies when mature L1
+    /// deletions and eligible history strictly exceed this fraction of all
+    /// L1+L2 input records.
+    pub file_gc_l1_input_reclaim_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
+    /// L1 inputs above this limit can qualify via
+    /// `file_gc_l1_input_reclaim_ratio`.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -291,8 +298,7 @@ pub struct Config {
     #[online_config(skip)]
     pub leader_transfer_cache_concurrency: Option<usize>,
 
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
+    /// Additional data directories in file hash order, after the primary dir.
     #[online_config(skip)]
     pub extra_dirs: Vec<String>,
 
@@ -332,6 +338,7 @@ impl Default for Config {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
+            file_gc_l1_input_reclaim_ratio: DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
             file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
@@ -429,6 +436,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.extra_dirs.iter().any(|dir| dir.trim().is_empty()) {
+            return Err("kvengine.extra-dirs cannot contain an empty path".into());
+        }
         if self
             .leader_transfer_cache_concurrency
             .is_some_and(|old| old > 64)
@@ -497,11 +507,12 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        if !self.file_gc_compaction_ratio.is_finite()
-            || self.file_gc_compaction_ratio <= 0.0
-            || self.file_gc_compaction_ratio > 1.0
-        {
+        let valid_ratio = |ratio: f64| ratio > 0.0 && ratio <= 1.0;
+        if !valid_ratio(self.file_gc_compaction_ratio) {
             return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if !valid_ratio(self.file_gc_l1_input_reclaim_ratio) {
+            return Err("file-gc-l1-input-reclaim-ratio must be finite and in (0.0, 1.0]".into());
         }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large
@@ -582,6 +593,7 @@ mod tests {
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_l1_input_reclaim_ratio = 0.4;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
@@ -598,6 +610,7 @@ mod tests {
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
+            "file_gc_l1_input_reclaim_ratio",
             "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
@@ -740,11 +753,16 @@ mod tests {
                 invalid_ratio,
                 err
             );
+            cfg.file_gc_compaction_ratio = DEFAULT_FILE_GC_COMPACTION_RATIO;
+            cfg.file_gc_l1_input_reclaim_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("file-gc-l1-input-reclaim-ratio"));
         }
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.file_gc_compaction_ratio = valid_ratio;
+            cfg.file_gc_l1_input_reclaim_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

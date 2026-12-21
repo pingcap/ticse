@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashSet, ops::Deref, sync::Arc};
+use std::{collections::HashSet, mem, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
@@ -32,8 +32,8 @@ use crate::{
         Error::Other,
         InnerKey, Result, SnapVersion,
         columnar::{
-            Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarRuntimeStats, ColumnarTableReader, get_fixed_size,
+            Block, ColumnBuffer, ColumnarFile, ColumnarLevels, ColumnarPointLookupReader,
+            ColumnarReader, ColumnarRuntimeStats, get_fixed_size,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -559,7 +559,9 @@ impl VectorIndexFile {
         let file_len = file.size();
         let mut footer = VectorIndexFileFooter::default();
         let footer_len = VectorIndexFileFooter::size();
-        let footer_offset = file_len - footer_len as u64;
+        let footer_offset = file_len
+            .checked_sub(footer_len as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let footer_data = file.read_footer(footer_len)?;
         footer.unmarshal(footer_data.chunk());
         if footer.magic_number != MAGIC_NUMBER {
@@ -572,7 +574,12 @@ impl VectorIndexFile {
             )));
         }
         let prop_size = footer.props_size as usize;
-        let prop_offset = footer_offset - prop_size as u64;
+        let prop_offset = footer_offset
+            .checked_sub(prop_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        if footer.index_size as u64 > prop_offset {
+            return Err(Error::InvalidFileSize);
+        }
         let prop_data = file.read_table_meta(prop_offset, prop_size)?;
         let mut prop_data_buf = prop_data.chunk();
         let mut snap_version = SnapVersion::zero();
@@ -583,32 +590,44 @@ impl VectorIndexFile {
         let mut is_common_handle = false;
         let mut smallest = vec![];
         let mut biggest = vec![];
-        while prop_data_buf.len() > 2 {
-            let prop_key_len = prop_data_buf.get_u16_le();
-            if prop_key_len == 0 {
+        while !prop_data_buf.is_empty() {
+            // Older files can have zero padding at the end of their properties.
+            if prop_data_buf[0] == 0 && prop_data_buf.iter().all(|&byte| byte == 0) {
                 break;
             }
-            let prop_key = &prop_data_buf[..prop_key_len as usize];
-            prop_data_buf.advance(prop_key_len as usize);
-            let prop_val_len = prop_data_buf.get_u32_le();
-            let mut prop_value = &prop_data_buf[..prop_val_len as usize];
-            prop_data_buf.advance(prop_val_len as usize);
+            let (prop_key, mut prop_value, rest) =
+                crate::table::sstable::parse_prop_data(prop_data_buf)?;
+            prop_data_buf = rest;
             if prop_key == PROP_SMALLEST.as_bytes() {
                 smallest = prop_value.to_vec();
             } else if prop_key == PROP_BIGGEST.as_bytes() {
                 biggest = prop_value.to_vec();
             } else if prop_key == PROP_TABLE_ID.as_bytes() {
-                table_id = prop_value.get_i64_le();
+                table_id = prop_value
+                    .try_get_i64_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_INDEX_ID.as_bytes() {
-                index_id = prop_value.get_i32_le();
+                index_id = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_COLUMN_ID.as_bytes() {
-                column_id = prop_value.get_i32_le();
+                column_id = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_IS_COMMON_HANDLE.as_bytes() {
-                is_common_handle = prop_value.get_u8() == 1;
+                is_common_handle = prop_value
+                    .try_get_u8()
+                    .map_err(|_| Error::InvalidFileSize)?
+                    == 1;
             } else if prop_key == PROP_METRIC_REPR.as_bytes() {
-                metric_repr = prop_value.get_i32_le();
+                metric_repr = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_SNAP_VERSION.as_bytes() {
-                snap_version = prop_value.get_u64_le().into();
+                snap_version = prop_value
+                    .try_get_u64_le()
+                    .map_err(|_| Error::InvalidFileSize)?
+                    .into();
             }
         }
         Ok(VectorIndexFile {
@@ -665,7 +684,9 @@ impl VectorIndexFile {
             self.file.mmap_async().await?
         };
 
-        let index_data = &file_data[..self.index_size() as usize];
+        let index_data = file_data
+            .get(..self.index_size() as usize)
+            .ok_or(Error::InvalidFileSize)?;
         let mut opts = new_index_opts();
         opts.metric.repr = self.metric_repr;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
@@ -675,23 +696,50 @@ impl VectorIndexFile {
                 .map_err(|e| Other(e.to_string()))?;
         }
         let versions_start = (index_data.len() + 7) & !7; // aligned to 8 bytes
-        let versions_end = versions_start + index.size() * 8;
-        let mut handles_start = versions_end;
-        let handles_end;
-        if self.is_common_handle {
-            handles_start = versions_end + (index.size() + 1) * 4;
-            let handle_offsets = &file_data[versions_end..handles_start];
-            let handle_data_length =
-                (&handle_offsets[handle_offsets.len() - 4..]).get_u32_le() as usize;
-            handles_end = handles_start + handle_data_length;
+        let rows = index.size();
+        // All side arrays use 32-bit file offsets. Bound the row count before
+        // deriving their lengths, then validate each array before exposing it.
+        if rows > u32::MAX as usize / 8 {
+            return Err(Error::InvalidFileSize);
+        }
+        let versions_end = versions_start + rows * 8;
+        let versions = file_data
+            .get(versions_start..versions_end)
+            .ok_or(Error::InvalidFileSize)?;
+        bytemuck::try_cast_slice::<u8, u64>(versions).map_err(|_| Error::InvalidFileSize)?;
+        let (handles_start, handles_end) = if self.is_common_handle {
+            let start = versions_end + (rows + 1) * 4;
+            let bytes = file_data
+                .get(versions_end..start)
+                .ok_or(Error::InvalidFileSize)?;
+            let offsets =
+                bytemuck::try_cast_slice::<u8, u32>(bytes).map_err(|_| Error::InvalidFileSize)?;
+            if offsets[0] != 0 || !offsets.is_sorted() {
+                return Err(Error::InvalidFileSize);
+            }
+            (start, start + offsets[rows] as usize)
         } else {
-            handles_end = handles_start + index.size() * 8;
+            (versions_end, versions_end + rows * 8)
         };
-        let mut nulls_start = 0;
-        let mut nulls_end = 0;
-        if self.footer.format_version() == FORMAT_VERSION_V2 {
-            nulls_start = handles_end;
-            nulls_end = nulls_start + index.size();
+        let (nulls_start, nulls_end) = if self.footer.format_version() == FORMAT_VERSION_V2 {
+            (handles_end, handles_end + rows)
+        } else {
+            (0, 0)
+        };
+        let end = handles_end.max(nulls_end);
+        let props_offset = self
+            .file
+            .size()
+            .checked_sub(VectorIndexFileFooter::size() as u64 + self.footer.props_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        // Some V1 writers appended unused delete flags. In V2 the flags end
+        // exactly where the properties start.
+        if end > u32::MAX as usize
+            || end > file_data.len()
+            || end as u64 > props_offset
+            || (self.footer.format_version() == FORMAT_VERSION_V2 && end as u64 != props_offset)
+        {
+            return Err(Error::InvalidFileSize);
         }
 
         let index_data = Arc::new(IndexData {
@@ -929,13 +977,15 @@ pub(crate) struct VectorItemsReader {
     // The vector item already has handle, version and vector column.
     // If we need to read other columns, we can use the inner reader to read them.
     // The inner reader's schema doesn't contains the vector column.
-    inner_reader: Option<Box<dyn ColumnarReader>>,
+    inner_reader: Option<ColumnarPointLookupReader>,
     vector_index: VectorIndex,
     target: Vec<f32>,
     top_k: usize,
     read_ts: u64,
     start_handle: Option<Vec<u8>>,
     end_handle: Option<Vec<u8>>,
+    // Inner row-key bounds of the snapshot that owns this reader.
+    shard_range: (Vec<u8>, Vec<u8>),
     metric: VectorDistanceMetric,
     // The vector index may no need to read vector data just need distance,
     // enable_distance_proj indicate if we need to read distance directly.
@@ -951,6 +1001,7 @@ impl VectorItemsReader {
         read_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
+        shard_range: DataBound<'_>,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         metric: VectorDistanceMetric,
@@ -1000,6 +1051,10 @@ impl VectorItemsReader {
             read_ts,
             start_handle: start_handle.map(|h| h.to_vec()),
             end_handle: end_handle.map(|h| h.to_vec()),
+            shard_range: (
+                shard_range.lower_bound.to_vec(),
+                shard_range.upper_bound.to_vec(),
+            ),
             metric,
             enable_distance_proj,
         })
@@ -1015,7 +1070,7 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         enable_distance_proj: bool,
-    ) -> Result<Option<Box<dyn ColumnarReader>>> {
+    ) -> Result<Option<ColumnarPointLookupReader>> {
         if schema.columns.len() == 1 {
             if enable_distance_proj {
                 if schema.columns[0].get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
@@ -1033,7 +1088,7 @@ impl VectorItemsReader {
             }
             return Ok(None);
         }
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut files = vec![];
         let inner_schema: Schema = if enable_distance_proj {
             schema
                 .to_schema_buf()
@@ -1054,111 +1109,116 @@ impl VectorItemsReader {
         }
 
         for columnar_level in &col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    inner_schema.clone(),
-                    None,
-                    encryption_key.clone(),
-                );
-                readers.push(Box::new(concat_reader));
-            } else {
-                for file in &columnar_level.files {
-                    if file.get_snap_version().unwrap_or_default() > vector_index.snap_version() {
-                        continue;
-                    }
-                    if !file.has_table(schema.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        file,
-                        inner_schema.clone(),
-                        None,
-                        encryption_key.clone(),
-                    )?;
-                    readers.push(Box::new(col_reader));
+            for file in &columnar_level.files {
+                if !file.has_table(schema.table_id) {
+                    continue;
+                }
+                if columnar_level.level < 2
+                    && file.get_snap_version().unwrap_or_default() > vector_index.snap_version()
+                {
+                    continue;
+                }
+                files.push(file.clone());
+            }
+        }
+        Ok(Some(ColumnarPointLookupReader::new(
+            files,
+            inner_schema,
+            encryption_key,
+        )))
+    }
+
+    /// Skips all-stale candidate windows because a zero-row read signals EOF.
+    async fn read_items(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+        let items = self.items.as_ref().unwrap();
+        let count = limit.min(items.len() - self.idx);
+        if count == 0 {
+            return Ok(0);
+        }
+        let index_column = if self.enable_distance_proj {
+            self.schema.columns.len() - 1
+        } else {
+            self.vector_col_idx.unwrap()
+        };
+        let index = &self.vector_index;
+        if let Some(inner) = &mut self.inner_reader {
+            let reuse_destination = block.length() == 0;
+            let mut output = Block::new(&self.schema);
+            if reuse_destination {
+                mem::swap(block, &mut output);
+            }
+            let mut column = output.columns.remove(index_column);
+            let mut next_idx = self.idx;
+            for batch in items[self.idx..].chunks(limit) {
+                let handles = batch
+                    .iter()
+                    .map(|item| item.handle.as_slice())
+                    .collect_vec();
+                let matched = inner
+                    .read_selected(&handles, self.read_ts, &mut output)
+                    .await
+                    .map_err(|err| match err {
+                        Error::Other(message) => Error::Other(format!(
+                            "vector projection lookup failed: table_id={}, index_id={}, column_id={}: {message}",
+                            index.table_id, index.index_id, index.col_id
+                        )),
+                        other => other,
+                    })?;
+                next_idx += batch.len();
+                if !matched.is_empty() {
+                    self.append_index_values(
+                        &mut column,
+                        matched.into_iter().map(|hit_index| &batch[hit_index]),
+                    );
+                    break;
                 }
             }
+            let count = output.length();
+            output.columns.insert(index_column, column);
+            // Publish a complete batch only after every projected column succeeds.
+            if reuse_destination {
+                *block = output;
+            } else {
+                block.append(&output, 0, count);
+            }
+            self.idx = next_idx;
+            return Ok(count);
         }
-        if readers.len() == 1 {
-            Ok(Some(readers.pop().unwrap()))
-        } else {
-            Ok(Some(Box::new(ColumnarMergeReader::new(
-                inner_schema.clone(),
-                readers,
-            ))))
+        // Index-only projections keep the direct append path and reuse the
+        // caller's column allocation without building a temporary block.
+        let items = &items[self.idx..self.idx + count];
+        self.append_index_values(&mut block.columns[index_column], items);
+        for item in items {
+            block.handles.push_value(&item.handle);
+            block.versions.push_version(item.version, false);
         }
+        self.idx += count;
+        Ok(count)
     }
 
-    /// In distance projection, last column is the distance col. We fill it
-    /// directly from the index.
-    async fn read_in_distance_proj(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        let dis_idx = block.columns.len() - 1;
-        let mut col = block.columns.remove(dis_idx);
-        let old_idx = self.idx;
-        let items = self.items.as_ref().unwrap();
-
-        for _ in 0..limit {
-            if self.idx >= items.len() {
-                break;
-            }
-
-            let item = &items[self.idx];
-            // Vector index produce L2 squared distance instead of L2 distance
-            let data_f64 = if self.metric == VectorDistanceMetric::L2 {
-                item.distance.sqrt() as f64
-            } else {
-                item.distance as f64
-            };
-            let data_bytes = data_f64.to_le_bytes();
-            col.push_value(&data_bytes);
-
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
-            } else {
-                block.handles.push_value(&item.handle);
-                block.versions.push_version(item.version, false);
-            }
-
-            self.idx += 1;
-        }
-
-        block.columns.insert(dis_idx, col);
-        Ok(self.idx - old_idx)
-    }
-
-    async fn read_without_distance_proj(
-        &mut self,
-        block: &mut Block,
-        limit: usize,
-    ) -> Result<usize> {
-        let mut vector_col = block.columns.remove(self.vector_col_idx.unwrap());
+    fn append_index_values<'a>(
+        &self,
+        column: &mut ColumnBuffer,
+        items: impl IntoIterator<Item = &'a VectorItem>,
+    ) {
         let mut vec_val_buf = vec![];
-        let old_idx = self.idx;
-        let items = self.items.as_ref().unwrap();
-        for _ in 0..limit {
-            if self.idx >= items.len() {
-                break;
-            }
-            let item = &items[self.idx];
-            let data = VectorFloat32Ref::from_f32(&item.value);
-            vec_val_buf.truncate(0);
-            vec_val_buf.write_vector_float32(data).unwrap();
-            vector_col.push_value(&vec_val_buf);
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+        for item in items {
+            if self.enable_distance_proj {
+                // The index stores squared L2 distance.
+                let distance = if self.metric == VectorDistanceMetric::L2 {
+                    item.distance.sqrt() as f64
+                } else {
+                    item.distance as f64
+                };
+                column.push_value(&distance.to_le_bytes());
             } else {
-                block.handles.push_value(&item.handle);
-                block.versions.push_version(item.version, false);
+                vec_val_buf.clear();
+                vec_val_buf
+                    .write_vector_float32(VectorFloat32Ref::from_f32(&item.value))
+                    .unwrap();
+                column.push_value(&vec_val_buf);
             }
-            self.idx += 1;
         }
-        block
-            .columns
-            .insert(self.vector_col_idx.unwrap(), vector_col);
-        Ok(self.idx - old_idx)
     }
 }
 
@@ -1169,7 +1229,7 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn seek(&mut self, mut handle: &[u8]) -> Result<()> {
-        let items = self
+        let mut items = self
             .vector_index
             .search(
                 &self.target,
@@ -1181,7 +1241,21 @@ impl ColumnarReader for VectorItemsReader {
                 self.enable_distance_proj,
             )
             .await?;
-        self.idx = if get_fixed_size(&self.schema.handle_column) > 0 {
+        // Splits retain overlapping vector and columnar files independently.
+        // A shared index may return hits whose base files belong to the other
+        // child. Filter after ANN selection to preserve the existing top-k
+        // policy, before either projection path publishes or looks up rows.
+        items.retain(|item| {
+            let key = if self.schema.is_common_handle() {
+                encode_common_handle_row_key(self.schema.table_id, &item.handle)
+            } else {
+                encode_row_key(self.schema.table_id, item.get_int_handle())
+            };
+            key >= self.shard_range.0 && key < self.shard_range.1
+        });
+        self.idx = if handle.is_empty() {
+            0
+        } else if get_fixed_size(&self.schema.handle_column) > 0 {
             let int_handle = handle.get_i64_le();
             search(items.len(), |i| {
                 items[i].handle.as_slice().get_i64_le() >= int_handle
@@ -1194,11 +1268,7 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        if self.enable_distance_proj {
-            self.read_in_distance_proj(block, limit).await
-        } else {
-            self.read_without_distance_proj(block, limit).await
-        }
+        self.read_items(block, limit).await
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -1539,17 +1609,22 @@ mod tests {
             table::{encode_common_handle_row_key, encode_row_key},
         },
     };
-    use tipb::ColumnInfo;
+    use tipb::{ColumnInfo, VectorDistanceMetric};
 
+    use super::VectorItemsReader;
     use crate::table::{
-        SnapVersion,
+        DataBound, InnerKey, SnapVersion,
         columnar::{
-            Block, new_common_handle_column_info, new_int_handle_column_info,
-            new_version_column_info,
+            Block, ColumnarCompactReader, ColumnarFile, ColumnarFileBuilder, ColumnarFilterReader,
+            ColumnarLevels, ColumnarMergeReader, ColumnarMetaCache, ColumnarMvccReader,
+            ColumnarReader, ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTableReader,
+            new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
         },
-        file::LocalFile,
+        file::{InMemFile, LocalFile},
         schema_file::{Schema, SchemaBuf},
-        vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
+        vector_index::{
+            VIRTUAL_DISTANCE_COLUMN_ID, VectorIndex, VectorIndexBuilder, VectorIndexFile,
+        },
     };
 
     const TEST_DIMENSION: usize = 3;
@@ -1645,6 +1720,53 @@ mod tests {
         snap_version: SnapVersion,
     ) -> VectorIndexFile {
         build_vector_index_file_with_deleted(common_handle, start, end, 0, 0, snap_version)
+    }
+
+    #[test]
+    fn test_vector_index_rejects_side_array_overlapping_properties() {
+        let original = build_vector_index_file(false, 1, 4, 1.into());
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let props_start =
+            bytes.len() - super::VectorIndexFileFooter::size() - original.footer.props_size();
+        bytes.remove(props_start - 1);
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        assert!(matches!(
+            block_on(index.load_data()),
+            Err(super::Error::InvalidFileSize)
+        ));
+        assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_rejects_shifted_v2_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        block_on(original.load_data()).unwrap();
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let end = original.index_data().handles_start as usize;
+        let last_offset = original.get_handles_offsets().last().unwrap();
+        bytes[end - 4..end].copy_from_slice(&(last_offset - 1).to_le_bytes());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        assert!(matches!(
+            block_on(index.load_data()),
+            Err(super::Error::InvalidFileSize)
+        ));
+        assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_accepts_v1_with_trailing_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let mut footer = original.footer.clone();
+        footer.format_ver = super::FORMAT_VERSION;
+        let start = bytes.len() - super::VectorIndexFileFooter::size();
+        bytes[start..].copy_from_slice(&footer.marshal());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        block_on(index.load_data()).unwrap();
+        assert_eq!(index.get_handle(2), i_to_common_handle(3));
     }
 
     #[test]
@@ -1835,5 +1957,220 @@ mod tests {
                 assert!(!(150..160).contains(&int_handle));
             }
         }
+    }
+
+    fn projection_column(id: i64, tp: FieldTypeTp) -> ColumnInfo {
+        let mut column = ColumnInfo::new();
+        column.set_column_id(id);
+        column.set_tp(tp as i32);
+        column
+    }
+
+    fn payload_schema(common_handle: bool) -> Schema {
+        Schema::new(SchemaBuf::new(
+            1,
+            if common_handle {
+                new_common_handle_column_info()
+            } else {
+                new_int_handle_column_info()
+            },
+            new_version_column_info(),
+            vec![projection_column(2, FieldTypeTp::VarChar)],
+            vec![],
+            0,
+            vec![],
+            vec![],
+            StorageClassSpec::default(),
+            None,
+        ))
+    }
+
+    fn payload_rows(schema: &Schema, rows: &[(i64, u64, bool)]) -> Block {
+        let mut block = Block::new(schema);
+        for &(handle, version, deleted) in rows {
+            let key = if schema.is_common_handle() {
+                i_to_common_handle(handle)
+            } else {
+                handle.to_le_bytes().to_vec()
+            };
+            block.handles.push_value(&key);
+            block.versions.push_version(version, deleted);
+            block.columns[0].push_value(handle.to_string().as_bytes());
+        }
+        block
+    }
+
+    fn payload_file(
+        schema: &Schema,
+        block: &Block,
+        file_id: u64,
+        snap_version: u64,
+        level: u32,
+    ) -> ColumnarFile {
+        let mut table = ColumnarTableBuilder::new(
+            schema.clone(),
+            ColumnarTableBuildOptions::default(),
+            None,
+            file_id,
+            level,
+        );
+        assert_eq!(table.append_block(block, 0), block.length());
+        let mut builder = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
+        builder.add_table(table);
+        let (data, _) = builder.build();
+        ColumnarFile::open(
+            Arc::new(InMemFile::new(file_id, data.into())),
+            None,
+            ColumnarMetaCache::default(),
+        )
+        .unwrap()
+    }
+
+    fn projection_bounds() -> DataBound<'static> {
+        DataBound::new(
+            InnerKey::from_inner_buf(&[]),
+            InnerKey::from_inner_buf(&[0xff]),
+            false,
+        )
+    }
+
+    #[test]
+    fn test_vector_projection_skips_stale_hit_after_columnar_gc() {
+        let stored_schema = payload_schema(false);
+        let mut index = VectorIndex::new(1, 1, 1);
+        index
+            .files
+            .push(build_vector_index_file(false, 100, 102, 10.into()));
+        index.set_snap_version(20.into());
+
+        let live = payload_rows(&stored_schema, &[(100, 10, false), (101, 10, false)]);
+        let deleted = payload_rows(&stored_schema, &[(100, 20, true)]);
+        let readers = [(&deleted, 20, 1), (&live, 10, 2)]
+            .iter()
+            .map(|&(block, version, level)| {
+                let file = payload_file(&stored_schema, block, version, version, level);
+                Box::new(
+                    ColumnarTableReader::new(&file, stored_schema.clone(), None, None).unwrap(),
+                ) as Box<dyn ColumnarReader>
+            })
+            .collect();
+        let merge = ColumnarMergeReader::new(stored_schema.clone(), readers);
+        let mut compact = ColumnarCompactReader::new(Box::new(merge), 2, &stored_schema, 25);
+        block_on(compact.set_unbounded_handle_range()).unwrap();
+        let compacted = block_on(compact.read_all());
+        assert_eq!(compacted.length(), 1);
+        assert_eq!(compacted.handles.get_int_handle_value(0), 101);
+
+        let mut levels = ColumnarLevels::new();
+        levels.add_file(2, payload_file(&stored_schema, &compacted, 30, 20, 2));
+        let mut schema_buf = stored_schema.to_schema_buf();
+        Arc::make_mut(&mut schema_buf.inner)
+            .columns
+            .insert(0, projection_column(1, FieldTypeTp::TiDbVectorFloat32));
+        let schema = Schema::new(schema_buf);
+        let mut reader = VectorItemsReader::new(
+            schema.clone(),
+            &index,
+            &[0.0, 100.0, 200.0],
+            2,
+            30,
+            None,
+            None,
+            projection_bounds(),
+            &levels,
+            None,
+            VectorDistanceMetric::Cosine,
+            false,
+        )
+        .unwrap();
+        let mut expected = vec![];
+        expected
+            .write_vector_float32(VectorFloat32::copy_from_f32(&[1.0, 101.0, 201.0]).as_ref())
+            .unwrap();
+        for limit in [1, 2] {
+            block_on(reader.seek(&[])).unwrap();
+            assert_eq!(reader.items.as_ref().unwrap().len(), 2);
+            let mut output = Block::new(&schema);
+            assert_eq!(block_on(reader.read(&mut output, limit)).unwrap(), 1);
+            assert_eq!(output.handles.get_int_handle_value(0), 101);
+            assert_eq!(output.get_column(2).get_not_null_value(0), b"101");
+            assert_eq!(output.get_column(1).get_not_null_value(0), expected);
+            assert_eq!(block_on(reader.read(&mut output, limit)).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn test_vector_distance_projection_keeps_mvcc_and_batch_alignment() {
+        let stored_schema = payload_schema(true);
+        let mut index = VectorIndex::new(1, 1, 1);
+        index
+            .files
+            .push(build_vector_index_file(true, 100, 104, 10.into()));
+        index.set_snap_version(20.into());
+        let mut levels = ColumnarLevels::new();
+        for (file_id, version, level, rows) in [
+            (
+                21,
+                20,
+                2,
+                &[(100, 20, false), (100, 10, false), (101, 20, true)][..],
+            ),
+            (22, 20, 2, &[(102, 10, false), (103, 10, false)][..]),
+            (23, 21, 0, &[(102, 21, true)][..]),
+        ] {
+            let block = payload_rows(&stored_schema, rows);
+            levels.add_file(
+                level as usize,
+                payload_file(&stored_schema, &block, file_id, version, level),
+            );
+        }
+        let mut schema_buf = stored_schema.to_schema_buf();
+        Arc::make_mut(&mut schema_buf.inner).columns.extend([
+            projection_column(3, FieldTypeTp::LongLong),
+            projection_column(VIRTUAL_DISTANCE_COLUMN_ID, FieldTypeTp::Float),
+        ]);
+        let schema = Schema::new(schema_buf);
+        let mut reader = VectorItemsReader::new(
+            schema.clone(),
+            &index,
+            &[0.0, 100.0, 200.0],
+            4,
+            15,
+            None,
+            None,
+            projection_bounds(),
+            &levels,
+            None,
+            VectorDistanceMetric::L2,
+            true,
+        )
+        .unwrap();
+        block_on(reader.seek(&[])).unwrap();
+        let mut output = Block::new(&schema);
+        assert_eq!(block_on(reader.read(&mut output, 0)).unwrap(), 0);
+        assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
+        assert_eq!(block_on(reader.read(&mut output, 4)).unwrap(), 2);
+        let items = reader.items.as_ref().unwrap();
+        for (row, &idx) in [0, 2, 3].iter().enumerate() {
+            let item = &items[idx];
+            assert_eq!(output.handles.get_not_null_value(row), item.handle);
+            assert_eq!(
+                output
+                    .get_column(VIRTUAL_DISTANCE_COLUMN_ID)
+                    .get_not_null_value(row),
+                (item.distance.sqrt() as f64).to_le_bytes(),
+            );
+            assert!(output.get_column(3).is_null(row));
+            assert_eq!(output.versions.get_version(row), 10);
+        }
+        assert_eq!(output.length(), 3);
+
+        let mut mvcc = ColumnarMvccReader::new(Box::new(reader), &schema, 15);
+        block_on(mvcc.set_unbounded_handle_range()).unwrap();
+        let visible = block_on(mvcc.read_all());
+        assert_eq!(visible.length(), 3);
+        assert_eq!(visible.get_column(2).get_not_null_value(0), b"100");
+        assert_eq!(visible.get_column(2).get_not_null_value(1), b"102");
+        assert_eq!(visible.get_column(2).get_not_null_value(2), b"103");
     }
 }

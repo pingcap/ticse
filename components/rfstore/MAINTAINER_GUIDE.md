@@ -177,7 +177,7 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
-- Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
+- Before delegating an inbox, the main worker submits any pending Ready-only notifications. WAL writes, deferred releases, and ordering barriers keep the inboxes on the main worker for that round.
 - The main worker syncs with aux workers each loop to avoid races.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
@@ -246,8 +246,9 @@ Peer ownership and cold criteria.
   unsplit bootstrap full-range shard also stays active until it is split.
 - `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
   Raft ticks only while active replication or other progress requires them.
-- `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
-  cold recovery campaign uses normal Raft election retries until it resolves.
+- Peers with a pending merge, `PreCandidate`, and `Candidate` peers are always
+  `Regular`. Merge recovery retains timeout-driven elections after leader loss;
+  explicit cold recovery campaigns retain normal election retries.
 - Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
   on the nominal five-minute sweep and send standard Raft heartbeats on a
   distributed nominal thirty-minute cadence driven by completed sweep count.
@@ -321,8 +322,13 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
+  require a marked PRE_PROCESS log and local recovery checks at append and
+  commit. Only the audited peer and index can pass the final stored-header
+  check, and its manifest follows that same peer stream. Other metadata
+  proposals retain their Store fence.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain
@@ -484,8 +490,11 @@ Per-peer memory.
   per-peer fixed cost and retained capacity dominate process memory.
 - Per-peer buffers and queues must not keep their high-water capacity: reused
   encryption/decryption buffers are dropped after large entries, rarely used
-  change-set maps are freed once empty, and raft-rs inflight buffers are freed
-  on the maintenance tick.
+  change-set maps are freed once empty, and idle raft-rs inflight buffers are
+  freed on maintenance ticks. While regular ticks are suspended, the segmented
+  Cold sweep trims idle inflights, crypt scratch and empty queues about once
+  an hour per replica. Apply trims in message order and shrinks the lock cache
+  around live locks. Busy buffers remain eligible on subsequent sweeps.
 - Rarely set large fields are boxed to keep `PeerFsm` within its allocation
   size class.
 - `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
@@ -894,7 +903,10 @@ Split and merge are the most complex admin flows in rfstore.
 They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
-- A split is scheduled by PD or by local key count checks.
+- The peer FSM and load-based split controller share the store's
+  `SplitValidator` with the PD worker, which updates it from `ChangeSplit`
+  heartbeat responses. Suppressed regions still refresh split-check
+  statistics and report bucket updates, and explicit admin splits can proceed.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
@@ -984,7 +996,7 @@ Dependency mechanics.
 - A child region depends on its parent until initial flush or snapshot.
 - rfengine stores dependent relationships between region ids.
 - Dependency releases from preprocessing, snapshot replacement, and destruction
-  run only after the corresponding state is persisted. These transitions remain
+  match the historical parent version and run only after the corresponding state is persisted. These transitions remain
   ordering barriers, so parent cleanup cannot overtake child recovery metadata.
 - A delayed destroy retains its parent dependency until its own tombstone is
   prepared and persisted. A self-dependency does not block that destruction
@@ -1066,6 +1078,13 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
+- `SwitchMemTable` is also plaintext so it can follow a key-clearing
+  DestroyRange. Cleanup requires a replicated marker and full shard coverage.
+  It resets Peer encryption state during preprocessing and Applier state after
+  engine apply. Unmarked entries retain the key for later legacy ciphertext.
+- Pause whole-keyspace `UnsafeDestroyRange` calls and drain pending asynchronous
+  deletions before rolling upgrades or downgrades. Resume after all replicas and
+  metadata replay readers have the same DestroyRange cleanup semantics.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.
@@ -1109,6 +1128,9 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
+  and term. Replacing the metadata base and diffs together lets normal and
+  parent recovery skip obsolete encrypted logs after the key is removed.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
@@ -1188,6 +1210,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
@@ -1209,30 +1234,29 @@ PD tasks issued by rfstore.
 - Safe ts updates and sync region queries.
 
 GC state synchronization.
-- `raftstore.enable-watch-gc-states` is startup-only and defaults off; Starter
-  opts in. When enabled, one store-owned task publishes Watch updates in order.
-  All failures retry Watch, including unsupported-API errors, to avoid an
-  unexpected increase in PD load from full polling. With the flag off, the
-  original GetAll -> Legacy v1/v2 path remains intact.
-- Disconnection retains the readable cache. The first valid response, even an
-  empty one, clears historical entries before rebuilding the cache. Missing
-  scopes use zero until their states arrive; see kvengine's
+
+- `raftstore.enable-watch-gc-states` is startup-only and defaults off. Starter
+  opts in. When enabled, one [Watch task](src/store/worker/gc_states.rs) per
+  store applies updates in order and retries Watch with backoff on all errors.
+  When disabled, the store polls GetAll with the legacy v1/v2 fallback.
+- Each subscription delivers only live changes. CSE retains its cache across
+  reconnects. A missed update can delay reclamation until PD publishes another
+  update for that scope. Missing scopes use zero. See kvengine's
   [safe point rules](../kvengine/MAINTAINER_GUIDE.md#154-safe-point-integration).
-- Retries use exponential backoff with jitter. Failure history resets only after
-  an accepted stream has remained stable, including silent time, so short-lived
-  streams cannot repeatedly trigger full initial loads at the shortest delay.
-- Store shutdown synchronously releases the subscription and retry timer even
-  if the executor has stopped. An in-progress synchronous cache update can delay
-  shutdown. See the [Watch task](src/store/worker/gc_states.rs) for ownership and
-  retry details.
+- `tikv_gc_states_active_watches` counts a subscription after its first valid
+  response. It can stay at zero while a healthy stream waits for a GC update.
 
 Watch compatibility and limitations.
-- PD must support Watch before enabling the option. Before downgrading PD to a
-  version without Watch, disable the flag and restart CSE or roll CSE back first.
-  Switching Starter to full polling requires PD-load evaluation.
-- PD does not yet publish all keyspace lifecycle changes. Deleted/disabled
-  entries may stay cached, and new ordinary unified-GC keyspaces may remain at
-  zero until reconnection. Runtime GC-mode changes are unsupported.
+
+- Watch requires NextGen PD with incremental `WatchGCStates` support. Enable it
+  only in deployments where every keyspace uses keyspace-level GC. PD publishes
+  unified GC updates under the null scope, so a cold store can keep using zero
+  for a legacy unified keyspace indefinitely. Before downgrading to a PD without
+  Watch support, disable Watch and restart CSE. Evaluate the extra polling load
+  on PD before switching Starter.
+- With the default `gc-state-cache-warmup-concurrency = 0`, PD omits keyspace
+  removal events even on a healthy stream. A deleted keyspace can stay in the
+  cache until CSE restarts. Runtime GC-mode changes are unsupported.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
@@ -1260,8 +1284,10 @@ Flow stats reporting.
   config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
-  it drains the same local-peer scoped counters as read bytes, read keys, and
-  query stats, so follower or stale reads served by this store can be included.
+  it drains the same local-peer scoped counters as read and query stats, so
+  follower or stale reads served by this store can be included. The PD worker
+  matches buffered samples to the current read delegate by Region and peer ID.
+  Store totals still include read flow and query counts without a live peer.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
@@ -1277,10 +1303,13 @@ Flow stats reporting.
   detection tick. A TLS or resource-metering window already in progress can
   still arrive after the drain; the boundary is best effort until producers
   carry a configuration generation.
-- Normal load-split candidates carry only the Region id and split key. The PD
-  worker refreshes the Region epoch, then routes the request through the
-  current local peer FSM; that peer revalidates leadership, epoch, key range,
-  and supplies its current peer identity before asking PD for split ids.
+- Load-split samples, recorder history, and candidates are scoped to the local
+  peer ID as well as the Region ID. The PD worker refreshes the Region epoch
+  and forwards the sampled peer ID. Both key and CPU-range candidates retain
+  that identity through the peer FSM and asynchronous SST lookup. The FSM
+  checks peer identity, leadership, epoch, key range, and import mode before
+  asking PD for split IDs, and checks import mode again before proposing the
+  split.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed
@@ -1328,6 +1357,10 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each local peer and
+  key range. A suppressed candidate yields to the next eligible candidate. Cooldowns survive
+  dropped recorders and reset when load split is disabled, its configuration changes, or the
+  Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
@@ -1521,7 +1554,9 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
-- IA storage-size samples always report the full IA KV size. The deprecated
+- PD heartbeats use a one-byte floor for IA and total KV size when the shard
+  storage class allows IA, so PD can identify those regions before they have
+  IA data. Local storage-size samples use the measured estimates. The deprecated
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
@@ -1536,11 +1571,15 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
-- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
-  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
-  keyspaces whose aggregate storage size reaches the threshold, and stale
-  series are removed when a keyspace falls below it or reports a zero safe
-  point, or disappears from PD GC state responses.
+- `tikv_raftstore_keyspace_gc_safe_points` reports all nonzero keyspace safe
+  points until the known GC scope count, excluding NULL, exceeds
+  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
+  Above it, `skip-storage-size-metrics-threshold` filters local candidates;
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every nonempty population.
+  Poll counts its fresh response. Watch reads selected IDs when its approximate
+  count exceeds the threshold. If a cache refill brings the full read over the
+  threshold, Watch stops that read and uses the same selected IDs. All qualifying
+  series are exported. Zero, removed, or filtered scopes lose stale series.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.
@@ -1615,7 +1654,9 @@ Merge sequence (prepare and commit).
 - Leader proposes `PrepareMerge` with min index check.
 - Preprocess validates sibling regions and shard compatibility.
 - `ApplyResult::PrepareMerge` updates region metadata.
-- Leader proposes `CommitMerge` after merge conditions hold.
+- While merging, the source leader eagerly broadcasts the committed initial-flush index.
+- Persistence of the Ready that makes source metadata merge-ready triggers a local merge check.
+  The target leader proposes `CommitMerge` once the checks pass. The base tick retries pending merges.
 - Source change set is prepared in background.
 - Apply commits merge and emits `ExecResult::CommitMerge`.
 - Store FSM updates target region and destroys source peer when safe.

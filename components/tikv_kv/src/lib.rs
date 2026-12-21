@@ -37,7 +37,7 @@ use std::{
 
 use collections::HashMap;
 use concurrency_manager::TrackedBackupTs;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName};
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, prelude::*};
 use into_other::IntoOther;
@@ -63,8 +63,7 @@ use tracker::with_tls_tracker;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
 
 pub use self::{
-    btree_engine::{BTreeEngine, BTreeEngineIterator, BTreeEngineSnapshot},
-    cursor::{Cursor, CursorBuilder},
+    btree_engine::{BTreeEngine, BTreeEngineSnapshot},
     mock_engine::{ExpectedWrite, MockEngine, MockEngineBuilder},
     raft_extension::{FakeExtension, RaftExtension},
     stats::{
@@ -369,9 +368,17 @@ impl WriteData {
     }
 
     pub fn size(&self) -> usize {
+        self.size_with(|_| {})
+    }
+
+    /// Counts the full flow-control charge while visiting each point
+    /// modification. File-backed bytes retain the same discount as in
+    /// `size`.
+    pub fn size_with(&self, mut visit: impl FnMut(&Modify)) -> usize {
         let mut total = 0;
         for m in &self.modifies {
             total += m.size();
+            visit(m);
         }
         if let Some(txn_file) = &self.txn_file {
             // The size is used by flow controller. Writing txn file costs less than normal
@@ -559,44 +566,14 @@ pub trait Engine: Send + Clone + 'static {
 /// of a view of TiKV at a specific timestamp. This snapshot is lower-level, a
 /// view of the underlying storage.
 pub trait Snapshot: Sync + Send + Clone {
-    type Iter: Iterator;
     type Ext<'a>: SnapshotExt
     where
         Self: 'a;
-
-    /// Get the value associated with `key` in default column family
-    fn get(&self, key: &Key) -> Result<Option<Value>>;
-
-    /// Get the value associated with `key` in `cf` column family
-    fn get_cf(&self, cf: CfName, key: &Key) -> Result<Option<Value>>;
-
-    /// Get the value associated with `key` in `cf` column family, with Options
-    /// in `opts`
-    fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>>;
-
-    fn iter(&self, cf: CfName, iter_opt: IterOptions) -> Result<Self::Iter>;
-
-    // The minimum key this snapshot can retrieve.
-    #[inline]
-    fn lower_bound(&self) -> Option<&[u8]> {
-        None
-    }
-
-    // The maximum key can be fetched from the snapshot should less than the upper
-    // bound.
-    #[inline]
-    fn upper_bound(&self) -> Option<&[u8]> {
-        None
-    }
 
     fn ext(&self) -> Self::Ext<'_>;
 
     /// Specific for KVEngine.
     fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
-        None
-    }
-
-    fn get_value_cache(&self) -> Option<&kvengine::ValueCache> {
         None
     }
 
@@ -643,32 +620,6 @@ pub trait SnapshotExt {
 pub struct DummySnapshotExt;
 
 impl SnapshotExt for DummySnapshotExt {}
-
-pub trait Iterator: Send {
-    fn next(&mut self) -> Result<bool>;
-    fn prev(&mut self) -> Result<bool>;
-    fn seek(&mut self, key: &Key) -> Result<bool>;
-    fn seek_for_prev(&mut self, key: &Key) -> Result<bool>;
-    fn seek_to_first(&mut self) -> Result<bool>;
-    fn seek_to_last(&mut self) -> Result<bool>;
-    fn valid(&self) -> Result<bool>;
-
-    fn validate_key(&self, _: &Key) -> Result<()> {
-        Ok(())
-    }
-
-    /// Only be called when `self.valid() == Ok(true)`.
-    fn key(&self) -> &[u8];
-    /// Only be called when `self.valid() == Ok(true)`.
-    fn value(&self) -> &[u8];
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum ScanMode {
-    Forward,
-    Backward,
-    Mixed,
-}
 
 #[derive(Debug, Error)]
 pub enum ErrorInner {
@@ -846,9 +797,11 @@ pub fn write<E: Engine>(
 pub const TEST_ENGINE_CFS: &[CfName] = &[CF_DEFAULT, CF_LOCK, "cf"];
 
 pub mod tests {
+    use engine_traits::IterOptions;
     use tikv_util::codec::bytes;
 
     use super::*;
+    use crate::cursor::{Cursor, ScanMode};
 
     pub fn must_put(engine: &BTreeEngine, key: &[u8], value: &[u8]) {
         engine.put_unversioned(CF_DEFAULT, Key::from_raw(key), value.to_vec());
@@ -917,7 +870,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    fn assert_near_seek<I: Iterator>(cursor: &mut Cursor<I>, key: &[u8], pair: (&[u8], &[u8])) {
+    fn assert_near_seek(cursor: &mut Cursor, key: &[u8], pair: (&[u8], &[u8])) {
         let mut statistics = CfStatistics::default();
         assert!(
             cursor
@@ -930,11 +883,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    fn assert_near_reverse_seek<I: Iterator>(
-        cursor: &mut Cursor<I>,
-        key: &[u8],
-        pair: (&[u8], &[u8]),
-    ) {
+    fn assert_near_reverse_seek(cursor: &mut Cursor, key: &[u8], pair: (&[u8], &[u8])) {
         let mut statistics = CfStatistics::default();
         assert!(
             cursor
@@ -1137,8 +1086,8 @@ pub mod tests {
 
     // use step to control the distance between target key and current key in
     // cursor.
-    fn test_linear_seek<S: Snapshot>(
-        snapshot: &S,
+    fn test_linear_seek(
+        snapshot: &BTreeEngineSnapshot,
         mode: ScanMode,
         seek_mode: SeekMode,
         start_idx: usize,

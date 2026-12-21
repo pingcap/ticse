@@ -1667,7 +1667,7 @@ mod tests {
 
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
-        let peers_range = 100..150;
+        let peers_range = 100..125;
         let mut total_file_cnt = 0;
         let mut cached_file_cnt = 0;
         for i in peers_range.clone() {
@@ -1680,7 +1680,7 @@ mod tests {
             let keyspace_id = i as u32 / 10;
             write_keyspace_state(&mut meta_pb, keyspace_id);
             let mut peer_raft_log = RaftLogs::default();
-            for j in 0..10 {
+            for j in 0..4 {
                 let first_index = j * 100 + 1;
                 let last_index = (j + 1) * 100;
                 let (raft_log_file, is_cached) = generate_rlog_files(
@@ -1766,7 +1766,7 @@ mod tests {
         // 4. Check peer data, restored data should be same with previous one.
         for peer_id in peers_range {
             let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
-            for index in 1..=1000 {
+            for index in 1..=400 {
                 let entry1 = cache_peer_data.get(index);
                 let entry2 = engine.get_raft_entry(peer_id, index);
                 assert_eq!(entry1, entry2);

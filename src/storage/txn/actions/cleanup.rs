@@ -4,7 +4,7 @@
 use tikv_util::Either;
 
 use crate::storage::{
-    Snapshot, TxnStatus,
+    TxnStatus,
     mvcc::{
         ErrorInner, Key, MvccTxn, ReleasedLock, Result as MvccResult, SnapshotReader, TimeStamp,
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
@@ -23,9 +23,9 @@ use crate::storage::{
 /// Returns the released lock. Returns error if the key is locked or has already
 /// been committed.
 #[maybe_async::both]
-pub async fn cleanup<S: Snapshot>(
+pub async fn cleanup(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     current_ts: TimeStamp,
     protect_rollback: bool,

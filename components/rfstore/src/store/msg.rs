@@ -187,6 +187,8 @@ pub(crate) enum ApplyMsg {
     Maintenance {
         region_id: u64,
     },
+    /// Release idle apply capacity in order with writes on a Cold sweep.
+    TrimForCold,
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
@@ -291,6 +293,11 @@ pub enum StoreMsg {
         region_ids: Arc<HashSet<u64>>,
         callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
     },
+    #[cfg(feature = "testexport")]
+    QueryPeerMemory {
+        region_id: u64,
+        callback: Box<dyn FnOnce(Option<PeerMemorySnapshot>) + Send>,
+    },
     #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
 }
@@ -331,6 +338,28 @@ pub struct ColdPeerStateSnapshot {
     pub non_cold_peers: Vec<NonColdPeerState>,
 }
 
+/// Memory of one replica sampled without waking it.
+#[cfg(feature = "testexport")]
+#[derive(Debug)]
+pub struct PeerMemorySnapshot {
+    /// Local replica identity.
+    pub peer_id: u64,
+    /// Whether this peer currently skips regular ticks.
+    pub cold: bool,
+    /// Whether every scheduled apply task has finished, including Cold
+    /// trimming.
+    pub apply_idle: bool,
+    /// Usable jemalloc bytes in this replica's sampled Vec backing allocations.
+    pub vec_allocated_bytes: Option<usize>,
+    /// Retained Peer encryption scratch capacity in bytes.
+    pub encryption_capacity: usize,
+    /// Retained Apply decryption scratch capacity in bytes.
+    pub decryption_capacity: usize,
+    /// Raft inflights, the Apply task queue and the lock cache have released
+    /// their storage.
+    pub queues_released: bool,
+}
+
 impl fmt::Debug for StoreMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // dummy implementation for debug peer message.
@@ -344,6 +373,9 @@ pub struct PersistReady {
     pub(crate) peer_id: u64,
     pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
+    /// Committed entries in this Ready made the local merge source ready to
+    /// check.
+    pub(crate) check_merge_after_persist: bool,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
@@ -363,7 +395,16 @@ pub struct RaftCommand {
     pub trace_ctx: TraceContext,
     pub callback: Callback,
     request_size: usize,
-    inline_mvcc: bool,
+    pub(crate) kind: RaftCommandKind,
+}
+
+/// Local proposal metadata; it is not part of the replicated command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaftCommandKind {
+    Default,
+    InlineMvcc,
+    LoadSplit,
+    SizeSplit,
 }
 
 impl RaftCommand {
@@ -376,7 +417,7 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
-            inline_mvcc: false,
+            kind: RaftCommandKind::Default,
         }
     }
 
@@ -389,13 +430,9 @@ impl RaftCommand {
         callback: Callback,
     ) -> Self {
         Self {
-            inline_mvcc: true,
+            kind: RaftCommandKind::InlineMvcc,
             ..Self::new(request, trace_ctx, callback)
         }
-    }
-
-    pub(super) fn is_inline_mvcc(&self) -> bool {
-        self.inline_mvcc
     }
 }
 
@@ -695,7 +732,10 @@ pub enum SignificantMsg {
 /// [`CasualMessage::HalfSplitRegion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitSource {
-    Load,
+    /// Load-based split bound to the local peer that produced the sample.
+    Load {
+        peer_id: u64,
+    },
     Schema,
     /// PD-initiated split; carries a label identifying the specific code path
     /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
@@ -708,7 +748,7 @@ pub enum SplitSource {
 impl fmt::Display for SplitSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SplitSource::Load => f.write_str("load"),
+            SplitSource::Load { .. } => f.write_str("load"),
             SplitSource::Schema => f.write_str("schema"),
             SplitSource::Pd(label) => write!(f, "pd.{}", label),
             SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
@@ -738,6 +778,7 @@ pub enum CasualMessage {
     },
     /// Half split the target region within the given key range.
     HalfSplitKeyRange {
+        peer_id: u64,
         region_epoch: metapb::RegionEpoch,
         key_range: KeyRange,
     },

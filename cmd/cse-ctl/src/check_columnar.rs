@@ -36,7 +36,7 @@ use kvengine::{
         columnar::{Block, ColumnarFilterReader, ColumnarMetaCache, GLOBAL_COMMON_HANDLE_END},
         file::FdCache,
         fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
-        schema_file::{Schema, SchemaFile},
+        schema_file::SchemaFile,
         sstable::BlockCache,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
@@ -510,7 +510,7 @@ async fn check_columnar_for_shard(
         CHECK_TYPE_PK_COLUMN => {
             let Some(schema_file) = schema_manager
                 .get_schema_file_from_local(keyspace_id)
-                .unwrap()
+                .map_err(|e| e.to_string())?
             else {
                 return Err(format!(
                     "no schema file found for keyspace_id: {}",
@@ -552,10 +552,11 @@ async fn check_pk_column(
 
         let mut columns = vec![];
         for col_id in &schema.pk_col_ids {
-            let column = schema.find_column_by_id(*col_id).unwrap();
+            let column = schema.find_column_by_id(*col_id).ok_or_else(|| {
+                format!("missing primary key column {col_id} in table {table_id}")
+            })?;
             columns.push(column.clone());
         }
-        let schema = snap.new_schema_from_columns(table_id, &columns).unwrap();
         let mut columnar_reader = snap
             .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
@@ -564,39 +565,47 @@ async fn check_pk_column(
                 u64::MAX,
                 None,
             )
-            .unwrap()
-            .unwrap();
-        let mut block = Block::new(&schema);
-        columnar_reader
-            .set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("columnar reader unavailable for table {table_id}"))?;
+        if !check_pk_rows(columnar_reader.as_mut())
             .await
-            .unwrap();
-        let mut read_rows = columnar_reader.read_block(&mut block, 1024).await.unwrap();
-        while read_rows > 0 {
-            // check if pk col empty
-            for i in 0..read_rows {
-                let handle = block.get_handle_buf().get_not_null_value(i);
-                let version = block.get_version_buf().get_not_null_value(i);
-                for col in block.get_columns().iter() {
-                    let col_data = col.get_not_null_value(i);
-                    if col_data.is_empty() {
-                        error!(
-                            "check_failed pk col empty: handle: {}, version: {}, col_id: {}",
-                            log_wrappers::hex_encode_upper(handle),
-                            log_wrappers::hex_encode_upper(version),
-                            col.col_id()
-                        );
-                        // Check failed.
-                        return Ok(false);
-                    }
-                }
-            }
-            block.reset();
-            read_rows = columnar_reader.read_block(&mut block, 1024).await.unwrap();
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
         }
     }
-
     Ok(true)
+}
+
+async fn check_pk_rows(reader: &mut dyn ColumnarFilterReader) -> kvengine::table::Result<bool> {
+    reader
+        .set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)
+        .await?;
+    let mut block = Block::new(reader.get_schema());
+    loop {
+        let read_rows = reader.read_block(&mut block, 1024).await?;
+        if read_rows == 0 {
+            return Ok(true);
+        }
+        for i in 0..read_rows {
+            let handle = block.get_handle_buf().get_not_null_value(i);
+            let version = block.get_version_buf().get_not_null_value(i);
+            for col in block.get_columns().iter() {
+                let col_data = col.get_not_null_value(i);
+                if col_data.is_empty() {
+                    error!(
+                        "check_failed pk col empty: handle: {}, version: {}, col_id: {}",
+                        log_wrappers::hex_encode_upper(handle),
+                        log_wrappers::hex_encode_upper(version),
+                        col.col_id()
+                    );
+                    // Check failed.
+                    return Ok(false);
+                }
+            }
+        }
+        block.reset();
+    }
 }
 
 fn check_mul_table_orders(snap: &SnapAccess) -> Result<bool, String> {
@@ -667,7 +676,10 @@ fn check_biggest_handle(snap: &SnapAccess) -> Result<bool, String> {
         let Some(schema) = schema_file.get_table(biggest_table_id) else {
             continue;
         };
-        let Some(last_handle) = file.get_table_last_handle(biggest_table_id) else {
+        let Some(last_handle) = file
+            .get_table_last_handle(biggest_table_id)
+            .map_err(|err| err.to_string())?
+        else {
             continue;
         };
         let is_common_handle = schema.is_common_handle();
@@ -708,8 +720,22 @@ async fn check_row_count(snap: &SnapAccess) -> Result<bool, String> {
     let read_ts = u64::MAX;
     let columnar_table_ids = snap.get_columnar_table_ids();
     for table_id in columnar_table_ids {
-        let row_count = read_from_sstable(snap, read_ts, table_id).await?;
-        let columnar_row_count = read_from_columnar(snap, read_ts, table_id).await?;
+        let inner_start = snap.get_inner_start();
+        let inner_end = snap.get_inner_end();
+        let mut row_reader = snap
+            .new_columnar_mvcc_reader_from_row(table_id, &[], read_ts)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("row reader unavailable for table {table_id}"))?;
+        let row_count = count_rows(&mut row_reader, &inner_start, &inner_end)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut columnar_reader = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(table_id, &[], None, read_ts, None)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("columnar reader unavailable for table {table_id}"))?;
+        let columnar_row_count = count_rows(columnar_reader.as_mut(), &inner_start, &inner_end)
+            .await
+            .map_err(|e| e.to_string())?;
         info!(
             "check_row_count for shard: {}, table_id: {}, row_count: {}, columnar_row_count: {}",
             snap.get_id(),
@@ -732,131 +758,54 @@ async fn check_row_count(snap: &SnapAccess) -> Result<bool, String> {
     Ok(true)
 }
 
-async fn read_from_sstable(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Result<u64, String> {
-    let schema_file = snap.get_schema_file().unwrap();
-    let is_common_handle = schema_file.get_table(table_id).unwrap().is_common_handle();
-    let inner_start = snap.get_inner_start().to_vec();
-    let inner_end = snap.get_inner_end().to_vec();
-    let shard_start_table_id = decode_table_id(&inner_start).unwrap_or(i64::MIN);
-    let shard_end_table_id = decode_table_id(&inner_end).unwrap_or(i64::MAX);
+async fn count_rows(
+    reader: &mut dyn ColumnarFilterReader,
+    inner_start: &[u8],
+    inner_end: &[u8],
+) -> kvengine::table::Result<u64> {
+    let table_id = reader.get_schema().table_id;
+    let shard_start_table_id = decode_table_id(inner_start).unwrap_or(i64::MIN);
+    let shard_end_table_id = decode_table_id(inner_end).unwrap_or(i64::MAX);
     let start_common_handle = if table_id == shard_start_table_id {
-        decode_common_handle(&inner_start).unwrap_or(&[])
+        decode_common_handle(inner_start).unwrap_or(&[])
     } else {
         &[]
     };
     let end_common_handle = if table_id == shard_end_table_id {
-        decode_common_handle(&inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
+        decode_common_handle(inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
     } else {
         GLOBAL_COMMON_HANDLE_END
     };
     let start_int_handle = if table_id == shard_start_table_id {
-        decode_int_handle(&inner_start).unwrap_or(i64::MIN)
+        decode_int_handle(inner_start).unwrap_or(i64::MIN)
     } else {
         i64::MIN
     };
     let end_int_handle = if table_id == shard_end_table_id {
-        decode_int_handle(&inner_end).unwrap_or(i64::MAX)
+        decode_int_handle(inner_end).unwrap_or(i64::MAX)
     } else {
         i64::MAX
     };
 
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader_from_row(table_id, &[], read_ts)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "columnar mvcc reader not available".to_string())?;
-
-    if is_common_handle {
-        mvcc_reader
+    if reader.get_schema().is_common_handle() {
+        reader
             .set_handle_range(start_common_handle, end_common_handle)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
     } else {
-        mvcc_reader
+        reader
             .set_int_handle_range(start_int_handle, Some(end_int_handle))
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
     }
-    let schema: Schema = schema_file
-        .get_table(table_id)
-        .unwrap()
-        .retain_columns(|_col| false)
-        .into();
-    let mut block = Block::new(&schema);
-    let mut row_count = 0;
-    let mut read_rows = mvcc_reader
-        .read_block(&mut block, 10240)
-        .await
-        .map_err(|e| e.to_string())?;
-    while read_rows > 0 {
+    let mut block = Block::new(reader.get_schema());
+    let mut count = 0;
+    loop {
+        let rows = reader.read_block(&mut block, 10240).await?;
+        if rows == 0 {
+            return Ok(count);
+        }
+        count += rows as u64;
         block.reset();
-        row_count += read_rows;
-        read_rows = mvcc_reader
-            .read_block(&mut block, 10240)
-            .await
-            .map_err(|e| e.to_string())?;
     }
-
-    Ok(row_count as u64)
-}
-
-async fn read_from_columnar(snap: &SnapAccess, read_ts: u64, table_id: i64) -> Result<u64, String> {
-    let schema_file = snap.get_schema_file().unwrap();
-    let inner_start = snap.get_inner_start().to_vec();
-    let inner_end = snap.get_inner_end().to_vec();
-    let shard_start_table_id = decode_table_id(&inner_start).unwrap_or(i64::MIN);
-    let shard_end_table_id = decode_table_id(&inner_end).unwrap_or(i64::MAX);
-    let start_common_handle = if table_id == shard_start_table_id {
-        decode_common_handle(&inner_start).unwrap_or(&[])
-    } else {
-        &[]
-    };
-    let end_common_handle = if table_id == shard_end_table_id {
-        decode_common_handle(&inner_end).unwrap_or(GLOBAL_COMMON_HANDLE_END)
-    } else {
-        GLOBAL_COMMON_HANDLE_END
-    };
-    let start_int_handle = if table_id == shard_start_table_id {
-        decode_int_handle(&inner_start).unwrap_or(i64::MIN)
-    } else {
-        i64::MIN
-    };
-    let end_int_handle = if table_id == shard_end_table_id {
-        decode_int_handle(&inner_end).unwrap_or(i64::MAX)
-    } else {
-        i64::MAX
-    };
-    let mut columnar_reader = snap
-        .new_columnar_mvcc_reader_without_pack_clean_read(table_id, &[], None, read_ts, None)
-        .unwrap()
-        .unwrap();
-
-    let schema = schema_file.get_table(table_id).unwrap();
-    let is_common_handle = schema.is_common_handle();
-    if is_common_handle {
-        columnar_reader
-            .set_handle_range(start_common_handle, end_common_handle)
-            .await
-            .unwrap();
-    } else {
-        columnar_reader
-            .set_int_handle_range(start_int_handle, Some(end_int_handle))
-            .await
-            .unwrap();
-    }
-    let schema: Schema = schema_file
-        .get_table(table_id)
-        .unwrap()
-        .retain_columns(|_col| false)
-        .into();
-    let mut block = Block::new(&schema);
-    let mut columnar_row_count = 0;
-    let mut read_rows = columnar_reader.read_block(&mut block, 10240).await.unwrap();
-    while read_rows > 0 {
-        block.reset();
-        columnar_row_count += read_rows;
-        read_rows = columnar_reader.read_block(&mut block, 10240).await.unwrap();
-    }
-    Ok(columnar_row_count as u64)
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -937,4 +886,59 @@ async fn get_leader_store(pd_client: Arc<dyn PdClient>, region_id: u64) -> Optio
         .await
         .unwrap()?;
     Some(peer.get_store_id())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::table::{Error, Result, schema_file::Schema};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FailingReader {
+        schema: Schema,
+        fail_seek: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ColumnarFilterReader for FailingReader {
+        fn get_schema(&self) -> &Schema {
+            &self.schema
+        }
+        async fn set_handle_range(&mut self, _: &[u8], _: &[u8]) -> Result<()> {
+            if self.fail_seek {
+                Err(Error::InvalidFileSize)
+            } else {
+                Ok(())
+            }
+        }
+        async fn set_int_handle_range(&mut self, _: i64, _: Option<i64>) -> Result<()> {
+            self.set_handle_range(&[], &[]).await
+        }
+        async fn try_read_block(&mut self, _: &mut Block, _: usize) -> Result<(usize, bool)> {
+            Err(Error::InvalidChecksum("columnar pack".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn columnar_checks_return_seek_and_pack_errors() {
+        let mut reader = FailingReader::default();
+        assert!(matches!(
+            check_pk_rows(&mut reader).await,
+            Err(Error::InvalidChecksum(_))
+        ));
+        assert!(matches!(
+            count_rows(&mut reader, &[], &[]).await,
+            Err(Error::InvalidChecksum(_))
+        ));
+        reader.fail_seek = true;
+        assert!(matches!(
+            check_pk_rows(&mut reader).await,
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            count_rows(&mut reader, &[], &[]).await,
+            Err(Error::InvalidFileSize)
+        ));
+    }
 }

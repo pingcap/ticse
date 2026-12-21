@@ -90,6 +90,17 @@ impl<S: Store> Storage for TikvStorage<S> {
     }
 
     #[maybe_async]
+    async fn advance_scan(&mut self, boundary: &[u8]) -> QeResult<()> {
+        self.scanner
+            .as_mut()
+            .unwrap()
+            .advance_to(boundary)
+            .await
+            .map_err(Error::from)?;
+        Ok(())
+    }
+
+    #[maybe_async]
     async fn scan_next_entry(&mut self) -> QeResult<Option<OwnedKvPairEntry>> {
         // Unwrap is fine because `begin_scan` always initializes the scanner.
         let entry = self

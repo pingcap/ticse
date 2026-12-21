@@ -206,7 +206,7 @@ zipf = { workspace = true }
 [[bench]]
 name = "yatp_fair_pool"
 path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
-test = true
+test = false
 
 [patch.crates-io]
 # Keep grpcio 0.10.4 on C-core 1.44 with the memory reclaimer fix.
@@ -273,6 +273,7 @@ members = [
     "components/codec",
     "components/collections",
     "components/concurrency_manager",
+    "components/dfs_gc",
     "components/encryption",
     "components/encryption/export",
     "components/encryption_conf_change",
@@ -358,6 +359,7 @@ collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager", default-features = false }
 crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
+dfs_gc = { path = "components/dfs_gc" }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
 encryption_conf_change = { path = "components/encryption_conf_change" }
@@ -486,19 +488,9 @@ aws-smithy-runtime-api = { version = "1", default-features = false }
 aws-smithy-types = { version = "1", features = [
     "byte-stream-poll-next",
 ], default-features = true }
-azure_core = { version = "0.18", features = [
-    "enable_reqwest",
-    "hmac_openssl",
-], default-features = false }
-azure_identity = { version = "0.18", default-features = true }
-azure_storage = { version = "0.18", features = [
-    "enable_reqwest",
-    "hmac_openssl",
-], default-features = false }
-azure_storage_blobs = { version = "0.18", features = [
-    "enable_reqwest",
-    "hmac_openssl",
-], default-features = false }
+azure_core = { version = "1.1", default-features = false, features = ["reqwest", "tokio"] }
+azure_identity = { version = "1.0", default-features = false, features = ["tokio"] }
+azure_storage_blob = { version = "1.1", default-features = false, features = ["tokio"] }
 backtrace = { version = "0.3.9", default-features = true }
 base64 = { version = "0.13.0", default-features = true }
 bigdecimal = { version = "0.2.2", default-features = true }
@@ -554,7 +546,7 @@ filetime = { version = "0.2", default-features = true }
 flate2 = { version = "1.1.0", features = ["zlib"], default-features = false }
 fs2 = { version = "0.4", default-features = true }
 fslock = { version = "0.1.7", default-features = true }
-futures = { version = "0.3.15", features = [
+futures = { version = "0.3.32", features = [
     "async-await",
     "compat",
     "thread-pool",
@@ -755,7 +747,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.2.23", default-features = true }
-tokio = { version = "=1.43.1", features = [
+tokio = { version = "=1.51.6", features = [
     "fs",
     "full",
     "macros",

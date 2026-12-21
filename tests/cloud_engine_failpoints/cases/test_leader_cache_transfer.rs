@@ -112,7 +112,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     let (mut cluster, region) = setup(|cfg| {
         cfg.kvengine.value_cache_capacity = (1 << 20).into();
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     let mut client = cluster.new_client();
     let source = cluster.leader_of_region(region.id).unwrap();

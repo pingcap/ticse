@@ -28,8 +28,8 @@ use tikv::read_pool::{ReadPool, ReadPoolHandle};
 use tikv_util::{
     task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
     yatp_pool::{
-        DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType,
-        RpcWorkerCodecMetrics, YatpPoolBuilder,
+        DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, RpcWorkerCodecMetrics,
+        YatpPoolBuilder,
     },
 };
 use tracker::{
@@ -624,6 +624,11 @@ impl MetricCounters {
         let heavy_codec_bytes = self.heavy_codec_bytes.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
+            IntGauge::new(
+                "bench_keyspace_last_maintain_ts",
+                "Last maintenance timestamp",
+            )
+            .unwrap(),
             move |keyspace_id: &str| {
                 let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
@@ -634,16 +639,10 @@ impl MetricCounters {
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
-                    RpcTaskMetricType::ALL.map(|task_type| {
-                        rpc_worker_poll_cpu_duration.with_label_values(&[
-                            "bench-yatp-fair-pool",
-                            keyspace_id,
-                            task_type.label(),
-                        ])
-                    }),
                     RpcWorkerCodecMetrics {
                         pool_name: "bench-yatp-fair-pool".to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
+                        poll_cpu_duration: rpc_worker_poll_cpu_duration.clone(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
@@ -651,7 +650,8 @@ impl MetricCounters {
                     },
                 )
             },
-            |_| {},
+            |_, _| {},
+            |_| None,
         )
     }
 

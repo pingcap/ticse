@@ -21,7 +21,7 @@ introduced.
 
 - `Regular` runs the normal peer and Raft ticks.
 - `TempRegular` is still a cold-data candidate, but retains regular scheduling
-  while a vote lease drains or Raft, apply, merge, snapshot, encryption, leader
+  while a vote lease drains or Raft, apply, snapshot, encryption, leader
   transfer, or read-index work needs progress.
 - `Cold` is removed from regular peer ticks and receives only the segmented
   cold tick.
@@ -29,9 +29,10 @@ introduced.
 Followers in `TempRegular` do not call `RawNode::tick()`. Leaders call it only
 while active progress needs heartbeat, replication, or check-quorum work.
 Otherwise `election_elapsed` advances only to the base election timeout,
-without generating an automatic campaign. `PreCandidate` and `Candidate`
-peers are always `Regular` and use normal Raft ticks until the election
-resolves.
+without generating an automatic campaign. Peers with a pending merge remain
+`Regular` so leader loss can trigger an election and merge recovery.
+`PreCandidate` and `Candidate` peers are always `Regular` and use normal Raft
+ticks until the election resolves.
 
 A write proposal immediately moves a cold-managed peer to `Regular`. Other
 state changes are re-evaluated by the split-check path or by a cold-specific
@@ -91,7 +92,11 @@ Once a segment interval has elapsed, a worker loop processes exactly the next
 segment. Delayed loops neither catch up multiple segments nor skip segments, so
 they extend the current sweep without creating a burst.
 
-When a cold peer is ticked, it first rechecks eligibility.
+When a cold peer is ticked, it first rechecks eligibility. Both roles reclaim
+idle buffers on a staggered, nominal one-hour cadence using the same sweep.
+The Peer trims idle inflights and empty queues locally and sends an ordered
+Apply message to release scratch and empty queues and shrink the lock cache
+while preserving live locks. Later sweeps can reclaim buffers that were busy.
 
 ### Leader
 

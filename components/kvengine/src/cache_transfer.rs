@@ -457,7 +457,7 @@ impl Engine {
             .iter()
             .filter_map(|l| l.get_table(key))
             .find(|sst| sst.smallest() <= key)?;
-        let index = sst.load_index(true);
+        let index = sst.try_load_index(true).unwrap();
         let addr = index.get_block_addr(index.point_block_pos(key)?);
         Some(BlockCacheKey::new(addr.origin_fid, addr.origin_off))
     }

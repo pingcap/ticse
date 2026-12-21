@@ -27,10 +27,9 @@ async-once-cell = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
 aws = { workspace = true }
-azure_core = { workspace = true }
-azure_identity = { workspace = true }
-azure_storage = { workspace = true }
-azure_storage_blobs = { workspace = true }
+azure = { workspace = true }
+azure_core = { workspace = true, features = ["xml"] }
+azure_storage_blob = { workspace = true }
 backtrace = { workspace = true }
 base64 = { workspace = true }
 bincode = { workspace = true }
@@ -123,7 +122,6 @@ volcengine = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { workspace = true }
-zstd = { workspace = true }
 zstd-sys = { workspace = true }
 
 [dev-dependencies]
@@ -148,6 +146,11 @@ name = "memtable"
 path = "benches/memtable.rs"
 harness = false
 required-features = ["testexport"]
+
+[[bench]]
+name = "fts_reader"
+path = "benches/fts_reader.rs"
+harness = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }

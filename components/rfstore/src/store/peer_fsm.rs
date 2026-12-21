@@ -26,6 +26,7 @@ use kvengine::{
     },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
+use kvenginepb::fts::FtsFieldLayout;
 use kvproto::{
     import_sstpb::SwitchMode,
     kvrpcpb::{self, KeyRange},
@@ -55,6 +56,7 @@ use raftstore::{
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
+    config::ReadableDuration,
     debug, error, info,
     metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
@@ -91,9 +93,11 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -150,6 +154,45 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
             .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
     }
     tracked_indexes
+}
+
+/// Compare FTS indexes for commit merge.
+///
+/// When building runtime `ShardData`, `sync_tracked_index_layouts` can fill
+/// empty legacy `index_fields` from schema. The source initial flush exports
+/// those fields in a change set that updates its persisted Raft `ShardMeta`.
+/// `schedule_merge` serializes that metadata into `CommitMerge.source_meta`.
+/// The target Raft `ShardMeta` can still have empty fields. Ignore that
+/// difference only for matching legacy layouts. Compare all layout values
+/// and populated target fields exactly.
+fn has_consistent_commit_merge_fts_indexes(
+    mut source: TrackedFtsIndexMap,
+    target: &TrackedFtsIndexMap,
+    source_bound: DataBound<'_>,
+    target_bound: DataBound<'_>,
+) -> bool {
+    for (table_id, source_indexes) in &mut source {
+        let Some(target_indexes) = target.get(table_id) else {
+            continue;
+        };
+        for (index_id, source_meta) in source_indexes {
+            let Some(target_meta) = target_indexes.get(index_id) else {
+                continue;
+            };
+            let layout = source_meta.get_field_layout();
+            if layout == target_meta.get_field_layout()
+                && matches!(
+                    layout,
+                    FtsFieldLayout::FtsFieldLayoutUnspecified
+                        | FtsFieldLayout::FtsFieldLayoutLegacyBody
+                )
+                && target_meta.get_index_fields().is_empty()
+            {
+                source_meta.clear_index_fields();
+            }
+        }
+    }
+    has_consistent_tracked_fts_indexes(&source, target, source_bound, target_bound)
 }
 
 fn new_read_index_request(
@@ -214,11 +257,6 @@ fn decide_bucket_split(
     bucket_meta: Option<&BucketMeta>,
     raw_range: &KeyRange,
 ) -> BucketSplitDecision {
-    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
-    {
-        return BucketSplitDecision::NoCandidate;
-    }
-
     // A range recorded before the PD refresh may no longer overlap this
     // Region. Reject it before selecting from current buckets or SSTs.
     let Some((start, end)) = intersect_raw_range(region, raw_range) else {
@@ -249,18 +287,14 @@ fn decide_bucket_split(
 
     // The first and last entries are Region bounds, not split candidates.
     let internal_keys = &keys[1..keys.len() - 1];
-    if end.is_empty() || start < end {
-        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
-        let last = if end.is_empty() {
-            internal_keys.len()
-        } else {
-            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
-        };
-        if first < last {
-            return BucketSplitDecision::SplitKey(
-                internal_keys[first + (last - first) / 2].clone(),
-            );
-        }
+    let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+    let last = if end.is_empty() {
+        internal_keys.len()
+    } else {
+        internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+    };
+    if first < last {
+        return BucketSplitDecision::SplitKey(internal_keys[first + (last - first) / 2].clone());
     }
 
     // No bucket key sits inside the hot span. Try SST metadata in that span
@@ -279,6 +313,9 @@ fn check_sst_for_encoded_range(
     else {
         return BucketSplitDecision::NoCandidate;
     };
+    if resource_metering::is_raw_point_range(&start_key, &end_key) {
+        return BucketSplitDecision::NoCandidate;
+    }
     BucketSplitDecision::CheckSst {
         start_key,
         end_key,
@@ -340,20 +377,19 @@ fn record_cold_campaign_attempt(reason: ColdCampaignReason) {
     counters.inc();
 }
 
-fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id: u64) -> bool {
+fn cold_sweep_due(
+    ctx: &RaftContext,
+    region_id: u64,
+    sweep_id: u64,
+    interval: ReadableDuration,
+) -> bool {
     let cold_tick_interval_ms = ctx
         .cfg
         .cold_region
         .region_heartbeat_interval
         .as_millis()
         .max(1);
-    let phase_count = ctx
-        .cfg
-        .cold_region
-        .leader_heartbeat_interval
-        .as_millis()
-        .div_ceil(cold_tick_interval_ms)
-        .max(1);
+    let phase_count = interval.as_millis().div_ceil(cold_tick_interval_ms).max(1);
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
 }
 
@@ -678,6 +714,8 @@ impl PeerFsm {
             && !self.stopped
             && !self.startup_state.is_inactive()
             && !self.peer.pending_remove
+            // A pending merge needs timeout-driven elections to recover from leader loss.
+            && self.peer.pending_merge_state.is_none()
             && self.peer.is_initialized()
             && shard.get_initial_flushed()
             && shard.data_all_persisted()
@@ -786,13 +824,18 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let inline_mvcc = cmd.is_inline_mvcc();
+                    let source = match cmd.kind {
+                        RaftCommandKind::Default => ProposalSource::Other,
+                        RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                        RaftCommandKind::SizeSplit => ProposalSource::SizeSplit,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
+                    };
                     self.propose_raft_command_impl(
                         cmd.request,
                         cmd.trace_ctx,
                         cmd.callback,
                         None,
-                        inline_mvcc,
+                        source,
                     );
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -853,10 +896,11 @@ impl<'a> PeerMsgHandler<'a> {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
             }
             CasualMessage::HalfSplitKeyRange {
+                peer_id,
                 region_epoch,
                 key_range,
             } => {
-                self.on_schedule_half_split_key_range(region_epoch, key_range);
+                self.on_schedule_half_split_key_range(peer_id, region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -957,6 +1001,11 @@ impl<'a> PeerMsgHandler<'a> {
                 });
             return;
         }
+        let region_id = self.fsm.region_id();
+        if cold_sweep_due(self.ctx, region_id, sweep_id, ReadableDuration::hours(1)) {
+            self.fsm.peer.trim_for_cold();
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
+        }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
@@ -965,7 +1014,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
             let has_lagging_replica = self.fsm.peer.has_lagging_replica();
             if has_lagging_replica
-                || should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id)
+                || cold_sweep_due(
+                    self.ctx,
+                    region_id,
+                    sweep_id,
+                    self.ctx.cfg.cold_region.leader_heartbeat_interval,
+                )
             {
                 self.fsm.peer.raft_group.raft.ping();
                 debug!(
@@ -1282,7 +1336,7 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
+        if peer.ready_to_check_merge() {
             self.ctx
                 .global
                 .router
@@ -2095,8 +2149,8 @@ impl<'a> PeerMsgHandler<'a> {
             );
             if !clear_source
                 && !clear_target
-                && !has_consistent_tracked_fts_indexes(
-                    &source_fts_indexes,
+                && !has_consistent_commit_merge_fts_indexes(
+                    source_fts_indexes,
                     &target_fts_indexes,
                     source_data_bound,
                     target_data_bound,
@@ -2255,7 +2309,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
-        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, false);
+        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, ProposalSource::Other);
     }
 
     fn propose_raft_command_impl(
@@ -2264,7 +2318,7 @@ impl<'a> PeerMsgHandler<'a> {
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
@@ -2348,12 +2402,28 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
+        let global = &self.ctx.global;
+        if source == ProposalSource::LoadSplit && global.importer.get_mode() == SwitchMode::Import {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+        if matches!(
+            source,
+            ProposalSource::LoadSplit | ProposalSource::SizeSplit
+        ) && global.split_validator.is_disabled(self.region_id())
+        {
+            cb.invoke_with_response(message_error(
+                "skip auto split because auto split is disabled",
+            ));
+            return;
+        }
+
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
         self.fsm
             .peer
-            .propose(self.ctx, trace_ctx, cb, msg, resp, inline_mvcc);
+            .propose(self.ctx, trace_ctx, cb, msg, resp, source);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -2457,11 +2527,21 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn on_schedule_half_split_key_range(
         &mut self,
+        peer_id: u64,
         region_epoch: RegionEpoch,
         key_range: KeyRange,
     ) {
         let region_id = self.region_id();
         info!("on half split key range"; "region_id" => region_id);
+        if peer_id != self.fsm.peer_id() {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+        if self.ctx.global.importer.get_mode() == SwitchMode::Import {
+            debug!("skip half split key range during import mode"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             warn!("not leader, skip half split key range"; "region_id" => region_id);
@@ -2472,6 +2552,11 @@ impl<'a> PeerMsgHandler<'a> {
         let region = self.fsm.peer.region();
         if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
             warn!("receive a stale half split key range message"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        if self.ctx.global.split_validator.is_disabled(region_id) {
             LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
             return;
         }
@@ -2492,7 +2577,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region_epoch,
                     vec![split_key],
                     Callback::None,
-                    SplitSource::Load,
+                    SplitSource::Load { peer_id },
                 );
             }
             BucketSplitDecision::CheckSst {
@@ -2501,8 +2586,9 @@ impl<'a> PeerMsgHandler<'a> {
                 fallback_key,
             } => {
                 CHECK_SPLIT_COUNTER.all.inc();
-                let task = SplitCheckTask::ApproximateHalfSplit {
+                let task = SplitCheckTask {
                     region_id,
+                    peer_id,
                     region_epoch,
                     start_key,
                     end_key,
@@ -2577,13 +2663,6 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return false;
             }
-            if self.ctx.cfg.region_split_keys < 10 {
-                // For some tests to be effective, we need to split tiny regions.
-                // But tiny region only has mem-table, get_suggest_split_key will return None.
-                // So we handle it specially.
-                self.split_by_iterate(shard);
-                return true;
-            }
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
@@ -2592,6 +2671,25 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.fsm.peer.update_buckets(self.ctx) {
                     self.fsm.peer.heartbeat_pd(self.ctx, false);
                 }
+            }
+            if self.ctx.cfg.region_split_keys >= 10 {
+                raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM
+                    .observe(estimated_size as f64);
+                raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
+                    .observe(estimated_entries as f64);
+            }
+            if self
+                .ctx
+                .global
+                .split_validator
+                .is_disabled(self.region_id())
+            {
+                return false;
+            }
+            if self.ctx.cfg.region_split_keys < 10 {
+                // Tiny test regions can have only a memtable and no suggested split key.
+                self.split_by_iterate(shard);
+                return true;
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -2607,10 +2705,6 @@ impl<'a> PeerMsgHandler<'a> {
                 region_max_entries =
                     (region_max_entries as f64 * keyspace_config.split_size_factor) as u64;
             }
-            raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
-            raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
-                .observe(estimated_entries as f64);
-
             let table_count = shard.get_columnar_table_ids().len();
             let max_tables_threshold = fail::eval("max_columnar_tables_threshold", |t| {
                 t.and_then(|s: String| s.parse::<usize>().ok())
@@ -2710,7 +2804,10 @@ impl<'a> PeerMsgHandler<'a> {
             }
         };
         let mut iter = snap.new_iterator(0, false, false, None, true);
-        iter.rewind();
+        if let Err(err) = iter.rewind() {
+            warn!("skip split scan"; "tag" => self.peer.tag(), "err" => ?err);
+            return;
+        }
         let mut i = 0;
         let mut keys = vec![];
         while iter.valid() {
@@ -2718,7 +2815,10 @@ impl<'a> PeerMsgHandler<'a> {
                 keys.push(Key::from_raw(iter.key()).into_encoded());
             }
             i += 1;
-            iter.next();
+            if let Err(err) = iter.next() {
+                warn!("skip split scan"; "tag" => self.peer.tag(), "err" => ?err);
+                return;
+            }
         }
         if i <= split_max_keys {
             return;
@@ -2755,8 +2855,29 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         source: SplitSource,
     ) {
-        let is_load_split = source == SplitSource::Load;
-        let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
+        let is_load_split = matches!(source, SplitSource::Load { .. });
+        let mut validation_result = match source {
+            SplitSource::Load { peer_id } if peer_id != self.fsm.peer_id() => {
+                Err(box_err!("load-based split target peer was replaced"))
+            }
+            SplitSource::Load { .. }
+                if self.ctx.global.importer.get_mode() == SwitchMode::Import =>
+            {
+                Err(box_err!("skip load-based split during import mode"))
+            }
+            SplitSource::Load { .. }
+                if self
+                    .ctx
+                    .global
+                    .split_validator
+                    .is_disabled(self.region_id()) =>
+            {
+                Err(box_err!(
+                    "skip load-based split because auto split is disabled"
+                ))
+            }
+            _ => self.validate_split_region(&region_epoch, &split_keys),
+        };
         if validation_result.is_ok() && is_load_split {
             validation_result = split_keys.iter().try_for_each(|key| {
                 _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
@@ -2789,7 +2910,7 @@ impl<'a> PeerMsgHandler<'a> {
         // requests are admin splits and must not be blocked by PD's auto-split
         // disable signal, which applies to Size/Load automatic split only.
         let reason = match &source {
-            SplitSource::Load => SplitReason::Load,
+            SplitSource::Load { .. } => SplitReason::Load,
             SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
         };
         let task = PdTask::AskBatchSplit {
@@ -3453,6 +3574,11 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let source = if cs.has_initial_flush() || (!cs.has_flush() && !cs.has_compaction()) {
+            ProposalSource::IneligibleChangeSet
+        } else {
+            ProposalSource::Other
+        };
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
@@ -3478,7 +3604,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
+        self.propose_raft_command_impl(req, TraceContext::default(), propose_cb, None, source);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
@@ -3548,7 +3674,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        self.fsm.peer.on_persist_ready(self.ctx, ready);
     }
 
     pub(crate) fn on_prepared_change_set(
@@ -4232,10 +4358,13 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
         if self.fsm.stopped
             || self.fsm.peer.pending_remove
-            || self.fsm.peer.pending_merge_state.is_none()
+            || self.fsm.peer.is_applying_snapshot()
+            || self.fsm.peer.has_pending_snapshot()
+            || !self.fsm.peer.ready_to_check_merge()
         {
             return;
         }
+        fail_point!("on_check_merge", |_| {});
         fail_point!(
             "on_check_merge_not_1001",
             self.fsm.peer_id() != 1001,
@@ -4486,9 +4615,8 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         };
         let kv = &self.ctx.global.engines.kv;
-        // The wakeup hint is the min `max_ts` among files passing every static
-        // gate `find_file_gc_candidate_level` and `find_file_gc_candidate_l0`
-        // apply. `u64::MAX` means either no file qualifies, or the last
+        // The wakeup hint is the earliest safe point at which either candidate
+        // scan can find work. `u64::MAX` means either no file qualifies, or the last
         // scan parked the hint there after a stale-hint race; both mean nothing
         // to trigger. O(1) compare, no metadata walk. A refresh recomputes it
         // from the live layout.
@@ -5074,7 +5202,7 @@ mod tests {
         let (region, buckets) = region_with_buckets(&keys);
 
         assert_eq!(
-            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
         assert_eq!(
@@ -5083,6 +5211,12 @@ mod tests {
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"z")),
+            BucketSplitDecision::NoCandidate
+        );
+        let keys = [b"e", b"m", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"a", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
     }
@@ -5345,5 +5479,96 @@ mod tests {
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
+    }
+
+    #[test]
+    fn test_commit_merge_fts_indexes_legacy_compatibility() {
+        // Construct persisted metadata directly: the normal constructor converts
+        // unspecified layout to legacy and rejects empty ordinal definitions.
+        let persisted_meta = |fields: Vec<FullTextIndexFieldDef>, layout| {
+            let mut meta = new_legacy_tracked_index_meta(7, 9);
+            meta.set_index_fields(fields.into());
+            meta.set_field_layout(layout);
+            meta
+        };
+        let layouts = [
+            FtsFieldLayout::FtsFieldLayoutUnspecified,
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ];
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(b""),
+            true,
+        );
+        // Require exact layout equality, including for the two legacy values.
+        // Only matching legacy layouts allow empty target fields to differ.
+        for source_layout in layouts {
+            for target_layout in layouts {
+                for source_fields in [vec![], vec![tracked_field(2)]] {
+                    for target_fields in [vec![], vec![tracked_field(2)], vec![tracked_field(7)]] {
+                        let mut snapshot = kvenginepb::Snapshot::default();
+                        snapshot
+                            .mut_fts_index_metas()
+                            .push(persisted_meta(source_fields.clone(), source_layout));
+                        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+                        let mut shard_meta = kvengine::ShardMeta::default();
+                        shard_meta
+                            .fts_index_metas
+                            .entry(7)
+                            .or_default()
+                            .insert(9, persisted_meta(target_fields.clone(), target_layout));
+                        let target = tracked_fts_indexes_from_shard_meta(&shard_meta);
+                        let expected = source_layout == target_layout
+                            && (source_fields == target_fields
+                                || (target_fields.is_empty()
+                                    && target_layout
+                                        != FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString));
+                        assert_eq!(
+                            has_consistent_commit_merge_fts_indexes(source, &target, bound, bound),
+                            expected,
+                            "source={:?}/{:?}, target={:?}/{:?}",
+                            source_layout,
+                            source_fields,
+                            target_layout,
+                            target_fields
+                        );
+                    }
+                }
+            }
+        }
+
+        // ID-only target metadata uses the same legacy compatibility rule.
+        let mut snapshot = kvenginepb::Snapshot::default();
+        snapshot.mut_fts_index_metas().push(new_tracked_index_meta(
+            7,
+            9,
+            vec![tracked_field(2)],
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        ));
+        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        assert!(has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        // Compatibility must not hide missing or additional indexes.
+        shard_meta.fts_indexes.clear();
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        shard_meta.fts_indexes.extend([(7, 9), (7, 10)]);
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source,
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
     }
 }
