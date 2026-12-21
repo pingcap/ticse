@@ -4998,27 +4998,9 @@ dependencies = [
 
 [[package]]
 name = "inferno"
-version = "0.11.21"
+version = "0.12.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "232929e1d75fe899576a3d5c7416ad0d88dbfbb3c3d6aa00873a7408a50ddb88"
-dependencies = [
- "ahash",
- "indexmap 2.10.0",
- "is-terminal",
- "itoa",
- "log",
- "num-format",
- "once_cell",
- "quick-xml 0.26.0",
- "rgb",
- "str_stack",
-]
-
-[[package]]
-name = "inferno"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d35223c50fdd26419a4ccea2c73be68bd2b29a3d7d6123ffe101c17f4c20a52a"
+checksum = "0c460d4fa06223667240720ab69a8045133755ae6dfbe100cf481b95e3a014f1"
 dependencies = [
  "ahash",
  "clap 4.1.14",
@@ -5031,7 +5013,7 @@ dependencies = [
  "log",
  "num-format",
  "once_cell",
- "quick-xml 0.38.4",
+ "quick-xml",
  "rgb",
  "str_stack",
 ]
@@ -5467,7 +5449,7 @@ dependencies = [
  "prometheus-static-metric",
  "proptest",
  "protobuf 2.8.0",
- "quick-xml 0.23.1",
+ "quick-xml",
  "quick_cache",
  "rand 0.8.5",
  "recovery",
@@ -7238,7 +7220,6 @@ dependencies = [
  "backtrace",
  "cfg-if 1.0.0",
  "findshlibs",
- "inferno 0.11.21",
  "libc",
  "log",
  "nix 0.26.4",
@@ -7261,7 +7242,7 @@ dependencies = [
  "anyhow",
  "backtrace",
  "flate2",
- "inferno 0.12.4",
+ "inferno",
  "num 0.4.3",
  "paste",
  "prost 0.14.3",
@@ -7691,34 +7672,6 @@ name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
-
-[[package]]
-name = "quick-xml"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11bafc859c6815fbaffbbbf4229ecb767ac913fecb27f9ad4343662e9ef099ea"
-dependencies = [
- "memchr",
- "serde",
-]
-
-[[package]]
-name = "quick-xml"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f50b1c63b38611e7d4d7f68b82d3ad0cc71a2ad2e7f61fc10f1328d917c93cd"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "quick-xml"
-version = "0.38.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "quick-xml"
@@ -10415,7 +10368,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pd_client",
  "protobuf 2.8.0",
- "quick-xml 0.23.1",
+ "quick-xml",
  "raftstore",
  "rand 0.8.5",
  "regex",
@@ -11108,6 +11061,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-tls 0.5.0",
  "hyper-util",
+ "inferno",
  "into_other",
  "itertools 0.10.5",
  "keyed_priority_queue",
@@ -12140,7 +12094,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures 0.3.32",
- "quick-xml 0.41.0",
+ "quick-xml",
  "serde",
  "serde_json",
  "url",
