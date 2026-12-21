@@ -1555,6 +1555,9 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Disk-backed remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
 - Downloads own admission until IO stops; completed results retain the memory

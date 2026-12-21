@@ -757,8 +757,19 @@ impl IaManagerCore {
             None
         };
 
-        // Reserve before IO; memory backing retains the charge through reader
-        // release, while disk mode transfers its permit to the InMem segment.
+        let acquire_dfs = async || {
+            let permit = self.acquire_concurrency_permit(keyspace_id).await;
+            if deadline.is_some_and(|d| d.check().is_err()) {
+                return Err(Error::DeadlineExceeded(format!(
+                    "acquire concurrency permit timeout: {ident}"
+                )));
+            }
+            Ok(permit)
+        };
+
+        // Only disk reads can wait for memory with DFS held. Memory-store
+        // reads may depend on a reserved prefetch that still needs DFS.
+        let mut disk_permit = None;
         let mut reservation = if let Some(reserved) = reserved {
             RemoteSegmentReservation::Memory(reserved)
         } else if let Some(budget) = &self.memory_budget {
@@ -768,7 +779,9 @@ impl IaManagerCore {
                     .await?,
             )
         } else {
-            RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(ident).await?)
+            let permits = self.local_segment_memory_permits_for_bytes(ident.size())?;
+            disk_permit = Some(acquire_dfs().await?);
+            RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(permits).await?)
         };
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
@@ -778,12 +791,10 @@ impl IaManagerCore {
         if let RemoteSegmentReservation::Memory(reservation) = &mut reservation {
             self.memory_budget.as_ref().unwrap().track_read(reservation);
         }
-        let permit = self.acquire_concurrency_permit(keyspace_id).await;
-        if deadline.is_some_and(|d| d.check().is_err()) {
-            return Err(Error::DeadlineExceeded(format!(
-                "acquire concurrency permit timeout: {ident}"
-            )));
-        }
+        let permit = match disk_permit {
+            Some(permit) => permit,
+            None => acquire_dfs().await?,
+        };
         if prefetch && self.memory_pressure() {
             return Err(Error::MemoryLimitExceeded(ident.size()));
         }
@@ -815,13 +826,7 @@ impl IaManagerCore {
         }
     }
 
-    async fn acquire_remote_read_memory(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> Result<OwnedSemaphorePermit> {
-        let segment_bytes = ident.size();
-        let permits = self.local_segment_memory_permits_for_bytes(segment_bytes)?;
-
+    async fn acquire_remote_read_memory(&self, permits: u32) -> Result<OwnedSemaphorePermit> {
         let wait_start = Instant::now_coarse();
         let permit = self
             .local_segment_memory_limiter
@@ -1368,6 +1373,7 @@ impl Manifest {
 pub mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use futures::FutureExt;
     use tikv_util::config::ReadableSize;
 
     use super::*;
@@ -2262,18 +2268,23 @@ pub mod tests {
             // Cancellation before the DFS task starts still owns admission
             // until that task is dropped by its runtime.
             let (resume, pause) = pause_dfs_runtime(&fs).await;
+            let memory = mgr.local_segment_memory_limiter.as_ref().unwrap();
+            let (keyspace, global) = mgr.acquire_concurrency_permit(Some(9)).await;
+            drop(global);
             let mut read = Box::pin(read_gated_segment(&mgr, &mut read_at));
+
+            // Waiting for either DFS permit leaves the full segment budget free.
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(memory.available_permits(), 66);
+            let global = mgr.dfs_concurrency.try_acquire().unwrap();
+            drop(keyspace);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(memory.available_permits(), 66);
+            drop(global);
             assert!(futures::poll!(read.as_mut()).is_pending());
             drop(read);
             assert_eq!(mgr.core.dfs_concurrency.available_permits(), 0);
-            assert_eq!(
-                mgr.core
-                    .local_segment_memory_limiter
-                    .as_ref()
-                    .unwrap()
-                    .available_permits(),
-                2
-            );
+            assert_eq!(memory.available_permits(), 2);
             assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
 
             drop(resume);
@@ -2599,7 +2610,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_local_segment_memory_permits_rejects_u32_overflow() {
+    fn test_disk_read_rejects_permit_overflow_before_waiting_for_dfs() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -2623,11 +2634,14 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
-        let err = mgr
-            .core
-            .local_segment_memory_permits_for_bytes(u32::MAX as u64 + 1)
-            .unwrap_err();
-        assert!(format!("{err:?}").contains("permit limit"));
+        // Reject an invalid permit count without waiting for the busy DFS slot.
+        let _busy = mgr.dfs_concurrency.try_acquire().unwrap();
+        let ident = FileSegmentIdent::new(1, 0, u32::MAX as u64 + 1);
+        let read = mgr.get_segment_handle(ident, FileType::Sst, None, false, true);
+        assert!(matches!(
+            read.now_or_never(),
+            Some(Err(Error::IaMgr(msg))) if msg.contains("permit limit")
+        ));
     }
 
     #[test]
