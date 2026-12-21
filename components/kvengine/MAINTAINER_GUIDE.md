@@ -1818,6 +1818,9 @@ Why:
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
   and are governed by normal main-queue trimming.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1873,7 +1876,7 @@ Why:
   before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
-- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+- Memory-store prefetch reserves the missing batch before IO. Prefetch, handles
   and mmap slices keep backing discoverable until release, despite FIFO eviction.
   Eviction still invalidates mmap cache guards. Source/copy space and backing use the
   shared counter; protected prefetch is capped at half its capacity by a separate
