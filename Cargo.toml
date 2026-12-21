@@ -94,6 +94,7 @@ hyper-rustls = { workspace = true }
 hyper-tls = { workspace = true }
 hyper-util = { workspace = true }
 hyper1 = { workspace = true }
+inferno = { workspace = true }
 into_other = { workspace = true }
 itertools = { workspace = true }
 keyed_priority_queue = { workspace = true }
@@ -589,6 +590,7 @@ hyper-util = { version = "0.1", features = [
 ], default-features = false }
 http-body-util = { version = "0.1", default-features = true }
 hyper-tls = { version = "0.5.0", default-features = true }
+inferno = { version = "0.12.8", default-features = false }
 itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
@@ -641,7 +643,6 @@ pdqselect = { version = "0.1", default-features = true }
 pin-project = { version = "1.0", default-features = true }
 pnet_datalink = { version = "0.23", default-features = true }
 pprof = { version = "0.15", default-features = false, features = [
-    "flamegraph",
     "frame-pointer",
     "protobuf-codec",
 ] }
@@ -656,7 +657,7 @@ prost = { version = "0.13", default-features = true }
 prost-build = { version = "0.13.4", default-features = true }
 protobuf = { version = "2.8", features = ["bytes"], default-features = true }
 protobuf-codegen-pure = { version = "2.8", default-features = true }
-quick-xml = { version = "0.23.1", features = [
+quick-xml = { version = "0.41", features = [
     "serialize",
 ], default-features = true }
 quick_cache = { version = "0.6.14", default-features = true }
