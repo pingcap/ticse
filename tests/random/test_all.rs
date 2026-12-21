@@ -142,8 +142,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let fts =
-        (!use_builtin_dfs).then(|| FtsWorkload::prepare(&cluster, &runtime, switches.enable_cmek));
+    let fts = FtsWorkload::prepare(&cluster, &runtime, switches.enable_cmek);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -301,9 +300,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     }
 
     // Write workloads:
-    if let Some(fts) = &fts {
-        async_handles.push(fts.spawn_writer(TIMEOUT));
-    }
+    async_handles.push(fts.spawn_writer(TIMEOUT));
     for idx in 0..WRITE_CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,
@@ -343,9 +340,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             |_, _| {},
             switches.enable_oss_chaos,
         );
-        if let Some(fts) = &fts {
-            runtime.block_on(fts.verify(&cluster));
-        }
+        runtime.block_on(fts.verify(&cluster));
     }
 
     // Finish.
@@ -398,13 +393,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     // Statistics.
     let stats = WorkloadStats::collect();
     assert_eq!(stats.streaming_backward_reads, 0, "{:?}", stats);
-    if !use_builtin_dfs {
-        assert!(
-            stats.fts_query_count > 1,
-            "no FTS checks after restart: {:?}",
-            stats
-        );
-    }
+    assert!(
+        stats.fts_query_count > 1,
+        "no FTS checks after restart: {:?}",
+        stats
+    );
     if !use_builtin_dfs && !switches.enable_oss_chaos {
         assert!(
             stats.streamed_compactions > 0,
@@ -513,6 +506,8 @@ fn prepare_cluster(
             apply_serverless_tikv_config(conf);
         }
         conf.dfs = dfs.clone();
+        // Apply the same builtin DFS defaults as server startup, including IA.
+        conf.adjust_dfs_config();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
@@ -531,10 +526,6 @@ fn prepare_cluster(
             conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(120);
             conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
             lightweight_backup = false;
-        } else {
-            conf.kvengine.build_columnar = true;
-            conf.kvengine.read_columnar = true;
-            conf.kvengine.build_fts_index = true;
         }
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
@@ -553,6 +544,9 @@ fn prepare_cluster(
             .to_string_lossy()
             .to_string();
 
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.build_fts_index = true;
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
