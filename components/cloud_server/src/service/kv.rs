@@ -618,6 +618,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             .try_for_each(move |mut req| {
                 let request_ids = req.take_request_ids();
                 let requests: Vec<_> = req.take_requests().into();
+                #[cfg(feature = "goruntime-trial")]
+                trial::count("grpcio", &requests);
                 let queue = storage.get_readpool_queue_per_worker();
                 let mut batcher = batch_builder.build(queue, request_ids.len());
                 GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
@@ -969,6 +971,9 @@ macro_rules! set_total_time {
             .set_total_rpc_wall_time_ns($duration.as_nanos() as u64);
     };
 }
+
+#[cfg(feature = "goruntime-trial")]
+pub(crate) mod trial;
 
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
     handle_request!(kv_get, future_get, GetRequest, GetResponse, has_time_detail);

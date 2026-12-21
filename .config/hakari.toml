@@ -31,4 +31,6 @@ third-party = [
     # Keep fail/failpoints out of workspace-hack so release-style builds do not
     # inherit failpoints transitively from the hack crate.
     { name = "fail" },
+    # Keep the opt-in trial's features out of normal server builds.
+    { name = "tidb-goruntime", path = "vendor/tidb-goruntime" },
 ]

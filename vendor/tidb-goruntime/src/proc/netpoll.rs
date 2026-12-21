@@ -460,6 +460,13 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
+    /// Register a nonblocking socket that the server accepted on a different reactor.
+    pub fn from_accepted(socket: std::net::TcpStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        let registration = Registration::new(socket.as_raw_fd())?;
+        Ok(Self { registration, socket, reader: None, writer: None })
+    }
+
     /// Start a nonblocking connection and wait for completion on this worker's selector.
     pub async fn connect(addr: SocketAddr) -> io::Result<Self> {
         // The first dial can come from outside the goroutine scheduler.
@@ -568,6 +575,31 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn accepted_socket_round_trips_on_the_worker_and_observes_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(5);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        client.set_write_timeout(Some(timeout)).unwrap();
+        let (done, result) = mpsc::channel();
+        spawn_io(async move {
+            let mut stream = TcpStream::from_accepted(socket).unwrap();
+            let mut buf = [0; 4];
+            stream.read_exact(&mut buf).await.unwrap();
+            stream.write_all(&buf).await.unwrap();
+            assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+            done.send(()).unwrap();
+        });
+        client.write_all(b"ping").unwrap();
+        let mut reply = [0; 4];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ping");
+        client.shutdown(Shutdown::Write).unwrap();
+        result.recv_timeout(timeout).unwrap();
+    }
 
     #[test]
     fn short_tcp_read_consumes_the_edge_and_preserves_eof() {

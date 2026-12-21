@@ -2583,28 +2583,6 @@ pub(crate) fn with_current_waker<R>(f: impl FnOnce(&Waker) -> R) -> R {
     THREAD_WAKER.with(f)
 }
 
-/// Go `sync_runtime_canSpin`'s local half: the running goroutine's worker
-/// has nothing else to run (its run queues, `runnext` and unstarted
-/// goroutines are empty), so a waiter may spin instead of parking. Off a
-/// goroutine a thread may always spin.
-pub(crate) fn can_spin() -> bool {
-    if !is_goroutine() {
-        return true;
-    }
-    SCHED.with(|sched| {
-        sched.get().is_none_or(|sched| {
-            // SAFETY: owner-only and a leaf read; the caller is the running
-            // goroutine on this worker.
-            let idle_queues = unsafe {
-                (*sched.queues.get()).iter().all(VecDeque::is_empty)
-                    && (*sched.short.get()).is_empty()
-                    && (*sched.runnext.get()).is_none()
-            };
-            idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.has_injected()
-        })
-    })
-}
-
 /// The running goroutine's own channel waiter, if it has one between waits
 /// (`None` off a goroutine, or while it is in use).
 pub(crate) fn take_goroutine_waiter() -> Option<Arc<crate::chan::Waiter>> {

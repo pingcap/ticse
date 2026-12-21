@@ -146,6 +146,8 @@ pub type Result<T> = result::Result<T, Error>;
 /// It hosts various internal components, including gRPC, the raftstore router
 /// and a snapshot worker.
 pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> {
+    #[cfg(feature = "goruntime-trial")]
+    trial: Option<crate::service::Trial>,
     env: Arc<Environment>,
     /// A GrpcServer builder or a GrpcServer.
     ///
@@ -237,6 +239,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             rpc_worker_runtime_config.clone(),
         );
 
+        #[cfg(feature = "goruntime-trial")]
+        let trial = crate::service::Trial::prepare(&kv_service)?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
@@ -294,6 +298,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
         let svr = Server {
             env: Arc::clone(&env),
+            #[cfg(feature = "goruntime-trial")]
+            trial,
             builder_or_server: Some(builder),
             grpc_mem_quota: mem_quota,
             local_addr: addr,
@@ -406,6 +412,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 option_env!("TIKV_BUILD_GIT_HASH").unwrap_or("None"),
             ])
             .set(startup_ts as i64);
+        #[cfg(feature = "goruntime-trial")]
+        if let Some(trial) = self.trial.as_mut() {
+            trial.start();
+        }
         self.health_controller.set_is_serving(true);
 
         info!("TiKV is ready to serve");
@@ -414,6 +424,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     /// Stops the TiKV server.
     pub fn stop(&mut self) -> Result<()> {
+        #[cfg(feature = "goruntime-trial")]
+        drop(self.trial.take());
         if let Some(Either::Right(mut server)) = self.builder_or_server.take() {
             server.shutdown();
         }
