@@ -2742,15 +2742,22 @@ impl Default for TikvConfig {
 }
 
 impl TikvConfig {
-    /// Applies DFS and security environment overrides before initialization.
+    /// Applies server environment overrides before initialization.
     /// Validation-dependent environment defaults remain part of validation.
     pub fn override_from_env(&mut self) {
         self.dfs.override_from_env();
         self.security.override_from_env();
+        if let Ok(dirs) = std::env::var("KVENGINE_EXTRA_DIRS") {
+            self.kvengine.extra_dirs = if dirs.trim().is_empty() {
+                Vec::new()
+            } else {
+                dirs.split(',').map(|dir| dir.trim().to_owned()).collect()
+            };
+        }
     }
 
     /// Whether startup constructs builtin DFS, after environment overrides.
-    fn uses_builtin_dfs(&self) -> bool {
+    pub fn uses_builtin_dfs(&self) -> bool {
         !self.dfs.backend.eq_ignore_ascii_case("azure")
             && self.dfs.s3_bucket.is_empty()
             && self.dfs.s3_endpoint.is_empty()
@@ -2932,6 +2939,14 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.extra_dirs.is_empty() {
+            if self.uses_builtin_dfs() {
+                return Err("kvengine.extra-dirs cannot be used with builtin DFS".into());
+            }
+            if self.raft_store.capacity.0 != 0 {
+                return Err("kvengine.extra-dirs requires raftstore.capacity to be zero".into());
+            }
+        }
         if !self.kvengine.enable_crossbeam_memtable
             && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
         {
@@ -3294,6 +3309,10 @@ impl TikvConfig {
                     last_cfg.storage.data_dir, self.storage.data_dir
                 ));
             }
+        }
+        // File IDs hash into the primary directory followed by these paths.
+        if last_cfg.kvengine.extra_dirs != self.kvengine.extra_dirs {
+            return Err("kvengine.extra-dirs and its order cannot be changed".into());
         }
         if last_cfg.rocksdb.wal_dir != self.rocksdb.wal_dir {
             return Err(format!(
@@ -4143,6 +4162,67 @@ mod tests {
     use crate::server::config::{
         RpcWorkerRuntimeConfig, RpcWorkerTasks, ServerConfigManager, TxnProtocolAdmissionConfig,
     };
+
+    #[test]
+    fn test_extra_dirs_require_external_dfs_and_automatic_capacity() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.capacity = ReadableSize::gb(100);
+        cfg.validate().unwrap();
+        cfg.kvengine.extra_dirs = vec!["/disk1".into()];
+        cfg.raft_store.capacity = ReadableSize(0);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("builtin DFS")
+        );
+        cfg.dfs.s3_endpoint = "memory".into();
+        cfg.raft_store.capacity = ReadableSize::gb(100);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("raftstore.capacity")
+        );
+        cfg.raft_store.capacity = ReadableSize(0);
+        cfg.validate().unwrap();
+        cfg.kvengine.extra_dirs.push(" ".into());
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("empty path")
+        );
+    }
+
+    #[test]
+    fn test_extra_dirs_are_immutable_across_restart_and_reload() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.dfs.s3_bucket = "bucket".into();
+        cfg.validate().unwrap();
+        persist_config(&cfg).unwrap();
+        cfg.kvengine.extra_dirs = vec!["/disk1".into(), "/disk2".into()];
+        check_critical_config(&cfg).unwrap_err();
+        persist_config(&cfg).unwrap();
+        check_critical_config(&cfg).unwrap();
+        check_critical_config_for_reload(&cfg).unwrap();
+
+        for dirs in [
+            vec![],
+            vec!["/disk1"],
+            vec!["/disk2", "/disk1"],
+            vec!["/disk1", "/disk3"],
+            vec!["/disk1", "/disk2", "/disk3"],
+        ] {
+            cfg.kvengine.extra_dirs = dirs.into_iter().map(String::from).collect();
+            assert!(
+                check_critical_config(&cfg)
+                    .unwrap_err()
+                    .contains("kvengine.extra-dirs")
+            );
+            check_critical_config_for_reload(&cfg).unwrap_err();
+        }
+    }
 
     #[test]
     fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
