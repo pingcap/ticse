@@ -1547,14 +1547,11 @@ Invariants:
   inside that reader's indexed/fallback chain deliberately share the same
   lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
   not be shared across table readers or shard snapshots.
-- Whole-table fallback builds the complete query from the tracked index's
-  physical layout even when columnar reads are disabled or the indexed reader
-  cannot be constructed. Legacy and match-expression queries both require a
-  resolved tracked layout; an unresolved layout is an error and must never be
-  inferred from the number of fields in the current schema. The legacy layout
-  is exactly one text `"body"` field using a standard or multilingual analyzer.
-  Ordinal layout supports one or more physical fields and is required for
-  multi-field definitions.
+- FTS queries require columnar reads, a resolved tracked layout, and a matching
+  index definition in the current table schema. A dropped index can remain
+  tracked until its `FtsDropIndex` update applies. Reject reads for that index as
+  soon as the definition disappears because incremental indexing uses the
+  active index definitions to advance the shared L0 watermark.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
@@ -1575,8 +1572,8 @@ Invariants:
   are deliberately excluded. Query evaluators and BM25 state remain reader-local.
   Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
   estimate without copying terms or positions. Charges survive eviction until the
-  last reader releases the entry; pressure bypasses retention without preparing
-  twice. Whole-table fallback does not populate this cache. See
+  last reader releases the entry. Under pressure, entries bypass retention and
+  reuse the prepared document for the current evaluation. See
   [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
