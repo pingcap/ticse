@@ -52,11 +52,10 @@ impl<S: Snapshot> ChecksumContext<S> {
         if remote_ctx.is_some() {
             let mut kv_ranges = Vec::with_capacity(ranges.len());
             for range in &ranges {
-                let kv_range = (
+                kv_ranges.push((
                     Bytes::copy_from_slice(&range.start),
                     Bytes::copy_from_slice(&range.end),
-                );
-                kv_ranges.push(kv_range);
+                ));
             }
             let snapshot = snap
                 .get_kvengine_snap()
