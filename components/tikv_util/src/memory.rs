@@ -294,11 +294,13 @@ impl MemoryLimiterGuard {
     /// shrinking and unchanged targets succeed even above capacity.
     /// Payload owners must drop before reducing their charge.
     pub fn try_resize_to(&mut self, total: u64) -> Result<(), u64> {
-        if total > self.request {
-            self.try_grow_to(total)?;
-        } else if total < self.request {
-            self.limiter.release(self.request - total);
-            self.request = total;
+        match total.cmp(&self.request) {
+            std::cmp::Ordering::Greater => self.try_grow_to(total)?,
+            std::cmp::Ordering::Less => {
+                self.limiter.release(self.request - total);
+                self.request = total;
+            }
+            std::cmp::Ordering::Equal => {}
         }
         Ok(())
     }
