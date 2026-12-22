@@ -102,8 +102,9 @@ flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
 Unlike startup, reload rejects a file with unknown fields as `invalid_config`,
 so a misspelled setting is never reset to its default; this includes keys of a
 `security.encryption` master key table that its `type` does not read. Like
-`tikv-server` reload, it also rejects a file with a `nan` or infinite float as
-`invalid_config`, which startup still accepts.
+`tikv-server` reload, it also rejects a file with a `nan` or infinite float in
+any setting as `invalid_config`; startup rejects a non-finite value only
+where the validation below does.
 Validation rejects, at startup too, an `addr` or a nonempty `cop-addr` that is
 not an IP socket address (a host name is rejected; an empty `cop-addr` disables
 the gRPC server), a `dfs.zstd-compression-level` that is not an integer, `ia`
