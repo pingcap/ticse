@@ -201,6 +201,61 @@ impl<L: LockManager, F: KvFormat> tonic::server::StreamingService<BatchCommandsR
     }
 }
 
+// Minimal gRPC health-check service. The TiDB client-go region cache probes
+// `/grpc.health.v1.Health/Check` on each store address; returning UNIMPLEMENTED
+// makes it mark every store unreachable and fail bootstrap with
+// "Region is unavailable". Reply SERVING with a two-byte protobuf payload.
+struct HealthCodec;
+struct HealthReq;
+struct HealthResp;
+
+impl Codec for HealthCodec {
+    type Encode = HealthResp;
+    type Decode = HealthReq;
+    type Encoder = HealthCodec;
+    type Decoder = HealthCodec;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        HealthCodec
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        HealthCodec
+    }
+}
+
+impl Encoder for HealthCodec {
+    type Item = HealthResp;
+    type Error = Status;
+
+    fn encode(&mut self, _msg: HealthResp, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        // HealthCheckResponse { status: SERVING (1) } => field 1 varint 1.
+        dst.put_slice(&[0x08, 0x01]);
+        Ok(())
+    }
+}
+
+impl Decoder for HealthCodec {
+    type Item = HealthReq;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<HealthReq>, Status> {
+        let _ = src.copy_to_bytes(src.remaining());
+        Ok(Some(HealthReq))
+    }
+}
+
+struct HealthUnary;
+
+impl UnaryService<HealthReq> for HealthUnary {
+    type Response = HealthResp;
+    type Future = BoxFuture<'static, Result<tonic::Response<HealthResp>, Status>>;
+
+    fn call(&mut self, _req: tonic::Request<HealthReq>) -> Self::Future {
+        Box::pin(async { Ok(tonic::Response::new(HealthResp)) })
+    }
+}
+
 // Use TiCSE's generated rust-protobuf messages, including transaction metadata.
 struct Wire<I, O>(PhantomData<(I, O)>);
 
@@ -307,6 +362,9 @@ async fn dispatch<L: LockManager, F: KvFormat>(
     reads: Arc<Reads<L, F>>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let reply = match req.uri().path() {
+        "/grpc.health.v1.Health/Check" => {
+            Grpc::new(HealthCodec).unary(HealthUnary, req).await
+        }
         "/tikvpb.Tikv/MvccGetByKey" => {
             TRIAL_REQUESTS
                 .with_label_values(&[reads.listener, "mvcc"])
