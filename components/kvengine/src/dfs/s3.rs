@@ -656,36 +656,33 @@ impl S3FsCore {
                 params.put("max-keys", max_keys.to_string());
             }
             req.set_params(params);
-            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
-            if result.is_ok() {
-                let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response, false).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                    let next_start_after = list.is_truncated.then(|| {
-                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
-                    });
+            let err = match self.dispatch(req, ListObjectsV2Error::from_response).await {
+                Ok(mut response) => match self.read_body(&mut response, false).await {
+                    Ok(body) => {
+                        let body_str = body.to_str().unwrap();
+                        let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                        let next_start_after = list.is_truncated.then(|| {
+                            list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
+                        });
 
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .list
-                        .unknown
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .list
-                        .unknown
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+                        let duration = start_time.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY
+                            .list
+                            .unknown
+                            .observe(duration.as_secs_f64());
+                        let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY_WITH_RETRY
+                            .list
+                            .unknown
+                            .observe(duration_with_retry.as_secs_f64());
+                        KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
 
-                    return Ok((list.contents, list.is_truncated, next_start_after));
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
+                        return Ok((list.contents, list.is_truncated, next_start_after));
+                    }
+                    Err(e) => e.into(),
+                },
+                Err(e) => e,
+            };
             if self.is_err_not_found(&err) {
                 return Ok((vec![], false, None));
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
@@ -721,36 +718,33 @@ impl S3FsCore {
             params.put("prefix", &prefix);
             params.put("delimiter", delimiter);
             req.set_params(params);
-            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
-            if result.is_ok() {
-                let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response, false).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                    let prefixes = list
-                        .common_prefixes
-                        .into_iter()
-                        .map(|p| p.prefix)
-                        .collect::<Vec<_>>();
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .list
-                        .unknown
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .list
-                        .unknown
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
-                    return Ok(prefixes);
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
+            let err = match self.dispatch(req, ListObjectsV2Error::from_response).await {
+                Ok(mut response) => match self.read_body(&mut response, false).await {
+                    Ok(body) => {
+                        let body_str = body.to_str().unwrap();
+                        let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                        let prefixes = list
+                            .common_prefixes
+                            .into_iter()
+                            .map(|p| p.prefix)
+                            .collect::<Vec<_>>();
+                        let duration = start_time.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY
+                            .list
+                            .unknown
+                            .observe(duration.as_secs_f64());
+                        let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY_WITH_RETRY
+                            .list
+                            .unknown
+                            .observe(duration_with_retry.as_secs_f64());
+                        KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+                        return Ok(prefixes);
+                    }
+                    Err(e) => e.into(),
+                },
+                Err(e) => e,
+            };
             if self.is_err_not_found(&err) {
                 return Ok(vec![]);
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
@@ -775,37 +769,35 @@ impl S3FsCore {
         loop {
             let start_time = Instant::now();
             let req = self.new_tagging_request("GET", file_key);
-            let mut result = self
+            let err = match self
                 .dispatch(req, GetObjectTaggingError::from_response)
-                .await;
-            if result.is_ok() {
-                let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp, false).await;
-                if body_res.is_ok() {
-                    let body = body_res.unwrap();
-                    let body_str = body.to_str().unwrap();
-                    let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
+                .await
+            {
+                Ok(mut resp) => match self.read_body(&mut resp, false).await {
+                    Ok(body) => {
+                        let body_str = body.to_str().unwrap();
+                        let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
 
-                    let duration = start_time.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .observe(duration.as_secs_f64());
-                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
-                    KVENGINE_DFS_LATENCY_WITH_RETRY
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .observe(duration_with_retry.as_secs_f64());
-                    KVENGINE_DFS_REQUEST_COUNTER
-                        .get_tagging
-                        .get(MetricsFileType::from(file_type))
-                        .inc();
-                    return Ok(tagging.has_deleted_tag());
-                } else {
-                    result = Err(body_res.unwrap_err().into());
-                }
-            }
-            let err = result.unwrap_err();
+                        let duration = start_time.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY
+                            .get_tagging
+                            .get(MetricsFileType::from(file_type))
+                            .observe(duration.as_secs_f64());
+                        let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY_WITH_RETRY
+                            .get_tagging
+                            .get(MetricsFileType::from(file_type))
+                            .observe(duration_with_retry.as_secs_f64());
+                        KVENGINE_DFS_REQUEST_COUNTER
+                            .get_tagging
+                            .get(MetricsFileType::from(file_type))
+                            .inc();
+                        return Ok(tagging.has_deleted_tag());
+                    }
+                    Err(e) => e.into(),
+                },
+                Err(e) => e,
+            };
             if let RusotoError::Service(_) = err {
                 return Err(dfs::Error::S3(format!(
                     "Get file {} tagging fail {:?}",

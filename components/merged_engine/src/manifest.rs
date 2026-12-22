@@ -130,7 +130,8 @@ impl Manifest {
         if with_synced_target_ts {
             buf.put_u64_le(self.synced_target_ts.into_inner());
         } else {
-            assert!(cfg!(test));
+            #[cfg(not(test))]
+            unreachable!("synced_target_ts must be persisted outside tests");
         }
 
         let checksum = crc32fast::hash(&buf);

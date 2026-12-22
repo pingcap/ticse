@@ -1731,7 +1731,10 @@ impl IoWorker {
     fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>, selected: usize, kind: PersistKind) {
         IO_CHANNEL_PENDING_TASKS.set(self.receiver.len() as i64);
         self.batch_seq = self.batch_seq.wrapping_add(1);
-        let sample_at = (self.batch_seq % IO_STAGE_SAMPLE_INTERVAL == 0).then(Instant::now);
+        let sample_at = self
+            .batch_seq
+            .is_multiple_of(IO_STAGE_SAMPLE_INTERVAL)
+            .then(Instant::now);
         let now = StdInstant::now();
         for task in &mut tasks {
             if let Some(at) = sample_at {
@@ -4228,7 +4231,7 @@ impl std::future::Future for ApplyFuture {
                             {
                                 // TODO: shall we support both tokio and yatp automically?
                                 // let mut reschedule_fut = tokio::task::yield_now();
-                                let mut reschedule_fut = yatp::task::future::reschedule();
+                                let reschedule_fut = yatp::task::future::reschedule();
                                 if std::pin::pin!(reschedule_fut).poll(cx).is_pending() {
                                     pending_state.pending_msgs.push_front(t);
                                     drop(pending_state);

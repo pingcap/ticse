@@ -672,7 +672,7 @@ mod tests {
                     loop {
                         // Busy work: incrementing a counter
                         counter = counter.wrapping_add(1);
-                        if counter % (1 << 20) == 0 {
+                        if counter.is_multiple_of(1 << 20) {
                             let us = sleep_micros.load(Relaxed);
                             std::thread::sleep(Duration::from_micros(us as u64));
                         }

@@ -478,7 +478,8 @@ impl CompactionClient {
                         if let Ok(delay) = bo.next_delay() {
                             let preferred = if matches!(e, RemoteCompactorIsBusy(_)) {
                                 None
-                            } else if !remote_compactor.permanent && bo.current_attempts() % 3 == 0
+                            } else if !remote_compactor.permanent
+                                && bo.current_attempts().is_multiple_of(3)
                             {
                                 self.remove_registered_compactor(&remote_compactor.remote_url);
                                 None

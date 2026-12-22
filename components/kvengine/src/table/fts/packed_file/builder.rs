@@ -539,13 +539,13 @@ impl<W: Write> PackedFileBuilder<W> {
         // At this moment we expect the file offset and entry length are already
         // aligned to 8 bytes.
         // The padding after entry should be added in serialize_lp_entry.
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected file offset alignment: offset={}",
                 self.offset
             );
         }
-        if entry_len % 8 != 0 {
+        if !entry_len.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected LP entry length alignment: len={}",
                 entry_len
@@ -586,7 +586,7 @@ impl<W: Write> PackedFileBuilder<W> {
     /// It will also record this data block in the index block.
     fn start_data_block(&mut self, lp_key: Vec<u8>) -> Result<()> {
         let block_offset = self.offset;
-        if block_offset % 8 != 0 {
+        if !block_offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected data block start alignment: offset={}",
                 block_offset
@@ -612,7 +612,7 @@ impl<W: Write> PackedFileBuilder<W> {
             // `try_start_data_block()` before adding any entries.
             bail!("Runtime error: Unexpected empty data block.");
         }
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             // This should not happen, because each entry has been padded to 8 bytes
             // at the end.
             bail!(
@@ -666,7 +666,7 @@ impl<W: Write> PackedFileBuilder<W> {
         // --- Write the data block metadata to the writer ---
         self.writer.write_all(buf)?;
         self.offset += buf.len() as u64;
-        if self.offset % 8 != 0 {
+        if !self.offset.is_multiple_of(8) {
             bail!(
                 "Runtime error: Unexpected file offset alignment after finishing data block: offset={}",
                 self.offset

@@ -939,7 +939,7 @@ mod tests {
                     .push_param_with_field_type(rhs, rhs_field_type.clone())
                     .evaluate(*sig)
                     .unwrap();
-                if accept_orderings.iter().any(|&x| x == ordering) {
+                if accept_orderings.contains(&ordering) {
                     assert_eq!(output, Some(1));
                 } else {
                     assert_eq!(output, Some(0));
