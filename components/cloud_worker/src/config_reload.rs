@@ -26,7 +26,9 @@ use std::{
 
 use arc_swap::{ArcSwap, Guard};
 pub use cloud_server::config_reload::{OverrideDiagnostic, OverrideSource, ReloadOutcome};
-use cloud_server::config_reload::{is_sha256_hex, sha256_hex, supplied_fields};
+use cloud_server::config_reload::{
+    has_non_finite_float, is_sha256_hex, sha256_hex, supplied_fields,
+};
 use slog_global::{error, info, warn};
 use tikv::config::reload::{ComparisonError, changed_serialized_fields};
 use tikv_util::config::{ReadableDuration, canonicalize_path};
@@ -139,6 +141,10 @@ pub struct ResolvedConfig {
     /// rejects the file, so that a misspelled setting is not silently reset to
     /// its default.
     pub unknown_fields: Vec<String>,
+    /// Whether the file supplies a NaN or infinite float. Startup accepts it;
+    /// reload rejects the file, because the comparison serializes every such
+    /// value as JSON null and would miss a switch between them.
+    pub has_non_finite_float: bool,
     /// File settings masked by the command line or the environment.
     pub overrides: Vec<OverrideDiagnostic>,
 }
@@ -182,6 +188,7 @@ pub fn resolve_config(
     let supplied: toml::Value =
         toml::from_str(contents).map_err(|err| ResolutionError::Parse(err.to_string()))?;
     unknown_fields.extend(unknown_master_key_fields(&supplied, &config)?);
+    let has_non_finite_float = has_non_finite_float(&supplied);
     let mut file_fields = BTreeSet::new();
     supplied_fields(&supplied, "", &mut file_fields);
 
@@ -229,6 +236,7 @@ pub fn resolve_config(
     Ok(ResolvedConfig {
         config,
         unknown_fields,
+        has_non_finite_float,
         overrides: overrides.into_iter().collect(),
     })
 }
@@ -389,7 +397,11 @@ impl ConfigReloader {
             .ok()
             .map(|contents| resolve_config(contents, &source.command_line))
         {
-            Some(Ok(resolved)) if resolved.unknown_fields.is_empty() => resolved,
+            Some(Ok(resolved))
+                if resolved.unknown_fields.is_empty() && !resolved.has_non_finite_float =>
+            {
+                resolved
+            }
             _ => return ReloadOutcome::InvalidConfig,
         };
         if runtime_state_uncertain {
@@ -455,10 +467,13 @@ impl ConfigReloader {
             .ok()
             .map(|contents| resolve_config(contents, &source.command_line))
         {
-            Some(Ok(resolved)) if resolved.unknown_fields.is_empty() => resolved,
-            Some(Ok(resolved)) => {
+            Some(Ok(resolved)) if !resolved.unknown_fields.is_empty() => {
                 return skip("the file has unknown fields", &resolved.unknown_fields);
             }
+            Some(Ok(resolved)) if resolved.has_non_finite_float => {
+                return skip("the file has a NaN or infinite float", &[]);
+            }
+            Some(Ok(resolved)) => resolved,
             _ => return skip("the file is invalid", &[]),
         };
         let Ok(changed_fields) = changed_fields(&applied, &resolved.config) else {
@@ -752,6 +767,27 @@ mod tests {
         for disk_cap in ["'128MiB'", "'50%'"] {
             assert!(resolve(&format!("[ia]\ndisk-cap = {disk_cap}\n")).is_ia_enabled());
         }
+    }
+
+    #[test]
+    fn test_non_finite_float_is_flagged_without_failing_startup_resolution() {
+        let command_line = CommandLineOverrides::default();
+        for text in [
+            "[write-sst-limiter]\nglobal-concurrency-factor = nan\n",
+            "[write-sst-limiter]\nglobal-concurrency-factor = -inf\n",
+        ] {
+            assert!(
+                resolve_config(text, &command_line)
+                    .unwrap()
+                    .has_non_finite_float
+            );
+        }
+        let finite = "[write-sst-limiter]\nglobal-concurrency-factor = 2.0\n";
+        assert!(
+            !resolve_config(finite, &command_line)
+                .unwrap()
+                .has_non_finite_float
+        );
     }
 
     #[test]

@@ -101,7 +101,9 @@ flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
 `CERT_PATH`, `KEY_PATH` and master-key environment variables, and validation.
 Unlike startup, reload rejects a file with unknown fields as `invalid_config`,
 so a misspelled setting is never reset to its default; this includes keys of a
-`security.encryption` master key table that its `type` does not read.
+`security.encryption` master key table that its `type` does not read. Like
+`tikv-server` reload, it also rejects a file with a `nan` or infinite float as
+`invalid_config`, which startup still accepts.
 Validation rejects, at startup too, an `addr` or a nonempty `cop-addr` that is
 not an IP socket address (a host name is rejected; an empty `cop-addr` disables
 the gRPC server), a `dfs.zstd-compression-level` that is not an integer, `ia`
@@ -159,7 +161,8 @@ upgrading, publish native BR changes as follows:
   `instant-backup-timeout` and `restore-cache-for-decompressed-wal-chunks`,
   which the old reread partially applied (new lightweight backup retries and
   new restores) and which now need a restart even alone.
-- A file with unknown fields or an invalid value: fix it; the reread skips it.
+- A file with unknown fields, a `nan` or infinite float, or an invalid value:
+  fix it; the reread skips it.
 
 Because the reread can apply native BR changes first, a later reload of that
 file returns `unchanged`. The `tikv-worker` binary exits on a panic, so a panic

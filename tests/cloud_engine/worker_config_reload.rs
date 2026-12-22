@@ -480,7 +480,8 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
         // candidates, and nothing in them is applied: a split factor that
         // restores divide by, an online snapshot attempt timeout that fails
         // every online snapshot, addresses and a compression level that startup
-        // parses, and a misspelled master key field.
+        // parses, a misspelled master key field, and a NaN, which the comparison
+        // cannot tell from infinity.
         let mut live = config.clone();
         live.black_list.analyze.keyspace_ids = vec![BLOCKED_KEYSPACE];
         live.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(70);
@@ -514,6 +515,12 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
             .unwrap()
             .insert("paht".to_owned(), "/k".into());
         invalid_files.push(toml::to_string(&misspelled_master_key).unwrap());
+        let mut nan_limiter = toml::Value::try_from(&live).unwrap();
+        nan_limiter["write-sst-limiter"]
+            .as_table_mut()
+            .unwrap()
+            .insert("global-concurrency-factor".to_owned(), f64::NAN.into());
+        invalid_files.push(toml::to_string(&nan_limiter).unwrap());
         for contents in invalid_files {
             let digest = fixture.publish_raw(&contents);
             let (status, body) = fixture.reload(&client, &digest).await;

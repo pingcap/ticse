@@ -356,7 +356,8 @@ fn observe_overrides(
     Ok(())
 }
 
-fn has_non_finite_float(value: &toml::Value) -> bool {
+/// Whether a parsed config file supplies a NaN or infinite float anywhere.
+pub fn has_non_finite_float(value: &toml::Value) -> bool {
     match value {
         toml::Value::Float(f) => !f.is_finite(),
         toml::Value::Array(values) => values.iter().any(has_non_finite_float),
