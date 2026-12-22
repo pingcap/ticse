@@ -216,7 +216,7 @@ iteration latency per operation. These observations stay inside the packed
 reader and dumper command; generic kvengine metadata and writer paths have no
 packed-export hooks.
 
-### SnapshotKV export for native CDC bootstrap
+### Streaming a native CDC snapshot
 
 For native cluster backups, `cse-ctl snapshot prepare` reads the exact
 cluster manifest, validates the timestamp and enabled keyspace against offline
@@ -226,25 +226,16 @@ them by typed ID and to unmodified files by object key. Publish `prepared.json`
 last. TiCDC keeps that directory until all scans finish. The original bucket
 remains read-only. Prepacked inputs skip preparation.
 
-`cse-ctl snapshot plan` uses `shard_ranges` to split selected inner-key spans
-and reject incomplete coverage before publishing a plan. `materialize-range`
-consumes the current lazy `scan_range` stream one batch at a time, validating
-record frames and writing bounded SnapshotKV chunks. It preserves the reader's
-snapshot/resource ownership and releases the scan on output or source errors.
-`PackedReaderConfig` supplies a shared strict file-memory quota across reader
-clones and snapshot contexts. The SnapshotKV exporter defaults to 512 MiB per
-process and accepts `--file-memory-limit-mib` for larger packed shards.
+`cse-ctl snapshot inspect` resolves the cluster, timestamp and source digest
+before GC protection. Native sources must contain the selected enabled
+keyspace. A packed manifest must match the requested keyspace ID.
 
-Both commands verify the exact manifest SHA-256, keyspace and timestamp from
-the versioned JSON task spec. Chunks have mandatory headers, footers and
-checksums. Empty ranges publish a zero-row candidate without chunks. Only a
-successfully exhausted scan and complete, flushed files enter the candidate;
-TiCDC owns scheduling, retries and acceptance of a completed candidate.
-The exporter syncs each receipt to a temporary file before publishing it
-without replacement. TiCDC uses a new output directory for each attempt.
-The snapshot command has its own URI adapter; the dumper's DFS environment
-and relative metadata-path interface remain unchanged. CSE does not decode SQL
-rows, connect to a sink or own changefeed state.
+`cse-ctl snapshot serve` verifies the packed manifest digest, timestamp and
+keyspace, then serves the existing HTTP/2 protocol over a private Unix
+socket. One process serves one snapshot. The reader shares its file memory
+quota across all concurrent scans. TiCDC checks that `/shards` covers its
+selection and requires the completion trailer on every `/data` stream
+including empty ranges. The caller handles row decoding and sink ACKs.
 
 ### Backup request ownership invariant
 

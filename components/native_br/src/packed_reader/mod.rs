@@ -269,7 +269,11 @@ impl PackedBackupReader {
         let mut tasks = VecDeque::new();
         let mut covered_until = Bytes::from(start);
         let end = Bytes::from(end);
-        for meta in self.shard_metas.iter() {
+        // Ranges are half-open. Skip shards ending at or before the first key.
+        let first = self
+            .shard_metas
+            .partition_point(|meta| meta.range.outer_end.chunk() <= covered_until.as_ref());
+        for meta in &self.shard_metas[first..] {
             if covered_until == end {
                 break;
             }
@@ -943,6 +947,10 @@ mod tests {
                 b"d".to_vec()..b"d5".to_vec(),
             ]
         );
+        let boundary = reader.plan_scan_tasks(b"c", b"d").unwrap();
+        assert_eq!(boundary.len(), 1);
+        assert_eq!(boundary[0].shard_id, 2);
+        assert!(reader.shard_ranges(b"e", b"f").is_err());
         let mut first_rows = Vec::new();
         let mut second_rows = Vec::new();
         object_dfs

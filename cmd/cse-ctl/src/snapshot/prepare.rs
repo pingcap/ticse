@@ -135,7 +135,50 @@ fn native_path(key: &str) -> Result<(&str, &str)> {
     Ok((prefix, name))
 }
 
+fn fetch_manifest(source: &super::source::PackedSource) -> Result<(Arc<dyn Dfs>, Bytes)> {
+    let dfs = new_dfs_from_config(source.config.clone());
+    let bytes = dfs
+        .get_runtime()
+        .block_on(dfs.get_object(
+            source.metadata_key.clone(),
+            source.metadata_key.clone(),
+            Default::default(),
+        ))
+        .map_err(|_| invalid("cannot fetch packed backup manifest"))?;
+    Ok((dfs, bytes))
+}
+
+pub(super) fn inspect(task: &Value) -> Result<()> {
+    let spec = &task["spec"];
+    let source = parse_source(field(spec, "backup_uri")?)?;
+    if !field(spec, "backup_digest")?.is_empty() || source.metadata_key.ends_with(".packed.meta") {
+        let (_, bytes) = fetch_manifest(&source)?;
+        let mut packed = PackedBackup::default();
+        packed
+            .merge_from_bytes(&bytes)
+            .map_err(|_| invalid("invalid packed manifest"))?;
+        if u64::from(packed.keyspace_id) != number(spec, "keyspace_id")? {
+            return Err(invalid("packed backup keyspace mismatch").into());
+        }
+        return identity(task, packed.cluster_id, packed.backup_ts, &bytes, true);
+    }
+    native(task, true)
+}
+
+fn identity(task: &Value, cluster: u64, ts: u64, bytes: &[u8], packed: bool) -> Result<()> {
+    let value = json!({"cluster_id":cluster, "snapshot_ts":ts,
+        "source_digest":format!("{:x}", Sha256::digest(bytes)), "packed":packed});
+    immutable(
+        &Path::new(field(task, "output_dir")?).join("identity.json"),
+        &serde_json::to_vec(&value)?,
+    )
+}
+
 pub(super) fn run(task: &Value) -> Result<()> {
+    native(task, false)
+}
+
+fn native(task: &Value, inspect: bool) -> Result<()> {
     if number(task, "protocol_version")? != 1 {
         return Err(invalid("unsupported protocol").into());
     }
@@ -147,7 +190,7 @@ pub(super) fn run(task: &Value) -> Result<()> {
     let dfs = new_dfs_from_config(source.config);
     let (bytes, meta) = get_cluster_backup_file_and_meta(dfs.as_ref(), name.to_owned())
         .map_err(|_| invalid("cannot read native backup metadata"))?;
-    if meta.backup_ts != number(spec, "snapshot_ts")? {
+    if !inspect && meta.backup_ts != number(spec, "snapshot_ts")? {
         return Err(invalid("native backup timestamp mismatch").into());
     }
     let pd = dfs
@@ -159,6 +202,9 @@ pub(super) fn run(task: &Value) -> Result<()> {
         .map_err(|_| invalid("missing keyspace in backup"))?;
     if ks.state != "ENABLED" || u64::from(ks.id) != number(spec, "keyspace_id")? {
         return Err(invalid("native backup keyspace mismatch or disabled").into());
+    }
+    if inspect {
+        return identity(task, meta.cluster_id, meta.backup_ts, &bytes, false);
     }
     fs::create_dir_all(output)?;
     let work = tempfile::tempdir_in(output)?;
@@ -213,15 +259,7 @@ pub(super) fn open_manifest(spec: &Value) -> Result<(PackedBackup, Arc<dyn Dfs>)
             }),
         ));
     }
-    let dfs = new_dfs_from_config(source.config.clone());
-    let bytes = dfs
-        .get_runtime()
-        .block_on(dfs.get_object(
-            source.metadata_key.clone(),
-            source.metadata_key,
-            Default::default(),
-        ))
-        .map_err(|_| invalid("cannot fetch packed backup manifest"))?;
+    let (dfs, bytes) = fetch_manifest(&source)?;
     let packed = verified_manifest(spec, &bytes)?;
     if !packed.content_bucket.is_empty() && packed.content_bucket != source.config.s3_bucket {
         source.config.s3_bucket = packed.content_bucket.clone();

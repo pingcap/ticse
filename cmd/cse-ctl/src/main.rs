@@ -93,8 +93,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             execute_dfsgc(dfsgc_arg);
         }
         Snapshot(args) => {
-            if let Err(err) = snapshot::execute(args) {
-                eprintln!("snapshot export failed: {err}");
+            if snapshot::execute(args).is_err() {
+                eprintln!("snapshot operation failed");
                 std::process::exit(1);
             }
         }
@@ -252,7 +252,7 @@ pub struct Cli {
 pub enum Commands {
     /// Serve raw KV scans from one packed backup over an HTTP Unix socket.
     PackedBackupDumper(PackedBackupDumperArgs),
-    /// Plan and materialize immutable SnapshotKV artifacts.
+    /// Inspect, prepare and serve a read-only CDC backup snapshot.
     Snapshot(snapshot::SnapshotArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),

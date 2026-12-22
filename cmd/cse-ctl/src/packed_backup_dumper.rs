@@ -76,13 +76,17 @@ pub struct PackedBackupDumperArgs {
 /// `(u32_le key_len, u32_le value_len, key, value)` frames.
 pub fn execute_packed_backup_dumper(args: PackedBackupDumperArgs) -> Result<()> {
     let server = initialize_server(&args)?;
+    serve(server, args.unix_socket)
+}
+
+pub(super) fn serve(server: PackedReaderHttpServer, socket: PathBuf) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("packed-http")
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         tokio::select! {
-            result = server.serve_unix_socket(args.unix_socket) => result,
+            result = server.serve_unix_socket(socket) => result,
             result = shutdown_signal() => result,
         }
     })?;
