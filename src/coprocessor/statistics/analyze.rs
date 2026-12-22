@@ -123,11 +123,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             let snapshot = snap
                 .get_kvengine_snap()
                 .ok_or_else(|| Error::Other("remote ANALYZE requires a cloud snapshot".into()))?;
-            // The snapshot metadata lists files, so include unflushed rows in
-            // the V1 payload as well.
-            let (mem_data, _) = snapshot.build_mem_data(&kv_ranges, start_ts);
             let (key, snap_bytes) = snapshot.marshal(&kv_ranges, false, true);
-            let req_body = encode_remote_cop_request(&remote_req.cop_req, &mem_data, &snap_bytes);
+            let req_body = encode_remote_cop_request(&remote_req.cop_req, &[], &snap_bytes);
             remote_req.key = format!("analyze:{key}:{start_ts}");
             remote_req.req_body = Bytes::from(req_body);
         }
