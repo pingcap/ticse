@@ -101,6 +101,7 @@ testexport = [
     "replication_worker/testexport",
 ]
 profiling = ["profiler/profiling"]
+goruntime-trial = ["cloud_server/goruntime-trial"]
 
 # Usage: set environment variable RUST_LOG (e.g, export RUST_LOG="info,raft=debug")
 # Ref: https://docs.rs/env_logger/latest/env_logger/#enabling-logging

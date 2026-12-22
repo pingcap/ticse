@@ -362,6 +362,11 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         }
     }
 
+    #[cfg(feature = "testexport")]
+    pub fn health_controller(&self) -> &HealthController {
+        &self.health_controller
+    }
+
     /// Build gRPC server and bind to address.
     pub fn build_and_bind(&mut self) -> Result<SocketAddr> {
         let sb = self.builder_or_server.take().unwrap().left().unwrap();

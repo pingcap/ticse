@@ -31,6 +31,7 @@ use std::{
 use api_version::KvFormat;
 use bytes::{Buf, BufMut};
 use futures::{Stream, future::BoxFuture};
+use grpcio_health::proto::{HealthCheckRequest, HealthCheckResponse};
 use hyper::{Body, Request, Response, rt::Executor, server::conn::Http, service::service_fn};
 use kvproto::{
     kvrpcpb::{
@@ -294,6 +295,23 @@ impl<L: LockManager, F: KvFormat> UnaryService<StoreSafeTsRequest> for Unary<L, 
     }
 }
 
+// Answer as the grpcio listener's health service does. That service registers
+// only the empty name, and its status comes from this same controller.
+impl<L: LockManager, F: KvFormat> UnaryService<HealthCheckRequest> for Unary<L, F> {
+    type Response = HealthCheckResponse;
+    type Future = BoxFuture<'static, Result<tonic::Response<Self::Response>, Status>>;
+    fn call(&mut self, req: tonic::Request<HealthCheckRequest>) -> Self::Future {
+        let reply = if req.get_ref().get_service().is_empty() {
+            let mut resp = HealthCheckResponse::default();
+            resp.set_status(self.0.extra.lock().unwrap().health.get_serving_status());
+            Ok(tonic::Response::new(resp))
+        } else {
+            Err(Status::not_found("unknown service"))
+        };
+        Box::pin(async { reply })
+    }
+}
+
 read_method!(
     BatchGetRequest,
     BatchGetResponse,
@@ -322,6 +340,14 @@ async fn dispatch<L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "safe_ts"])
                 .inc();
             Grpc::new(Wire::<StoreSafeTsRequest, StoreSafeTsResponse>(PhantomData))
+                .unary(Unary(reads), req)
+                .await
+        }
+        "/grpc.health.v1.Health/Check" => {
+            TRIAL_REQUESTS
+                .with_label_values(&[reads.listener, "health"])
+                .inc();
+            Grpc::new(Wire::<HealthCheckRequest, HealthCheckResponse>(PhantomData))
                 .unary(Unary(reads), req)
                 .await
         }

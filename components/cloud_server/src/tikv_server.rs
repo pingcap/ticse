@@ -225,6 +225,11 @@ impl TikvServer {
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
+
+    /// Returns the controller behind the gRPC health service.
+    pub fn get_health_controller(&self) -> &HealthController {
+        self.servers.as_ref().unwrap().server.health_controller()
+    }
 }
 
 impl TikvServer {
