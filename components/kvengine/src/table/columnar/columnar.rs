@@ -912,8 +912,8 @@ impl ColumnarFile {
                 max_version = parse_u64_property(val)?;
             } else if key == PROP_KEY_ROW_COUNTS && val.len() == 16 {
                 let rows = parse_u64_property(&val[..8])?;
-                let tombstones = parse_u64_property(&val[8..])?;
-                row_counts = (tombstones <= rows).then_some((rows, tombstones));
+                let reclaimable = parse_u64_property(&val[8..])?;
+                row_counts = (reclaimable <= rows).then_some((rows, reclaimable));
             } else if key == PROP_KEY_SNAP_VERSION {
                 snap_version = Some(parse_u64_property(val)?.into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
@@ -1070,7 +1070,8 @@ impl ColumnarFile {
         self.core.max_version
     }
 
-    /// Physical rows and delete markers, absent on older files.
+    /// Physical rows and reclaimable rows (old MVCC versions plus
+    /// latest-version delete markers), absent on older files.
     pub(crate) fn row_counts(&self) -> Option<(u64, u64)> {
         self.core.row_counts
     }

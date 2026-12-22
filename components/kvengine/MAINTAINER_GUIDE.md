@@ -1379,13 +1379,14 @@ Why:
 - Purely columnar major compaction merges columnar files without row data.
 - Used for space reclamation when schema is stable.
 - With `enable-columnar-gc`, regular and cold leader ticks compare total
-  delete markers to total physical rows across the shard's L2 using
-  `compaction-tombs-ratio`, even when L0/L1 files exist. A shared file,
-  missing `row_counts` property, or version above the safe point defers the
-  rewrite. GC rewrites only L2, preserves logical `l2_snap_version` (including
-  zero-file output), and clears the worker's manual flag before replication.
-  Manual columnar major requests with no selectable inputs complete on the
-  leader as an ordered `_manual_major_compaction` property clear.
+  reclaimable rows (old MVCC versions plus latest-version delete markers) to
+  total physical rows across the shard's L2 using `compaction-tombs-ratio`,
+  even when L0/L1 files exist. A shared file, missing `row_counts` property,
+  or version above the safe point defers the rewrite. GC rewrites only L2,
+  preserves logical `l2_snap_version` (including zero-file output), and clears
+  the worker's manual flag before replication. Manual columnar major requests
+  with no selectable inputs complete on the leader as an ordered
+  `_manual_major_compaction` property clear.
 
 ### 18.4 Clear Columnar
 

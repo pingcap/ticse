@@ -216,7 +216,8 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
-    /// Rewrite the entire columnar L2 when its tombstone fraction reaches
+    /// Rewrite the entire columnar L2 when its reclaimable row fraction (old
+    /// MVCC versions plus latest-version tombstones) reaches
     /// `compaction-tombs-ratio` and the GC safe point covers all L2 files.
     pub enable_columnar_gc: bool,
     /// Export per-keyspace row-to-columnar sync byte counters. Enable only

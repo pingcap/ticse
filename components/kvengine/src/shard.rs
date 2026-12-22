@@ -2856,7 +2856,7 @@ impl Shard {
             return None;
         }
         let tables = data.get_columnar_table_ids_in_schema();
-        let (mut rows, mut tombs) = (0u64, 0u64);
+        let (mut rows, mut reclaimable) = (0u64, 0u64);
         for file in &data.col_levels.levels[2].files {
             if file
                 .iter_tables()
@@ -2866,11 +2866,11 @@ impl Shard {
             {
                 return None;
             }
-            let (count, deletes) = file.row_counts()?;
+            let (count, reclaimable_rows) = file.row_counts()?;
             rows = rows.saturating_add(count);
-            tombs = tombs.saturating_add(deletes);
+            reclaimable = reclaimable.saturating_add(reclaimable_rows);
         }
-        Some((rows, tombs))
+        Some((rows, reclaimable))
     }
 
     pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
@@ -2878,8 +2878,9 @@ impl Shard {
             && !data.has_unconverted_l0s()
             && self
                 .can_gc_columnar_l2_files(data, gc_safe_point)
-                .is_some_and(|(rows, tombs)| {
-                    tombs > 0 && tombs as f64 / rows as f64 >= self.opt.compaction_tombs_ratio
+                .is_some_and(|(rows, reclaimable)| {
+                    reclaimable > 0
+                        && reclaimable as f64 / rows as f64 >= self.opt.compaction_tombs_ratio
                 })
     }
 

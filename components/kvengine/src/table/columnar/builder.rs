@@ -207,7 +207,7 @@ impl ColumnarFileBuilder {
 
         let mut max_version = 0;
         let mut rows = 0u64;
-        let mut tombstones = 0u64;
+        let mut reclaimable = 0u64;
         let mut packs_total_size = 0;
         let mut index_total_size = 0;
         let mut tables_offsets = TableOffsets::new();
@@ -215,7 +215,7 @@ impl ColumnarFileBuilder {
             table.finish_table();
             max_version = max_version.max(table.max_version);
             rows += u64::from(table.row_count());
-            tombstones += table.pack_mvcc_stats_builder.tombstones;
+            reclaimable += table.pack_mvcc_stats_builder.reclaimable;
             let table_size = table.compute_size();
             packs_total_size += table_size.packs_data_size;
             index_total_size += table_size.index_size;
@@ -229,7 +229,7 @@ impl ColumnarFileBuilder {
         add_property(&mut property_buf, PROP_KEY_BIGGEST, &self.biggest);
         let mut counts = [0; 16];
         counts[..8].copy_from_slice(&rows.to_le_bytes());
-        counts[8..].copy_from_slice(&tombstones.to_le_bytes());
+        counts[8..].copy_from_slice(&reclaimable.to_le_bytes());
         add_property(&mut property_buf, PROP_KEY_ROW_COUNTS, &counts);
         add_property(
             &mut property_buf,
@@ -343,7 +343,7 @@ pub struct ColumnarTableBuilder {
 }
 
 struct PackMvccStatsBuilder {
-    tombstones: u64,
+    reclaimable: u64,
     flags: Vec<u8>,
     current_flags: u8,
     last_handle: Vec<u8>,
@@ -353,7 +353,7 @@ struct PackMvccStatsBuilder {
 impl PackMvccStatsBuilder {
     fn new() -> Self {
         Self {
-            tombstones: 0,
+            reclaimable: 0,
             flags: vec![],
             current_flags: 0,
             last_handle: vec![],
@@ -364,12 +364,16 @@ impl PackMvccStatsBuilder {
     fn append(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
         for row_idx in start_offset..end_offset {
             let handle = block.handles.get_not_null_value(row_idx);
-            if self.current_rows > 0 && self.last_handle == handle {
+            let same_handle = self.current_rows > 0 && self.last_handle == handle;
+            let is_delete = block.versions.is_null(row_idx);
+            if same_handle {
                 self.current_flags |= PACK_HAS_MULTI_VERSION;
             }
-            if block.versions.is_null(row_idx) {
-                self.tombstones += 1;
+            if is_delete {
                 self.current_flags |= PACK_HAS_DELETE;
+            }
+            if same_handle || is_delete {
+                self.reclaimable += 1;
             }
             self.last_handle.clear();
             self.last_handle.extend_from_slice(handle);

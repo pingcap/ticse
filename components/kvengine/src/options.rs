@@ -152,7 +152,7 @@ pub struct Options {
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table.
     build_columnar: AtomicBool,
-    /// Enable tombstone-ratio columnar L2 GC. Atomic so online config can
+    /// Enable reclaimable-ratio columnar L2 GC. Atomic so online config can
     /// update it.
     enable_columnar_gc: AtomicBool,
     /// Export row-to-columnar sync bytes by keyspace in addition to the total.
