@@ -176,7 +176,7 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
-    /// Revision of the backup coverage, retained even when coverage is empty.
+    /// Raft index of the last installed backup publication, initially zero.
     pub raft_log_backup_revision: u64,
     pub raft_log_backup_region_state: Option<Arc<rfenginepb::RaftLogBackupRegionState>>,
 
@@ -547,14 +547,14 @@ impl ShardMeta {
         self.properties.remove(key)
     }
 
-    /// Installs or clears backup coverage at the committed Raft entry's index.
+    /// Installs backup coverage at the committed publication entry's index.
     pub fn set_raft_log_backup_region_state(
         &mut self,
         entry_index: u64,
-        state: Option<rfenginepb::RaftLogBackupRegionState>,
+        state: rfenginepb::RaftLogBackupRegionState,
     ) {
         self.raft_log_backup_revision = entry_index;
-        self.raft_log_backup_region_state = state.map(Arc::new);
+        self.raft_log_backup_region_state = Some(Arc::new(state));
     }
 
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
@@ -588,7 +588,6 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
-            self.set_raft_log_backup_region_state(cs.sequence, None);
             return;
         }
         if cs.has_restore_shard() {

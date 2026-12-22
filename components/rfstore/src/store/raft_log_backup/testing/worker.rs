@@ -227,7 +227,7 @@ impl Exporter {
             state.set_initial_snapshot(
                 crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
             );
-            meta.set_raft_log_backup_region_state(exported_index, Some(state));
+            meta.set_raft_log_backup_region_state(exported_index, state);
         }
         let mut wb = rfengine::WriteBatch::new();
         write_peer_state(&mut wb, peer_id, region, PeerState::Normal, None);

@@ -103,23 +103,20 @@ struct EncodedSegment {
     metadata: RaftLogSegmentRef,
 }
 
-/// Tracks the highest Raft index referencing each file in a Region's export.
-struct FileDependencies {
+/// Metadata collected while scanning the new Raft log tail.
+#[derive(Default)]
+struct TailMetadata {
+    has_ingest: bool,
     last_use_indexes: BTreeMap<FileDependencyKey, u64>,
 }
 
-impl FileDependencies {
-    fn from_entries(previous: RepeatedField<FileDependency>, entries: &[Entry]) -> Result<Self> {
-        let mut dependencies = Self {
-            last_use_indexes: previous
-                .into_iter()
-                .map(|dep| ((dep.file_type, dep.file_id), dep.index))
-                .collect(),
-        };
+impl TailMetadata {
+    fn from_entries(entries: &[Entry]) -> Result<Self> {
+        let mut tail = Self::default();
         for entry in entries {
-            dependencies.record_entry(entry)?;
+            tail.record_entry(entry)?;
         }
-        Ok(dependencies)
+        Ok(tail)
     }
 
     fn record_entry(&mut self, entry: &Entry) -> Result<()> {
@@ -133,6 +130,12 @@ impl FileDependencies {
         };
         if rlog::is_engine_meta_log(custom.get_raw()) {
             let cs = custom.get_change_set()?;
+            // Replay gets ingested SSTs from the snapshot. Even a rejected
+            // ingest can trigger a refresh without repeating admission checks.
+            if cs.has_ingest_files() {
+                self.has_ingest = true;
+                return Ok(());
+            }
             // Replay keeps the uncompacted inputs and uses the separately
             // published initial snapshot as its base.
             if cs.has_compaction()
@@ -165,7 +168,19 @@ impl FileDependencies {
             .or_insert(index);
     }
 
-    fn into_proto(self) -> RepeatedField<FileDependency> {
+    fn into_dependencies(
+        mut self,
+        previous: RepeatedField<FileDependency>,
+    ) -> RepeatedField<FileDependency> {
+        if self.last_use_indexes.is_empty() {
+            return previous;
+        }
+        // New references always follow the previous archive boundary.
+        for dep in &previous {
+            self.last_use_indexes
+                .entry((dep.file_type, dep.file_id))
+                .or_insert(dep.index);
+        }
         self.last_use_indexes
             .into_iter()
             .map(|((file_type, file_id), index)| FileDependency {
@@ -633,17 +648,23 @@ impl Runner {
             ),
         };
         let mut entries = Vec::new();
+        let mut tail = TailMetadata::default();
         if let Some(state) = previous
             .as_deref()
             .filter(|state| snapshot_reason.is_none() && state.exported_index < preprocessed_index)
         {
             // Include the certified no-op suffix when new writes follow it.
             match self.fetch_tail(peer_id, state.replay_index(), preprocessed_index)? {
-                Some(tail) => entries = tail,
+                Some(logs) => entries = logs,
                 None if meta.data_sequence > state.replay_index() => {
                     snapshot_reason = Some("size_limit")
                 }
                 None => return Err(too_large()),
+            }
+            tail = TailMetadata::from_entries(&entries)?;
+            if tail.has_ingest {
+                // Ingest can change the SST layout without advancing data_sequence.
+                snapshot_reason = Some("ingest");
             }
         }
         let mut state = if let (Some(state), None) = (previous, snapshot_reason) {
@@ -657,26 +678,31 @@ impl Runner {
                         .to_owned(),
                 });
             }
-            // A new snapshot must republish its entire tail, even on a forced refresh.
-            entries = self
-                .fetch_tail(peer_id, meta.data_sequence, preprocessed_index)?
-                .ok_or_else(too_large)?;
+            // A new snapshot needs its complete tail. The incremental read can
+            // be reused only when it starts at exactly the same boundary.
+            if entries
+                .first()
+                .is_none_or(|e| e.index != meta.data_sequence + 1)
+            {
+                drop(entries);
+                entries = self
+                    .fetch_tail(peer_id, meta.data_sequence, preprocessed_index)?
+                    .ok_or_else(too_large)?;
+                tail = TailMetadata::from_entries(&entries)?;
+            }
             RaftLogBackupRegionState {
                 epoch_version: meta.ver,
                 ..Default::default()
             }
         };
         if snapshot_reason.is_some() || !entries.is_empty() {
-            let dependency_objects =
-                FileDependencies::from_entries(state.take_dependency_objects(), &entries)?
-                    .into_proto();
             if let Some(reason) = snapshot_reason {
                 state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
                 NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
                     .with_label_values(&[reason])
                     .inc();
             }
-            state.dependency_objects = dependency_objects;
+            state.dependency_objects = tail.into_dependencies(state.take_dependency_objects());
             state.exported_index = preprocessed_index;
             state.nop_after_index = preprocessed_index;
         }
@@ -828,6 +854,76 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::accepted(true, (11, 12))]
+    #[case::rejected(false, (10, 10))]
+    fn test_ingest_refreshes_snapshot_at_same_data_sequence_and_republishes_tail(
+        #[case] accepted: bool,
+        #[case] coverage: (u64, u64),
+    ) {
+        use crate::store::peer_storage::{decode_snap_data, load_engine_meta, write_engine_meta};
+
+        let region = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&region)]);
+        let mut ingest = kvengine::new_change_set(region.id, region.get_region_epoch().version);
+        ingest.sequence = 13;
+        if !accepted {
+            // A stale ingest stays in the log even when preprocessing rejects it.
+            ingest.shard_ver -= 1;
+        }
+        ingest
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(kvenginepb::TableCreate {
+                id: 42,
+                level: kvengine::WRITE_CF_BOTTOM_LEVEL,
+                ..Default::default()
+            });
+        let (_, entries) = History::new(&region, 11, 7)
+            .put(b"key", b"value", 1..2)
+            .empty(1)
+            .change_set(&ingest)
+            .into_entries();
+        // Only an accepted ingest changes the captured SST layout.
+        let target = exporter.seed(&region, 10, 13, Some(coverage), &entries);
+        if accepted {
+            let peer = &region.peers[0];
+            let mut meta = load_engine_meta(&exporter.raft, peer.store_id, peer.id).unwrap();
+            meta.apply_change_set(&ingest);
+            let mut wb = rfengine::WriteBatch::new();
+            write_engine_meta(&mut wb, peer.id, &meta);
+            exporter.raft.write(wb).unwrap();
+        }
+
+        // Both snapshots need the unflushed put, even if already archived.
+        let updates = exporter.flush(vec![target], 1, false);
+        let update = &updates[0].2;
+        assert_eq!(update.previous_revision, coverage.1);
+        assert_eq!(update.get_state().exported_index, 13);
+        let snapshot = update.get_state().get_initial_snapshot();
+        assert_eq!(snapshot.index, 10);
+        let id = snapshot.get_in_segment().segment_meta_id;
+        let segment = exporter
+            .dfs
+            .get_runtime()
+            .block_on(SegmentMeta::read(exporter.dfs.as_ref(), id))
+            .unwrap();
+        let inline = segment.resolve_snapshot(snapshot).unwrap();
+        let (_, cs) = decode_snap_data(inline.get_snapshot_data()).unwrap();
+        let tables = cs.get_snapshot().get_table_creates();
+        if accepted {
+            assert_eq!(cs.sequence, ingest.sequence);
+            assert_eq!(tables[0].id, 42);
+        } else {
+            assert_eq!(cs.sequence, 10);
+            assert!(tables.is_empty());
+        }
+        assert_eq!(
+            read_archive(exporter.dfs.as_ref(), id)[&(17, region.id)],
+            entries
+        );
+    }
+
     #[test]
     fn test_refresh_republishes_already_exported_tail_from_local_raft_log() {
         let region = region_in_keyspace(301, 501, 17);
@@ -854,6 +950,7 @@ mod tests {
     #[case::incremental(Some((10, 10)), false)]
     #[case::initial(None, false)]
     #[case::forced_refresh(Some((10, 10)), true)]
+    #[case::ingest(Some((12, 12)), false)]
     fn test_oversized_export_retries_until_a_new_snapshot_covers_enough_logs(
         #[case] coverage: Option<(u64, u64)>,
         #[case] force: bool,
@@ -869,7 +966,15 @@ mod tests {
                 ..Config::default()
             },
         );
-        let history: Vec<_> = (11..=13).map(|i| entry(i, 7, b"write")).collect();
+        // With coverage through 12 the incremental read fits, but the stale
+        // ingest at 13 requires a fresh snapshot with a longer tail.
+        let mut stale = kvengine::new_change_set(region.id, region.get_region_epoch().version - 1);
+        stale.mut_ingest_files();
+        let (_, history) = History::new(&region, 11, 7)
+            .put(b"a", b"first", 1..2)
+            .put(b"b", b"second", 3..4)
+            .change_set(&stale)
+            .into_entries();
         let target = exporter.seed(&region, 10, 13, coverage, &history);
 
         // Even a snapshot at 11 leaves two entries, so the Region must retry.
@@ -1091,16 +1196,22 @@ mod tests {
             ]));
         let (_, entries) = history.change_set(&flush).into_entries();
 
-        let previous = vec![FileDependency {
-            file_type: FileType::TxnChunk as u32,
-            file_id: 821,
-            index: 10,
-            ..Default::default()
-        }];
+        let previous = [821, 839]
+            .iter()
+            .map(|&file_id| FileDependency {
+                file_type: FileType::TxnChunk as u32,
+                file_id,
+                index: 10,
+                ..Default::default()
+            })
+            .collect();
         assert_eq!(
-            FileDependencies::from_entries(previous.into(), &entries)
+            TailMetadata::from_entries(&entries)
                 .unwrap()
-                .last_use_indexes,
+                .into_dependencies(previous)
+                .iter()
+                .map(|dep| ((dep.file_type, dep.file_id), dep.index))
+                .collect::<BTreeMap<_, _>>(),
             BTreeMap::from([
                 ((FileType::Sst as u32, 877), 12),
                 ((FileType::TxnChunk as u32, 821), 10),
@@ -1126,7 +1237,7 @@ mod tests {
             .into_entries();
 
         assert_eq!(
-            FileDependencies::from_entries(Default::default(), &entries)
+            TailMetadata::from_entries(&entries)
                 .unwrap()
                 .last_use_indexes,
             BTreeMap::from([((FileType::TxnChunk as u32, 853), 11)]),

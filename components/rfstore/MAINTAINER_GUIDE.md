@@ -584,8 +584,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   Segment cluster/store IDs are debug provenance reserved for future use;
   readers must not validate them.
 - Publication owns initial-snapshot selection and generation. Backup-triggered
-  publications carry a per-Region force option. A covered snapshot index is a
-  successful no-op. Every new snapshot republishes its complete tail from the
+  publications may request a refresh when the data sequence advances.
+  Every new snapshot republishes its complete tail from the
   local Raft log. Each read uses `raft-log-export-region-size-limit` as a
   soft byte limit, including the entry that crosses it. A partial read is
   discarded. If a newer snapshot shortens the range, export retries from
@@ -621,19 +621,18 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   empty no-op suffix. Idle captures reuse this coverage. Raft log GC retains
   the no-op suffix so the next active publication can archive it with later
   entries and keep the replay range contiguous.
-- Committed-entry preprocessing installs progress in `ShardMeta`, persisted
-  through ordinary metadata snapshots and diffs. CAS compares the captured epoch
-  and backup revision. Each committed progress change takes its Raft entry index
-  as the revision, including an ingest that clears already-empty coverage.
-  Present coverage always carries an initial snapshot.
-  Enable publication after all replicas understand the revision-based command.
-  A publication is independently recoverable before proposal, even on a CAS miss.
-  The next snapshot carries the ingest results and the tail covers unflushed
-  writes. Backup initial snapshots omit publication
-  state because the archive carries it separately.
-  Initial-flushed snapshots establish the new replay base, allowing historical
-  topology commands to become no-ops. Metadata sequence only deduplicates metadata
-  changes; advancing it beyond persisted data must not skip ordinary replay writes.
+- Only a successful publication CAS advances the backup revision. Keep ingest
+  independent of backup progress so mixed-version replicas agree before export
+  is enabled. Enable publication only after all replicas understand the command.
+  CAS checks the captured epoch and revision. Misses count per Peer. Repeated
+  misses on one Peer can stall its log GC.
+- An incremental export crossing any ingest rebuilds the snapshot from the same
+  metadata view, even at an unchanged data sequence. This covers accepted ingests
+  (including subsequent compaction) without reproducing admission decisions.
+  The snapshot's metadata sequence deduplicates those changes during replay.
+  Ordinary writes above the data sequence still need the full tail. A capture
+  preceding a concurrent ingest can install safely because its GC fence stays
+  below the ingest. Backup snapshots omit publication state.
 - The periodic backup caller owns the backup read boundary. The backup request
   coordinator completes ordinary leader snapshot reads after timestamp
   preparation and submits the successful Peer IDs and Region versions directly

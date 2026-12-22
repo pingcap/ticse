@@ -79,6 +79,13 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_raft_log_export_cas_misses_total",
+            "Committed Raft log backup state updates skipped by a peer due to a CAS mismatch",
+            &["reason"],
+        )
+        .unwrap();
     pub static ref NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER: IntCounterVec =
         register_int_counter_vec!(
             "native_br_raft_log_export_initial_snapshots_total",

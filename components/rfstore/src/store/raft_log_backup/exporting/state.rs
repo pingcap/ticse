@@ -6,9 +6,11 @@ use api_version::ApiV2;
 use kvengine::ShardMeta;
 use kvproto::metapb::Region;
 use rfenginepb::{InitialSnapshot, RaftLogBackupRegionState, RaftLogBackupStateUpdate, RegionMeta};
+use tikv_util::warn;
 
 use crate::store::{
     Peer,
+    metrics::NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER,
     peer::{PreprocessContext, PreprocessRef},
     peer_storage::{encode_snap_data, write_engine_meta, write_engine_meta_diff},
     raft_log_backup,
@@ -78,11 +80,34 @@ impl PreprocessRef<'_> {
             .state
             .take()
             .expect("published state in Raft CAS command");
-        if state.epoch_version != meta.ver {
-            return;
-        }
-        if update.previous_revision != meta.raft_log_backup_revision {
-            // A concurrent publication or ingest already changed the predecessor.
+        let mismatch = if state.epoch_version != meta.ver {
+            Some("epoch_mismatch")
+        } else if update.previous_revision != meta.raft_log_backup_revision {
+            Some("revision_mismatch")
+        } else {
+            None
+        };
+        if let Some(reason) = mismatch {
+            NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER
+                .with_label_values(&[reason])
+                .inc();
+            let prev = meta.raft_log_backup_region_state.as_deref();
+            warn!(
+                "raft log backup state CAS miss";
+                "reason" => reason,
+                "store_id" => ctx.store_id,
+                "region_id" => meta.id,
+                "peer_id" => self.peer.id,
+                "entry_index" => entry_index,
+                "epoch_version" => meta.ver,
+                "incoming_epoch_version" => state.epoch_version,
+                "local_revision" => meta.raft_log_backup_revision,
+                "previous_revision" => update.previous_revision,
+                "prev_exported_index" => prev.map(|s| s.exported_index),
+                "incoming_exported_index" => state.exported_index,
+                "prev_snapshot_index" => prev.map(|s| s.get_initial_snapshot().index),
+                "incoming_snapshot_index" => state.get_initial_snapshot().index,
+            );
             return;
         }
         // A write can enter Raft between capture and proposal. Only the adjacent
@@ -90,7 +115,7 @@ impl PreprocessRef<'_> {
         if state.exported_index.checked_add(1) == Some(entry_index) {
             state.exported_index = entry_index;
         }
-        meta.set_raft_log_backup_region_state(entry_index, Some(state));
+        meta.set_raft_log_backup_region_state(entry_index, state);
         if ctx.cfg.enable_kv_engine_meta_diff {
             write_engine_meta_diff(
                 ctx.raft,

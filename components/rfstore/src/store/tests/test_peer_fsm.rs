@@ -117,7 +117,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .shard_meta
         .as_mut()
         .unwrap()
-        .set_raft_log_backup_region_state(exported_index, Some(state.clone()));
+        .set_raft_log_backup_region_state(exported_index, state.clone());
     let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
     let (store_tx, _) = tikv_util::mpsc::unbounded();
     let (tx, mut tasks) = tikv_util::worker::dummy_scheduler();
@@ -4423,7 +4423,7 @@ fn preprocess_entry(
 }
 
 #[test]
-fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
+fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
     use rfenginepb::{RaftLogBackupRegionState, RaftLogBackupStateUpdate};
 
     let previous_group = tikv_util::thread_group::current_properties();
@@ -4435,7 +4435,7 @@ fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
 
     let (mut fsm, ctx, _dir) = build_test_env(TestConfig::default());
     let region = fsm.peer.region().clone();
-    let base = fsm.peer.get_store().snapshot_index();
+    let snapshot_index = fsm.peer.get_store().snapshot_index();
     let version = region.get_region_epoch().version;
     let candidate = |covered: u64| {
         let mut state = RaftLogBackupRegionState {
@@ -4445,7 +4445,7 @@ fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
             ..Default::default()
         };
         let snapshot = state.mut_initial_snapshot();
-        snapshot.index = base;
+        snapshot.index = snapshot_index;
         snapshot.mut_in_segment().segment_meta_id = covered;
         state
     };
@@ -4471,6 +4471,22 @@ fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
         wb
     };
 
+    // During a rolling upgrade, an ingest before the first publication must
+    // leave the same revision as a peer recovered from legacy metadata.
+    let mut ingest = kvengine::new_change_set(region.id, version);
+    let base = snapshot_index + 1;
+    ingest.sequence = base;
+    ingest
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(TableCreate {
+            id: 42,
+            level: kvengine::WRITE_CF_BOTTOM_LEVEL,
+            ..Default::default()
+        });
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.apply_change_set(&ingest);
+
     // The first publication takes responsibility for the adjacent progress entry.
     assert!(!apply(&mut fsm, 0, candidate(base), base + 1).is_empty());
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
@@ -4485,49 +4501,37 @@ fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
         base + 1
     );
 
-    // An accepted ingest races with a publication prepared against that state.
-    let mut ingest = kvengine::new_change_set(region.id, version);
-    ingest.sequence = base + 2;
-    ingest
-        .mut_ingest_files()
-        .mut_table_creates()
-        .push(TableCreate {
-            id: 42,
-            level: kvengine::WRITE_CF_BOTTOM_LEVEL,
-            ..Default::default()
-        });
-    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
-    meta.apply_change_set(&ingest);
-    // Recovery must retain the reset revision even though the diff has no coverage.
-    recovered.apply_snapshot_diff(&meta.new_snapshot_diff_pb());
-    assert!(recovered.raft_log_backup_region_state.is_none());
-    let reset = recovered.raft_log_backup_revision;
-    assert!(apply(&mut fsm, before_ingest, candidate(base + 1), base + 3).is_empty());
-    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
-    assert!(meta.raft_log_backup_region_state.is_none());
-    assert_eq!(meta.raft_log_backup_revision, reset);
-
-    // A second ingest also invalidates a capture prepared against the first reset.
-    ingest.sequence = base + 4;
+    // An ingest races with a capture through the next write.
+    ingest.sequence = base + 3;
     ingest.mut_ingest_files().mut_table_creates()[0].id = 43;
     let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
     meta.apply_change_set(&ingest);
-    let latest_reset = meta.raft_log_backup_revision;
-    assert!(apply(&mut fsm, reset, candidate(base + 3), base + 5).is_empty());
 
-    // A publication captured after the latest reset can install its new snapshot.
-    assert!(!apply(&mut fsm, latest_reset, candidate(base + 5), base + 6).is_empty());
-    let installed = fsm
-        .peer
-        .get_store()
-        .shard_meta
-        .as_ref()
-        .unwrap()
-        .raft_log_backup_region_state
-        .as_ref()
-        .unwrap();
+    // Recovering the diff preserves the old publication until export catches up.
+    recovered.apply_snapshot_diff(&meta.new_snapshot_diff_pb());
+    assert_eq!(recovered.raft_log_backup_revision, before_ingest);
     assert_eq!(
-        (installed.exported_index, installed.nop_after_index),
+        recovered.raft_log_backup_region_state,
+        meta.raft_log_backup_region_state
+    );
+
+    // The pre-ingest capture can install, but the intervening ingest prevents
+    // it from certifying the progress entry as an adjacent no-op.
+    assert!(!apply(&mut fsm, before_ingest, candidate(base + 2), base + 4).is_empty());
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let installed = meta.raft_log_backup_region_state.as_ref().unwrap();
+    assert_eq!(installed.exported_index, base + 2);
+    assert!(installed.replay_index() < ingest.sequence);
+    let revision = meta.raft_log_backup_revision;
+    assert_eq!(revision, base + 4);
+
+    // Only a publication based on the installed revision can advance coverage.
+    assert!(apply(&mut fsm, before_ingest, candidate(base + 3), base + 5).is_empty());
+    assert!(!apply(&mut fsm, revision, candidate(base + 5), base + 6).is_empty());
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let installed = meta.raft_log_backup_region_state.as_ref().unwrap();
+    assert_eq!(
+        (installed.exported_index, installed.replay_index()),
         (base + 6, base + 5)
     );
 }
