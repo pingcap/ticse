@@ -2,8 +2,12 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use mur3::murmurhash3_x64_128;
+
+/// A sampled sketch counts how many times it saw a hash up to this value. The
+/// NDV estimate needs the hashes seen exactly once and exactly twice.
+const MAX_SAMPLE_COUNT: u8 = 4;
 
 /// FMSketch (Flajolet-Martin Sketch) is a probabilistic data structure that
 /// estimates the count of unique elements in a stream. It employs a hash
@@ -35,17 +39,16 @@ pub struct FmSketch {
     /// Every time the retained hashes exceed the maximum size, the mask
     /// will be moved to the next level.
     mask: u64,
-    /// The maximum number of retained hashes, counting both sets in sampled
-    /// mode. If the count exceeds this value, the mask will be moved to the
-    /// next level. And only the hashed values with trailing zeroes greater
-    /// than or equal to the new mask are kept.
+    /// The maximum number of retained hashes. If the count exceeds this value,
+    /// the mask will be moved to the next level. And only the hashed values
+    /// with trailing zeroes greater than or equal to the new mask are kept.
     max_size: usize,
-    /// All hashes in full-input mode; singleton hashes in sampled mode.
+    /// All hashes in full-input mode; empty in sampled mode.
     hash_set: HashSet<u64>,
-    /// The hashes seen more than once. `None` keeps full-input mode free of
-    /// duplicate tracking. In sampled mode the two sets are disjoint and
-    /// share one mask and capacity bound.
-    multi_hash_set: Option<HashSet<u64>>,
+    /// The hashes in sampled mode, each with the number of times it was seen,
+    /// at most `MAX_SAMPLE_COUNT`. `None` keeps full-input mode free of
+    /// duplicate tracking.
+    sample_counts: Option<HashMap<u64, u8>>,
 }
 
 impl FmSketch {
@@ -55,14 +58,14 @@ impl FmSketch {
             mask: 0,
             max_size,
             hash_set: HashSet::with_capacity_and_hasher(max_size + 1, Default::default()),
-            multi_hash_set: None,
+            sample_counts: None,
         }
     }
 
     pub fn track_duplicates(&mut self) {
         // A hash that is already in the sketch would count as seen one time.
         debug_assert!(self.hash_set.is_empty());
-        self.multi_hash_set = Some(HashSet::default());
+        self.sample_counts = Some(HashMap::default());
     }
 
     pub fn insert(&mut self, bytes: &[u8]) {
@@ -75,35 +78,41 @@ impl FmSketch {
         proto.set_mask(self.mask);
         let hash = self.hash_set.into_iter().collect();
         proto.set_hashset(hash);
-        if let Some(multi_hash_set) = self.multi_hash_set {
-            proto.set_multi_hashset(multi_hash_set.into_iter().collect());
+        for (hash, count) in self.sample_counts.into_iter().flatten() {
+            match count {
+                1 => proto.mut_hashset().push(hash),
+                2 => proto.mut_double_hashset().push(hash),
+                3 => proto.mut_triple_hashset().push(hash),
+                _ => proto.mut_multi_hashset().push(hash),
+            }
         }
         proto
     }
 
     pub fn insert_hash_value(&mut self, hash_val: u64) {
+        self.insert_counted_hash(hash_val, 1);
+    }
+
+    /// Inserts a hash that its source, a row or a merged sketch, saw `count`
+    /// times.
+    fn insert_counted_hash(&mut self, hash_val: u64, count: u8) {
         // If the hashed value is already covered by the mask, we can skip it.
         // This is because the number of trailing zeroes in the hashed value is less
         // than the mask.
         if (hash_val & self.mask) != 0 {
             return;
         }
-        if let Some(multi_hash_set) = &mut self.multi_hash_set {
-            if multi_hash_set.contains(&hash_val) {
-                return;
-            }
-            if self.hash_set.remove(&hash_val) {
-                multi_hash_set.insert(hash_val);
-                return;
-            }
+        if let Some(sample_counts) = &mut self.sample_counts {
+            let kept = sample_counts.entry(hash_val).or_insert(0);
+            *kept = MAX_SAMPLE_COUNT.min(*kept + count);
+        } else {
+            // Put the hashed value into the hashset.
+            self.hash_set.insert(hash_val);
         }
-        // Put the hashed value into the hashset.
-        self.hash_set.insert(hash_val);
         // We track the unique hashed values level by level to ensure a minimum count of
         // distinct values at each level. This way, the final estimation is less
         // likely to be skewed by outliers.
-        if self.hash_set.len() + self.multi_hash_set.as_ref().map_or(0, HashSet::len)
-            > self.max_size
+        if self.hash_set.len() + self.sample_counts.as_ref().map_or(0, HashMap::len) > self.max_size
         {
             // If the size of the hashset exceeds the maximum size, move the mask to the
             // next level.
@@ -114,20 +123,11 @@ impl FmSketch {
         }
     }
 
-    /// Records a hash that was seen more than once.
-    fn insert_repeated_hash(&mut self, hash_val: u64) {
-        // The first insert of a new hash puts it in `hash_set`, and the next
-        // insert moves it to `multi_hash_set`. Thus two inserts are necessary
-        // when the hash is new here, and they do no harm in the other cases.
-        self.insert_hash_value(hash_val);
-        self.insert_hash_value(hash_val);
-    }
-
     fn filter(&mut self) {
         let mask = self.mask;
         self.hash_set.retain(|&x| x & mask == 0);
-        if let Some(multi_hash_set) = &mut self.multi_hash_set {
-            multi_hash_set.retain(|&x| x & mask == 0);
+        if let Some(sample_counts) = &mut self.sample_counts {
+            sample_counts.retain(|&x, _| x & mask == 0);
         }
     }
 
@@ -138,7 +138,7 @@ impl FmSketch {
         // A sketch at mask `m` holds exactly the seen hashes with `h & m == 0`,
         // so the union is representable only at the coarser (larger) mask:
         // adopt it and drop the hashes it excludes first, then insert the
-        // rest through `insert_hash_value`, which escalates the mask again if
+        // rest through `insert_counted_hash`, which escalates the mask again if
         // `max_size` is exceeded. Mirrors TiDB's `FMSketch.MergeFMSketch`:
         // https://github.com/pingcap/tidb/blob/master/pkg/statistics/fmsketch.go
         if self.mask < other.mask {
@@ -148,10 +148,8 @@ impl FmSketch {
         for hash in &other.hash_set {
             self.insert_hash_value(*hash);
         }
-        if let Some(other_multi_hash_set) = &other.multi_hash_set {
-            for &hash in other_multi_hash_set {
-                self.insert_repeated_hash(hash);
-            }
+        for (&hash, &count) in other.sample_counts.iter().flatten() {
+            self.insert_counted_hash(hash, count);
         }
     }
 }
@@ -272,17 +270,17 @@ mod tests {
                 .all(|hash| hash & receiver.mask == 0)
         );
 
-        // `multi_hash_set` must survive both cross-input duplicates and a
-        // higher mask, regardless of which input is merged first.
+        // The counts must survive both cross-input duplicates and a higher
+        // mask, regardless of which input is merged first.
         //
         // `whole` comes from the same insert code as the merge inputs, so a
         // comparison with `whole` alone cannot detect a wrong rule that both
-        // sides share, for example a capacity that counts only one of the two
-        // sets. The literal values detect it. With a capacity of 2 the mask
-        // reaches 3, and only 0 and 64 pass that mask.
-        for (capacity, mask, singletons, repeated) in [
-            (2, 3, vec![], vec![0, 64]),
-            (16, 0, vec![2, 3], vec![0, 1, 64]),
+        // sides share, for example a cap on the counts that is too low. The
+        // literal values detect it. With a capacity of 2 the mask reaches 3,
+        // and only 0 and 64 pass that mask.
+        for (capacity, mask, counts) in [
+            (2, 3, vec![(0, 2), (64, 4)]),
+            (16, 0, vec![(0, 2), (1, 3), (2, 1), (3, 1), (64, 4)]),
         ] {
             let build = |values: &[u64]| {
                 let mut sketch = FmSketch::new(capacity);
@@ -292,25 +290,15 @@ mod tests {
                 }
                 sketch
             };
-            let whole = build(&[0, 1, 1, 2, 64, 0, 3, 64, 64]);
+            let whole = build(&[0, 1, 1, 2, 64, 64, 0, 1, 3, 64, 64, 64]);
             assert_eq!(whole.mask, mask);
-            assert_eq!(
-                whole.hash_set,
-                singletons.into_iter().collect::<HashSet<_>>()
-            );
-            assert_eq!(whole.multi_hash_set, Some(repeated.into_iter().collect()));
-            let left = build(&[0, 1, 1, 2, 64]);
-            let right = build(&[0, 3, 64, 64]);
+            assert_eq!(whole.sample_counts, Some(counts.into_iter().collect()));
+            let left = build(&[0, 1, 1, 2, 64, 64]);
+            let right = build(&[0, 1, 3, 64, 64, 64]);
             for (mut first, second) in [(left.clone(), right.clone()), (right, left)] {
                 first.merge(&second);
                 assert_eq!(first.mask, whole.mask);
-                assert_eq!(first.hash_set, whole.hash_set);
-                assert_eq!(first.multi_hash_set, whole.multi_hash_set);
-                assert!(
-                    first
-                        .hash_set
-                        .is_disjoint(first.multi_hash_set.as_ref().unwrap())
-                );
+                assert_eq!(first.sample_counts, whole.sample_counts);
             }
         }
     }

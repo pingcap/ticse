@@ -1699,9 +1699,9 @@ mod tests {
         assert_eq!(collector.get_total_size(), &[183]);
         let sketch = &collector.get_fm_sketch()[0];
         // Each input has the hash 10 one time, so the merge moves it to
-        // `multi_hashset`.
+        // `double_hashset`.
         assert_eq!(sorted_hashes(sketch), vec![20, 30]);
-        assert_eq!(sketch.get_multi_hashset(), &[10]);
+        assert_eq!(sketch.get_double_hashset(), &[10]);
     }
 }
 
