@@ -1058,6 +1058,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

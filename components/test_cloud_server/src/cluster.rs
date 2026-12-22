@@ -12,7 +12,9 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{RaftKv, TikvServer, server::GRPC_THREAD_PREFIX};
+use cloud_server::{
+    RaftKv, TikvServer, server::GRPC_THREAD_PREFIX, setup::is_kubernetes_environment,
+};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -201,9 +203,7 @@ impl ServerCluster {
                 kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
             }
             _ => {
-                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-                    || dfs_conf.s3_endpoint == "local"
-                {
+                if config.uses_builtin_dfs() || dfs_conf.s3_endpoint == "local" {
                     info!("prepare_dfs: use builtin dfs");
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
@@ -223,9 +223,9 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-        let mut config = if let Some(config) = self.confs.remove(&node_id) {
-            config
-        } else {
+        let previous = self.confs.remove(&node_id);
+        let is_new = previous.is_none();
+        let mut config = previous.unwrap_or_else(|| {
             let mut config = new_test_config(
                 self.tmp_dir.path(),
                 node_id,
@@ -236,8 +236,11 @@ impl ServerCluster {
                 config.pd.endpoints = pd_endpoints.to_vec();
             }
             config
-        };
+        });
         update_conf(node_id, &mut config);
+        if is_new {
+            config.add_test_extra_dir();
+        }
         info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
@@ -1711,7 +1714,6 @@ pub fn new_test_config(
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
-    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
     config.kvengine.value_cache_double_check = rng.gen_bool(0.5);
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
@@ -1755,11 +1757,28 @@ fn update_config_by_total_mem(
 }
 
 pub trait TikvConfigExt {
+    /// Exercise multi-disk placement once the test has selected its DFS
+    /// backend.
+    fn add_test_extra_dir(&mut self);
     fn disable_ia(&mut self);
     fn enable_ia(&mut self);
 }
 
 impl TikvConfigExt for TikvConfig {
+    fn add_test_extra_dir(&mut self) {
+        // The synthetic sibling shares the data volume, which Kubernetes rejects.
+        if self.kvengine.extra_dirs.is_empty()
+            && !is_kubernetes_environment()
+            && !self.uses_builtin_dfs()
+            && self.dfs.s3_endpoint != "local"
+            && self.raft_store.capacity.0 == 0
+        {
+            self.kvengine
+                .extra_dirs
+                .push(format!("{}_extra", self.storage.data_dir));
+        }
+    }
+
     fn disable_ia(&mut self) {
         self.kvengine.ia.mem_cap = 0.into();
         self.kvengine.ia.disk_cap = 0.into();

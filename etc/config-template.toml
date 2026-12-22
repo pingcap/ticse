@@ -575,6 +575,13 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
+## Additional KV data directories in file hash order, after storage.data-dir/db.
+## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
+## value clears it. Paths and order are immutable after the first startup.
+## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
+## separate volume for each directory, including storage.data-dir.
+# extra-dirs = []
+
 ## Use the Crossbeam-backed MemTable implementation. This startup-only switch
 ## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
 # enable-crossbeam-memtable = false

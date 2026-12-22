@@ -40,7 +40,6 @@ use kvengine::{
     KvEngineConfig,
     config_manager::{DfsConfigManager, KvEngineConfigManager},
     dfs::Dfs,
-    ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
     table::tiny_meta::MetaPacker,
 };
@@ -122,7 +121,9 @@ use crate::{
     resolve,
     server::{GRPC_THREAD_PREFIX, Server},
     service::{DiagnosticsService, ImportSstService},
-    setup::{initial_logger, initial_metric, validate_and_persist_config},
+    setup::{
+        initial_logger, initial_metric, is_kubernetes_environment, validate_and_persist_config,
+    },
     status_server::StatusServer,
     transport::ServerTransport,
     txn_file_lock_resolver::TxnFileLockResolverRunner,
@@ -133,14 +134,11 @@ const RESERVED_OPEN_FDS: u64 = 1000;
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 
-const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
-
 const PD_WORKER_PENDING_CAPACITY: usize = 40960;
 // Keep queue small so fresh region tasks win over buffering stale ones and
 // delayed resolve attempts.
 const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
-const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
@@ -375,21 +373,14 @@ impl TikvServer {
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
 
-        config.dfs.override_from_env();
-        config.security.override_from_env();
-
-        // If zstd_compression_level is not set, set it to default value
-        if config.dfs.zstd_compression_level.is_empty() {
-            config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_string();
-        }
-
+        config.override_from_env();
+        let builtin = config.adjust_dfs_config();
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = match dfs_conf.backend.to_ascii_lowercase().as_str() {
             "azure" => kvengine::dfs::new_dfs_from_config(dfs_conf.clone()),
             _ => {
-                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
+                if builtin {
                     info!("disable IA because builtin DFS is used");
-                    config.kvengine.ia = IaConfig::disabled();
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
                 } else if dfs_conf.s3_endpoint == "memory" {
@@ -1798,7 +1789,7 @@ impl TikvServer {
     // It is used to avoid the situation that the local disk is not mounted before
     // pod start.
     fn check_disk_capacity_on_k8s(data_dir: &str) {
-        if env::var(ENV_K8S_HOST).is_err() {
+        if !is_kubernetes_environment() {
             // It is not running on K8S, skip disk capacity check.
             return;
         }
