@@ -382,7 +382,6 @@ fn load_sst(engine: &TestEngine, id: u64) -> SsTable {
 fn l0_priority() -> CompactionPriority {
     CompactionPriority::L0 {
         score: 2.0,
-        size_triggered: false,
         file_candidate: None,
     }
 }
