@@ -377,7 +377,7 @@ fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
         req.set_paging_size(rows);
         req.set_paging_size_bytes(bytes);
         let response = dag_test.client.simple_cop_request(req.clone());
-        assert_eq!(response.get_range(), page.get_range(), "{:?}", &*response);
+        assert_eq!(response.get_range(), page.get_range(), "{response:?}");
         assert_eq!(response.get_can_be_cached(), cacheable);
     }
 }
