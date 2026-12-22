@@ -81,12 +81,9 @@ impl FtsBruteForceCondReader<()> {
     /// Generates an inner schema containing only the physical columns needed
     /// to evaluate this query and a trailing nullable score.
     ///
-    /// Unlike [`super::FtsBruteForceReader::build_inner_schema`], this schema
-    /// does not retain the TableScan projection. The conditional path merges
-    /// indexed and unindexed rows before filtering. Project-only columns are
-    /// intentionally excluded: this reader consumes the query source columns
-    /// during evaluation, then [`super::FtsJoinReader`] loads the final
-    /// TableScan projection by handle after filtering.
+    /// Indexed and unindexed rows are merged before filtering. The reader
+    /// consumes the query source columns during evaluation, then
+    /// [`super::FtsJoinReader`] loads the TableScan projection by handle.
     ///
     /// IMPORTANT: query_schema and query must be first validated before calling
     /// this function.

@@ -899,7 +899,7 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
         shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &wrong_comp)));
         assert!(!matches_gc(&meta, sp));
         // Rejecting a non-owning GC result must not clear compacting or pending state.
-        shard.compacting.store(true, Ordering::SeqCst);
+        shard.set_compacting(true);
         assert!(!engine.reject_pending_columnar_gc(&cs) && shard.is_compacting());
         assert!(shard.pending_ops.read().unwrap().columnar_gc.is_some());
 

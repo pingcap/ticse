@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     iter::Iterator,
+    sync::Arc,
 };
 
 use api_version::{
@@ -175,6 +176,10 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
+    /// Raft index of the last installed backup publication, initially zero.
+    pub raft_log_backup_revision: u64,
+    pub raft_log_backup_region_state: Option<Arc<rfenginepb::RaftLogBackupRegionState>>,
+
     // The followings are FTS related fields ============
     pub fts_l0_snap_version: SnapVersion,
     /// Currently tracked FTS indexes. We use this list to determine whether
@@ -254,6 +259,10 @@ impl ShardMeta {
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
+            raft_log_backup_revision: snap.raft_log_backup_revision,
+            raft_log_backup_region_state: Self::decode_raft_log_backup_region_state(
+                &snap.raft_log_backup_region_state,
+            ),
             ..Default::default()
         };
         meta.rebuild_txn_file_locks_from_properties();
@@ -536,6 +545,16 @@ impl ShardMeta {
 
     pub fn del_property(&mut self, key: &str) -> Option<Bytes> {
         self.properties.remove(key)
+    }
+
+    /// Installs backup coverage at the committed publication entry's index.
+    pub fn set_raft_log_backup_region_state(
+        &mut self,
+        entry_index: u64,
+        state: rfenginepb::RaftLogBackupRegionState,
+    ) {
+        self.raft_log_backup_revision = entry_index;
+        self.raft_log_backup_region_state = Some(Arc::new(state));
     }
 
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
@@ -1064,6 +1083,9 @@ impl ShardMeta {
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
+        // Initial flush supplies KV data; publication coverage belongs to rfstore.
+        new_meta.raft_log_backup_revision = self.raft_log_backup_revision;
+        new_meta.raft_log_backup_region_state = self.raft_log_backup_region_state.take();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -1683,6 +1705,9 @@ impl ShardMeta {
     pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
         self.ver = cs.get_shard_ver();
         let snap = cs.get_snapshot_diff();
+        self.raft_log_backup_revision = snap.raft_log_backup_revision;
+        self.raft_log_backup_region_state =
+            Self::decode_raft_log_backup_region_state(&snap.raft_log_backup_region_state);
         if snap.has_properties() {
             let properties = std::mem::take(&mut self.properties);
             self.properties = properties.apply_pb(snap.get_properties());
@@ -1729,6 +1754,10 @@ impl ShardMeta {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_snapshot_diff();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
+        if let Some(state) = &self.raft_log_backup_region_state {
+            snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
+        }
         let props = snap.mut_properties();
         props.shard_id = self.id;
         if let Some(term) = self.get_property(TERM_KEY) {
@@ -1748,6 +1777,10 @@ impl ShardMeta {
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {
         let mut snap = pb::Snapshot::new();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
+        if let Some(state) = &self.raft_log_backup_region_state {
+            snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
+        }
         snap.set_outer_start(self.range.outer_start.to_vec());
         snap.set_outer_end(self.range.outer_end.to_vec());
         snap.set_inner_key_off(self.inner_key_off as u32);
@@ -1787,6 +1820,17 @@ impl ShardMeta {
             snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(&[]));
         }
         snap
+    }
+
+    fn decode_raft_log_backup_region_state(
+        data: &[u8],
+    ) -> Option<Arc<rfenginepb::RaftLogBackupRegionState>> {
+        if data.is_empty() {
+            return None;
+        }
+        Some(Arc::new(
+            protobuf::parse_from_bytes(data).expect("valid backup state in shard metadata"),
+        ))
     }
 
     fn collect_fts_pending_l0_ids(&self, source_pending_l0_ids: &[u64]) -> Vec<u64> {
@@ -1864,6 +1908,7 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
                 FileType::EncryptionDict => {}
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {}
             }
         }
         if let Some(retained_l0s) = retained_l0s {

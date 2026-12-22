@@ -7,7 +7,9 @@ pub mod builder;
 mod cache_item;
 pub mod iterator;
 pub mod l0table;
-// Consumed by the Split block view and builder in the following PRs.
+// The Split view and encoding helpers are private until SST integration.
+#[allow(dead_code)]
+mod split_columns_block_codec;
 #[allow(dead_code)]
 mod split_columns_encoding;
 pub mod sstable;

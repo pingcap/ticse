@@ -15,6 +15,7 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    num::NonZeroUsize,
 };
 
 use online_config::OnlineConfig;
@@ -115,6 +116,9 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     #[online_config(skip)]
     pub compaction_request_version: u32,
+    /// Startup-only limit for assigning background compactions to the store.
+    #[online_config(skip)]
+    pub num_local_compactors: Option<NonZeroUsize>,
     /// The ratio threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
@@ -290,8 +294,7 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
+    /// Additional data directories in file hash order, after the primary dir.
     #[online_config(skip)]
     pub extra_dirs: Vec<String>,
 
@@ -328,6 +331,7 @@ impl Default for Config {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            num_local_compactors: None,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
@@ -417,6 +421,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.extra_dirs.iter().any(|dir| dir.trim().is_empty()) {
+            return Err("kvengine.extra-dirs cannot contain an empty path".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -550,6 +557,7 @@ mod tests {
     fn test_online_configurable_field_set_is_locked() {
         let cfg = Config::default();
         let mut new_cfg = cfg.clone();
+        new_cfg.num_local_compactors = NonZeroUsize::new(1);
         new_cfg.remote_worker_addr = "x".to_string();
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
@@ -589,6 +597,19 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_local_compactor_limit_requires_a_positive_value() {
+        assert!(Config::default().num_local_compactors.is_none());
+        serde_json::from_str::<Config>(r#"{"num-local-compactors":0}"#)
+            .expect_err("zero local compactors must be rejected");
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"num-local-compactors":5}"#)
+                .unwrap()
+                .num_local_compactors,
+            NonZeroUsize::new(5)
+        );
     }
 
     #[test]

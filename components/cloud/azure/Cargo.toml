@@ -8,8 +8,7 @@ publish = false
 async-trait = { workspace = true }
 azure_core = { workspace = true }
 azure_identity = { workspace = true }
-azure_storage = { workspace = true }
-azure_storage_blobs = { workspace = true }
+azure_storage_blob = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
@@ -17,10 +16,17 @@ cloud = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 kvproto = { workspace = true }
-oauth2 = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
+
+[dev-dependencies]
+time = "0.3"
+tokio = { workspace = true, features = ["test-util"] }

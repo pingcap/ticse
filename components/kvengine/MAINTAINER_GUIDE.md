@@ -213,7 +213,9 @@ Why:
 - `Shard` contains range, version, and in-memory state.
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
-- `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta` is persisted metadata used at startup and recovery. Backup
+  coverage shares its metadata image, so snapshot replacement and recovery
+  cannot combine it with another image's progress.
 
 Why separate ShardData and ShardMeta:
 
@@ -746,15 +748,20 @@ Each SSTable contains:
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
 
-Split representation primitives and exact serialized sizes live in
-[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs).
-These helpers encode supplied layouts; column placement policy belongs to the
-builder. Cumulative column offsets and checkpointed key/raw-value ends are
-distinct wire encodings and must not be interchanged.
-Equal-length key suffixes omit their end stream. Each column stores zero,
-one or two bitmaps for one, two or three distinct states among value, NULL
-and missing. Only value bitmaps carry `u16` ranks, omitting checkpoint zero.
-Row ranks remain `u32`. Directory fields derivable from the layout are omitted.
+[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs) encodes
+and sizes layouts chosen by the builder. Column offsets are cumulative. Keys
+and raw values use checkpointed lengths, with no stream for fixed key suffixes.
+One, two or three states among value, NULL and missing require zero, one or two
+bitmaps respectively. Only value bitmaps carry `u16` ranks, omitting checkpoint
+zero. Row ranks remain `u32`.
+
+[`SplitColumnsBlockView`](src/table/sstable/split_columns_block_codec.rs) shares
+one immutable directory per block. Row summaries supply logical lengths and
+field counts without reading cells. To reconstruct RowV2, merge inline and
+column fields by ID, omitting missing fields and preserving NULL and empty
+values. Each reader owns its scratch buffer. Only the immediate successor of
+a successfully prepared row can reuse its cursors. Invalidate the buffer on
+decode failure or block replacement, even when the row number stays the same.
 
 Why:
 
@@ -1112,10 +1119,11 @@ Why:
 
 Fallback behavior:
 
-- `dfs.remote-compactor-addr` and periodic worker registrations independently
-  supply endpoints. Clearing the configured URL or deregistering a worker
-  removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints.
+- The configured URL and periodic worker registrations supply endpoints to
+  both routing modes. Clearing the URL or deregistering a worker removes only
+  that source, even when both use the same URL. The client picks a worker when
+  it sends the first request. An empty pool at dispatch sends legacy work to
+  the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
   selects an eligible endpoint after its delay; changing the route does not
@@ -1123,11 +1131,18 @@ Fallback behavior:
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes. Obsolete completion
-  resets the same-version shard's compacting flag and retries the published
-  priority if the shard is ready. This recovers dropped reactivation requests
-  without overwriting a concurrent flush's priority with a stale snapshot.
+  compaction. `Clear` marks a result obsolete. The worker's finish guard
+  reports completion even if the future is dropped before polling, allowing
+  the runner to release the slot exactly once. On discarded completion, the
+  runner clears the compacting flag for the same shard version and retries its
+  published priority if the shard is ready. Reusing that priority preserves
+  work published by a concurrent flush.
+- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
+  total limit. Overflow waits for capacity or an eligible endpoint. The task
+  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
+  the configured local fallback policy after remote errors and retain the
+  remote slot through inline fallback. Restore compaction runs locally. Other
+  unscoped calls use legacy routing.
 
 Why:
 
@@ -1551,14 +1566,11 @@ Invariants:
   inside that reader's indexed/fallback chain deliberately share the same
   lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
   not be shared across table readers or shard snapshots.
-- Whole-table fallback builds the complete query from the tracked index's
-  physical layout even when columnar reads are disabled or the indexed reader
-  cannot be constructed. Legacy and match-expression queries both require a
-  resolved tracked layout; an unresolved layout is an error and must never be
-  inferred from the number of fields in the current schema. The legacy layout
-  is exactly one text `"body"` field using a standard or multilingual analyzer.
-  Ordinal layout supports one or more physical fields and is required for
-  multi-field definitions.
+- FTS queries require columnar reads, a resolved tracked layout, and a matching
+  index definition in the current table schema. A dropped index can remain
+  tracked until its `FtsDropIndex` update applies. Reject reads for that index as
+  soon as the definition disappears because incremental indexing uses the
+  active index definitions to advance the shared L0 watermark.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
@@ -1579,8 +1591,8 @@ Invariants:
   are deliberately excluded. Query evaluators and BM25 state remain reader-local.
   Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
   estimate without copying terms or positions. Charges survive eviction until the
-  last reader releases the entry; pressure bypasses retention without preparing
-  twice. Whole-table fallback does not populate this cache. See
+  last reader releases the entry. Under pressure, entries bypass retention and
+  reuse the prepared document for the current evaluation. See
   [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
@@ -1822,6 +1834,9 @@ Why:
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
   and are governed by normal main-queue trimming.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1877,7 +1892,7 @@ Why:
   before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
-- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+- Memory-store prefetch reserves the missing batch before IO. Prefetch, handles
   and mmap slices keep backing discoverable until release, despite FIFO eviction.
   Eviction still invalidates mmap cache guards. Source/copy space and backing use the
   shared counter; protected prefetch is capped at half its capacity by a separate
@@ -1923,6 +1938,15 @@ Why:
   across accounts. Copy-source routes must prove equivalence to ordinary reads
   before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
   cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
@@ -1967,7 +1991,9 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Local directories can be multiple; files are distributed by hash.
+- File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
+  [critical config check](../../src/config.rs) preserves both membership and
+  order across restarts. Changing either would remap existing files.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
@@ -2105,7 +2131,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Block-cache lookup and miss counters cover data blocks, filters, and indexes.
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve

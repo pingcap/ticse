@@ -135,6 +135,17 @@ pub(crate) fn new_test_engines_with_options(
     (engines, tmp_dir)
 }
 
+/// Builds a Peer and its Raft context for a Region with a local Peer on Store
+/// 1.
+pub(crate) fn new_test_peer_env(
+    region: &metapb::Region,
+    pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (engines, dir) = new_test_engines_with_region(region);
+    let peer = new_test_peer_fsm(engines.clone(), region).unwrap();
+    (peer, new_test_raft_ctx(engines, pd_scheduler), dir)
+}
+
 // A mock transport implementation that captures Raft messages sent by peers.
 #[derive(Clone)]
 pub struct MockTransport {
@@ -242,6 +253,7 @@ pub(crate) fn new_test_raft_ctx(
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
+        backup_policy: Default::default(),
         cfg,
         engines,
         store: metapb::Store::default(),

@@ -171,6 +171,7 @@ impl EngineCore {
             per_keyspace_configs: Arc::new(HashMap::new()),
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs,
             cache,
             comp_client,
@@ -892,6 +893,9 @@ impl EngineCore {
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                    unreachable!("RaftLogSegmentMeta not supported")
+                }
                 FileType::VectorIndex => {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
@@ -1423,6 +1427,9 @@ impl EngineCore {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                panic!("Raft log segments are not kvengine files")
+            }
         }
     }
 
