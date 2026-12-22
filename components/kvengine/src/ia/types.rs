@@ -121,6 +121,15 @@ impl FileSegmentData {
     pub(crate) fn accounted_memory(data: Bytes) -> Self {
         Self::InMem(Arc::new(InMemSegmentData {
             data,
+            backing: None,
+            _memory_permit: None,
+        }))
+    }
+
+    pub(super) fn tenant_memory(data: Bytes, backing: Arc<super::admission::Backing>) -> Self {
+        Self::InMem(Arc::new(InMemSegmentData {
+            data,
+            backing: Some(backing),
             _memory_permit: None,
         }))
     }
@@ -137,6 +146,7 @@ impl FileSegmentData {
 /// memory mode keeps the charge in Bytes backing through reader release.
 pub struct InMemSegmentData {
     data: Bytes,
+    pub(super) backing: Option<Arc<super::admission::Backing>>,
     _memory_permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -144,6 +154,7 @@ impl InMemSegmentData {
     fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
         Self {
             data,
+            backing: None,
             _memory_permit: Some(memory_permit),
         }
     }

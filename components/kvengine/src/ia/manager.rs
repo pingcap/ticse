@@ -16,12 +16,13 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
+use futures::FutureExt;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::retry::sleep_async;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::ReadableSize,
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
     memory::{MemoryLimiter, MemoryLimiterGuard},
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -37,7 +38,8 @@ use crate::{
     dfs,
     dfs::{Dfs, FileType},
     ia::{
-        flow_control::IaIoRateLimiter,
+        admission::DiskAdmission,
+        flow_control::{IaIoCharge, IaIoRateLimiter},
         memory::{SegmentMemoryBudget, SegmentReadReservation},
         queue::S3FifoHandle,
         transition::TransitionLimiter,
@@ -77,6 +79,7 @@ pub(crate) struct ReadAt<'a> {
     /// Get handle to keep underlying data available, even the segment is
     /// evicted.
     need_segment_handle: bool,
+    prefetch: bool,
     wait_for_memory: bool,
     segment_handle: Option<SegmentHandle>,
     prefetch_reservation: Option<PrefetchReservation>,
@@ -89,6 +92,7 @@ impl<'a> ReadAt<'a> {
             buf,
             offset,
             need_segment_handle,
+            prefetch: false,
             wait_for_memory: true,
             segment_handle: None,
             prefetch_reservation: None,
@@ -220,6 +224,8 @@ pub struct QueueOptions {
 
 #[derive(Default, Clone, Debug)]
 pub struct IaManagerOptions {
+    /// Enable the experimental, disk-only tenant limits at startup.
+    pub tenant_memory_admission: bool,
     pub small_queue: QueueOptions,
     pub main_queue: QueueOptions,
     /// Keep segment payloads in the shared worker memory budget.
@@ -264,6 +270,15 @@ pub struct IaManagerOptions {
 }
 
 impl IaManagerOptions {
+    /// Memory-backed small queue plus two buffers per concurrent DFS read.
+    /// The opt-in worker carves this amount out of its request budget once.
+    pub fn disk_segment_memory_cap(&self) -> i64 {
+        self.small_queue.cap
+            + self.segment_size
+                * self.dfs_concurrency as i64
+                * REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR
+    }
+
     /// Validate the bounded memory backend before creating any runtime state.
     pub fn validate_memory_store(&self) -> Result<()> {
         let small = self.small_queue.cap;
@@ -402,11 +417,23 @@ impl IaManager {
                 .capacity()
                 .min(i64::MAX as u64) as i64
         } else {
-            IaManagerCore::calc_local_segment_memory_cap(&opts)
+            opts.disk_segment_memory_cap()
         };
         assert!(local_segment_memory_cap > 0);
         assert!(local_segment_memory_cap as usize <= Semaphore::MAX_PERMITS);
-        let local_segment_memory_limiter = (!opts.bounded_memory_store)
+        let disk_admission = if opts.tenant_memory_admission {
+            if opts.bounded_memory_store {
+                return Err(Error::IaMgr("tenant admission requires disk IA".into()));
+            }
+            Some(DiskAdmission::new(
+                local_segment_memory_cap as u64,
+                opts.dfs_concurrency,
+                opts.dfs_keyspace_concurrency,
+            )?)
+        } else {
+            None
+        };
+        let local_segment_memory_limiter = (!opts.bounded_memory_store && disk_admission.is_none())
             .then(|| Arc::new(Semaphore::new(local_segment_memory_cap as usize)));
 
         let core = Arc::new(IaManagerCore {
@@ -424,6 +451,7 @@ impl IaManager {
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
             local_segment_memory_limiter,
+            disk_admission,
             local_segment_memory_cap,
             memory_budget,
             memory_pressure: AtomicBool::new(false),
@@ -458,6 +486,7 @@ pub struct IaManagerCore {
     dfs_concurrency: Arc<Semaphore>,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
     local_segment_memory_limiter: Option<Arc<Semaphore>>,
+    disk_admission: Option<DiskAdmission>,
     memory_budget: Option<SegmentMemoryBudget>,
     memory_pressure: AtomicBool,
     local_segment_memory_cap: i64,
@@ -577,6 +606,25 @@ impl IaManagerCore {
             collect_ia_remote_read_stats.hit();
             return Ok(());
         }
+        if let Some(budget) = &self.disk_admission {
+            let id = keyspace_id.or_else(super::ia_file::worker_keyspace);
+            let deadline =
+                deadline.unwrap_or_else(|| Deadline::from_now(self.opts.sync_read_timeout));
+            let read = self.read_tenant_segment(
+                budget,
+                ident,
+                ftype,
+                id,
+                deadline,
+                read_at,
+                dfs,
+                charge_ia_remote_read,
+                collect_ia_remote_read_stats,
+            );
+            return timeout_at(deadline, read)
+                .await
+                .map_err(|_| Error::DeadlineExceeded(format!("disk IA read timeout: {ident}")))?;
+        }
         // A bounded memory store must be able to admit each complete segment.
         if self.memory_budget.is_some() {
             self.validate_new_segment_size(ident)?;
@@ -645,6 +693,69 @@ impl IaManagerCore {
         }
         collect_ia_remote_read_stats.miss();
         Ok(())
+    }
+
+    /// Do not hold a loading lock while waiting for rate or DFS admission.
+    /// If a concurrent load won, refund everything before joining it.
+    async fn read_tenant_segment(
+        &self,
+        budget: &DiskAdmission,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        id: Option<u32>,
+        deadline: Deadline,
+        read_at: &mut ReadAt<'_>,
+        dfs: Option<&dyn Dfs>,
+        throttle: bool,
+        stats: ReadSegmentStatsCollector,
+    ) -> Result<()> {
+        loop {
+            let charge = if throttle {
+                Some(self.io_limiter.throttle_remote_read(ident.size()).await)
+            } else {
+                None
+            };
+            let Some(download) = budget.admit(id, ident.size(), read_at.prefetch).await? else {
+                return Ok(());
+            };
+            let mut lock = std::pin::pin!(self.loading_segments.get_locked(ident));
+            let Some(_guard) = lock.as_mut().now_or_never() else {
+                drop(download);
+                drop(charge);
+                let _guard = lock.await;
+                if self.read_segment_from_cache(ident, read_at)?.is_some() {
+                    stats.hit();
+                    return Ok(());
+                }
+                continue;
+            };
+            if self.read_segment_from_cache(ident, read_at)?.is_some() {
+                stats.hit();
+                return Ok(());
+            }
+            if deadline.check().is_err() {
+                return Err(Error::DeadlineExceeded(format!(
+                    "disk IA dispatch timeout: {ident}"
+                )));
+            }
+            let (data, reservation) = self
+                .fetch_segment(
+                    ident,
+                    ftype,
+                    dfs,
+                    charge,
+                    download.flight,
+                    download.reservation,
+                )
+                .await?;
+            let (data, tag) = reservation.finish(data)?;
+            if let Some(tag) = tag {
+                self.cache_segment(ident, FileSegmentData::tenant_memory(data.clone(), tag))?;
+            }
+            read_at.read_from_segment_bytes(ident, &data, None);
+            stats.miss();
+            return Ok(());
+        }
     }
 
     fn validate_new_segment_size(&self, ident: FileSegmentIdent) -> Result<()> {
@@ -798,6 +909,19 @@ impl IaManagerCore {
         if prefetch && self.memory_pressure() {
             return Err(Error::MemoryLimitExceeded(ident.size()));
         }
+        self.fetch_segment(ident, ftype, dfs, remote_read_charge, permit, reservation)
+            .await
+    }
+
+    async fn fetch_segment<P: Send + 'static, R: Send + 'static>(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        dfs: Option<&dyn Dfs>,
+        remote_read_charge: Option<IaIoCharge>,
+        permit: P,
+        reservation: R,
+    ) -> Result<(Bytes, R)> {
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
@@ -840,17 +964,6 @@ impl IaManagerCore {
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION
             .observe(wait_start.saturating_elapsed().as_secs_f64());
         Ok(permit)
-    }
-
-    fn calc_local_segment_memory_cap(opts: &IaManagerOptions) -> i64 {
-        // Small-queue entries are memory-backed. Add one fixed concurrency
-        // buffer for segments that have been fetched from remote but have not
-        // yet reached the S3-FIFO main queue or been evicted. Keep a small
-        // multiplier to cover temporary Bytes clones during handoff.
-        opts.small_queue.cap
-            + opts.segment_size
-                * opts.dfs_concurrency as i64
-                * REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR
     }
 
     fn local_segment_memory_permits_for_bytes(&self, bytes: u64) -> Result<u32> {
@@ -982,6 +1095,7 @@ impl IaManagerCore {
     ) -> Result<Option<PrefetchedSegment>> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
+        read_at.prefetch = true;
         read_at.prefetch_reservation = reservation;
         self.read_segment(
             ident,
@@ -2252,6 +2366,47 @@ pub mod tests {
                 check_cancelled_remote_read_admission(timeout, memory_store, prefetch);
             }
         }
+    }
+
+    #[test]
+    fn test_tenant_admission_cancel_same_segment_releases_slot_and_loading_lock() {
+        let (mut mgr, fs, mut reads) = gated_read_manager(false);
+        let _release = ReleaseGatedReads(fs.clone());
+        // Leave exactly one ordinary slot and one source/backing pair.
+        let core = Arc::get_mut(&mut mgr.core).unwrap();
+        core.disk_admission = Some(DiskAdmission::new((256 << 20) + 128, 33, 9).unwrap());
+        let ident = FileSegmentIdent::new(1, 0, 64);
+        let read_mgr = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = read_mgr;
+            fs.create(
+                1,
+                Bytes::from(vec![7; 64]),
+                Options::default().with_type(FileType::Sst),
+            )
+            .await
+            .unwrap();
+            let mut buf = [0; 64];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            let mut leader = Box::pin(read_gated_segment(&mgr, &mut read_at));
+            assert!(futures::poll!(leader.as_mut()).is_pending());
+            assert_eq!(reads.recv().await, Some(1));
+            let mut other = [0; 64];
+            let mut other_read = ReadAt::new(&mut other, 0, false);
+            let mut waiter = Box::pin(read_gated_segment(&mgr, &mut other_read));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            assert_eq!(mgr.loading_segments.users(&ident), 2);
+            drop(leader);
+            fs.gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(other, [7; 64]);
+            assert_eq!(mgr.loading_segments.len(), 0);
+            assert_eq!(fs.completed.load(Ordering::SeqCst), 1);
+            assert_eq!(fs.dropped.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[test]

@@ -421,10 +421,14 @@ fn start_server_impl(
     // room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
     // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
     // subtracting its 20% would just waste budget and cut memory utilization.
+    let disk_reservation = config
+        .disk_ia_reservation()
+        .expect("invalid disk IA budget");
     let memory_limiter_cap = if ia_enabled {
         memory_upper_threshold
             .saturating_sub(cop_block_cache_size)
             .saturating_sub(meta_file_cache_size)
+            .saturating_sub(disk_reservation)
     } else {
         memory_upper_threshold
     };
@@ -432,6 +436,7 @@ fn start_server_impl(
         "memory limiter cap derived";
         "ia_enabled" => ia_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
+        "disk_ia_reservation" => disk_reservation,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
     );
@@ -1445,6 +1450,7 @@ impl Config {
                 "ia.segment-size must be positive when compaction-streaming is enabled".into(),
             );
         }
+        self.disk_ia_reservation()?;
         if self.ia_segment_store == IaSegmentStore::Memory {
             if !self.is_ia_enabled() || self.ia.dynamic_capacity {
                 return Err(
@@ -1471,6 +1477,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    // Keep request and disk segment limits disjoint even when both peak.
+    fn disk_ia_reservation(&self) -> Result<u64, String> {
+        if !self.ia.tenant_memory_admission || !self.is_ia_enabled() {
+            return Ok(0);
+        }
+        if self.ia_segment_store != IaSegmentStore::Disk {
+            return Err("tenant-memory-admission requires disk IA".into());
+        }
+        let bytes = self.ia_manager_options()?.disk_segment_memory_cap() as u64;
+        let available = self
+            .memory_upper_threshold
+            .as_memory_size()
+            .saturating_sub(self.cop_block_cache_size.0)
+            .saturating_sub(self.meta_file_cache_size());
+        if bytes >= available {
+            return Err("disk IA reservation leaves no worker request budget".into());
+        }
+        Ok(bytes)
     }
 
     fn ia_manager_options(&self) -> Result<kvengine::ia::manager::IaManagerOptions, String> {
@@ -1538,6 +1564,34 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[test]
+    fn test_disk_tenant_reservation_keeps_request_budget_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            addr: "127.0.0.1:19000".into(),
+            data_dir: dir.path().to_str().unwrap().into(),
+            ia_segment_store: IaSegmentStore::Disk,
+            cop_block_cache_size: ReadableSize::mb(4),
+            memory_upper_threshold: ReadableSize::gb(8).into(),
+            ia: IaConfig {
+                mem_cap: ReadableSize::gb(2).into(),
+                disk_cap: ReadableSize::gb(48).into(),
+                segment_size: 4 << 20,
+                dfs_concurrency: 512,
+                dfs_keyspace_concurrency: 192,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(config.disk_ia_reservation().unwrap(), 0);
+        config.ia.tenant_memory_admission = true;
+        assert_eq!(config.disk_ia_reservation().unwrap(), 6 << 30);
+        config.memory_upper_threshold = ReadableSize::gb(6).into();
+        assert!(config.disk_ia_reservation().is_err());
+        config.ia_segment_store = IaSegmentStore::Memory;
+        assert!(config.disk_ia_reservation().is_err());
+    }
 
     #[test]
     fn test_memory_segment_store_config_and_startup() {

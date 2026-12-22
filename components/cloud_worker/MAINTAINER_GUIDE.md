@@ -261,6 +261,9 @@ stress different resources.
 
 ### MemoryLimiter
 
+- The experimental disk-only `ia.tenant-memory-admission` switch statically
+  reserves the segment cap before sizing the request limiter. Its protected
+  read lane and writeback limits are inside that reservation. Disabled by default.
 - Shares request bodies, snapshots, IA memory-mode backing, compaction and
   completed-response accounting; RSS protection is independent.
 - Admission is checked again after permit waiting. Completed response buffers

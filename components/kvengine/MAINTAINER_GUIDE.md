@@ -1560,6 +1560,15 @@ Why:
   stores reserve first so quota waiters leave DFS available to admitted reads.
 - Disk-backed remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
+- Experimental `ia.tenant-memory-admission` (off by default) splits that
+  disk budget and DFS slots into ordinary and demand-only pools. Admission
+  uses full keyspace IDs and metrics use 16 buckets plus unknown. A failed
+  slot pair waits without bytes or loading lock. Source and normalized backing
+  reserve two segment lengths until handoff. The last Bytes view returns the
+  backing charge. Protected demand bypasses FIFO. Writeback takes a second
+  task/byte limit on the same backing through completion without waiting.
+  A denied ghost promotion falls back to the bounded small queue, a denied
+  promotion at eviction discards cache ownership. Never wait for the writer.
 - Downloads own admission until IO stops; completed results retain the memory
   charge until consumed or dropped, including cancellation races.
 - IA remote reads and local segment-cache writes have independent byte-rate

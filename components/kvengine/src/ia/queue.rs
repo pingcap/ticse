@@ -27,9 +27,10 @@ use tikv_util::{
 use crate::ia::debug::*;
 use crate::{
     ia::{
+        admission::Writeback,
         manager::SegmentDataContext,
         memory::MemoryReclaim,
-        types::{FileSegmentData, FileSegmentIdent},
+        types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
@@ -165,6 +166,13 @@ impl Drop for S3FifoHandle {
     }
 }
 
+/// Pin the exact generation being written through the FIFO completion.
+/// Its address also distinguishes a reload after eviction.
+struct PendingWrite {
+    source: Arc<InMemSegmentData>,
+    _permit: Writeback,
+}
+
 enum FifoTask {
     Admit(FileSegmentIdent),
     ReclaimMemory {
@@ -180,7 +188,7 @@ enum FifoTask {
         ident: FileSegmentIdent,
         insert_main: bool,
     },
-    SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
+    SavedToMainStore(FileSegmentIdent, Arc<()>, Option<Box<PendingWrite>>, bool),
     Stop,
 
     #[cfg(any(test, feature = "testexport"))]
@@ -207,7 +215,7 @@ impl fmt::Debug for FifoTask {
                 .field("ident", ident)
                 .field("insert_main", insert_main)
                 .finish(),
-            FifoTask::SavedToMainStore(ident, _) => f
+            FifoTask::SavedToMainStore(ident, ..) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
                 .finish(),
@@ -302,7 +310,24 @@ impl S3Fifo {
                     Ok(pos) => debug!("read"; "ident" => %ident, "pos" => ?pos),
                     Err(err) => error!("read failed"; "ident" => %ident, "err" => ?err),
                 },
-                FifoTask::SavedToMainStore(ident, _task_counter) => {
+                FifoTask::SavedToMainStore(ident, _task_counter, pending, saved) => {
+                    if let Some(write) = &pending {
+                        let current = self.segment_data_ctx.get_segment_data(ident);
+                        if !matches!(current, Some(FileSegmentData::InMem(ref data)) if Arc::ptr_eq(data, &write.source))
+                        {
+                            if saved && current.is_none() {
+                                self.spawn_remove_from_main_store(ident);
+                            }
+                            continue;
+                        }
+                        if !saved {
+                            self.queue_state.main_queue.remove(ident);
+                            self.segment_data_ctx.remove_segment_data(ident);
+                            ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE
+                                .set(self.queue_state.main_queue_total_size());
+                            continue;
+                        }
+                    }
                     self.post_move_item_to_store(ident);
                 }
                 FifoTask::Stop => {
@@ -326,27 +351,36 @@ impl S3Fifo {
             .read(ident, insert_main, self.freq_update_interval)?
         {
             QueueReadResult::Hit(pos) => pos,
-            QueueReadResult::InsertSmall => {
+            QueueReadResult::InsertMain
+                if self.promote_to_main(ident)
+                    || !matches!(self.segment_data_ctx.get_segment_data(ident), Some(FileSegmentData::InMem(data)) if data.backing.is_some()) =>
+            {
+                QueueItemPos::Main
+            }
+            QueueReadResult::InsertMain | QueueReadResult::InsertSmall => {
+                // A refused ghost promotion can still serve the reader from
+                // the bounded small queue instead of redownloading the data.
                 self.queue_state.insert_small(ident);
                 let mut cap = None;
                 while let Some(action) = self.queue_state.evict_small(ident, &mut cap) {
                     match action {
-                        SmallQueueAction::PromoteToMain(tail) => self.promote_to_main(tail),
+                        SmallQueueAction::PromoteToMain(tail) => {
+                            if !self.promote_to_main(tail) {
+                                self.segment_data_ctx.remove_segment_data(tail);
+                            }
+                        }
                         SmallQueueAction::Evict(tail) => self.evict_item(tail),
                     }
                 }
                 QueueItemPos::Small
             }
-            QueueReadResult::InsertMain => {
-                self.promote_to_main(ident);
-                QueueItemPos::Main
-            }
         };
         Ok(pos)
     }
 
-    fn promote_to_main(&mut self, ident: FileSegmentIdent) {
-        if self.insert_main(ident) {
+    fn promote_to_main(&mut self, ident: FileSegmentIdent) -> bool {
+        let inserted = self.insert_main(ident);
+        if inserted {
             let mut cap = None;
             while let Some(tail) = self.queue_state.evict_main(ident, &mut cap) {
                 self.evict_item(tail);
@@ -358,6 +392,7 @@ impl S3Fifo {
         } else {
             ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
         }
+        inserted
     }
 
     // Pressure reclaim inserts without an unbounded main-queue trim.
@@ -503,7 +538,16 @@ impl S3Fifo {
         }
         match &segment_data {
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                let pending = if let Some(backing) = &data.backing {
+                    let permit = backing.try_write()?;
+                    Some(Box::new(PendingWrite {
+                        source: data.clone(),
+                        _permit: permit,
+                    }))
+                } else {
+                    None
+                };
+                self.spawn_save_to_main_store(ident, data.bytes().clone(), pending);
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
@@ -519,12 +563,18 @@ impl S3Fifo {
         segment_data
     }
 
-    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+    fn spawn_save_to_main_store(
+        &self,
+        ident: FileSegmentIdent,
+        bytes: Bytes,
+        pending: Option<Box<PendingWrite>>,
+    ) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
         self.runtime.spawn_blocking(move || {
             let res = ctx.save_to_main_store(ident, bytes);
+            let saved = res.is_ok();
             match &res {
                 Ok(()) => {
                     debug!("save to main store: done"; "ident" => %ident);
@@ -543,7 +593,12 @@ impl S3Fifo {
             trace_segment_action(ident, SegmentAction::MoveToMainStore(res));
 
             // Hold the `task_counter` to help detecting there is another new task.
-            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident, task_counter)) {
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
+                ident,
+                task_counter,
+                pending,
+                saved,
+            )) {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
         });
@@ -692,6 +747,15 @@ impl Queue {
         self.total_size -= ident.size() as i64;
         let item = self.items.remove(&ident).unwrap();
         Some((ident, item))
+    }
+
+    /// Only used for failed writes. Remove the queue node as well as the
+    /// index so a retry of the same immutable range cannot hit a stale entry.
+    fn remove(&mut self, ident: FileSegmentIdent) {
+        if self.items.remove(&ident).is_some() {
+            self.queue.retain(|key| *key != ident);
+            self.total_size -= ident.size() as i64;
+        }
     }
 
     /// Pop item with `freq == 0`. Other items will decrease freq and push to

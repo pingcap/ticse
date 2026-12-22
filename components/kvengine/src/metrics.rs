@@ -872,6 +872,24 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub static ref ENGINE_IA_DISK_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_disk_bytes",
+        "Disk IA backing by origin, plus separate scratch and overlapping flight/writeback subsets",
+        &["bucket", "kind"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_DISK_TASKS: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_disk_tasks",
+        "Live disk IA reservations and tasks by bounded keyspace bucket",
+        &["bucket", "kind"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_DISK_ADMISSION: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_ia_disk_admission_total",
+        "Disk IA admission decisions by bounded keyspace bucket",
+        &["bucket", "outcome"]
+    )
+    .unwrap();
     pub static ref ENGINE_IA_MEMORY_STORE_BACKING_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_ia_memory_store_backing_bytes",
         "Live IA payload backing, including readers after eviction",

@@ -13,6 +13,7 @@
 //!
 //! See https://github.com/tidbcloud/cloud-storage-engine/issues/1710 for more details.
 
+mod admission;
 mod debug;
 mod flow_control;
 pub mod gc;

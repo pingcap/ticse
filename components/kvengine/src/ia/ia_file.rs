@@ -59,6 +59,11 @@ pub fn with_cop_worker_read_context<T>(keyspace_id: u32, poll: impl FnOnce() -> 
     poll()
 }
 
+/// Snapshot the caller's identity before a demand read may change executors.
+pub(super) fn worker_keyspace() -> Option<u32> {
+    COP_WORKER_KEYSPACE.get()
+}
+
 #[derive(Clone)]
 pub struct IaFile {
     pub(crate) id: u64,
@@ -643,7 +648,7 @@ impl File for IaFile {
                 "offset" => off, "length" => length, "bt" => ?bt);
         }
         fail::fail_point!("ia_file_sync_read");
-        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
+        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read()?;
         let this = self.clone();
         let res = super::memory::without_memory_limit_abort(|| {
             tokio::task::block_in_place(move || {
@@ -659,7 +664,7 @@ impl File for IaFile {
                 }
             })
         })
-        .expect("timeout");
+        .map_err(|_| Error::DeadlineExceeded(format!("sync IA read timeout: {}", self.id)))?;
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
         if cop_worker_keyspace.is_none() {

@@ -562,6 +562,7 @@ impl IaManagerOptionsBuilder {
 
         let mut options = IaManagerOptions {
             bounded_memory_store: false,
+            tenant_memory_admission: false,
             memory_limiter: None,
             small_queue: QueueOptions::default(),
             main_queue: QueueOptions::default(),
@@ -603,6 +604,9 @@ impl IaManagerOptionsBuilder {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
+    /// Experimental startup-only tenant isolation for disk-backed segments.
+    #[online_config(skip)]
+    pub tenant_memory_admission: bool,
     #[online_config(skip)]
     pub mem_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
@@ -649,6 +653,7 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
+            tenant_memory_admission: false,
             mem_cap: Default::default(),
             disk_cap: Default::default(),
             memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
@@ -690,7 +695,7 @@ impl IaConfig {
         } else {
             SysQuota::cpu_cores_quota() as usize / 2
         };
-        IaManagerOptionsBuilder::default()
+        let mut options = IaManagerOptionsBuilder::default()
             .capacity(cap)
             .segment_size(self.segment_size)
             .freq_update_interval(self.freq_update_interval.0)
@@ -712,7 +717,9 @@ impl IaConfig {
                 self.ia_to_standard_transition_max_regions,
                 self.ia_to_standard_transition_wait_timeout.0,
             )
-            .build()
+            .build()?;
+        options.tenant_memory_admission = self.tenant_memory_admission;
+        Ok(options)
     }
 
     pub fn disabled() -> Self {
