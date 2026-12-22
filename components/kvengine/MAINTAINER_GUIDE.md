@@ -623,6 +623,8 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 
@@ -1057,9 +1059,14 @@ Why:
 
 Fallback behavior:
 
-- If no remote compactor is configured, compaction runs locally.
+- `dfs.remote-compactor-addr` and periodic worker registrations independently
+  supply endpoints. Clearing the configured URL or deregistering a worker
+  removes only that source, even when both use the same URL. New work runs
+  locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
+- Temporary failures trigger retries with exponential backoff. Each retry
+  selects an eligible endpoint after its delay; changing the route does not
+  cancel a request already sent.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
@@ -1506,6 +1513,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1776,6 +1788,15 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tikv_util::math::checked_sum;
+
 use super::{Error, Result};
 
 /// Returns a size as usize for buffer calculations, rejecting arithmetic
@@ -25,7 +27,7 @@ pub(super) fn checked_u32_size(value: Option<usize>) -> Result<usize> {
 /// Returns the sum as usize, rejecting arithmetic overflow and values above
 /// u32::MAX.
 pub(super) fn checked_u32_sum(values: &[usize]) -> Result<usize> {
-    checked_u32_size(values.iter().try_fold(0usize, |n, &v| n.checked_add(v)))
+    checked_u32_size(checked_sum(values))
 }
 
 /// Returns the product as usize, rejecting arithmetic overflow and values above
