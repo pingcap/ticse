@@ -271,6 +271,7 @@ mod tests {
                     // Reuse one connection across protected and public requests.
                     for (method, path, expected) in [
                         (Method::POST, "/config", protected_status),
+                        (Method::PUT, "/config/reload", protected_status),
                         (Method::GET, "/metrics", StatusCode::OK),
                         (Method::GET, "/status?full=true", StatusCode::OK),
                         (Method::GET, "/metrics?full=true", StatusCode::OK),
