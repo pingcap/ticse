@@ -336,10 +336,10 @@ impl<S: EngineSnapshot> MvccReader<S> {
             self.statistics.data.get += 1;
             self.snapshot.get(&k)?
         };
-        if val.is_some() {
+        if let Some(value) = val.as_ref() {
             self.statistics.data.processed_keys += 1;
-            self.statistics.processed_size += key.len() + val.as_ref().unwrap().len();
-            self.statistics.total_size += key.len() + val.as_ref().unwrap().len();
+            self.statistics.processed_size += key.len() + value.len();
+            self.statistics.total_size += key.len() + value.len();
         } else {
             self.statistics.total_size += key.len();
         }

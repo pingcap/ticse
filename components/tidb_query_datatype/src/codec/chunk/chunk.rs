@@ -253,7 +253,7 @@ mod tests {
                 let mut ctx = EvalContext::default();
                 let mut datum_raw = Vec::new();
                 datum_raw
-                    .write_datum(&mut ctx, &[datum.clone()], false)
+                    .write_datum(&mut ctx, std::slice::from_ref(datum), false)
                     .unwrap();
                 col.mut_raw().push(&datum_raw);
                 col
@@ -285,7 +285,7 @@ mod tests {
         for i in 0..1024 {
             let mut raw_datum = Vec::new();
             raw_datum
-                .write_datum(&mut ctx, &[datum.clone()], false)
+                .write_datum(&mut ctx, std::slice::from_ref(&datum), false)
                 .unwrap();
             raw_col.mut_raw().push(&raw_datum);
             logical_rows.push(i);
