@@ -58,6 +58,17 @@ impl BarrierReason {
         }
     }
 
+    // Classification only refines diagnostics. Every ChangeSet stays ordered.
+    pub(crate) fn for_change_set(cs: &kvenginepb::ChangeSet) -> Self {
+        if cs.has_initial_flush() || cs.has_flush() {
+            Self::Flush
+        } else if cs.has_compaction() || cs.has_major_compaction() || cs.has_columnar_compaction() {
+            Self::Compaction
+        } else {
+            Self::EngineMeta
+        }
+    }
+
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::UnclassifiedWrite => "unclassified_write",
@@ -92,8 +103,14 @@ pub struct PersistBatch {
     readies: Vec<PersistReady>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     remove_dependents: Vec<DependencyRelease>,
-    maintenance_entries: Vec<(u64, u64)>,
     barrier: Option<BarrierReason>,
+}
+
+/// Pending work determines whether the main worker may hand off an inbox.
+pub(super) enum PersistWork {
+    Empty,
+    ReadyOnly,
+    KeepOnMain,
 }
 
 /// Only the persistence-worker module may consume the payload and its policy.
@@ -102,7 +119,6 @@ pub(super) struct PersistBatchParts {
     pub(super) readies: Vec<PersistReady>,
     pub(super) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(super) remove_dependents: Vec<DependencyRelease>,
-    pub(super) maintenance_entries: Vec<(u64, u64)>,
     pub(super) barrier: Option<BarrierReason>,
 }
 
@@ -137,13 +153,28 @@ impl PersistBatch {
     /// Includes notification-only and dependency-only work, and explicit
     /// fences.
     pub fn has_work(&self) -> bool {
-        !self.readies.is_empty() || self.has_non_ready_work()
+        !matches!(self.work(), PersistWork::Empty)
     }
 
-    /// Writes, deferred releases, and fences stay batched on the main worker
-    /// when it considers handing off an inbox.
-    pub(super) fn has_non_ready_work(&self) -> bool {
-        !self.raft_wb.is_empty() || !self.remove_dependents.is_empty() || self.barrier.is_some()
+    /// Classify every field here so submission and auxiliary handoff cannot
+    /// disagree when a new post-persist action is added.
+    pub(super) fn work(&self) -> PersistWork {
+        let Self {
+            raft_wb,
+            readies,
+            raft_wb_entry_trackers,
+            remove_dependents,
+            barrier,
+        } = self;
+        // Trackers only annotate pending Readies.
+        debug_assert_eq!(raft_wb_entry_trackers.len(), readies.len());
+        if !raft_wb.is_empty() || !remove_dependents.is_empty() || barrier.is_some() {
+            PersistWork::KeepOnMain
+        } else if readies.is_empty() {
+            PersistWork::Empty
+        } else {
+            PersistWork::ReadyOnly
+        }
     }
 
     /// Appends one peer's log, accepting only the understood entry permission.
@@ -164,45 +195,6 @@ impl PersistBatch {
         }
         self.raft_wb
             .append_raft_log(peer_id, region_id, keyspace_id, entry)
-    }
-
-    /// Appends a maintenance log eligible for cross-peer reordering. The caller
-    /// checks the full payload, region epoch and recovery edges on this
-    /// replica.
-    pub(in crate::store) fn append_reorder_eligible_maintenance(
-        &mut self,
-        peer_id: u64,
-        region_id: u64,
-        keyspace: u32,
-        entry: &Entry,
-    ) {
-        self.maintenance_entries.push((peer_id, entry.index));
-        self.raft_wb
-            .append_raft_log(peer_id, region_id, keyspace, entry);
-    }
-
-    /// Persist only this peer's manifest, keeping full and diff records in the
-    /// same scheduling unit as its Raft progress.
-    pub(in crate::store) fn write_peer_maintenance_meta(
-        &mut self,
-        raft: &rfengine::RfEngine,
-        peer: u64,
-        meta: &ShardMeta,
-        cs: &kvenginepb::ChangeSet,
-        cfg: &crate::store::Config,
-    ) {
-        if cfg.enable_kv_engine_meta_diff {
-            crate::store::write_engine_meta_diff(
-                raft,
-                &mut self.raft_wb,
-                peer,
-                meta,
-                Some(cs),
-                cfg.kv_engine_meta_diff_rewrite_percent,
-            );
-        } else {
-            crate::store::write_engine_meta(&mut self.raft_wb, peer, meta);
-        }
     }
 
     /// Writes the ordinary Raft progress record for this peer only.
@@ -272,7 +264,6 @@ impl PersistBatch {
             readies,
             raft_wb_entry_trackers,
             remove_dependents,
-            maintenance_entries,
             barrier,
         } = self;
         PersistBatchParts {
@@ -280,7 +271,6 @@ impl PersistBatch {
             readies,
             raft_wb_entry_trackers,
             remove_dependents,
-            maintenance_entries,
             barrier,
         }
     }
@@ -309,6 +299,56 @@ mod tests {
             context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_change_set_reasons_always_require_ordering() {
+        use BarrierReason::{Compaction, EngineMeta, Flush};
+        use kvenginepb::ChangeSet;
+
+        let mut cs = ChangeSet::default();
+        assert_eq!(BarrierReason::for_change_set(&cs), EngineMeta);
+        cs.mut_flush();
+        assert_eq!(BarrierReason::for_change_set(&cs), Flush);
+        cs = ChangeSet::default();
+        cs.mut_initial_flush();
+        assert_eq!(BarrierReason::for_change_set(&cs), Flush);
+        cs = ChangeSet::default();
+        cs.mut_compaction().size_driven_rewrite = true;
+        assert_eq!(BarrierReason::for_change_set(&cs), Compaction);
+        cs = ChangeSet::default();
+        cs.mut_major_compaction();
+        assert_eq!(BarrierReason::for_change_set(&cs), Compaction);
+        cs = ChangeSet::default();
+        cs.mut_columnar_compaction();
+        assert_eq!(BarrierReason::for_change_set(&cs), Compaction);
+    }
+
+    #[test]
+    fn test_barrier_survives_clearing_last_maintenance_write() {
+        use kvproto::raft_cmdpb::RaftCmdRequest;
+        use protobuf::Message;
+
+        let mut cs = kvengine::new_change_set(100, 1);
+        cs.mut_flush().version = 2;
+        cs.mut_flush().mut_l0_create().id = 60;
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_change_set(&cs);
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(100);
+        req.set_custom_request(builder.build());
+        let mut legacy = permitted_entry(1);
+        legacy.context = vec![0x88].into();
+        legacy.data = req.write_to_bytes().unwrap().into();
+
+        let mut batch = PersistBatch::new();
+        batch.append_raft_log(10, 100, 42, &legacy);
+        assert_eq!(batch.barrier, Some(BarrierReason::UnpermittedEntry));
+        batch.unclassified_writes().clear_peer(10);
+        assert!(batch.raft_wb.is_empty());
+        assert!(batch.is_barrier());
+        assert!(matches!(batch.work(), PersistWork::KeepOnMain));
+        assert!(batch.has_work());
     }
 
     #[test]
