@@ -39,6 +39,7 @@ use hyper::{
     Body, Uri,
     client::HttpConnector,
     server::conn::{AddrIncoming, AddrStream},
+    service::Service,
 };
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
@@ -58,7 +59,8 @@ use crate::{
     SecurityConfig, SecurityManager, match_peer_names, metrics::HYPER_RELOAD_CERT_COUNTER,
 };
 
-type Hyper1HttpsConnector = HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
+type Hyper1HttpConnector = hyper_util::client::legacy::connect::HttpConnector;
+type Hyper1TlsConnector = HttpsConnector<Hyper1HttpConnector>;
 type Hyper1Body = StreamBody<futures_util::stream::BoxStream<'static, Result<Frame<Bytes>>>>;
 type Hyper1HttpsClient = Hyper1Client<Hyper1HttpsConnector, Hyper1Body>;
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>> + Send>>;
@@ -68,6 +70,7 @@ type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>>
 /// HTTPS client path.
 pub struct HttpClientOptions {
     pool_max_idle_per_host: Option<usize>,
+    connect_timeout: Option<Duration>,
 }
 
 impl HttpClientOptions {
@@ -77,12 +80,26 @@ impl HttpClientOptions {
         self
     }
 
+    /// Bounds connection setup, including the TLS handshake for HTTPS. It does
+    /// not bound the request once connected.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
     fn build_http_client(&self) -> hyper::Client<HttpConnector> {
         let mut builder = hyper::Client::builder();
         if let Some(max_idle) = self.pool_max_idle_per_host {
             builder.pool_max_idle_per_host(max_idle);
         }
-        builder.build_http()
+        if self.connect_timeout.is_none() {
+            return builder.build_http();
+        }
+        // shortcut: `build_http` also enables TCP keepalive for pooled clients, set it
+        // here when a client combines pooling with a connect timeout.
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(self.connect_timeout);
+        builder.build(connector)
     }
 
     fn build_hyper1_client(&self, connector: Hyper1HttpsConnector) -> Hyper1HttpsClient {
@@ -91,6 +108,34 @@ impl HttpClientOptions {
             builder.pool_max_idle_per_host(max_idle);
         }
         builder.build(connector)
+    }
+}
+
+/// Bounds TCP connect and TLS handshake together. `HttpConnector` can bound
+/// only the TCP part.
+#[derive(Clone)]
+pub struct Hyper1HttpsConnector {
+    inner: Hyper1TlsConnector,
+    connect_timeout: Option<Duration>,
+}
+
+impl Service<http1::Uri> for Hyper1HttpsConnector {
+    type Response = <Hyper1TlsConnector as Service<http1::Uri>>::Response;
+    type Error = <Hyper1TlsConnector as Service<http1::Uri>>::Error;
+    type Future = <Hyper1TlsConnector as Service<http1::Uri>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<StdResult<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: http1::Uri) -> Self::Future {
+        let connecting = self.inner.call(uri);
+        match self.connect_timeout {
+            Some(timeout) => {
+                Box::pin(async move { tokio::time::timeout(timeout, connecting).await? })
+            }
+            None => connecting,
+        }
     }
 }
 
@@ -185,11 +230,20 @@ impl SecurityManager {
                 .with_root_certificates(ca)
                 .with_client_cert_resolver(cert_resolver);
 
-            let connector = hyper_rustls::HttpsConnectorBuilder::new()
-                .with_tls_config(tls_config)
-                .https_only()
-                .enable_http1()
-                .build();
+            let mut http = Hyper1HttpConnector::new();
+            // The TLS connector enforces the scheme.
+            http.enforce_http(false);
+            // Shares the timeout among resolved addresses, so one dead address cannot use
+            // it up.
+            http.set_connect_timeout(options.connect_timeout);
+            let connector = Hyper1HttpsConnector {
+                inner: hyper_rustls::HttpsConnectorBuilder::new()
+                    .with_tls_config(tls_config)
+                    .https_only()
+                    .enable_http1()
+                    .wrap_connector(http),
+                connect_timeout: options.connect_timeout,
+            };
             let client = options.build_hyper1_client(connector);
             Ok(HttpClient::Https(client))
         }
@@ -1125,6 +1179,25 @@ mod tests {
         (cert, key)
     }
 
+    fn write_tls_config(
+        dir: &tempfile::TempDir,
+        ca: &(Certificate, KeyPair),
+        cert: &(Certificate, KeyPair),
+    ) -> SecurityConfig {
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&ca_path, ca.0.pem()).unwrap();
+        fs::write(&cert_path, cert.0.pem()).unwrap();
+        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
+        SecurityConfig {
+            ca_path: ca_path.to_str().unwrap().to_owned(),
+            cert_path: cert_path.to_str().unwrap().to_owned(),
+            key_path: key_path.to_str().unwrap().to_owned(),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn test_peer_identity_is_populated_on_first_read_and_write() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1132,18 +1205,7 @@ mod tests {
         let ca = test_certificate(None, Some("test CA"));
         let cert = test_certificate(Some(&ca), Some("allowed"));
         let dir = tempfile::tempdir().unwrap();
-        let ca_path = dir.path().join("ca.pem");
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
-        fs::write(&ca_path, ca.0.pem()).unwrap();
-        fs::write(&cert_path, cert.0.pem()).unwrap();
-        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
-        let cfg = SecurityConfig {
-            ca_path: ca_path.to_str().unwrap().to_owned(),
-            cert_path: cert_path.to_str().unwrap().to_owned(),
-            key_path: key_path.to_str().unwrap().to_owned(),
-            ..Default::default()
-        };
+        let cfg = write_tls_config(&dir, &ca, &cert);
         let mgr = SecurityManager::new(&cfg).unwrap();
 
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
@@ -1398,5 +1460,92 @@ mod tests {
             "client-error status must be preserved on body failure, got {:?}",
             res
         );
+    }
+
+    fn https_test_manager(dir: &tempfile::TempDir) -> SecurityManager {
+        let ca = test_certificate(None, Some("test CA"));
+        let cert = test_certificate(Some(&ca), Some("allowed"));
+        SecurityManager::new(&write_tls_config(dir, &ca, &cert)).unwrap()
+    }
+
+    // Fills the accept queue so that the kernel leaves further connects pending.
+    async fn stalled_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = vec![];
+        while let Ok(stream) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            queued.push(stream.unwrap());
+        }
+        (listener, queued)
+    }
+
+    // Serves empty responses, each after `delay`.
+    fn spawn_slow_server(mgr: &SecurityManager, delay: Duration) -> SocketAddr {
+        use hyper::service::{make_service_fn, service_fn};
+
+        let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = incoming.local_addr();
+        let respond = move |_: Request<Body>| async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, hyper::Error>(hyper::Response::new(Body::empty()))
+        };
+        match mgr.acceptor(incoming).unwrap() {
+            Either::Left(http) => {
+                let service = make_service_fn(move |_: &AddrStream| async move {
+                    Ok::<_, hyper::Error>(service_fn(respond))
+                });
+                tokio::spawn(hyper::Server::builder(http).serve(service));
+            }
+            Either::Right(tls) => {
+                let service = make_service_fn(move |_: &TlsStream<AddrStream>| async move {
+                    Ok::<_, hyper::Error>(service_fn(respond))
+                });
+                tokio::spawn(hyper::Server::builder(tls).serve(service));
+            }
+        }
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_connect_timeout_bounds_only_connection_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
+            let timeout = Duration::from_secs(1);
+            let client = mgr
+                .http_client_with_options(
+                    HttpClientOptions::default()
+                        .pool_max_idle_per_host(0)
+                        .connect_timeout(timeout),
+                )
+                .unwrap();
+            let get = |port| {
+                let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), client.get(uri))
+            };
+
+            // The TCP connect never completes.
+            let (listener, _queued) = stalled_listener().await;
+            let port = listener.local_addr().unwrap().port();
+            get(port).await.unwrap().unwrap_err();
+
+            // TCP connects, but the peer never answers the TLS handshake.
+            if matches!(client, HttpClient::Https(_)) {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                get(port).await.unwrap().unwrap_err();
+            }
+
+            // A connected peer may respond later than the timeout.
+            let addr = spawn_slow_server(&mgr, timeout * 2);
+            let response = get(addr.port()).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
     }
 }

@@ -315,6 +315,10 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
         .collect()
 }
 
+/// Bounds connection setup only: a worker replies after the whole compaction,
+/// which can take minutes.
+const REMOTE_COMPACTOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Clone)]
 pub struct CompactionClient {
     dfs: Arc<dyn dfs::Dfs>,
@@ -367,7 +371,11 @@ impl CompactionClient {
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
-            .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
+            .http_client_with_options(
+                HttpClientOptions::default()
+                    .pool_max_idle_per_host(0)
+                    .connect_timeout(REMOTE_COMPACTOR_CONNECT_TIMEOUT),
+            )
             .unwrap();
         Self {
             dfs,
