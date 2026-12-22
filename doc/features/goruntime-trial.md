@@ -29,11 +29,14 @@ TIDB_GOROUTINE_IDLE_SPIN_US=0 target/release/tikv-server "$@"
 | 127.0.0.1 at the base port | tonic on Tokio |
 | 127.0.0.1 at base plus one | tonic on tidb-goruntime |
 
-The base port must be in 1024–65534. Without the variable there are no
-extra listeners. The thread count applies to **each** trial pool and
-defaults to two. Restart the process to change it. The feature also
-instruments native BatchCommands for comparison. Ordinary builds exclude
-the runtime, the listeners and the counters.
+The base port must be in 1024–65534. Without the variable there are no extra
+listeners. The thread count applies to **each** trial pool and defaults to
+two. Set `CSE_READ_TRIAL_POOL` to `tokio` or `goruntime` to open only that
+endpoint and start only its pool. The default, `both`, suits comparing them in
+one process. Use a single pool to compare against grpcio, so that the other
+pool's idle threads don't count. Restart the process to change either setting.
+The feature also instruments native BatchCommands for comparison. Ordinary
+builds exclude the runtime, the listeners and the counters.
 
 ## Check the endpoints
 
@@ -57,20 +60,36 @@ the client's store connection to one port at a time. PD advertises only
 the original port. Compare equal rates and worker counts first and check
 the per-listener counts before attributing a result to an executor.
 
+With grpcio-health-checking installed too, the standard health client works on
+the same ports and must report the status the original port reports.
+
 ## What runs where
 
-Tokio accepts both connections. On the goroutine port the accepted socket
-is removed from Tokio and registered with the scheduler's network poller.
-Hyper connection and stream futures run via `proc::spawn_io`. A Tokio
-handle supplies runtime context while polling. The other port uses the
-same tonic codec and dispatch on Tokio. Comparing those ports isolates
-executor and socket handling changes. Comparing against grpcio also
-changes the RPC implementation.
+Tokio accepts both connections. If only the goroutine endpoint is open, a
+single-threaded Tokio runtime on the control thread does that. On the
+goroutine port the accepted socket is removed from Tokio and registered with
+the scheduler's network poller. Hyper connection and stream futures run via
+`proc::spawn_io`. A Tokio handle supplies runtime context while polling. The
+other port uses the same tonic codec and dispatch on Tokio. Comparing those
+ports isolates executor and socket handling changes. Comparing against grpcio
+also changes the RPC implementation.
 
-Both trial ports support KvGet, KvBatchGet, MvccGetByKey, GetStoreSafeTS
-and BatchCommands. The latter reuses TiCSE's request handlers, batcher,
-response IDs and health feedback. It does not implement grpcio's codec
-offload, proxy or full RPC surface. Unsupported methods return UNIMPLEMENTED.
+Both trial ports support KvGet, KvBatchGet, MvccGetByKey, GetStoreSafeTS,
+SplitRegion, UnsafeDestroyRange and BatchCommands. The last reuses TiCSE's
+request handlers, batcher, response IDs and health feedback. SplitRegion and
+UnsafeDestroyRange share their code with the grpcio handlers. The ports also
+answer `/grpc.health.v1.Health/Check` from the store's own health state. TiDB's
+client needs that to use a store again after an RPC timeout. Health Watch is
+not implemented. The HTTP/2 stream and connection receive windows come from
+`server.grpc-stream-initial-window-size`.
+
+The trial does not implement grpcio's codec offload, proxy or full RPC
+surface. Unsupported methods return UNIMPLEMENTED. With its default batching,
+TiDB still sends two of those to a TiKV store: GetLockWaitInfo, for
+`information_schema.data_lock_waits`, and MvccGetByStartTs, for the MVCC HTTP
+API. With `tikv-client.max-batch-size = 0` it sends every KV request as a
+unary RPC, and most of them fail here. Other services on the store address,
+such as ImportSST, backup and diagnostics, exist only on the original port.
 Storage workers and Raft keep their existing execution model.
 
 The scheduler subset under `vendor/tidb-goruntime` comes from
