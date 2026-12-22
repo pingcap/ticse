@@ -50,6 +50,8 @@ pub enum Error {
     RemoteCompactorIsBusy(String),
     #[error("no remote compactor available for local-first overflow")]
     RemoteCompactorUnavailable,
+    #[error("remote compactor {0} was removed before the request connected")]
+    RemoteCompactorRemoved(String),
     #[error("fallback to local compactor disabled")]
     FallbackLocalCompactorDisabled,
     #[error("not retryable compaction error {0}")]

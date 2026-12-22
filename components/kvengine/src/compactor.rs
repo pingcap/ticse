@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tokio::sync::watch;
+
 /// A remote compaction endpoint selected for a request.
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
 pub struct RemoteCompactor {
@@ -34,6 +36,8 @@ pub struct RemoteCompactors {
     configured: RemoteCompactor,
     registered: Vec<RemoteCompactor>,
     index: usize,
+    /// Notified after each change that may remove an endpoint.
+    removals: watch::Sender<()>,
 }
 
 impl RemoteCompactors {
@@ -43,7 +47,12 @@ impl RemoteCompactors {
             configured: RemoteCompactor::new(remote_url, true),
             registered: Vec::new(),
             index: 0,
+            removals: watch::Sender::new(()),
         }
+    }
+
+    pub(crate) fn subscribe_removals(&self) -> watch::Receiver<()> {
+        self.removals.subscribe()
     }
 
     pub(crate) fn set_configured(&mut self, url: String) -> bool {
@@ -52,6 +61,7 @@ impl RemoteCompactors {
         }
         self.configured = RemoteCompactor::new(url, true);
         self.index = 0;
+        self.removals.send_replace(());
         true
     }
 
@@ -84,6 +94,7 @@ impl RemoteCompactors {
             url,
             self.registered.len()
         );
+        self.removals.send_replace(());
         true
     }
 
@@ -95,6 +106,10 @@ impl RemoteCompactors {
 
     pub(crate) fn has_eligible_compactor(&self) -> bool {
         self.eligible().next().is_some()
+    }
+
+    pub(crate) fn is_eligible(&self, url: &str) -> bool {
+        self.eligible().any(|entry| entry.remote_url == url)
     }
 
     /// Uses the preferred endpoint if it is still eligible, or rotates.

@@ -31,7 +31,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Bytes;
-use futures_util::{StreamExt, ready};
+use futures_util::{StreamExt, TryFutureExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyStream, StreamBody};
@@ -767,6 +767,58 @@ impl HttpClient {
                 })
             }
         }
+    }
+
+    /// Sends `req`, or returns `None` if `cancelled` completes before the
+    /// request gets a connection. A connected request runs to completion, since
+    /// the server may already be working on it.
+    pub async fn request_unless_cancelled(
+        &self,
+        mut req: hyper::Request<Body>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Option<Result<hyper::Response<Body>>> {
+        match self {
+            HttpClient::Http(client) => {
+                let connection = hyper::client::connect::capture_connection(&mut req);
+                let response = client.request(req).map_err(Error::Hyper);
+                cancel_before_connected(response, cancelled, || {
+                    connection.connection_metadata().is_some()
+                })
+                .await
+            }
+            HttpClient::Https(client) => {
+                let mut req = match convert_request(req) {
+                    Ok(req) => req,
+                    Err(err) => return Some(Err(err)),
+                };
+                let connection = hyper_util::client::legacy::connect::capture_connection(&mut req);
+                let response = async { convert_response(client.request(req).await?) };
+                cancel_before_connected(response, cancelled, || {
+                    connection.connection_metadata().is_some()
+                })
+                .await
+            }
+        }
+    }
+}
+
+/// Hyper records the connection in the same poll that starts sending the
+/// request, so `is_connected` is exact between polls of `response`.
+async fn cancel_before_connected<T>(
+    response: impl Future<Output = T>,
+    cancelled: impl Future<Output = ()>,
+    is_connected: impl Fn() -> bool,
+) -> Option<T> {
+    tokio::pin!(response);
+    tokio::select! {
+        biased;
+        response = &mut response => return Some(response),
+        _ = cancelled => {}
+    }
+    if is_connected() {
+        Some(response.await)
+    } else {
+        None
     }
 }
 
@@ -1546,6 +1598,36 @@ mod tests {
             let addr = spawn_slow_server(&mgr, timeout * 2);
             let response = get(addr.port()).await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cancel_stops_only_unconnected_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
+            let client = mgr
+                .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
+                .unwrap();
+            let get = |port, cancel_after| {
+                let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
+                let request = Request::get(uri).body(Body::empty()).unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.request_unless_cancelled(request, tokio::time::sleep(cancel_after)),
+                )
+            };
+
+            // A cancellation before or during the connect stops the request.
+            let (listener, _queued) = stalled_listener().await;
+            let port = listener.local_addr().unwrap().port();
+            for cancel_after in [Duration::ZERO, Duration::from_millis(100)] {
+                assert!(get(port, cancel_after).await.unwrap().is_none());
+            }
+
+            // A cancellation while the server prepares its response is ignored.
+            let addr = spawn_slow_server(&mgr, Duration::from_secs(2));
+            let response = get(addr.port(), Duration::from_secs(1)).await.unwrap();
+            assert_eq!(response.unwrap().unwrap().status(), StatusCode::OK);
         }
     }
 }

@@ -59,7 +59,8 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, RemoteCompactorIsBusy, RemoteCompactorUnavailable, TableError,
+        RemoteCompaction, RemoteCompactorIsBusy, RemoteCompactorRemoved,
+        RemoteCompactorUnavailable, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF,
     compaction::prefetch::StreamedInputs,
@@ -421,6 +422,19 @@ impl CompactionClient {
         self.remote_compactors.lock().unwrap().select(preferred)
     }
 
+    /// Completes once neither the configured URL nor a registration provides
+    /// `url`.
+    async fn wait_compactor_removed(&self, url: &str) {
+        // Subscribe before the check so that a removal in between still wakes the wait.
+        let mut removals = self.remote_compactors.lock().unwrap().subscribe_removals();
+        while self.remote_compactors.lock().unwrap().is_eligible(url) {
+            removals
+                .changed()
+                .await
+                .expect("self keeps the sender alive");
+        }
+    }
+
     fn has_remote_compactor(&self) -> bool {
         self.remote_compactors
             .lock()
@@ -501,6 +515,17 @@ impl CompactionClient {
                             break Err(FallbackLocalCompactorDisabled);
                         }
                     }
+                    Err(e @ RemoteCompactorRemoved(_)) => {
+                        warn!("{} remote compaction not sent: {:?}", tag, e);
+                        if let Some(next) = self.select_remote_compactor(None) {
+                            remote_compactor = next;
+                            continue;
+                        }
+                        if self.allow_fallback_local {
+                            break local_compact(&ctx).await;
+                        }
+                        break Err(FallbackLocalCompactorDisabled);
+                    }
                     Err(e) => {
                         if matches!(e, TableError(table::Error::SchemaOutOfDate(_))) {
                             error!(
@@ -569,7 +594,13 @@ impl CompactionClient {
         let tag = ShardTag::from_comp_req(comp_req);
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
-        let response = self.client.as_ref().unwrap().request(req).await?;
+        let response = self
+            .client
+            .as_ref()
+            .unwrap()
+            .request_unless_cancelled(req, self.wait_compactor_removed(remote_url))
+            .await
+            .ok_or_else(|| RemoteCompactorRemoved(remote_url.to_owned()))??;
         let status = response.status();
         info!("{} got response from remote compactor", tag;
             "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
@@ -10838,6 +10869,140 @@ mod tests {
             } else {
                 assert!(matches!(result, Err(FallbackLocalCompactorDisabled)));
             }
+            worker.abort();
+        });
+    }
+
+    #[rstest]
+    fn test_removed_compactor_stops_only_unconnected_requests(
+        #[values(false, true)] registered: bool,
+        #[values(false, true)] allow_fallback_local: bool,
+    ) {
+        use hyper::{
+            Body, Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        // Shorter than both the first retry backoff and the connect timeout.
+        const PROMPT: Duration = Duration::from_millis(900);
+        const PENDING: Duration = Duration::from_millis(200);
+
+        let (engine, _apply_tx) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.allow_fallback_local = allow_fallback_local
+            });
+        let runtime = engine.fs.get_runtime();
+        runtime.block_on(async {
+            let client = &engine.comp_client;
+            let add = |url: &str| {
+                if registered {
+                    assert!(client.add_remote_compactor(url.to_owned()));
+                } else {
+                    assert!(client.set_configured_compactor(url.to_owned()));
+                }
+            };
+            let remove = |url: &str| {
+                if registered {
+                    assert!(client.remove_registered_compactor(url));
+                } else {
+                    assert!(client.set_configured_compactor(String::new()));
+                }
+            };
+            let compact = || {
+                let mut req = empty_compaction_request();
+                req.compaction_tp = CompactionType::FtsCleanup(FtsCleanupUpdate {
+                    l1_file_ids: vec![123],
+                    l2_file_ids: vec![],
+                });
+                Box::pin(client.compact(req))
+            };
+
+            // Fill the accept queue so that the kernel leaves further connects pending.
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let stalled = socket.listen(1).unwrap();
+            let stalled_addr = stalled.local_addr().unwrap();
+            let mut queued = vec![];
+            while let Ok(stream) =
+                tokio::time::timeout(PENDING, tokio::net::TcpStream::connect(stalled_addr)).await
+            {
+                queued.push(stream.unwrap());
+            }
+            let stalled_url = format!("http://{stalled_addr}/compact");
+
+            // The worker reports each request and replies when told to.
+            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel();
+            let server =
+                Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(make_service_fn(move |_| {
+                    let arrived_tx = arrived_tx.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(service_fn(move |_| {
+                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+                            arrived_tx.send(reply_tx).unwrap();
+                            async move {
+                                reply_rx.await.unwrap();
+                                let mut cs = pb::ChangeSet::new();
+                                cs.set_shard_id(42);
+                                Ok::<_, hyper::Error>(Response::new(Body::from(
+                                    cs.write_to_bytes().unwrap(),
+                                )))
+                            }
+                        }))
+                    }
+                }));
+            let worker_url = format!("http://{}/compact", server.local_addr());
+            let worker = runtime.spawn(server);
+
+            // Removing another address leaves the pending connect alone.
+            add(&stalled_url);
+            let mut task = compact();
+            tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
+            let other = "http://other/compact";
+            assert!(client.add_remote_compactor(other.to_owned()));
+            assert!(client.remove_registered_compactor(other));
+            tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
+
+            // Removing the last address ends the request without a backoff.
+            remove(&stalled_url);
+            let result = tokio::time::timeout(PROMPT, task).await.unwrap();
+            if allow_fallback_local {
+                let cs = result.unwrap();
+                assert_eq!(cs.get_fts_update().get_l1_remove_files(), &[123]);
+            } else {
+                assert!(matches!(result, Err(FallbackLocalCompactorDisabled)));
+            }
+
+            // A removal between route selection and the connect is seen.
+            let result = tokio::time::timeout(
+                PROMPT,
+                client.remote_compact(&empty_compaction_request(), &stalled_url),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(RemoteCompactorRemoved(_))));
+
+            // The address works again once added back, and its removal reselects the
+            // worker.
+            add(&stalled_url);
+            let mut task = compact();
+            tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
+            remove(&stalled_url);
+            add(&worker_url);
+            let reply = tokio::time::timeout(PROMPT, async {
+                tokio::select! {
+                    reply = arrived_rx.recv() => reply.unwrap(),
+                    result = &mut task => panic!("finished without the worker: {:?}", result),
+                }
+            })
+            .await
+            .unwrap();
+
+            // Removing the address of a connected request lets the worker finish.
+            remove(&worker_url);
+            tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
+            reply.send(()).unwrap();
+            let cs = tokio::time::timeout(PROMPT, task).await.unwrap().unwrap();
+            assert_eq!(cs.shard_id, 42);
             worker.abort();
         });
     }

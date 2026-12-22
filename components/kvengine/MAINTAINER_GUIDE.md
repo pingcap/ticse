@@ -1124,8 +1124,10 @@ Fallback behavior:
   the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
-  selects an eligible endpoint after its delay; changing the route does not
-  cancel a request already sent.
+  selects an eligible endpoint after its delay. Removing an endpoint stops
+  requests still connecting to it, which reselect or fall back without a delay.
+  A connected request keeps running because its worker may be computing or
+  draining. For the same reason, only connection setup has a timeout.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
