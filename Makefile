@@ -113,6 +113,11 @@ ENABLE_FEATURES += cloud-gcp
 ENABLE_FEATURES += cloud-azure
 endif
 
+# Experimental: include the tidb-goruntime trial in release/devbuild binaries.
+# Use the qualified feature name so cse-ctl/tikv-worker (which do not define
+# goruntime-trial) still build in the multi-package x-build-dist target.
+GORUNTIME_TRIAL_FEATURE := tikv-server/goruntime-trial
+
 PROJECT_DIR:=$(shell dirname $(realpath $(lastword $(MAKEFILE_LIST))))
 
 BIN_PATH = $(CURDIR)/bin
@@ -239,14 +244,14 @@ release: export TIKV_PROFILE=release
 ifeq ($(TIKV_FRAME_POINTER),1)
 release:
 	rustup component add rust-src
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" \
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES} ${GORUNTIME_TRIAL_FEATURE}" \
 		-Z build-std=core,std,alloc,proc_macro,test \
 		-Z unstable-options \
 		--target "${TIKV_BUILD_RUSTC_TARGET}" \
 		--out-dir "${CARGO_TARGET_DIR}/release"
 else
 release:
-	cargo build --release --no-default-features --features "${ENABLE_FEATURES}"
+	cargo build --release --no-default-features --features "${ENABLE_FEATURES} ${GORUNTIME_TRIAL_FEATURE}"
 endif
 
 # An optimized build that builds an "unportable" RocksDB, which means it is
@@ -543,7 +548,7 @@ endif
 export X_CARGO_ARGS:=${CARGO_ARGS}
 
 x-build-dist: export X_CARGO_CMD=build
-x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES}
+x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES} ${GORUNTIME_TRIAL_FEATURE}
 x-build-dist: export X_CARGO_RELEASE=1
 x-build-dist: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
@@ -567,7 +572,7 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 endif
 
 x-build-dist-debug: export X_CARGO_CMD=build
-x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
+x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES} ${GORUNTIME_TRIAL_FEATURE}
 x-build-dist-debug: export X_CARGO_RELEASE=0
 x-build-dist-debug: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
 x-build-dist-debug: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
