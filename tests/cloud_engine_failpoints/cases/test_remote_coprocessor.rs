@@ -2566,10 +2566,10 @@ fn test_http_worker_admission_excludes_pool_queue_wait() {
         .get_exec_details_v2()
         .get_remote_coprocessor_details();
     let stages = remote.get_worker_admission_wait_nanos()
-        + remote.get_worker_snapshot_wall_nanos()
-        + remote.get_worker_prefetch_wall_nanos()
-        + remote.get_worker_process_wall_nanos();
-    let gap = Duration::from_nanos(remote.get_worker_handle_wall_nanos().saturating_sub(stages));
+        + remote.get_worker_snapshot_nanos()
+        + remote.get_worker_prefetch_nanos()
+        + remote.get_worker_process_nanos();
+    let gap = Duration::from_nanos(remote.get_worker_handle_nanos().saturating_sub(stages));
     assert!(gap >= Duration::from_millis(10), "{:?}", remote);
     assert!(
         remote

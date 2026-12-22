@@ -1458,14 +1458,14 @@ impl RequestHandler for RemoteDagDispatcher {
                 let remote = details.mut_remote_coprocessor_details();
                 remote.set_request_bytes(request_bytes);
                 remote.set_response_body_bytes(response_body_bytes);
-                remote.set_prepare_wall_nanos(duration_to_ns(
+                remote.set_prepare_nanos(duration_to_ns(
                     dispatch_start.saturating_duration_since(prepare_start),
                 ));
-                remote.set_lock_check_wall_nanos(duration_to_ns(
+                remote.set_lock_check_nanos(duration_to_ns(
                     export_start.saturating_duration_since(prepare_start),
                 ));
-                remote.set_memtable_export_wall_nanos(duration_to_ns(export_duration));
-                remote.set_dispatch_wall_nanos(duration_to_ns(
+                remote.set_memtable_export_nanos(duration_to_ns(export_duration));
+                remote.set_dispatch_nanos(duration_to_ns(
                     decode_start.saturating_duration_since(dispatch_start),
                 ));
                 remote.set_attempts(attempts);

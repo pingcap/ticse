@@ -1579,11 +1579,11 @@ async fn handle_remote_coprocessor_internal(
         // relays this response, so the worker task belongs to the remote details.
         exec_details.clear_read_pool_task_details();
         let remote_details = exec_details.mut_remote_coprocessor_details();
-        remote_details.set_worker_handle_wall_nanos(duration_to_ns(handle_duration));
+        remote_details.set_worker_handle_nanos(duration_to_ns(handle_duration));
         remote_details.set_worker_admission_wait_nanos(duration_to_ns(permit_wait_duration));
-        remote_details.set_worker_snapshot_wall_nanos(duration_to_ns(snap_duration));
-        remote_details.set_worker_prefetch_wall_nanos(duration_to_ns(prefetch_duration));
-        remote_details.set_worker_process_wall_nanos(duration_to_ns(process_duration));
+        remote_details.set_worker_snapshot_nanos(duration_to_ns(snap_duration));
+        remote_details.set_worker_prefetch_nanos(duration_to_ns(prefetch_duration));
+        remote_details.set_worker_process_nanos(duration_to_ns(process_duration));
         with_tls_tracker(|tracker| {
             if let Some(details) = tracker.read_pool_task_details() {
                 remote_details.set_worker_pool_task_details(details);

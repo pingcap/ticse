@@ -5572,7 +5572,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/hujiatao0/kvproto?rev=1cb58b1ed0fe1dd092091e7534527b5e2c50549d#1cb58b1ed0fe1dd092091e7534527b5e2c50549d"
+source = "git+https://github.com/hujiatao0/kvproto?rev=54ea9f477a4e22c8e624b497ee4a46927c16f878#54ea9f477a4e22c8e624b497ee4a46927c16f878"
 dependencies = [
  "bytes",
  "futures 0.3.32",

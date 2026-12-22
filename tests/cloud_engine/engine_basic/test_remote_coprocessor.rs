@@ -244,14 +244,10 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         assert_eq!(remote.has_worker_pool_task_details(), fairness);
         // Initial queueing after the permit is part of handle time only.
         let stages = remote.get_worker_admission_wait_nanos()
-            + remote.get_worker_snapshot_wall_nanos()
-            + remote.get_worker_prefetch_wall_nanos()
-            + remote.get_worker_process_wall_nanos();
-        assert!(
-            stages <= remote.get_worker_handle_wall_nanos(),
-            "{:?}",
-            remote
-        );
+            + remote.get_worker_snapshot_nanos()
+            + remote.get_worker_prefetch_nanos()
+            + remote.get_worker_process_nanos();
+        assert!(stages <= remote.get_worker_handle_nanos(), "{:?}", remote);
         if ia && tp == REQ_TYPE_ANALYZE {
             assert!(
                 details
@@ -701,13 +697,13 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
         details.get_ru_v2().get_coprocessor_response_bytes(),
         resp.get_data().len() as u64
     );
-    assert!(remote.get_dispatch_wall_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_dispatch_nanos() > 0, "{:?}", remote);
     assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
-    assert!(remote.get_lock_check_wall_nanos() > 0, "{:?}", remote);
-    assert!(remote.get_memtable_export_wall_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_lock_check_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_memtable_export_nanos() > 0, "{:?}", remote);
     assert!(
-        remote.get_prepare_wall_nanos()
-            >= remote.get_lock_check_wall_nanos() + remote.get_memtable_export_wall_nanos(),
+        remote.get_prepare_nanos()
+            >= remote.get_lock_check_nanos() + remote.get_memtable_export_nanos(),
         "{:?}",
         remote
     );
