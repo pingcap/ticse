@@ -240,7 +240,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         );
 
         #[cfg(feature = "goruntime-trial")]
-        let trial = crate::service::Trial::prepare(&kv_service)?;
+        let trial = crate::service::Trial::prepare(
+            &kv_service,
+            cfg.value().grpc_stream_initial_window_size.0 as u32,
+        )?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))

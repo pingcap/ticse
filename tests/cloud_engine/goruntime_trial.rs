@@ -16,8 +16,11 @@
 //! need nextest, or a `goruntime_trial` filter with one test thread.
 
 use std::{
+    convert::TryInto,
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::Arc,
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -29,7 +32,7 @@ use kvproto::{
 };
 use test_cloud_server::ServerCluster;
 use tikv::config::TikvConfig;
-use tikv_util::codec::bytes::encode_bytes;
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 
 use crate::{alloc_node_id, i_to_val, new_destroy_range_req};
 
@@ -141,6 +144,44 @@ fn test_trial_pool_selection() {
         }
         trial.cluster.stop();
     }
+}
+
+#[test]
+fn test_trial_receive_windows() {
+    let window = 3 * 1024 * 1024;
+    let mut trial = TrialCluster::new(|conf| {
+        conf.server.grpc_stream_initial_window_size = ReadableSize(window);
+    });
+    for port in [trial.port, trial.port + 1] {
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // The client preface and an empty SETTINGS frame.
+        conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .unwrap();
+        let (mut stream_window, mut connection_window) = (None, None);
+        while stream_window.is_none() || connection_window.is_none() {
+            let mut head = [0; 9];
+            conn.read_exact(&mut head).unwrap();
+            let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+            conn.read_exact(&mut body).unwrap();
+            let value = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as u64;
+            match head[3] {
+                // SETTINGS: find SETTINGS_INITIAL_WINDOW_SIZE.
+                4 => {
+                    if let Some(entry) = body.chunks(6).find(|entry| entry[..2] == [0, 4]) {
+                        stream_window = Some(value(&entry[2..]));
+                    }
+                }
+                // WINDOW_UPDATE raises the connection window from 65,535.
+                8 => connection_window = Some(value(&body) + 65_535),
+                _ => {}
+            }
+        }
+        assert_eq!(stream_window, Some(window));
+        assert_eq!(connection_window, Some(window));
+    }
+    trial.cluster.stop();
 }
 
 #[test]

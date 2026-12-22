@@ -249,6 +249,7 @@ struct Reads<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> {
     peer: String,
     extra: Mutex<Extras<T>>,
     listener: &'static str,
+    window: u32,
 }
 
 struct Unary<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(Arc<Reads<T, L, F>>);
@@ -521,7 +522,12 @@ async fn serve<
     reads: Arc<Reads<T, L, F>>,
 ) {
     let mut server = Http::new().with_executor(pool);
-    server.http2_only(true);
+    // grpcio also takes its receive window from this setting. Hyper's default is
+    // 1 MiB for both.
+    server
+        .http2_only(true)
+        .http2_initial_stream_window_size(reads.window)
+        .http2_initial_connection_window_size(reads.window);
     let service = service_fn(move |req| dispatch(req, Arc::clone(&reads)));
     if let Err(e) = server.serve_connection(stream, service).await {
         eprintln!("trial connection closed: {e}");
@@ -534,6 +540,7 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     storage: Storage<RaftKv, L, F>,
     extra: Extras<T>,
     admission: TxnProtocolAdmissionConfig,
+    window: u32,
 ) {
     loop {
         let (socket, peer) = match listener.accept().await {
@@ -554,6 +561,7 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             peer: peer.to_string(),
             extra: Mutex::new(extra.clone()),
             listener: if pool.go { "goruntime" } else { "tokio" },
+            window,
         });
         let worker = pool.clone();
         pool.execute(async move {
@@ -583,6 +591,7 @@ pub(crate) struct Trial {
 impl Trial {
     pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
+        window: u32,
     ) -> io::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
             return Ok(None);
@@ -681,6 +690,7 @@ impl Trial {
                                 storage.clone(),
                                 extra.clone(),
                                 admission.clone(),
+                                window,
                             ));
                         }
                     }
