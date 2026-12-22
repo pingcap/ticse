@@ -66,6 +66,7 @@ use crate::{
     dfs::FileType,
     engine::{GcStatesCache, WatchedGcState},
     metrics::{
+        ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL,
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
@@ -6821,6 +6822,8 @@ struct CompactionFileStats {
     output_rows_from_sst: u64,
     /// Rows written to output columnar files.
     output_rows_from_columnar: u64,
+    /// Original SST KV bytes of entries converted to columnar.
+    converted_kv_bytes: u64,
 }
 
 impl Default for CompactionFileStats {
@@ -6837,6 +6840,7 @@ impl Default for CompactionFileStats {
             input_rows_from_columnar: 0,
             output_rows_from_sst: 0,
             output_rows_from_columnar: 0,
+            converted_kv_bytes: 0,
         }
     }
 }
@@ -7810,6 +7814,7 @@ async fn transform_for_columnar(
             CompactionBytesSource::Sst,
         )
         .await?;
+        stats.converted_kv_bytes += compact_reader.converted_kv_bytes();
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
@@ -8115,6 +8120,7 @@ async fn columnar_major_compact(
             pb::TableChange::new()
         };
 
+    ret.converted_kv_bytes = stats.converted_kv_bytes;
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
     clear_table_changes
@@ -8271,6 +8277,7 @@ async fn convert_row_file_to_columnar_file(
             CompactionBytesSource::Sst,
         )
         .await?;
+        stats.converted_kv_bytes += compact_reader.converted_kv_bytes();
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
@@ -8297,6 +8304,7 @@ async fn convert_row_file_to_columnar_file(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    ret.converted_kv_bytes = stats.converted_kv_bytes;
     Ok(ret)
 }
 
@@ -9605,6 +9613,16 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
+                if let Some((keyspace_id, converted_kv_bytes)) =
+                    self.columnar_sync_bytes_to_report(id_ver, &resp)
+                {
+                    ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.inc_by(converted_kv_bytes);
+                    if self.engine.opts.enable_columnar_sync_keyspace_metrics {
+                        ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL
+                            .with_label_values(&[&keyspace_id.to_string()])
+                            .inc_by(converted_kv_bytes);
+                    }
+                }
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
@@ -9666,6 +9684,19 @@ impl CompactRunner {
                 store_bool(&shard.compacting, false);
             }
         }
+    }
+
+    fn columnar_sync_bytes_to_report(
+        &self,
+        id_ver: IdVer,
+        result: &pb::ChangeSet,
+    ) -> Option<(u32, u64)> {
+        let bytes = result.get_columnar_compaction().converted_kv_bytes;
+        if bytes == 0 {
+            return None;
+        }
+        let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        shard.is_active().then_some((shard.keyspace_id, bytes))
     }
 
     fn compaction_applied(&mut self, id_ver: IdVer) {
@@ -10145,6 +10176,59 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_columnar_sync_metrics_gate_keyspace_breakdown() {
+        let total_before = ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
+        for enable_keyspace_metrics in [false, true] {
+            let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                true,
+                4096,
+                "",
+                |opts| {
+                    opts.enable_columnar_sync_keyspace_metrics = enable_keyspace_metrics;
+                },
+            );
+            let shard = engine.get_shard(1).unwrap();
+            let id_ver = shard.id_ver();
+            let (_tx, rx) = tikv_util::mpsc::unbounded();
+            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            let mut result = pb::ChangeSet::new();
+            result.shard_id = id_ver.id;
+            result.shard_ver = id_ver.ver;
+            result.mut_columnar_compaction().converted_kv_bytes = 123;
+            assert_eq!(
+                runner
+                    .columnar_sync_bytes_to_report(IdVer::new(id_ver.id, id_ver.ver + 1), &result),
+                None
+            );
+            shard.set_active(false);
+            assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
+            shard.set_active(true);
+            for (task_id, obsolete) in [(1, true), (2, false)] {
+                runner
+                    .running
+                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
+                let family = prometheus::gather().into_iter().find(|family| {
+                    family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
+                });
+                if enable_keyspace_metrics && !obsolete {
+                    let family = family.unwrap();
+                    let [metric] = family.get_metric() else {
+                        panic!("expected one keyspace series, got {:?}", family);
+                    };
+                    let label = &metric.get_label()[0];
+                    assert_eq!(label.get_name(), "keyspace_id");
+                    assert_eq!(label.get_value(), shard.keyspace_id.to_string());
+                    assert_eq!(metric.get_counter().get_value(), 123.0);
+                } else {
+                    assert!(family.is_none());
+                }
+            }
+        }
+        assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
     }
 
     fn empty_compaction_request() -> CompactionRequest {
