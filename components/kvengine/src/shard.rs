@@ -165,6 +165,8 @@ pub struct Shard {
     // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
+    // Stays set on the retired parent even for readers holding its Arc.
+    pub(crate) split_parent: AtomicBool,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -426,6 +428,7 @@ impl Shard {
             estimated_columnar_size: Default::default(),
             estimated_columnar_kv_size: Default::default(),
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
+            split_parent: AtomicBool::new(false),
             sst_max_ts: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),

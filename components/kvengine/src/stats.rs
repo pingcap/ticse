@@ -27,6 +27,7 @@ use crate::{
         ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
         flush_engine_metrics,
     },
+    shard::load_bool,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
 
@@ -294,6 +295,8 @@ pub struct StoreUsageStats {
     pub ia_data_size_by_keyspace: HashMap<u32, u64>,
     /// IA files of every keyspace on this store, one list per shard.
     pub ia_files_by_keyspace: HashMap<u32, Vec<IaFileSizes>>,
+    /// A split or removal invalidated the shard list during collection.
+    pub(crate) incomplete_shard_sample: bool,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     // Live engine state sampled during collection; never cached per shard.
@@ -492,8 +495,13 @@ impl super::Engine {
 
         for id_ver in self.get_all_shard_id_vers() {
             let Some(shard) = self.get_shard(id_ver.id) else {
+                store_stats.incomplete_shard_sample = true;
                 continue;
             };
+            // A refreshed child can reuse the old ID while its sibling is
+            // absent from the enumerated list. Keep reporting other metrics.
+            store_stats.incomplete_shard_sample |=
+                shard.ver != id_ver.ver || load_bool(&shard.split_parent);
             let data = shard.get_data();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
 

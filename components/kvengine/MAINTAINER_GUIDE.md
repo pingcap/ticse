@@ -1819,8 +1819,9 @@ Why:
   branches must not set their own. A group is keyed by the instance's cluster
   ID, so when its queue keyspace leaves, the queue and its cap move to the
   group's new queue; an admission applies group changes before it picks a
-  queue. The
-  node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  queue. A missing shard or changed shard version invalidates that round's
+  isolation sample, since a partial count could transfer a share permanently.
+  The node target is the wanted total clamped by disk-cap. Each keyspace keeps
   `min(wanted, current cap)`; the rest of the node target goes to keyspaces
   below their wanted capacity in proportion to their shortfall, so a ratio
   raise, IA data growth or a new keyspace never shrinks another keyspace and

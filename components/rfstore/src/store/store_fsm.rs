@@ -758,13 +758,8 @@ impl RaftBatchSystem {
             // Sample their physical total, without the store capacity limit.
             match disk::get_disks_stats(mgr.main_store_paths()) {
                 Ok((total, available)) => {
-                    if let Err(err) = mgr.notify_data_sizes(
-                        kv_store_usage_stats.ia.data_size,
-                        &kv_store_usage_stats.ia_data_size_by_keyspace,
-                        &kv_store_usage_stats.ia_files_by_keyspace,
-                        total,
-                        available,
-                    ) {
+                    if let Err(err) = mgr.notify_data_sizes(&kv_store_usage_stats, total, available)
+                    {
                         warn!("refresh IA disk cache capacity failed"; "err" => ?err);
                     }
                 }

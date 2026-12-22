@@ -63,7 +63,7 @@ use crate::{
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
-    stats::IaFileSizes,
+    stats::{IaFileSizes, StoreUsageStats},
     table::{Error, Result, file::FdCache},
     try_some,
 };
@@ -1523,21 +1523,25 @@ impl IaManagerCore {
 
     /// Reconcile live queue capacities using one fresh filesystem sample and
     /// the current IA data sizes: per keyspace with keyspace isolation, the
-    /// total otherwise. `keyspace_files` lists the IA files of each keyspace,
-    /// so a cache group counts a file its members share once.
+    /// total otherwise. A partial sample can permanently transfer a share.
     pub fn notify_data_sizes(
         &self,
-        total_data_size: u64,
-        keyspace_data_sizes: &HashMap<u32, u64>,
-        keyspace_files: &HashMap<u32, Vec<IaFileSizes>>,
+        stats: &StoreUsageStats,
         total: u64,
         available: u64,
     ) -> Result<()> {
-        if self.keyspace_isolation_enabled() {
-            self.notify_keyspace_data_sizes(keyspace_data_sizes, keyspace_files, total, available)
-        } else {
-            self.notify_total_data_size(total_data_size, total, available)
+        if !self.keyspace_isolation_enabled() {
+            return self.notify_total_data_size(stats.ia.data_size, total, available);
         }
+        if stats.incomplete_shard_sample {
+            return Ok(());
+        }
+        self.notify_keyspace_data_sizes(
+            &stats.ia_data_size_by_keyspace,
+            &stats.ia_files_by_keyspace,
+            total,
+            available,
+        )
     }
 
     /// Reconcile live queue capacities from the total IA data size. Dynamic
@@ -4506,7 +4510,10 @@ pub mod tests {
 
         // Fixed-capacity mode ignores the reported IA data size and applies
         // the latest configured small and main queue capacities.
-        mgr.core.notify_total_data_size(10 * GIB, 0, 0).unwrap();
+        let mut sample = StoreUsageStats::default();
+        sample.ia.data_size = 10 * GIB;
+        sample.incomplete_shard_sample = true;
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
 
@@ -5848,6 +5855,45 @@ pub mod tests {
     }
 
     #[test]
+    fn test_dynamic_capacity_uses_global_size_during_split_without_isolation() {
+        let (_dir, mgr) = new_disk_capacity_test_manager((4 * GIB).into(), true);
+        let mut stats = StoreUsageStats::default();
+        stats.incomplete_shard_sample = true;
+        stats.ia_data_size_by_keyspace.insert(1, 4 * GIB);
+        for size in [2 * GIB, 3 * GIB] {
+            stats.ia.data_size = size;
+            mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+            assert_eq!(mgr.cache_queue_capacities().1, size as i64);
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_resumes_shrink_after_repeated_incomplete_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = isolated_disk_manager(dir.path(), 2 * GIB);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        flush_fifo(&mgr);
+        let mut stats = StoreUsageStats::default();
+        stats.ia_data_size_by_keyspace = HashMap::from([(851, GIB), (852, GIB)]);
+        mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let before = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(before[&851], GIB as i64);
+        mgr.update_cache_capacity(0_u64.into(), GIB.into()).unwrap();
+        stats.incomplete_shard_sample = true;
+        for _ in 0..100 {
+            mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        }
+        flush_fifo(&mgr);
+        assert_eq!(mgr.fifo.reconciled_keyspace_queues().unwrap().caps, before);
+        stats.incomplete_shard_sample = false;
+        mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let after = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(after.values().sum::<i64>(), GIB as i64);
+    }
+
+    #[test]
     fn test_keyspace_isolation_manifest_does_not_credit_shared_bytes_twice() {
         let mib = 1_u64 << 20;
         let sizes = HashMap::from([(801, 60 * mib), (802, 60 * mib), (803, 40 * mib)]);
@@ -5945,6 +5991,41 @@ pub mod tests {
             assert!(!mgr.is_segment_cached(a));
             assert_eq!(misses.get() - before, 1);
         }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_split_keeps_share() {
+        use crate::tests::collect_during_local_split;
+        let (full, mut sample, restored) = collect_during_local_split();
+        assert_eq!(full, restored);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = isolated_disk_manager(dir.path(), 2 * full);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        flush_fifo(&mgr);
+        let before = reconcile_disk_caps(&mgr, &HashMap::from([(821, full), (822, full)]));
+        assert_eq!(before[&821], full as i64);
+        let steady = HashMap::from([(821, full), (822, 2 * full)]);
+        assert_eq!(reconcile_disk_caps(&mgr, &steady), before);
+        let partial = sample.ia_data_size_by_keyspace.values().copied().sum();
+        sample.ia_data_size_by_keyspace = HashMap::from([(821, partial), (822, 2 * full)]);
+        sample.ia_files_by_keyspace.clear();
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let mut last = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(last, before);
+        for _ in 0..100 {
+            last = reconcile_disk_caps(&mgr, &steady);
+        }
+        assert_eq!(last, before, "local split must not lose capacity");
+
+        // A subsequent complete sample must still be applied.
+        sample.incomplete_shard_sample = false;
+        sample.ia_data_size_by_keyspace = HashMap::from([(822, 2 * full)]);
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let after = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert!(after.get(&821).copied().unwrap_or_default() < before[&821]);
+        assert!(after[&822] > before[&822]);
     }
 
     #[test]

@@ -825,6 +825,8 @@ impl EngineCore {
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
+        // A collector can observe the new version as soon as it is published.
+        shard.refresh_states();
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         let shards = self.shards.pin();
         shards.update_or_insert(shard.id, |old| {
@@ -850,7 +852,8 @@ impl EngineCore {
                 old.clone()
             }
         }, shard.clone());
-        self.refresh_shard_states(&shard);
+        fail_point!("after_ingest_shard_publish");
+        self.schedule_shard_compactions(&shard);
         Ok(())
     }
 
@@ -1624,6 +1627,11 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_shard_compactions(shard);
+    }
+
+    // Publish the shard before scheduling work that looks it up by ID.
+    pub(crate) fn schedule_shard_compactions(&self, shard: &Shard) {
         self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
