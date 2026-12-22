@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use kvengine::{

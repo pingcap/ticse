@@ -1102,11 +1102,10 @@ impl ObjectStorageWorker {
         {
             return true;
         }
-        if let Some(max_dur) = self.config.flush_chunk_interval
-            && !self.buf.is_empty()
-            && self.last_chunk_upload_time.elapsed() > max_dur.0
-        {
-            return true;
+        if let Some(max_dur) = self.config.flush_chunk_interval {
+            if !self.buf.is_empty() && self.last_chunk_upload_time.elapsed() > max_dur.0 {
+                return true;
+            }
         }
         false
     }

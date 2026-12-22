@@ -1397,7 +1397,7 @@ pub fn prepare_builtin_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSC
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
+    use std::{assert_matches, os::unix::fs::FileExt};
 
     use bytes::Bytes;
     use chrono::TimeZone;

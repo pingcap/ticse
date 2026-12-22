@@ -221,16 +221,16 @@ pub(crate) fn finalize_cpu_throttle_metrics(
         CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
             .observe(cpu_elapsed_us as f64 / 1_000_000.0);
     }
-    if let Some(estimated_cpu_us) = metrics.estimated_cpu_us
-        && estimated_cpu_us > 0
-    {
-        let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
-        CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
-            .with_label_values(&[&keyspace_id_str])
-            .observe(ratio);
-        if metrics.is_low_priority_dag {
-            CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+    if let Some(estimated_cpu_us) = metrics.estimated_cpu_us {
+        if estimated_cpu_us > 0 {
+            let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
+            CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                .with_label_values(&[&keyspace_id_str])
                 .observe(ratio);
+            if metrics.is_low_priority_dag {
+                CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                    .observe(ratio);
+            }
         }
     }
 
@@ -257,33 +257,34 @@ pub(crate) fn finalize_cpu_throttle_metrics(
     }
     let actual_cpu_us = cpu_token_handle.actual_used();
     let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
-    if let Some(resource_publisher) = &metrics.resource_publisher
-        && !metrics.is_remote
-        && matches!(metrics.request_type, RequestType::CoprocessorDag)
-        && actual_cpu_us > 0
-    {
-        if metrics.resource_debug {
-            info!(
-                "[CPU throttle] Publishing keyspace CPU metric";
-                "keyspace_id" => metrics.keyspace_id,
-                "region_id" => metrics.region_id,
-                "peer" => ?metrics.peer,
-                "request_type" => ?metrics.request_type,
-                "is_remote" => metrics.is_remote,
-                "actual_cpu_us" => actual_cpu_us,
-                "cpu_time_secs" => cpu_time_secs,
-            );
+    if let Some(resource_publisher) = &metrics.resource_publisher {
+        if !metrics.is_remote
+            && matches!(metrics.request_type, RequestType::CoprocessorDag)
+            && actual_cpu_us > 0
+        {
+            if metrics.resource_debug {
+                info!(
+                    "[CPU throttle] Publishing keyspace CPU metric";
+                    "keyspace_id" => metrics.keyspace_id,
+                    "region_id" => metrics.region_id,
+                    "peer" => ?metrics.peer,
+                    "request_type" => ?metrics.request_type,
+                    "is_remote" => metrics.is_remote,
+                    "actual_cpu_us" => actual_cpu_us,
+                    "cpu_time_secs" => cpu_time_secs,
+                );
+            }
+            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: cpu_time_secs,
+                },
+                scope: Scope::Keyspace {
+                    keyspace_id: metrics.keyspace_id,
+                },
+                severity: Severity::Normal,
+            }));
         }
-        resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Cpu {
-                cpu_type: resource_control::CpuType::UnifiedReadPool,
-                cpu_time: cpu_time_secs,
-            },
-            scope: Scope::Keyspace {
-                keyspace_id: metrics.keyspace_id,
-            },
-            severity: Severity::Normal,
-        }));
     }
 }
 
@@ -1486,20 +1487,20 @@ impl<E: Engine> Endpoint<E> {
         let latest_buckets = snapshot.ext().get_buckets();
 
         // Check if the buckets version is latest.
-        if let Some(ref buckets) = latest_buckets
-            && buckets.version > tracker.req_ctx.context.buckets_version
-        {
-            // check if the request has large range, we don't need to return error if the
-            // range is small.
-            let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-            let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-            if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                bucket_not_match.set_version(buckets.version);
-                bucket_not_match.set_keys(buckets.keys.clone().into());
-                let mut err = errorpb::Error::default();
-                err.set_bucket_version_not_match(bucket_not_match);
-                return Err(Error::Region(err));
+        if let Some(ref buckets) = latest_buckets {
+            if buckets.version > tracker.req_ctx.context.buckets_version {
+                // check if the request has large range, we don't need to return error if the
+                // range is small.
+                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
+                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
+                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
+                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                    bucket_not_match.set_version(buckets.version);
+                    bucket_not_match.set_keys(buckets.keys.clone().into());
+                    let mut err = errorpb::Error::default();
+                    err.set_bucket_version_not_match(bucket_not_match);
+                    return Err(Error::Region(err));
+                }
             }
         }
         // When snapshot is retrieved, deadline may exceed.
@@ -3301,7 +3302,7 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches,
+        assert_matches,
         sync::{
             Mutex,
             atomic::{self, AtomicBool},

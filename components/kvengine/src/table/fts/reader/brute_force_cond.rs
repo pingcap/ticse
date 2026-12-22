@@ -228,14 +228,14 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
         {
             let score_col = &mut block.columns[score_column_idx];
 
-            if let Some(top_k) = self.top_k
-                && self.score_results.len() > top_k as usize
-            {
-                self.score_results
-                    .select_nth_unstable_by(top_k as usize, |a, b| {
-                        b.score.partial_cmp(&a.score).unwrap()
-                    });
-                self.score_results.truncate(top_k as usize);
+            if let Some(top_k) = self.top_k {
+                if self.score_results.len() > top_k as usize {
+                    self.score_results
+                        .select_nth_unstable_by(top_k as usize, |a, b| {
+                            b.score.partial_cmp(&a.score).unwrap()
+                        });
+                    self.score_results.truncate(top_k as usize);
+                }
             }
 
             for result in &self.score_results {
