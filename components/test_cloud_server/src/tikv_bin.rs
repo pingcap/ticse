@@ -20,7 +20,7 @@ use tikv::config::TikvConfig;
 use tikv_util::{box_err, info, time::Instant, warn};
 
 use crate::{
-    new_test_config,
+    TikvConfigExt, new_test_config,
     tidb::{check_binary, send_signal_to_child},
     try_wait_result_async,
 };
@@ -77,17 +77,20 @@ impl TikvServers {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-        let mut config = if let Some((_, config)) = self.confs.remove(&node_id) {
-            config
-        } else {
+        let previous = self.confs.remove(&node_id);
+        let is_new = previous.is_none();
+        let mut config = previous.map(|(_, config)| config).unwrap_or_else(|| {
             new_test_config(
                 &self.data_path,
                 node_id,
                 self.nodes_count,
                 self.memory_capacity_ratio,
             )
-        };
+        });
         update_conf(node_id, &mut config);
+        if is_new {
+            config.add_test_extra_dir();
+        }
         self.confs.insert(node_id, config.clone());
 
         fs::create_dir_all(&config.storage.data_dir).unwrap();

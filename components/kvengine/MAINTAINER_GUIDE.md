@@ -1829,7 +1829,9 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Local directories can be multiple; files are distributed by hash.
+- File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
+  [critical config check](../../src/config.rs) preserves both membership and
+  order across restarts. Changing either would remap existing files.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
