@@ -3528,7 +3528,7 @@ mod tests {
                 fifo.reconcile_keyspace_caps(Default::default(), &targets, total, 4);
                 let fresh = keyspace_ident(1, 100 + round);
                 admit_keyspace_segment(&mut fifo, &ctx, 1, fresh);
-                assert!(fifo.get_item(fresh).is_some(), "round {round}");
+                assert!(fifo.get_item(fresh).is_some(), "round {}", round);
                 let (used, cap) = fifo.queue_state.main_queue_usage(1);
                 assert_eq!(used, cap);
             }

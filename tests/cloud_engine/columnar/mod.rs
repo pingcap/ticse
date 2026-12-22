@@ -39,6 +39,7 @@ use kvengine::{
     dfs::{FileType, new_dfs_from_config},
     ia::{
         manager::IaManager,
+        types::FileSegmentIdent,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
     table::{
@@ -82,6 +83,7 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
+use super::storage_class::keyspace_cache::stored_segments;
 use crate::{
     alloc_node_id, destroy_range, request_dump_snapshot_on_store,
     request_dump_snapshot_on_store_with_options,
@@ -1829,6 +1831,69 @@ fn test_columnar_ia_file() {
 }
 
 #[test]
+fn test_keyspace_ia_columnar_segment_survives_restart() {
+    let node = alloc_node_id();
+    let (mut cluster, schema, keyspace) = prepare_columnar_cluster_with_ia(node, true);
+    let ident = {
+        let engine = cluster.get_kvengine(node);
+        let mut client = cluster.new_client();
+        let ctx = Mutex::new(EvalContext::default());
+        client.put_kv(
+            0..3000,
+            |i: usize| gen_row_key(keyspace, schema.table_id, i),
+            |i: usize| gen_row_val(&ctx, i),
+        );
+        let shard_id = wait_columnar_built(&engine, schema.table_id);
+        let mut file = None;
+        must_wait(
+            || {
+                let shard = engine.get_shard(shard_id).unwrap();
+                assert_eq!(shard.keyspace_id, keyspace);
+                file = shard.get_all_col_files().first().copied();
+                file.is_some()
+            },
+            10,
+            || "columnar data file missing".into(),
+        );
+        let ident = FileSegmentIdent::new(file.unwrap(), 0, 64);
+        let IaCtx::Enabled(manager, _) = engine.ia_ctx() else {
+            unreachable!()
+        };
+        let dfs = cluster.get_dfs().unwrap();
+        must_wait(
+            || {
+                manager
+                    .notify_data_sizes(&engine.collect_store_usage_stats(), 0, 0)
+                    .unwrap();
+                dfs.get_runtime()
+                    .block_on(manager.get_segment_handle(
+                        ident,
+                        FileType::Columnar,
+                        keyspace,
+                        None,
+                        false,
+                        true,
+                    ))
+                    .unwrap();
+                stored_segments(&cluster, node).get(&ident) == Some(&keyspace)
+            },
+            20,
+            || "columnar segment did not reach the disk queue".into(),
+        );
+        ident
+    };
+    cluster.stop_node(node);
+    cluster.start_node(node, |_, _| {});
+    // Inspect the queue before another read can repopulate the segment.
+    must_wait(
+        || stored_segments(&cluster, node).get(&ident) == Some(&keyspace),
+        20,
+        || "restart lost the columnar segment or its keyspace".into(),
+    );
+    cluster.stop();
+}
+
+#[test]
 fn test_keyspace_ia_size_counts_columnar_files_once_across_split() {
     let node_id = alloc_node_id();
     let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster_with_ia(node_id, true);
@@ -1923,6 +1988,10 @@ fn prepare_columnar_cluster_with_ia(
 ) -> (ServerCluster, Schema, u32) {
     let mut cluster = ServerCluster::new(vec![node_id], move |_, conf| {
         conf.kvengine.ia.keyspace_isolation = keyspace_isolation;
+        if keyspace_isolation {
+            conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(0));
+            conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(64));
+        }
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;

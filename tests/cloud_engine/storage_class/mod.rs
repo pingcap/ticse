@@ -57,7 +57,7 @@ use crate::{
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
-mod keyspace_cache;
+pub(super) mod keyspace_cache;
 
 #[rstest]
 #[case::ordinary(false)]

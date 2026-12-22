@@ -6137,8 +6137,9 @@ pub mod tests {
         for keyspace_isolation in [true, false] {
             let mgr = new_mgr(keyspace_isolation);
             assert_eq!(mgr.cache_queue_capacities().0, GIB as i64);
-            mgr.validate_new_segment_size(FileSegmentIdent::new(1, 0, 128 * mib as u64))
-                .unwrap();
+            let ident = FileSegmentIdent::new(1, 0, 128 * mib as u64);
+            assert!(!mgr.is_segment_cached(ident));
+            fetch_disk_segment(&mgr, 502, ident, true);
         }
     }
 
@@ -6237,6 +6238,28 @@ pub mod tests {
         mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
             .unwrap();
         assert_eq!(mgr.cache_queue_capacities().0, small_cap);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_trims_small_queue_when_data_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        flush_fifo(&mgr);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        for (size, expected) in [(5000, 100), (100, 64), (5000, 100)] {
+            mgr.notify_keyspace_data_sizes(
+                &HashMap::from([(401, size * GIB)]),
+                &HashMap::new(),
+                0,
+                0,
+            )
+            .unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(mgr.cache_queue_capacities().0, expected);
+        }
     }
 
     #[test]

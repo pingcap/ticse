@@ -187,7 +187,10 @@ fn queue_capacity(keyspace_id: u32) -> i64 {
         .get()
 }
 
-fn stored_segments(cluster: &ServerCluster, node_id: u16) -> HashMap<FileSegmentIdent, u32> {
+pub(crate) fn stored_segments(
+    cluster: &ServerCluster,
+    node_id: u16,
+) -> HashMap<FileSegmentIdent, u32> {
     let engine = cluster.get_kvengine(node_id);
     let manager = match engine.ia_ctx() {
         IaCtx::Enabled(manager, _) => Some(manager),
