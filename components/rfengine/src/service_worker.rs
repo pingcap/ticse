@@ -24,7 +24,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use file_system::IoRateLimiter;
 use kvengine::dfs::Dfs;
@@ -47,6 +47,7 @@ use crate::{
     },
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},
+    raft_io_batch::RaftIoBatchObserver,
     write_batch::PeerBatch,
     writer::WalWriter,
 };
@@ -172,6 +173,7 @@ impl ServiceWorker {
         async_wal_sync_success_at_millis: Arc<AtomicU64>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        raft_io_batch_observer: Arc<ArcSwapOption<RaftIoBatchObserver>>,
     ) -> Self {
         // Create a statistic object for the DFS worker.
         let statistic = Arc::new(DfsMeter::default());
@@ -225,6 +227,7 @@ impl ServiceWorker {
             compact_force_stop,
             peer_rlog_files,
         );
+        compact_worker.bind_raft_io_batch_observer(raft_io_batch_observer);
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
             .spawn_wrapper(move || compact_worker.run())

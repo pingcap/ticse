@@ -121,6 +121,16 @@ const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.15;
 pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 
+pub(super) const TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO: f64 = 0.70;
+
+/// Validates the Raft IO anchor ratio for startup and online updates.
+pub(super) fn validate_tenant_raft_io_min_anchor_rate_ratio(ratio: f64) -> Result<(), String> {
+    if !(0.10..=1.0).contains(&ratio) {
+        return Err("storage.flow-control.tenant-aware-raft-io-min-anchor-rate-ratio must be between 0.10 and 1.0 inclusive".to_owned());
+    }
+    Ok(())
+}
+
 // In tests, we've observed 1.2M entries in the TxnStatusCache. We
 // conservatively set the limit to 5M entries in total.
 // As TxnStatusCache have 128 slots by default. We round it to 5.12M.
@@ -713,6 +723,12 @@ pub struct FlowControlConfig {
     pub tenant_aware_mode: String,
     /// Maximum positive credit retained by the shared tenant-aware byte bucket.
     pub tenant_aware_burst_window: ReadableDuration,
+    /// Applies the local physical Raft IO rate cap in enforce mode.
+    /// Requires startup Raft IO fairness, which also enables batch observation.
+    pub tenant_aware_raft_io_rate_control_enabled: bool,
+    /// Fraction of the actual grant rate at the first Raft IO cut that bounds
+    /// how far this feedback can lower its rate cap.
+    pub tenant_aware_raft_io_min_anchor_rate_ratio: f64,
     #[online_config(skip)]
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
@@ -755,6 +771,9 @@ impl Default for FlowControlConfig {
             enable: true,
             tenant_aware_mode: "legacy".to_owned(),
             tenant_aware_burst_window: ReadableDuration::millis(10),
+            tenant_aware_raft_io_rate_control_enabled: false,
+            tenant_aware_raft_io_min_anchor_rate_ratio:
+                TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
@@ -788,6 +807,9 @@ impl FlowControlConfig {
                 "storage.flow-control.tenant-aware-burst-window must be between 1ms and 1s".into(),
             );
         }
+        validate_tenant_raft_io_min_anchor_rate_ratio(
+            self.tenant_aware_raft_io_min_anchor_rate_ratio,
+        )?;
         let total_mem = SysQuota::memory_limit_in_bytes() as f64;
         if self.soft_store_mem_limit.is_none() {
             let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
@@ -803,7 +825,7 @@ impl FlowControlConfig {
                         .into(),
                 );
         }
-        if self.tenant_aware_mode != "legacy"
+        if (self.tenant_aware_mode != "legacy" || self.tenant_aware_raft_io_rate_control_enabled)
             && (!self.enable || self.soft_store_mem_limit.unwrap().0 == 0)
         {
             return Err("tenant-aware Store limiting requires storage.flow-control.enable and a positive soft-store-mem-limit".into());
@@ -1065,6 +1087,9 @@ mod tests {
                 .unwrap()
                 .contains("tenant-aware-metrics-keyspaces")
         );
+        assert!(!defaults.tenant_aware_raft_io_rate_control_enabled);
+        config.tenant_aware_raft_io_rate_control_enabled = true;
+        config.tenant_aware_raft_io_min_anchor_rate_ratio = 0.10;
         for mode in ["legacy", "observe", "enforce"] {
             config.tenant_aware_mode = mode.to_owned();
             config.validate().unwrap();
@@ -1092,6 +1117,14 @@ mod tests {
             config.tenant_aware_burst_window = ReadableDuration(burst);
             config.validate().unwrap_err();
         }
+        for ratio in [0.09, 1.01, f64::INFINITY, f64::NAN] {
+            let mut config = valid.clone();
+            config.tenant_aware_raft_io_min_anchor_rate_ratio = ratio;
+            config.validate().unwrap_err();
+        }
+        let mut config = valid.clone();
+        config.tenant_aware_raft_io_min_anchor_rate_ratio = 1.0;
+        config.validate().unwrap();
         for mode in ["observe", "enforce"] {
             let mut config = valid.clone();
             config.tenant_aware_mode = mode.to_owned();
@@ -1108,6 +1141,10 @@ mod tests {
         config.enable = false;
         config.soft_store_mem_limit = Some(ReadableSize(0));
         config.validate().unwrap();
+        config.tenant_aware_raft_io_rate_control_enabled = true;
+        config.validate().unwrap_err();
+        config.enable = true;
+        config.validate().unwrap_err();
     }
 
     #[test]

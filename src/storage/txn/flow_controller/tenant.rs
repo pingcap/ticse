@@ -34,6 +34,7 @@ use prometheus::{
     GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets,
     register_gauge_vec, register_histogram_vec, register_int_counter_vec,
 };
+use rfengine::{RaftIoBatchObserver, WalPressureObserver};
 use strum::{AsRefStr, EnumCount, EnumIter, IntoEnumIterator};
 use tikv_util::{
     deadline::{Deadline, timeout_at},
@@ -44,10 +45,14 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{
     WriteOutcome,
+    raft_io_batch_shadow::Shadow as RaftIoBatchShadow,
     tenant_policy::{
         EXIT_STATES, Grant, MAX_KEYSPACES, Policy, Pressure, QueueFull, Snapshot,
         pending_bytes_fit, pending_requests_fit,
     },
+};
+use crate::storage::config::{
+    TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO, validate_tenant_raft_io_min_anchor_rate_ratio,
 };
 
 lazy_static! {
@@ -310,6 +315,9 @@ struct Waiting {
 
 struct State {
     policy: Policy,
+    wal_pressure_source: Option<WalPressureObserver>,
+    raft_io_batch_shadow: Option<Box<RaftIoBatchShadow>>,
+    raft_io_min_anchor_rate_ratio: f64,
     desired: Mode,
     managed: bool,
     awaiting_pressure: bool,
@@ -363,6 +371,13 @@ impl State {
     fn target_managed(&self) -> bool {
         self.desired == Mode::Enforce && !self.awaiting_pressure
     }
+}
+
+/// Online update to the physical Raft IO feedback controller.
+#[derive(Clone, Copy, Default)]
+pub struct RaftIoControlUpdate {
+    pub enabled: Option<bool>,
+    pub min_anchor_rate_ratio: Option<f64>,
 }
 
 /// One controller per scheduler/Store; asynchronous waits release its state
@@ -431,11 +446,15 @@ impl TenantStoreLimiter {
         STATE
             .with_label_values(&["keyspace_capacity"])
             .set(MAX_KEYSPACES as f64);
+        STATE.with_label_values(&["wal_recovery_blocked"]).set(0.0);
         Arc::new(Self {
             store,
             legacy_gate: AtomicUsize::new(if mode == Mode::Legacy { 0 } else { LEGACY_SLOW }),
             state: Mutex::new(State {
                 policy,
+                wal_pressure_source: None,
+                raft_io_batch_shadow: None,
+                raft_io_min_anchor_rate_ratio: TENANT_RAFT_IO_DEFAULT_MIN_ANCHOR_RATE_RATIO,
                 desired: mode,
                 managed: mode == Mode::Enforce,
                 awaiting_pressure: false,
@@ -457,21 +476,71 @@ impl TenantStoreLimiter {
         })
     }
 
+    /// Binds this Store's WAL observation before serving requests. The source
+    /// cannot be replaced online and retains no engine resources. Without a
+    /// source, the policy preserves its memory-only behavior.
+    pub fn bind_wal_pressure_source(&self, source: WalPressureObserver) -> Result<(), String> {
+        let mut state = self.state.lock();
+        if state.wal_pressure_source.is_some() {
+            return Err("Store WAL pressure source is already bound".to_owned());
+        }
+        state.wal_pressure_source = Some(source);
+        drop(state);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    /// Binds this Store's observer before the IO worker and request service
+    /// start.
+    pub fn bind_raft_io_batch_source(&self, source: Arc<RaftIoBatchObserver>) {
+        let mut state = self.state.lock();
+        assert!(state.raft_io_batch_shadow.is_none());
+        let mut shadow = Box::new(RaftIoBatchShadow::new(source));
+        shadow.update_min_anchor_rate_ratio(state.raft_io_min_anchor_rate_ratio);
+        state.raft_io_batch_shadow = Some(shadow);
+    }
+
+    /// Reports whether the local batch observer is available for online
+    /// control.
+    pub fn has_raft_io_batch_source(&self) -> bool {
+        self.state.lock().raft_io_batch_shadow.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn raft_io_rate_control_enabled(&self) -> bool {
+        self.state.lock().policy.raft_io_rate_control_enabled()
+    }
+
+    #[cfg(test)]
+    pub fn raft_io_min_anchor_rate_ratio(&self) -> f64 {
+        self.state.lock().raft_io_min_anchor_rate_ratio
+    }
+
     /// Publishes intent. New requests wait during ledger handoff; old receipts
     /// retain their original accounting owner through completion/cancellation.
     pub fn set_mode(&self, mode: &str) -> Result<(), String> {
-        self.update_config(Some(mode), None)
+        self.update_config(Some(mode), None, None)
     }
 
-    /// Prevalidates and applies mode and burst intent under one state lock.
-    /// It never grants work or resets byte ownership.
-    pub fn update_config(&self, mode: Option<&str>, burst: Option<Duration>) -> Result<(), String> {
+    /// Prevalidates and applies mode, burst and Raft IO feedback
+    /// intent under one state lock. It never grants work, runs feedback or
+    /// resets byte ownership.
+    pub fn update_config(
+        &self,
+        mode: Option<&str>,
+        burst: Option<Duration>,
+        raft_io: Option<RaftIoControlUpdate>,
+    ) -> Result<(), String> {
         let mode = mode.map(Mode::parse).transpose()?;
+        let raft_io = raft_io.unwrap_or_default();
+        if let Some(ratio) = raft_io.min_anchor_rate_ratio {
+            validate_tenant_raft_io_min_anchor_rate_ratio(ratio)?;
+        }
         if burst.is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(1)).contains(&v))
         {
             return Err("tenant-aware-burst-window must be between 1ms and 1s".to_owned());
         }
-        let (mode_changed, burst_changed) = {
+        let (mode_changed, burst_changed, io_control_changed) = {
             let mut state = self.state.lock();
             let managed = state.managed;
             let now = Instant::now();
@@ -484,6 +553,26 @@ impl TenantStoreLimiter {
                 Self::publish_burst_window(&state.policy);
             }
             let mode_changed = mode.is_some_and(|mode| state.desired != mode);
+            let io_control_changed = raft_io.enabled.is_some_and(|enabled| {
+                state
+                    .policy
+                    .update_raft_io_rate_control(enabled, now, self.pressure(), managed)
+            });
+            if mode_changed || io_control_changed {
+                if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                    shadow.reset_decisions();
+                }
+                state.policy.set_raft_io_rate_limit(f64::INFINITY);
+            }
+            if let Some(ratio) = raft_io.min_anchor_rate_ratio {
+                state.raft_io_min_anchor_rate_ratio = ratio;
+                if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                    shadow.update_min_anchor_rate_ratio(ratio);
+                }
+            }
+            if io_control_changed {
+                self.publish_policy(state.policy.snapshot());
+            }
             if let Some(mode) = mode {
                 if mode_changed {
                     state.awaiting_pressure = !state.managed && mode != Mode::Legacy;
@@ -494,7 +583,7 @@ impl TenantStoreLimiter {
                     .with_label_values(&["transition"])
                     .set(f64::from(state.managed != (mode == Mode::Enforce)));
             }
-            (mode_changed, burst_changed)
+            (mode_changed, burst_changed, io_control_changed)
         };
         if mode.is_some() {
             EVENTS.with_label_values(&["mode_requested"]).inc();
@@ -502,7 +591,12 @@ impl TenantStoreLimiter {
         if burst_changed {
             EVENTS.with_label_values(&["burst_window_updated"]).inc();
         }
-        if mode_changed || burst_changed {
+        if io_control_changed {
+            EVENTS
+                .with_label_values(&["raft_io_rate_control_updated"])
+                .inc();
+        }
+        if mode_changed || burst_changed || io_control_changed {
             self.work.notify_one();
         }
         if mode_changed {
@@ -591,6 +685,22 @@ impl TenantStoreLimiter {
         }
     }
 
+    // The triggering demand must already be recorded before rearming the cap.
+    fn drive_after_offer(&self, state: &mut State, now: Instant, bytes: usize) {
+        let burst = state.policy.burst_window();
+        let rate_control_enabled = state.policy.raft_io_rate_control_enabled();
+        if let Some(rate) = state
+            .raft_io_batch_shadow
+            .as_mut()
+            .and_then(|shadow| shadow.rearm_on_offer(now, bytes, burst))
+            .filter(|_| rate_control_enabled)
+        {
+            state.policy.rearm_raft_io_rate_limit(rate);
+            EVENTS.with_label_values(&["raft_io_rearmed"]).inc();
+        }
+        self.drive(state, now);
+    }
+
     fn drive(&self, state: &mut State, now: Instant) {
         // The default policy keeps only request ownership for online handoff;
         // it does not classify tenants or scan pressure on the request path.
@@ -606,11 +716,19 @@ impl TenantStoreLimiter {
                 state.awaiting_pressure = true;
                 self.changed.notify_waiters();
             }
+            if let Some(shadow) = &mut state.raft_io_batch_shadow {
+                shadow.sample(now, None, || unreachable!("inactive mode has no evidence"));
+            }
             return;
         };
         // A stale Legacy sample must not trigger an emergency hold just
         // because an online update is waiting on the asynchronous sampler.
         state.awaiting_pressure = false;
+        let wal_pressure = state
+            .wal_pressure_source
+            .as_ref()
+            .map(|source| source.snapshot());
+        state.policy.set_wal_pressure(wal_pressure);
         let grants = state.policy.tick(now, pressure, state.managed);
         for grant in grants {
             // This is the service decision, before the request's next poll.
@@ -639,6 +757,21 @@ impl TenantStoreLimiter {
             STATE.with_label_values(&["transition"]).set(0.0);
             EVENTS.with_label_values(&["mode_applied"]).inc();
             self.changed.notify_waiters();
+        }
+        if let Some(shadow) = &mut state.raft_io_batch_shadow {
+            let observing = state.managed && target;
+            // drive also runs for every request. Load attribution scans tenant
+            // demand, so build it only at the sampling cadence.
+            if !observing || shadow.sample_due(now) {
+                let policy = &state.policy;
+                let safety = observing.then(|| policy.raft_io_shadow_safety(now, pressure));
+                shadow.sample(now, safety, || {
+                    policy.raft_io_shadow_load(now, pressure.min_rate)
+                });
+                if observing && policy.raft_io_rate_control_enabled() {
+                    state.policy.set_raft_io_rate_limit(shadow.cap());
+                }
+            }
         }
         if now.duration_since(state.last_metrics) >= Duration::from_millis(100) {
             state.last_metrics = now;
@@ -770,6 +903,29 @@ impl TenantStoreLimiter {
             ("growth_rate_bytes_per_second", snapshot.growth_rate),
             ("growth_rate_limit_bytes", snapshot.growth_rate_limit),
             ("growth_cuts", snapshot.growth_cuts as f64),
+            // Missing sources publish zero epoch fields; WAL observations
+            // never supply a rate cap.
+            (
+                "wal_source_available",
+                f64::from(snapshot.wal_source_available),
+            ),
+            ("wal_current_epoch", snapshot.wal_current_epoch as f64),
+            ("wal_compacted_epoch", snapshot.wal_compacted_epoch as f64),
+            ("wal_ring_len", snapshot.wal_ring_len as f64),
+            ("wal_reuse_headroom", snapshot.wal_reuse_headroom as f64),
+            (
+                "wal_recovery_blocked",
+                f64::from(snapshot.wal_recovery_blocked),
+            ),
+            (
+                "raft_io_rate_control_enabled",
+                f64::from(snapshot.raft_io_rate_control_enabled),
+            ),
+            ("raft_io_rate_limit_bytes", snapshot.raft_io_rate_limit),
+            (
+                "raft_io_rate_binding",
+                f64::from(snapshot.raft_io_rate_binding),
+            ),
             ("global_fallback", f64::from(snapshot.global_fallback)),
             ("emergency_active", f64::from(snapshot.emergency_active)),
             ("fallback_hold_seconds", snapshot.fallback_hold_seconds),
@@ -858,9 +1014,20 @@ impl TenantStoreLimiter {
             let delay = self.store.consume(0, bytes);
             permit.bytes = bytes;
             permit.waited = !delay.is_zero();
-            let ready = (Instant::now() + delay).max(region_ready);
-            check_legacy_ready_time(ready, deadline)?;
-            wait_until(ready, deadline).await?;
+            let store_ready = Instant::now() + delay;
+            check_legacy_ready_time(store_ready.max(region_ready), deadline)?;
+            // A genuine upstream wait also affects the next IO recovery window
+            // if the operator enables Enforce while the Legacy receipt drains.
+            if region_ready > Instant::now() && TiInstant::now_coarse() < deadline {
+                self.state.lock().policy.begin_region_wait();
+                let wait = RegionWait {
+                    controller: self,
+                    ready: region_ready,
+                };
+                wait_until(region_ready, deadline).await?;
+                drop(wait);
+            }
+            wait_until(store_ready, deadline).await?;
             return Ok(permit);
         }
         let metrics = self.metrics.lock().acquire(keyspace, Instant::now());
@@ -896,16 +1063,21 @@ impl TenantStoreLimiter {
         is_cleanup: bool,
         metrics: &Arc<TenantMetrics>,
     ) -> Result<StorePermit, TenantWaitError> {
+        let mut region_wait = None;
         let mut transition = None;
         let mut waited_transition = false;
         loop {
+            if region_wait.is_some() && Instant::now() >= region_ready {
+                drop(region_wait.take());
+            }
             let changed = self.changed.notified();
             futures::pin_mut!(changed);
             changed.as_mut().enable();
+            let mut legacy_check = Ok(());
             let decision = {
                 let mut state = self.state.lock();
                 self.drive(&mut state, Instant::now());
-                if state.managed != state.target_managed() {
+                let decision = if state.managed != state.target_managed() {
                     if transition.is_none() {
                         if !pending_requests_fit(state.transition_count, 4096, is_cleanup)
                             || !state.fits_with_handoff(keyspace, bytes, is_cleanup)
@@ -930,20 +1102,48 @@ impl TenantStoreLimiter {
                         state.policy.record_offered(keyspace, bytes, Instant::now());
                     }
                     let delay = self.store.consume(0, bytes);
-                    Some(Err(delay))
+                    let store_ready = Instant::now() + delay;
+                    // Decide before publishing a Region observation. Propagate the
+                    // error once the permit owns the Store refund.
+                    legacy_check = check_legacy_ready_time(store_ready.max(region_ready), deadline);
+                    Some(Err((delay, store_ready)))
                 } else {
                     Some(Ok(()))
+                };
+                // An immediately rejected request never starts a Region wait.
+                if legacy_check.is_ok()
+                    && region_wait.is_none()
+                    && region_ready > Instant::now()
+                    && TiInstant::now_coarse() < deadline
+                {
+                    state.policy.begin_region_wait();
+                    region_wait = Some(RegionWait {
+                        controller: self,
+                        ready: region_ready,
+                    });
                 }
+                decision
             };
             match decision {
                 None => {
                     self.work.notify_one();
                     waited_transition = true;
-                    timeout_at(Deadline::new(deadline), changed)
+                    // Region eligibility can precede handoff. Wake at that
+                    // boundary so a slow ledger drain cannot extend the IO hold.
+                    let changed_or_ready = async {
+                        if region_wait.is_some() {
+                            let timer = GLOBAL_TIMER_HANDLE.delay(region_ready).compat();
+                            futures::pin_mut!(timer);
+                            let _ = select(changed, timer).await;
+                        } else {
+                            changed.await;
+                        }
+                    };
+                    timeout_at(Deadline::new(deadline), changed_or_ready)
                         .await
                         .map_err(|_| TenantWaitError::Deadline)?;
                 }
-                Some(Err(delay)) => {
+                Some(Err((delay, store_ready))) => {
                     drop(transition.take());
                     let permit = StorePermit {
                         controller: self.clone(),
@@ -956,9 +1156,14 @@ impl TenantStoreLimiter {
                     metrics.record(ByteEvent::Offered, bytes);
                     metrics.record(ByteEvent::LegacyReserved, bytes);
                     let start = Instant::now();
-                    let ready = (start + delay).max(region_ready);
-                    check_legacy_ready_time(ready, deadline)?;
-                    wait_until(ready, deadline).await?;
+                    // Both deadlines started before waiting. End the Region
+                    // observation even when the legacy Store delay lasts longer.
+                    legacy_check?;
+                    if region_wait.is_some() {
+                        wait_until(region_ready, deadline).await?;
+                        drop(region_wait.take());
+                    }
+                    wait_until(store_ready, deadline).await?;
                     {
                         let mut state = self.state.lock();
                         if state.desired != Mode::Legacy {
@@ -974,6 +1179,7 @@ impl TenantStoreLimiter {
                 Some(Ok(())) => {
                     drop(transition.take());
                     wait_until(region_ready, deadline).await?;
+                    drop(region_wait.take());
                     // A mode may change during the Region wait. Re-enter the
                     // handoff check before touching the managed ledger.
                     let (id, receiver, guard, queued, now) = {
@@ -985,7 +1191,7 @@ impl TenantStoreLimiter {
                         metrics.record(ByteEvent::Offered, bytes);
                         if !pending_bytes_fit(bytes, 0, 0, self.max_pending_bytes, is_cleanup) {
                             state.policy.record_offered(keyspace, bytes, now);
-                            self.drive(&mut state, now);
+                            self.drive_after_offer(&mut state, now, bytes);
                             if TiInstant::now_coarse() >= deadline {
                                 return Err(TenantWaitError::Deadline);
                             }
@@ -1046,7 +1252,7 @@ impl TenantStoreLimiter {
                             controller: self.clone(),
                             id,
                         };
-                        self.drive(&mut state, now);
+                        self.drive_after_offer(&mut state, now, bytes);
                         let queued = state.waiting.get(&id).unwrap().grant.is_none();
                         (id, receiver, guard, queued, now)
                     };
@@ -1113,6 +1319,25 @@ impl Drop for AcquireObservation<'_> {
         if !matches!(self.outcome, AcquireOutcome::Granted) {
             self.metrics.released_at(now);
         }
+    }
+}
+
+/// A delayed request owns one Region observation until it becomes eligible
+/// or exits. The policy keeps only a count and the latest completed quiet
+/// window.
+struct RegionWait<'a> {
+    controller: &'a TenantStoreLimiter,
+    ready: Instant,
+}
+
+impl Drop for RegionWait<'_> {
+    fn drop(&mut self) {
+        let ended = Instant::now().min(self.ready);
+        self.controller
+            .state
+            .lock()
+            .policy
+            .finish_region_wait(ended);
     }
 }
 
@@ -1302,6 +1527,124 @@ mod pressure_clock_tests {
             max_speed_limit: 100,
         }));
         TenantStoreLimiter::new(store, "enforce", Duration::from_millis(20), 1 << 20)
+    }
+
+    #[test]
+    fn test_fair_worker_queue_age_limits_only_with_local_competition() {
+        use rfengine::{RaftIoBatchWindow, RfEngine, RfEngineConfig};
+
+        let dir = test_util::temp_dir("raft-io-queue-age", true);
+        let mut config = RfEngineConfig::default();
+        config.wal_sync_dir = dir.path().join("wal").display().to_string();
+        let engine =
+            RfEngine::open(&dir.path().join("raft"), &config, Some(dir.path()), None).unwrap();
+        let source = engine.enable_raft_io_batch_shadow();
+        let age = Duration::from_millis(80);
+        rfstore::store::peer_worker::test_persist_aged_unit(engine.clone(), age);
+        let observed = source.test_observed_window();
+        assert_eq!(observed.batches(), 1);
+        assert_eq!(observed.special_batches, 0);
+        assert!(observed.selected_queue_age >= age);
+
+        // Keep the actual age from the worker. Supply the remaining fast
+        // persists and the busy interval so the result is independent of
+        // the test filesystem and the host's scheduling rate.
+        let fast_batches = |busy| {
+            RaftIoBatchWindow::test_window(
+                &[Duration::from_millis(2); 64],
+                &[],
+                0,
+                0,
+                0,
+                busy,
+                Duration::ZERO,
+            )
+        };
+        let quiet = fast_batches(Duration::from_millis(128));
+        let mut queued = fast_batches(Duration::from_millis(990));
+        queued.merge(observed);
+        assert!(queued.p95().unwrap() < Duration::from_millis(4));
+
+        for competing in [false, true] {
+            let controller = controller();
+            controller.bind_raft_io_batch_source(source.clone());
+            controller
+                .bind_wal_pressure_source(engine.wal_pressure_observer())
+                .unwrap();
+            controller
+                .update_config(
+                    None,
+                    None,
+                    Some(RaftIoControlUpdate {
+                        enabled: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            let start = Instant::now();
+            let mut state = controller.state.lock();
+            let mut requests = Vec::new();
+            let mut binding = false;
+            for tick in 0..250 {
+                let second = tick / 5;
+                let now = start + Duration::from_millis(tick * 200);
+                source.test_replay_window(second, if second < 38 { quiet } else { queued });
+                controller.store.update_store_usage_at(
+                    &ShardTag::default(),
+                    0,
+                    TiInstant::now(),
+                    || None,
+                );
+                for (keyspace, bytes) in [(1, 10_000), (2, 256)] {
+                    if keyspace == 2 && !competing {
+                        continue;
+                    }
+                    let id = state.policy.enqueue(keyspace, bytes, now).unwrap();
+                    state.waiting.insert(
+                        id,
+                        Waiting {
+                            metrics: OTHER_METRICS.clone(),
+                            notify: None,
+                            grant: None,
+                        },
+                    );
+                    requests.push(id);
+                }
+                controller.drive(&mut state, now);
+                requests.retain(|id| {
+                    if let Some(grant) = state.waiting.get_mut(id).unwrap().grant.take() {
+                        state.waiting.remove(id);
+                        state.policy.complete(grant, now);
+                        false
+                    } else {
+                        true
+                    }
+                });
+
+                let snapshot = state.policy.snapshot();
+                assert!(!snapshot.global_fallback && snapshot.source_rate.is_infinite());
+                if !competing || second < 38 {
+                    assert!(snapshot.raft_io_rate_limit.is_infinite());
+                }
+                if snapshot.raft_io_rate_binding {
+                    assert!(snapshot.raft_io_rate_limit.is_finite());
+                    assert_eq!(snapshot.limited_keyspaces, 1);
+                    assert!(state.policy.tenant_snapshot(1, now).unwrap().limited);
+                    assert!(!state.policy.tenant_snapshot(2, now).unwrap().limited);
+                    binding = true;
+                    break;
+                }
+            }
+            assert!(
+                state
+                    .raft_io_batch_shadow
+                    .as_ref()
+                    .unwrap()
+                    .baseline_ready()
+            );
+            assert_eq!(binding, competing, "{:?}", state.policy.snapshot());
+        }
+        engine.stop_worker(false);
     }
 
     #[test]

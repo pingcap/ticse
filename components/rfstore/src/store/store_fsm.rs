@@ -1667,7 +1667,7 @@ impl RaftContext {
         Self {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
-            persist: PersistBatch::new(),
+            persist: PersistBatch::with_delivery_timing(cfg.io_worker_keyspace_fairness),
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,

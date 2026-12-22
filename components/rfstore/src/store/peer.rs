@@ -2512,6 +2512,18 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
+        // Only an ordinary, snapshot-free persistence unit is attributable to a
+        // local role; assignment itself stays keyed on the peer's own state.
+        let io_metrics_role =
+            if !ctx.cfg.io_worker_keyspace_fairness || !ready.snapshot().is_empty() {
+                None
+            } else {
+                match self.get_role() {
+                    StateRole::Leader => Some(PersistUnitRole::Leader),
+                    StateRole::Follower => Some(PersistUnitRole::Follower),
+                    _ => None,
+                }
+            };
         ctx.persist.record_ready(
             PersistReady {
                 region_id: self.region_id,
@@ -2519,6 +2531,7 @@ impl Peer {
                 check_merge_after_persist,
                 peer_id: self.peer_id(),
                 keyspace_id: self.keyspace_id,
+                io_metrics_role,
                 _commit_idx: self.get_store().commit_index(),
                 raft_messages: persist_messages,
             },

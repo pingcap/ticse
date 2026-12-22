@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -20,6 +20,7 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
+use prometheus::{Histogram, IntCounter};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
@@ -285,6 +286,54 @@ pub(crate) fn check_wal_header(
     Err(Error::Eof)
 }
 
+// Bind labels once when creating a writer; flushing only increments counters.
+struct WalWriteByteCounters {
+    uncompressed: IntCounter,
+    aligned: IntCounter,
+    file_write: IntCounter,
+}
+
+impl WalWriteByteCounters {
+    fn new(writer_type: WriterType) -> Self {
+        let writer = match writer_type {
+            WriterType::Sync => "sync",
+            WriterType::Async => "async",
+            WriterType::CliMode => "cli",
+        };
+        Self {
+            uncompressed: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "uncompressed"]),
+            aligned: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "aligned"]),
+            file_write: ENGINE_WAL_WRITE_BYTES.with_label_values(&[writer, "file_write"]),
+        }
+    }
+}
+
+// Bind labels once when creating a writer; flushing only observes durations.
+struct WalWritePhaseMetrics {
+    encode: Histogram,
+    rotation_wait: Histogram,
+    rotation_waits: IntCounter,
+    guard_actual: Histogram,
+    guard_oversleep: Histogram,
+}
+
+impl WalWritePhaseMetrics {
+    fn new(writer_type: WriterType) -> Self {
+        let writer = match writer_type {
+            WriterType::Sync => "sync",
+            WriterType::Async => "async",
+            WriterType::CliMode => "cli",
+        };
+        Self {
+            encode: ENGINE_WAL_ENCODE_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            rotation_wait: ENGINE_WAL_ROTATION_WAIT_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            rotation_waits: ENGINE_WAL_ROTATION_WAIT_COUNTER.with_label_values(&[writer]),
+            guard_actual: ENGINE_WAL_GUARD_ACTUAL_DURATION_HISTOGRAM.with_label_values(&[writer]),
+            guard_oversleep: ENGINE_WAL_GUARD_OVERSLEEP_HISTOGRAM.with_label_values(&[writer]),
+        }
+    }
+}
+
 pub(crate) struct WalWriter {
     pub(crate) dir: PathBuf,
     pub(crate) version: Version,
@@ -295,6 +344,9 @@ pub(crate) struct WalWriter {
     // batch_buf is unformatted data.
     batch_buf: DmaBuffer,
     compression_threshold: usize,
+    byte_counters: WalWriteByteCounters,
+    phase_metrics: WalWritePhaseMetrics,
+    wait_events: Arc<AtomicU64>,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -332,6 +384,9 @@ impl WalWriter {
             buf,
             batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
+            byte_counters: WalWriteByteCounters::new(writer_type),
+            phase_metrics: WalWritePhaseMetrics::new(writer_type),
+            wait_events: Arc::default(),
             file_off: 0,
             compacted_epoch,
             writer_type,
@@ -339,6 +394,13 @@ impl WalWriter {
             epoch_rotate_len,
             max_batch_size,
         }
+    }
+
+    /// All writers of an engine publish sleep starts before blocking. This
+    /// observation does not change guard or overwrite-safety decisions.
+    pub(crate) fn with_wait_observer(mut self, events: Arc<AtomicU64>) -> Self {
+        self.wait_events = events;
+        self
     }
 
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
@@ -408,6 +470,8 @@ impl WalWriter {
     }
 
     pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
+        let encode_started = Instant::now();
+        let uncompressed_len = self.batch_buf.len();
         self.compress_batch();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
@@ -420,17 +484,28 @@ impl WalWriter {
         // An empty batch header is added after each new batch to differentiate the old
         // record.
         write_eof(&mut self.buf);
+        self.phase_metrics
+            .encode
+            .observe(encode_started.saturating_elapsed().as_secs_f64());
 
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut throttle_sleep = Duration::ZERO;
         if self.should_rotate(request_rotate) {
+            let rotation_wait_started = Instant::now();
             while !self.safe_to_rotate() {
                 let throttle_once_duration = Duration::from_secs(1);
+                self.wait_events.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(throttle_once_duration);
                 throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
+            }
+            if !throttle_sleep.is_zero() {
+                self.phase_metrics.rotation_waits.inc();
+                self.phase_metrics
+                    .rotation_wait
+                    .observe(rotation_wait_started.saturating_elapsed().as_secs_f64());
             }
             if !throttle_sleep.is_zero() {
                 RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
@@ -442,7 +517,16 @@ impl WalWriter {
         }
         if let Some(duration) = self.need_throttle() {
             RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+            self.wait_events.fetch_add(1, Ordering::Relaxed);
+            let guard_started = Instant::now();
             std::thread::sleep(duration);
+            let guard_actual = guard_started.saturating_elapsed();
+            self.phase_metrics
+                .guard_actual
+                .observe(guard_actual.as_secs_f64());
+            self.phase_metrics
+                .guard_oversleep
+                .observe(guard_actual.saturating_sub(duration).as_secs_f64());
             throttle_sleep += duration;
         }
         if throttle_sleep > Duration::ZERO {
@@ -454,6 +538,13 @@ impl WalWriter {
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
+        self.byte_counters
+            .uncompressed
+            .inc_by(uncompressed_len as u64);
+        self.byte_counters.aligned.inc_by(aligned_len as u64);
+        // The EOF page is rewritten by the next batch. Count the write-call
+        // bytes separately from the compressed, aligned file-offset advance.
+        self.byte_counters.file_write.inc_by(self.buf.len() as u64);
         self.file_off += aligned_len as u64;
         self.buf.truncate(BATCH_HEADER_SIZE);
 
@@ -913,6 +1004,91 @@ mod tests {
         },
         writer::Version::V2,
     };
+
+    #[test]
+    fn test_wal_guard_publishes_wait_events_without_changing_throttle_decision() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(512 * 1024);
+        cfg.epoch_rotate_len = 4;
+        cfg.write_throttle_duration = tikv_util::config::ReadableDuration::millis(1);
+        let compacted = Arc::new(AtomicU32::new(1));
+        let events = Arc::new(AtomicU64::new(0));
+        let mut writer = super::WalWriter::new(
+            dir.path(),
+            &cfg,
+            compacted.clone(),
+            super::WriterType::CliMode,
+        )
+        .with_wait_observer(events.clone());
+        writer.open_file(4, 0).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, 1, b"k", b"value");
+        writer.write_batch(&wb.into_vector(), false).unwrap();
+        assert_eq!(events.load(SeqCst), 1);
+        compacted.store(2, SeqCst);
+        let mut wb = WriteBatch::new();
+        wb.set_state(1, 1, 1, b"k", b"next-value");
+        writer.write_batch(&wb.into_vector(), false).unwrap();
+        assert_eq!(events.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn test_wal_bytes_distinguish_compression_alignment_and_reused_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(512 * 1024);
+        let mut writer = super::WalWriter::new(
+            dir.path(),
+            &cfg,
+            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            super::WriterType::CliMode,
+        );
+        // Unregistered counters isolate this assertion from concurrent writers
+        // in other engine tests without changing the production constructor.
+        let uncompressed = prometheus::IntCounter::new("test_uncompressed", "bytes").unwrap();
+        let aligned = prometheus::IntCounter::new("test_aligned", "bytes").unwrap();
+        let file_write = prometheus::IntCounter::new("test_file_write", "bytes").unwrap();
+        writer.byte_counters = super::WalWriteByteCounters {
+            uncompressed: uncompressed.clone(),
+            aligned: aligned.clone(),
+            file_write: file_write.clone(),
+        };
+        writer.open_file(1, 0).unwrap();
+        let initial_offset = writer.file_off;
+        let payloads = vec![vec![b'a'; 32], vec![b'b'; 32 * 1024]];
+        let mut logical_bytes = 0;
+        for payload in &payloads {
+            let mut wb = WriteBatch::new();
+            wb.set_state(1, 1, 1, b"k", payload);
+            logical_bytes += wb.estimated_size() as u64;
+            let (_, offset, rotated) = writer.write_batch(&wb.into_vector(), false).unwrap();
+            assert!(!rotated);
+            assert_eq!(uncompressed.get(), logical_bytes);
+            assert_eq!(aligned.get(), offset - initial_offset);
+        }
+        assert!(uncompressed.get() > aligned.get());
+        assert_eq!(aligned.get(), 2 * 4096);
+        assert_eq!(file_write.get(), aligned.get() + 2 * 4096);
+
+        let mut decoded = Vec::new();
+        let mut reader = WalIterator::new(dir.path(), 1, cfg.epoch_rotate_len).unwrap();
+        reader
+            .iterate_write_batch(|wb| {
+                decoded.push(
+                    wb.get_peer(1)
+                        .unwrap()
+                        .states
+                        .get(&b"k"[..])
+                        .unwrap()
+                        .to_vec(),
+                );
+            })
+            .unwrap();
+        assert_eq!(decoded, payloads);
+    }
 
     #[test]
     fn test_dma_buffer() {

@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -20,7 +20,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::{Buf, Bytes};
 use chrono::Utc;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
@@ -84,6 +84,88 @@ impl SplitDependency {
 #[derive(Clone)]
 pub struct RfEngine {
     core: Arc<RfEngineCore>,
+}
+
+/// A lock-free observation of WAL reuse pressure, expressed in epochs.
+///
+/// The epoch fields are sampled separately, not as an atomic pair. This is a
+/// pressure signal, not a replacement for the writer's overwrite safety checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalPressureSnapshot {
+    /// Latest epoch published by the sync persist path or engine recovery.
+    pub current_epoch_id: u32,
+    /// Latest epoch whose compaction and MANIFEST update have completed.
+    pub compacted_epoch_id: u32,
+    /// Effective WAL ring length used by the opened engine.
+    pub epoch_rotate_len: usize,
+    /// Cumulative guard/unsafe-rotation sleep starts across this engine's
+    /// writers.
+    pub wait_events: u64,
+}
+
+impl WalPressureSnapshot {
+    fn load(
+        current_epoch: &AtomicU32,
+        compacted_epoch: &AtomicU32,
+        epoch_rotate_len: usize,
+        wait_events: &AtomicU64,
+    ) -> Self {
+        let compacted_epoch_id = compacted_epoch.load(Ordering::SeqCst);
+        let current_epoch_id = current_epoch.load(Ordering::SeqCst);
+        Self {
+            current_epoch_id,
+            compacted_epoch_id,
+            epoch_rotate_len,
+            wait_events: wait_events.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Number of closed epochs not yet compacted; excludes the open epoch.
+    pub fn pending_compaction_wals(&self) -> u32 {
+        self.current_epoch_id
+            .saturating_sub(self.compacted_epoch_id)
+            .saturating_sub(1)
+    }
+
+    /// Distance to the WAL reuse boundary: `compacted + ring_len - current`,
+    /// clamped to zero. One is the writer's first throttle boundary; zero is
+    /// its stronger throttle/rotation-wait boundary, once startup is complete.
+    /// These are boundaries inferred from published epochs, not live writer
+    /// state or a guarantee that a future rotation is safe.
+    pub fn reuse_headroom(&self) -> usize {
+        self.epoch_rotate_len.saturating_sub(
+            self.current_epoch_id
+                .saturating_sub(self.compacted_epoch_id) as usize,
+        )
+    }
+}
+
+/// A lightweight handle to published WAL epoch progress and the effective ring
+/// length. It does not keep the engine, its file lock, or its workers alive.
+///
+/// After engine shutdown it can retain the last published values. A snapshot
+/// is neither an engine-liveness guarantee nor an overwrite safety check.
+#[derive(Clone)]
+pub struct WalPressureObserver {
+    current_epoch_id: Arc<AtomicU32>,
+    compacted_epoch: Arc<AtomicU32>,
+    epoch_rotate_len: usize,
+    wait_events: Arc<AtomicU64>,
+}
+
+impl WalPressureObserver {
+    /// Samples the same published epochs as
+    /// `RfEngineCore::wal_pressure_snapshot` without locking, cloning
+    /// handles, allocating, or retaining the engine. The separately sampled
+    /// epochs have the same staleness limitations.
+    pub fn snapshot(&self) -> WalPressureSnapshot {
+        WalPressureSnapshot::load(
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+            self.epoch_rotate_len,
+            &self.wait_events,
+        )
+    }
 }
 
 impl Deref for RfEngine {
@@ -153,6 +235,10 @@ pub struct RfEngineCore {
     /// The sync WAL writer.
     pub(crate) writer: Mutex<WalWriterExt>,
 
+    raft_io_batch_observer: OnceLock<Arc<RaftIoBatchObserver>>,
+    /// Late-bound handle for background workers that need the same observer.
+    raft_io_batch_observer_slot: Arc<ArcSwapOption<RaftIoBatchObserver>>,
+
     /// A concurrent map for storing all peers' in-memory state.
     pub(crate) peers: RaftPeers,
 
@@ -195,6 +281,7 @@ pub struct RfEngineCore {
 
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
+    wal_wait_events: Arc<AtomicU64>,
 
     /// Latest successful sync of the async WAL under the primary raft data dir.
     pub(crate) async_wal_sync_success_at_millis: Arc<AtomicU64>,
@@ -286,13 +373,15 @@ impl RfEngineCore {
         let manifest = Manifest::open(dir, engine_id.clone())?;
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
+        let wal_wait_events = Arc::new(AtomicU64::new(0));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
         let writer_type = if cfg.cli_mode {
             WriterType::CliMode
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type)
+            .with_wait_observer(wal_wait_events.clone());
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
@@ -302,7 +391,8 @@ impl RfEngineCore {
                 cfg,
                 compacted_epoch.clone(),
                 writer_type,
-            );
+            )
+            .with_wait_observer(wal_wait_events.clone());
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
                 secondary_writer,
@@ -321,6 +411,8 @@ impl RfEngineCore {
             peers: RaftPeers::new(dir.to_path_buf(), peer_rlog_files.clone()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
+            raft_io_batch_observer: OnceLock::new(),
+            raft_io_batch_observer_slot: Arc::new(ArcSwapOption::empty()),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
@@ -333,6 +425,7 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             async_wal_sync_success_at_millis: Arc::new(AtomicU64::new(0)),
+            wal_wait_events: wal_wait_events.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
@@ -350,7 +443,8 @@ impl RfEngineCore {
             {
                 debug_assert!(en.is_async_wal_enabled());
                 let mut async_wal_writer =
-                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async)
+                        .with_wait_observer(wal_wait_events.clone());
                 async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -409,6 +503,7 @@ impl RfEngineCore {
                 #[cfg(any(test, feature = "testexport"))]
                 compact_force_stop,
                 peer_rlog_files,
+                en.raft_io_batch_observer_slot.clone(),
             );
             if let Some(dfs_statistic) = service_worker.dfs_statistic() {
                 en.dfs_statistics = dfs_statistic
@@ -452,7 +547,10 @@ impl RfEngineCore {
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
         let wb = Arc::new(wb.into_vector());
+        let lock_started = Instant::now();
         let mut writer = self.writer.lock().unwrap();
+        ENGINE_PERSIST_WRITER_LOCK_HISTOGRAM
+            .observe(lock_started.saturating_elapsed().as_secs_f64());
         let old_file_off = writer.get_file_off();
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
         let last_rotation_gap =
@@ -602,10 +700,60 @@ impl RfEngineCore {
             .is_some_and(|hs| !hs.read().unwrap().is_empty())
     }
 
+    /// Observes WAL reuse pressure without acquiring the writer mutex or
+    /// waiting for background work. The ring length is the engine's effective
+    /// value, including any adjustment for existing WAL files during recovery.
+    ///
+    /// Compaction is read first, so progress published between the two loads
+    /// can overstate the backlog rather than pair new compaction with an older
+    /// current epoch. This is still not an atomic snapshot. In particular, the
+    /// current epoch is published after a rotating WAL write returns, so this
+    /// observation can lag a rotation while that write is throttled or blocked.
+    pub fn wal_pressure_snapshot(&self) -> WalPressureSnapshot {
+        WalPressureSnapshot::load(
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+            self.epoch_rotate_len,
+            &self.wal_wait_events,
+        )
+    }
+
+    /// Creates an observer that can outlive this engine without retaining its
+    /// resources. Only the two published epoch counters and ring length are
+    /// retained; snapshots do not report whether the engine is still running.
+    pub fn wal_pressure_observer(&self) -> WalPressureObserver {
+        WalPressureObserver {
+            current_epoch_id: self.current_epoch_id.clone(),
+            compacted_epoch: self.compacted_epoch.clone(),
+            epoch_rotate_len: self.epoch_rotate_len,
+            wait_events: self.wal_wait_events.clone(),
+        }
+    }
+
+    /// Enables observation of this Store's physical Raft IO batches. Call
+    /// before starting the IO worker and bind the same source to the limiter.
+    pub fn enable_raft_io_batch_shadow(&self) -> Arc<RaftIoBatchObserver> {
+        let observer = self
+            .raft_io_batch_observer
+            .get_or_init(Arc::default)
+            .clone();
+        self.raft_io_batch_observer_slot
+            .store(Some(observer.clone()));
+        observer
+    }
+
+    /// Returns the optional local batch observation without retaining the
+    /// engine.
+    pub fn raft_io_batch_observer(&self) -> Option<Arc<RaftIoBatchObserver>> {
+        self.raft_io_batch_observer.get().cloned()
+    }
+
+    /// Observes pending closed WAL epochs, saturating the legacy byte-sized
+    /// result if concurrent epoch progress makes the sampled backlog larger.
     pub fn pending_compaction_wals(&self) -> u8 {
-        (self.current_epoch_id.load(Ordering::SeqCst)
-            - 1
-            - self.compacted_epoch.load(Ordering::SeqCst)) as u8
+        self.wal_pressure_snapshot()
+            .pending_compaction_wals()
+            .min(u8::MAX as u32) as u8
     }
 
     /// Dumps the state of the engine.
@@ -1455,6 +1603,118 @@ mod tests {
             init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry, try_wait,
         },
     };
+
+    #[test]
+    fn test_wal_pressure_snapshot_tracks_compaction_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(16 * 1024);
+        cfg.disable_compaction = true;
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        let observer = engine.wal_pressure_observer();
+
+        // Publish epoch progress through normal, throttle and rotation-wait
+        // boundaries, then let compaction catch up. No WAL guard is changed.
+        for (current, compacted, pending, headroom) in [
+            (1, 0, 0, 3),
+            (10, 9, 0, 3),
+            (11, 9, 1, 2),
+            (12, 9, 2, 1),
+            (13, 9, 3, 0),
+            (14, 9, 4, 0),
+            (14, 13, 0, 3),
+        ] {
+            engine.current_epoch_id.store(current, Ordering::SeqCst);
+            engine.compacted_epoch.store(compacted, Ordering::SeqCst);
+            let pressure = engine.wal_pressure_snapshot();
+            assert_eq!(pressure.current_epoch_id, current);
+            assert_eq!(pressure.compacted_epoch_id, compacted);
+            assert_eq!(pressure.epoch_rotate_len, 4);
+            assert_eq!(pressure.pending_compaction_wals(), pending);
+            assert_eq!(pressure.reuse_headroom(), headroom);
+            assert_eq!(engine.pending_compaction_wals() as u32, pending);
+            assert_eq!(observer.snapshot(), pressure);
+        }
+
+        engine.wal_wait_events.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(observer.snapshot().wait_events, 1);
+        assert_eq!(engine.wal_pressure_snapshot().wait_events, 1);
+
+        // An old compaction sample paired with much newer current progress
+        // stays conservative instead of wrapping the legacy byte-sized API.
+        engine.current_epoch_id.store(300, Ordering::SeqCst);
+        assert_eq!(
+            engine.wal_pressure_snapshot().pending_compaction_wals(),
+            286
+        );
+        assert_eq!(engine.wal_pressure_snapshot().reuse_headroom(), 0);
+        assert_eq!(engine.pending_compaction_wals(), u8::MAX);
+    }
+
+    #[test]
+    fn test_wal_pressure_snapshot_does_not_wait_for_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(16 * 1024);
+        cfg.disable_compaction = true;
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        let writer = engine.writer.lock().unwrap();
+        let reader_engine = engine.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            tx.send((
+                reader_engine.wal_pressure_snapshot(),
+                reader_engine.pending_compaction_wals(),
+            ))
+            .unwrap();
+        });
+
+        // Release the writer before asserting, so a lock regression fails
+        // with a bounded wait instead of leaving a deadlocked test thread.
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        reader.join().unwrap();
+        let (pressure, pending) = result.expect("WAL pressure observation waited for the writer");
+        assert_eq!(pressure.current_epoch_id, 1);
+        assert_eq!(pressure.compacted_epoch_id, 0);
+        assert_eq!(pressure.reuse_headroom(), 3);
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn test_wal_pressure_snapshot_uses_recovered_ring_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(16 * 1024);
+        cfg.disable_compaction = true;
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        assert_eq!(engine.wal_pressure_snapshot().epoch_rotate_len, 4);
+        drop(engine);
+
+        // Existing WAL slots override a different incoming ring length during
+        // config validation; pressure must describe the opened engine's ring.
+        cfg.epoch_rotate_len = 8;
+        cfg.validate(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(cfg.epoch_rotate_len, 4);
+        let reopened = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        assert_eq!(reopened.wal_pressure_snapshot().epoch_rotate_len, 4);
+        assert_eq!(reopened.wal_pressure_snapshot().reuse_headroom(), 3);
+    }
+
+    #[test]
+    fn test_wal_pressure_observer_does_not_retain_engine_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(16 * 1024);
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        let observer = engine.wal_pressure_observer();
+        let pressure = observer.snapshot();
+        let weak_core = Arc::downgrade(&engine.core);
+
+        // Keep the observer while the engine joins its real background workers
+        // and releases its file lock. Reopening must not depend on its lifetime.
+        drop(engine);
+        assert!(weak_core.upgrade().is_none());
+        let reopened = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        assert_eq!(observer.snapshot(), pressure);
+        assert_eq!(reopened.wal_pressure_snapshot(), pressure);
+    }
 
     #[test]
     fn test_rfengine() {

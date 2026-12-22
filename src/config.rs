@@ -2814,6 +2814,17 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self
+            .storage
+            .flow_control
+            .tenant_aware_raft_io_rate_control_enabled
+            && !self.raft_store.io_worker_keyspace_fairness
+        {
+            return Err(
+                "storage.flow-control.tenant-aware-raft-io-rate-control-enabled requires raftstore.io-worker-keyspace-fairness"
+                    .into(),
+            );
+        }
         if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {
@@ -6345,6 +6356,23 @@ mod tests {
                 .to_string()
                 .contains("grpc_keepalive_time is too small")
         );
+    }
+
+    #[test]
+    fn test_tenant_raft_io_feedback_requires_io_fairness() {
+        let mut cfg = TikvConfig::default();
+        cfg.storage
+            .flow_control
+            .tenant_aware_raft_io_rate_control_enabled = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("requires raftstore.io-worker-keyspace-fairness"),
+            "{}",
+            err
+        );
+
+        cfg.raft_store.io_worker_keyspace_fairness = true;
+        cfg.validate().unwrap();
     }
 
     #[test]
