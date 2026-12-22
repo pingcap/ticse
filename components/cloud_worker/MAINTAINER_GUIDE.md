@@ -501,6 +501,8 @@ Admission ends when the limiter grants the permit. Worker handle time includes
 the initial pool wait. Cumulative queue wait also covers later rescheduling and
 can overlap execution, so adding it to the stage durations double counts time.
 For remote DAGs dispatch ends when the HTTP task receives the full body.
+It includes retry backoff. `dispatch_backoff_nanos` sums the selected delays
+for network errors and retryable 503s, excluding any wait to resume after expiry.
 Decode total runs from that point until the caller has the decoded result.
 It includes the body copy, result delivery and caller rescheduling. Decode
 wait covers only task submission to decoder start and is zero for direct

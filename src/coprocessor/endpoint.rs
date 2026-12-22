@@ -4225,6 +4225,47 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_dag_reports_backoff_only_for_retried_requests() {
+        let mut response = coppb::Response::default();
+        response.set_data(b"ok".to_vec());
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::SERVICE_UNAVAILABLE, b"busy".to_vec()),
+                (http::StatusCode::OK, response.write_to_bytes().unwrap()),
+            ],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let copr = remote_dag_test_endpoint(&engine, &worker);
+        let _scope = TestTrackerScope::new();
+        let request = || {
+            let req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            block_on(copr.parse_and_handle_unary_request(req, None))
+        };
+
+        // The first 503 schedules a jittered delay before the successful retry.
+        let retried = request();
+        assert_eq!(retried.get_data(), b"ok");
+        let details = retried
+            .get_exec_details_v2()
+            .get_remote_coprocessor_details();
+        assert_eq!(details.get_attempts(), 2);
+        let backoff = Duration::from_nanos(details.get_dispatch_backoff_nanos());
+        assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&backoff));
+        assert!(details.get_dispatch_nanos() >= details.get_dispatch_backoff_nanos());
+
+        // The worker now succeeds immediately. No delay carries over.
+        let first_try = request();
+        assert_eq!(first_try.get_data(), b"ok");
+        let details = first_try
+            .get_exec_details_v2()
+            .get_remote_coprocessor_details();
+        assert_eq!(details.get_attempts(), 1);
+        assert_eq!(details.get_dispatch_backoff_nanos(), 0);
+        assert_eq!(worker.bodies("/coprocessor").len(), 3);
+    }
+
+    #[test]
     fn test_remote_error_uses_store_metrics_only_when_worker_omits_v2() {
         let mut error = coppb::Response::default();
         error.set_other_error("worker error".to_owned());

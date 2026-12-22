@@ -136,6 +136,8 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
 struct RemoteDispatchRetryState {
     retryable_errors: usize,
     consecutive_remote_network_errors: usize,
+    /// Sum of the selected delays, excluding scheduling after each timer fires.
+    backoff: Duration,
 }
 
 impl RemoteDispatchRetryState {
@@ -150,6 +152,18 @@ impl RemoteDispatchRetryState {
 
     fn should_fallback_to_local(&self) -> bool {
         self.consecutive_remote_network_errors >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS
+    }
+
+    /// Count only delays followed by a retry. A deadline can end the request
+    /// before the next attempt is due.
+    async fn wait_for_retry(&mut self, delay: Duration, remaining: Duration) -> Result<()> {
+        if remaining <= delay {
+            sleep_async(remaining).await;
+            return Err(Error::DeadlineExceeded);
+        }
+        sleep_async(delay).await;
+        self.backoff += delay;
+        Ok(())
     }
 }
 
@@ -1383,9 +1397,11 @@ impl RemoteDagDispatcher {
         }
     }
 
-    /// Returns the worker response and number of attempts including the final
-    /// send.
-    async fn dispatch(&self, req_body: Bytes) -> Result<(RemoteResponse, u64)> {
+    /// Returns the worker response and the retries that preceded it.
+    async fn dispatch(
+        &self,
+        req_body: Bytes,
+    ) -> Result<(RemoteResponse, RemoteDispatchRetryState)> {
         let deadline = self.deadline;
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
@@ -1407,7 +1423,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok((data, retry_state.retryable_errors as u64 + 1)),
+                Ok(data) => return Ok((data, retry_state)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1435,11 +1451,7 @@ impl RemoteDagDispatcher {
                             .unwrap_or(RETRY_MAX_DELAY),
                         _ => unreachable!(),
                     };
-                    if dur_left <= delay {
-                        sleep_async(dur_left).await;
-                        return Err(Error::DeadlineExceeded);
-                    }
-                    sleep_async(delay).await;
+                    retry_state.wait_for_retry(delay, dur_left).await?;
                 }
                 Err(err) => return Err(err),
             }
@@ -1465,7 +1477,7 @@ impl RequestHandler for RemoteDagDispatcher {
         let request_bytes = req_body.len() as u64;
         let dispatch_start = Instant::now();
         match self.dispatch(req_body).await {
-            Ok((response, attempts)) => {
+            Ok((response, retries)) => {
                 let received_at = response.received_at;
                 let memory_size = response.body.capacity();
                 let response_body_bytes = response.body.len() as u64;
@@ -1507,7 +1519,8 @@ impl RequestHandler for RemoteDagDispatcher {
                 remote.set_dispatch_nanos(duration_to_ns(
                     received_at.saturating_duration_since(dispatch_start),
                 ));
-                remote.set_attempts(attempts);
+                remote.set_dispatch_backoff_nanos(duration_to_ns(retries.backoff));
+                remote.set_attempts(retries.retryable_errors as u64 + 1);
                 remote.set_response_decode_total_nanos(duration_to_ns(decode_total));
                 remote.set_response_decode_wait_nanos(duration_to_ns(decode_timing.wait));
                 remote.set_response_decode_run_nanos(duration_to_ns(decode_timing.run));
@@ -2639,6 +2652,24 @@ mod tests {
         assert!(!should_fallback_to_local(&Error::Other(
             "remote execution failed".to_owned()
         )));
+    }
+
+    #[test]
+    fn test_remote_dispatch_backoff_sums_retries_and_excludes_deadline_wait() {
+        use futures::executor::block_on;
+
+        let mut retries = RemoteDispatchRetryState::default();
+        let remaining = Duration::from_secs(1);
+        block_on(retries.wait_for_retry(Duration::from_millis(1), remaining)).unwrap();
+        block_on(retries.wait_for_retry(Duration::from_millis(2), remaining)).unwrap();
+        assert_eq!(retries.backoff, Duration::from_millis(3));
+
+        let last = Duration::from_millis(1);
+        assert!(matches!(
+            block_on(retries.wait_for_retry(last, last)),
+            Err(Error::DeadlineExceeded)
+        ));
+        assert_eq!(retries.backoff, Duration::from_millis(3));
     }
 
     #[test]

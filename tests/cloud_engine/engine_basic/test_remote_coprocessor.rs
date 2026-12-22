@@ -705,6 +705,7 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
     );
     assert!(remote.get_dispatch_nanos() > 0, "{:?}", remote);
     assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
+    assert_eq!(remote.get_dispatch_backoff_nanos(), 0, "{:?}", remote);
     assert!(remote.get_lock_check_nanos() > 0, "{:?}", remote);
     assert!(remote.get_memtable_export_nanos() > 0, "{:?}", remote);
     assert!(

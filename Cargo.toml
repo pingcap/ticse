@@ -242,7 +242,7 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 # kvproto at the same time.
 # After the PR to kvproto is merged, remember to comment this out and run `cargo update -p kvproto`.
 [patch.'https://github.com/pingcap/kvproto']
-kvproto = { git = "https://github.com/hujiatao0/kvproto", rev = "4e7dee3e172fb0405d552e8af808d4589fcc65fd" }
+kvproto = { git = "https://github.com/hujiatao0/kvproto", rev = "3e4af60aabe9c35e6719eff3fc9a7dab9f6c4173" }
 
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md
