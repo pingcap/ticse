@@ -1588,9 +1588,15 @@ mod tests {
         config.ia.tenant_memory_admission = true;
         assert_eq!(config.disk_ia_reservation().unwrap(), 6 << 30);
         config.memory_upper_threshold = ReadableSize::gb(6).into();
-        assert!(config.disk_ia_reservation().is_err());
+        assert_eq!(
+            config.disk_ia_reservation().unwrap_err(),
+            "disk IA reservation leaves no worker request budget"
+        );
         config.ia_segment_store = IaSegmentStore::Memory;
-        assert!(config.disk_ia_reservation().is_err());
+        assert_eq!(
+            config.disk_ia_reservation().unwrap_err(),
+            "tenant-memory-admission requires disk IA"
+        );
     }
 
     #[test]
