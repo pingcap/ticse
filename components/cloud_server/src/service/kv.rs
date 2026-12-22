@@ -1984,6 +1984,57 @@ fn response_batch_commands_request<F, T>(
     poll_future_notify(task);
 }
 
+pub(crate) fn split_region_future<T: RaftStoreRouter>(
+    ch: &T,
+    mut req: SplitRegionRequest,
+    peer: String,
+) -> BoxFuture<'static, ServerResult<SplitRegionResponse>> {
+    let region_id = req.get_context().get_region_id();
+    let (cb, f) = paired_future_callback();
+    let mut split_keys = if !req.get_split_key().is_empty() {
+        vec![Key::from_raw(req.get_split_key()).into_encoded()]
+    } else {
+        req.take_split_keys()
+            .into_iter()
+            .map(|x| Key::from_raw(&x).into_encoded())
+            .collect()
+    };
+    split_keys.sort();
+    let req = CasualMessage::SplitRegion {
+        region_epoch: req.take_context().take_region_epoch(),
+        split_keys,
+        callback: Callback::write(cb),
+        source: SplitSource::Peer(peer),
+    };
+    ch.send_casual_msg(region_id, req);
+
+    Box::pin(async move {
+        let mut res = f.await?;
+        let mut resp = SplitRegionResponse::default();
+        if let Some(key_errs) = res.key_errors {
+            resp.set_errors(key_errs.into());
+        } else if res.response.get_header().has_error() {
+            resp.set_region_error(res.response.mut_header().take_error());
+        } else {
+            let admin_resp = res.response.mut_admin_response();
+            let regions: Vec<_> = admin_resp.mut_splits().take_regions().into();
+            if regions.len() < 2 {
+                resp.mut_region_error().set_message(format!(
+                    "Internal Error: invalid response: {:?}",
+                    admin_resp
+                ));
+            } else {
+                if regions.len() == 2 {
+                    resp.set_left(regions[0].clone());
+                    resp.set_right(regions[1].clone());
+                }
+                resp.set_regions(regions.into());
+            }
+        }
+        Ok(resp)
+    })
+}
+
 fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     batcher: &mut Option<ReqBatcher>,
     storage: &Storage<RaftKv, L, F>,

@@ -35,7 +35,8 @@ use hyper::{Body, Request, Response, rt::Executor, server::conn::Http, service::
 use kvproto::{
     kvrpcpb::{
         BatchGetRequest, BatchGetResponse, GetRequest, GetResponse, MvccGetByKeyRequest,
-        MvccGetByKeyResponse, StoreSafeTsRequest, StoreSafeTsResponse,
+        MvccGetByKeyResponse, SplitRegionRequest, SplitRegionResponse, StoreSafeTsRequest,
+        StoreSafeTsResponse,
     },
     tikvpb::{BatchCommandsRequest, BatchCommandsResponse},
 };
@@ -104,7 +105,12 @@ struct Extras {
     seq: Arc<std::sync::atomic::AtomicU64>,
     interval: Option<std::time::Duration>,
     load: Arc<ThreadLoadPool>,
+    split_region: Arc<SplitRegionFn>,
 }
+
+type SplitRegionFn = dyn Fn(SplitRegionRequest, String) -> BoxFuture<'static, Result<SplitRegionResponse, Status>>
+    + Send
+    + Sync;
 
 struct Batch<L: LockManager, F: KvFormat>(Arc<Reads<L, F>>);
 
@@ -242,6 +248,21 @@ impl Decoder for HealthCodec {
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<HealthReq>, Status> {
         let _ = src.copy_to_bytes(src.remaining());
         Ok(Some(HealthReq))
+    }
+}
+
+struct SplitUnary<L: LockManager, F: KvFormat>(Arc<Reads<L, F>>);
+
+impl<L: LockManager, F: KvFormat> UnaryService<SplitRegionRequest> for SplitUnary<L, F> {
+    type Response = SplitRegionResponse;
+    type Future = BoxFuture<'static, Result<tonic::Response<SplitRegionResponse>, Status>>;
+
+    fn call(&mut self, req: tonic::Request<SplitRegionRequest>) -> Self::Future {
+        let f = {
+            let extra = self.0.extra.lock().unwrap();
+            (extra.split_region.clone())(req.into_inner(), self.0.peer.clone())
+        };
+        Box::pin(async move { f.await.map(tonic::Response::new) })
     }
 }
 
@@ -399,6 +420,11 @@ async fn dispatch<L: LockManager, F: KvFormat>(
                 .unary(Unary(reads), req)
                 .await
         }
+        "/tikvpb.Tikv/SplitRegion" => {
+            Grpc::new(Wire::<SplitRegionRequest, SplitRegionResponse>(PhantomData))
+                .unary(SplitUnary(reads), req)
+                .await
+        }
         "/tikvpb.Tikv/KvBatchGet" => {
             TRIAL_REQUESTS
                 .with_label_values(&[reads.listener, "unary_batch"])
@@ -531,7 +557,7 @@ fn trial_bind_host() -> io::Result<IpAddr> {
 }
 
 impl Trial {
-    pub(crate) fn prepare<T: super::RaftStoreRouter, L: LockManager, F: KvFormat>(
+    pub(crate) fn prepare<T: super::RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
     ) -> io::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
@@ -569,6 +595,11 @@ impl Trial {
         let trial = bind(port + 1)?;
         let storage = service.storage.clone();
         let admission = service.txn_protocol_admission.clone();
+        let ch = service.ch.clone();
+        let split_region: Arc<SplitRegionFn> = Arc::new(move |req, peer| {
+            let fut = super::split_region_future(&ch, req, peer);
+            Box::pin(async move { fut.await.map_err(|e| Status::internal(format!("split region: {e:?}"))) })
+        });
         let extra = Extras {
             copr: service.copr.clone(),
             enable: service.enable_req_batch,
@@ -577,6 +608,7 @@ impl Trial {
             seq: service.health_feedback_seq.clone(),
             interval: service.health_feedback_interval,
             load: service.grpc_thread_load.clone(),
+            split_region,
         };
         let (start, ready) = oneshot::channel();
         let (stop, exit) = oneshot::channel();

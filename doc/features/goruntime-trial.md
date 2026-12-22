@@ -70,10 +70,15 @@ same tonic codec and dispatch on Tokio. Comparing those ports isolates
 executor and socket handling changes. Comparing against grpcio also
 changes the RPC implementation.
 
-Both trial ports support KvGet, KvBatchGet, MvccGetByKey, GetStoreSafeTS
-and BatchCommands. The latter reuses TiCSE's request handlers, batcher,
-response IDs and health feedback. It does not implement grpcio's codec
-offload, proxy or full RPC surface. Unsupported methods return UNIMPLEMENTED.
+Both trial ports support KvGet, KvBatchGet, MvccGetByKey, GetStoreSafeTS,
+SplitRegion, the gRPC health check (`/grpc.health.v1.Health/Check`) and
+BatchCommands. The health check replies `SERVING` because TiDB client-go
+probes store addresses and treats UNIMPLEMENTED as an unreachable store;
+SplitRegion is needed during TiDB startup/bootstrap table splitting.
+BatchCommands reuses TiCSE's request handlers, batcher, response IDs and
+health feedback. The trial endpoints still omit grpcio's codec offload,
+proxy forwarding and the rest of the full RPC surface; other methods return
+UNIMPLEMENTED.
 Storage workers and Raft keep their existing execution model.
 
 The scheduler subset under `vendor/tidb-goruntime` comes from
