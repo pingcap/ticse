@@ -260,7 +260,8 @@ impl<L: LockManager, F: KvFormat> UnaryService<SplitRegionRequest> for SplitUnar
     fn call(&mut self, req: tonic::Request<SplitRegionRequest>) -> Self::Future {
         let f = {
             let extra = self.0.extra.lock().unwrap();
-            (extra.split_region.clone())(req.into_inner(), self.0.peer.clone())
+            let split_region = extra.split_region.clone();
+            split_region.as_ref()(req.into_inner(), self.0.peer.clone())
         };
         Box::pin(async move { f.await.map(tonic::Response::new) })
     }
@@ -595,9 +596,14 @@ impl Trial {
         let trial = bind(port + 1)?;
         let storage = service.storage.clone();
         let admission = service.txn_protocol_admission.clone();
-        let ch = service.ch.clone();
+        // RaftStoreRouter is Send + Clone but not necessarily Sync; keep the
+        // router behind a mutex so the callback object can stay Send + Sync.
+        let ch = Arc::new(Mutex::new(service.ch.clone()));
         let split_region: Arc<SplitRegionFn> = Arc::new(move |req, peer| {
-            let fut = super::split_region_future(&ch, req, peer);
+            let fut = {
+                let guard = ch.lock().unwrap();
+                super::split_region_future(&*guard, req, peer)
+            };
             Box::pin(async move { fut.await.map_err(|e| Status::internal(format!("split region: {e:?}"))) })
         });
         let extra = Extras {
