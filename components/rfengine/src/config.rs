@@ -363,6 +363,13 @@ pub(crate) fn wal_file_count(dir: &Path) -> usize {
     count
 }
 
+#[cfg(feature = "testexport")]
+impl Config {
+    pub fn set_max_batch_size_for_test(&mut self, limit: ReadableSize) {
+        self.max_batch_size = limit;
+    }
+}
+
 #[cfg(test)]
 impl Config {
     pub(crate) fn new(target_file_size: usize) -> Self {

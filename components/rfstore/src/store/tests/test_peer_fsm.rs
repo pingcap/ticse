@@ -1971,7 +1971,182 @@ fn test_raft_io_reorder_marks_inline_mvcc_origin_not_log_type() {
     mark_shutdown();
 }
 
-fn follower_append_ready(fsm: &mut PeerFsm, entries: Vec<Entry>) -> raft::Ready {
+#[test]
+fn test_raft_io_reorder_proposal_rechecks_shared_ssts_after_split() {
+    use kvengine::{FileMeta, ShardRange, dfs::FileType};
+
+    let mut parent = ShardMeta::default();
+    parent.id = 1;
+    parent.ver = 1;
+    parent.range = ShardRange::new(b"", b"z");
+    // Both SST bounds are inclusive. Ending at m crosses the split, while
+    // starting at m is local to the right child.
+    for (id, level, start, end) in [
+        (60, 0, b"b", b"h"),
+        (61, 0, b"b", b"q"),
+        (62, 1, b"b", b"h"),
+        (63, 1, b"b", b"m"),
+        (64, 0, b"m", b"q"),
+        (65, 1, b"m", b"x"),
+    ] {
+        parent.add_file(
+            id,
+            FileMeta {
+                level,
+                smallest: start.to_vec().into(),
+                biggest: end.to_vec().into(),
+                ..Default::default()
+            },
+        );
+    }
+    let mut split = kvenginepb::Split::default();
+    split.mut_keys().push(b"m".to_vec());
+    for id in [1, 2] {
+        let mut props = kvenginepb::Properties::default();
+        props.shard_id = id;
+        split.mut_new_shards().push(props);
+    }
+    let mut children = parent.apply_split(&split, 10, 5);
+    let mut left = children.remove(0);
+    let mut right = children.pop().unwrap();
+    for child in [&mut left, &mut right] {
+        let mut flush = kvengine::new_change_set(child.id, child.ver);
+        flush.set_initial_flush(child.to_change_set().take_snapshot());
+        child.apply_initial_flush(&flush);
+        assert!(child.initial_flushed());
+    }
+    for id in [61, 63] {
+        assert!(left.all_files().contains_key(&id) && right.all_files().contains_key(&id));
+    }
+
+    // Inject bad metadata after the split so filtering at split time cannot
+    // hide a missing check at proposal time. The left range starts at the
+    // empty key, so containment alone would admit a missing lower bound.
+    for (id, file_type, smallest, biggest) in [
+        (66, FileType::Blob, &b"b"[..], &b"h"[..]),
+        (67, FileType::Sst, b"", b"h"),
+        (68, FileType::Sst, b"h", b"b"),
+        (69, FileType::Sst, b"b", b""),
+    ] {
+        left.add_file(
+            id,
+            FileMeta {
+                file_type,
+                smallest: smallest.to_vec().into(),
+                biggest: biggest.to_vec().into(),
+                ..Default::default()
+            },
+        );
+    }
+    assert_compaction_markers(
+        left,
+        &[
+            (&[60], &[62], true),
+            (&[61], &[62], false),
+            (&[60], &[63], false),
+            (&[60], &[99], false),
+            (&[99], &[62], false),
+            (&[60, 66], &[62], false),
+            (&[67], &[62], false),
+            (&[68], &[62], false),
+            (&[69], &[62], false),
+        ],
+    );
+    assert_compaction_markers(
+        right,
+        &[
+            (&[64], &[65], true),
+            (&[64, 61], &[65], false),
+            (&[64], &[65, 63], false),
+        ],
+    );
+}
+
+fn assert_compaction_markers(meta: ShardMeta, cases: &[(&[u64], &[u64], bool)]) {
+    let follower_meta = meta.clone();
+    set_properties(Some(GroupProperties::default()));
+    let mut region = initial_region(1, meta.id, 1);
+    if !meta.range.outer_start.is_empty() {
+        region.set_start_key(encode_bytes(&meta.range.outer_start));
+    }
+    region.set_end_key(encode_bytes(&meta.range.outer_end));
+    region.mut_region_epoch().set_version(meta.ver);
+    let (mut fsm, mut ctx, _dir) = build_test_env_with_region_and_role(
+        TestConfig::default(),
+        region.clone(),
+        metapb::PeerRole::Voter,
+    );
+    ctx.cfg.io_worker_keyspace_fairness = true;
+    fsm.peer.mut_store().shard_meta = Some(meta);
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+
+    // Simulate a producer that declares every rewrite local.
+    let mut inbox = Vec::new();
+    for &(top, bottom, _) in cases {
+        let mut cs = kvengine::new_change_set(region.id, region.get_region_epoch().version);
+        let comp = cs.mut_compaction();
+        comp.size_driven_rewrite = true;
+        comp.mut_top_deletes().extend_from_slice(top);
+        comp.mut_bottom_deletes().extend_from_slice(bottom);
+        comp.mut_table_creates().push(TableCreate {
+            id: 70,
+            level: 1,
+            ..Default::default()
+        });
+        inbox.push(Box::new(PeerMsg::GenerateEngineChangeSet(
+            cs,
+            Callback::None,
+        )));
+    }
+    PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut inbox);
+    let ready = fsm.peer.raft_group.ready();
+    assert_eq!(ready.entries().len(), cases.len());
+    for (entry, &(top, bottom, eligible)) in ready.entries().iter().zip(cases) {
+        let mut expected = ProposalContext::PRE_PROCESS;
+        if eligible {
+            expected.insert(ProposalContext::MAINTENANCE_CANDIDATE);
+        }
+        assert_eq!(
+            entry.get_context(),
+            expected.to_vec(),
+            "region {}, inputs {top:?}, {bottom:?}",
+            region.id
+        );
+        // Old leaders can attach 0x88 to shared or invalid inputs. The new
+        // follower must recheck every file locally, even with fairness enabled.
+        for enabled in [false, true] {
+            let (mut follower, mut follower_ctx, _follower_dir) =
+                build_test_env_with_region_and_role(
+                    TestConfig::default(),
+                    region.clone(),
+                    metapb::PeerRole::Voter,
+                );
+            follower.peer.mut_store().shard_meta = Some(follower_meta.clone());
+            follower_ctx.cfg.io_worker_keyspace_fairness = enabled;
+            let mut old_entry = entry.clone();
+            old_entry.index = follower.peer.get_store().last_index() + 1;
+            old_entry.term = follower.peer.term() + 1;
+            old_entry.context = (ProposalContext::PRE_PROCESS
+                | ProposalContext::MAINTENANCE_CANDIDATE)
+                .to_vec()
+                .into();
+            let mut follower_ready =
+                follower_append_ready(&mut follower, &mut follower_ctx, vec![old_entry]);
+            let preprocessed = follower.peer.last_applying_idx;
+            follower.peer.mut_store().handle_raft_ready(
+                &mut follower_ctx,
+                &mut follower_ready,
+                preprocessed,
+            );
+            assert_eq!(follower_ctx.persist.is_barrier(), !enabled || !eligible);
+            assert!(!follower_ctx.persist.is_empty());
+        }
+    }
+    mark_shutdown();
+}
+
+fn follower_append(fsm: &PeerFsm, entries: Vec<Entry>) -> raft_proto::eraftpb::Message {
     let store = fsm.peer.get_store();
     let mut append = raft_proto::eraftpb::Message::default();
     append.set_msg_type(MessageType::MsgAppend);
@@ -1982,11 +2157,69 @@ fn follower_append_ready(fsm: &mut PeerFsm, entries: Vec<Entry>) -> raft::Ready 
     append.set_log_term(store.last_term());
     append.set_commit(store.commit_index());
     append.set_entries(entries.into());
-    fsm.peer.raft_group.step(append).unwrap();
+    append
+}
+
+fn follower_append_ready(
+    fsm: &mut PeerFsm,
+    ctx: &mut RaftContext,
+    entries: Vec<Entry>,
+) -> raft::Ready {
+    let append = follower_append(fsm, entries);
+    fsm.peer.step(ctx, append).unwrap();
     let ready = fsm.peer.raft_group.ready();
     assert!(!ready.entries().is_empty());
     assert!(ready.committed_entries().is_empty());
     ready
+}
+
+#[test]
+fn test_raft_io_reorder_rejects_multibyte_context_before_raft_step() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    let term = fsm.peer.term();
+    let last = fsm.peer.get_store().last_index();
+    let valid = Entry {
+        index: last + 1,
+        term: term + 1,
+        context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
+        ..Default::default()
+    };
+    // Reject the entire message, even when only the last entry would lose a
+    // context byte in the WAL. A retry with a valid context must still work.
+    for enabled in [false, true] {
+        ctx.cfg.io_worker_keyspace_fairness = enabled;
+        let invalid = [0x20, 0x30, 0x40, 0x50, 0x88, 0]
+            .iter()
+            .copied()
+            .map(|suffix| Entry {
+                index: last + 2,
+                context: vec![0x11, suffix].into(),
+                ..valid.clone()
+            })
+            .chain([Entry {
+                index: last + 2,
+                term: u64::from(u32::MAX) + 1,
+                ..valid.clone()
+            }]);
+        for invalid in invalid {
+            for ty in [MessageType::MsgAppend, MessageType::MsgPropose] {
+                let mut msg = follower_append(&fsm, vec![valid.clone(), invalid.clone()]);
+                msg.set_msg_type(ty);
+                let err = fsm.peer.step(&mut ctx, msg).unwrap_err();
+                assert!(
+                    err.to_string().contains("unsupported Raft WAL entry"),
+                    "{}",
+                    err
+                );
+                assert_eq!(fsm.peer.term(), term);
+                assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last);
+            }
+        }
+    }
+    let ready = follower_append_ready(&mut fsm, &mut ctx, vec![valid.clone()]);
+    assert_eq!(ready.entries(), &[valid]);
+    mark_shutdown();
 }
 
 #[test]
@@ -2009,7 +2242,6 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
             false,
             true,
         ),
-        (vec![vec![0, allow]], false, true),
         (vec![vec![], vec![allow]], false, true),
         (vec![vec![allow], vec![]], false, true),
         (vec![vec![allow]], true, true),
@@ -2043,7 +2275,7 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
                 entry
             })
             .collect();
-        let mut ready = follower_append_ready(&mut fsm, entries);
+        let mut ready = follower_append_ready(&mut fsm, &mut raft_ctx, entries);
         assert_eq!(ready.entries().len(), contexts.len());
         let preprocessed = fsm.peer.last_applying_idx;
         fsm.peer
@@ -2071,13 +2303,186 @@ fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
     let mut entry = Entry::default();
     entry.set_index(fsm.peer.get_store().last_index() + 1);
     entry.set_term(fsm.peer.term() + 1);
-    let mut ready = follower_append_ready(&mut fsm, vec![entry]);
+    let mut ready = follower_append_ready(&mut fsm, &mut raft_ctx, vec![entry]);
     let preprocessed = fsm.peer.last_applying_idx;
     fsm.peer
         .mut_store()
         .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
     assert!(raft_ctx.persist.is_barrier());
     assert!(!raft_ctx.persist.is_empty());
+    mark_shutdown();
+}
+
+fn marked_follower_flush(fsm: &PeerFsm, index: u64) -> Entry {
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+    cs.mut_flush().version = meta.base_version + meta.data_sequence + 1;
+    cs.mut_flush().mut_l0_create().id = 60;
+    Entry {
+        index,
+        term: fsm.peer.term() + 1,
+        context: (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+            .to_vec()
+            .into(),
+        data: engine_meta_request(fsm, &cs)
+            .write_to_bytes()
+            .unwrap()
+            .into(),
+        ..Default::default()
+    }
+}
+
+// Complete an earlier uncommitted append so the next Ready can independently
+// exercise either a log overwrite or a commit without a new append.
+fn persist_follower_append(fsm: &mut PeerFsm, ctx: &mut RaftContext, mut ready: raft::Ready) {
+    let ready_number = ready.number();
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(ctx, &mut ready, preprocessed);
+    let mut appended = std::mem::take(&mut ctx.persist);
+    ctx.global
+        .engines
+        .raft
+        .write(std::mem::take(appended.unclassified_writes()))
+        .unwrap();
+    fsm.peer.raft_group.advance_append_async(ready);
+    fsm.peer.raft_group.on_persist_ready(ready_number);
+}
+
+#[derive(Clone, Copy)]
+enum FollowerMaintenanceState {
+    Stable,
+    PreprocessedEpochAhead,
+    ApplyingSnapshot,
+    Destroying,
+    PendingMerge,
+}
+
+impl FollowerMaintenanceState {
+    fn enter(self, fsm: &mut PeerFsm, ctx: &mut RaftContext) {
+        match self {
+            Self::Stable => {}
+            Self::PreprocessedEpochAhead => {
+                // Apply still sees the old Region. The flush remains valid for
+                // its shard version, so only the preprocessed epoch vetoes it.
+                let mut preprocessed = fsm.peer.region().clone();
+                preprocessed.mut_region_epoch().version += 1;
+                fsm.peer.mut_store().preprocessed_region = Some(preprocessed);
+            }
+            Self::ApplyingSnapshot => fsm.peer.mut_store().snap_state = SnapState::Applying,
+            Self::Destroying => {
+                assert!(ctx.global.destroying.insert(fsm.peer.region().id));
+            }
+            Self::PendingMerge => fsm.peer.pending_merge_state = Some(Default::default()),
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::stable(FollowerMaintenanceState::Stable, false)]
+#[case::overwrite(FollowerMaintenanceState::Stable, true)]
+#[case::preprocessed_epoch(FollowerMaintenanceState::PreprocessedEpochAhead, false)]
+#[case::applying_snapshot(FollowerMaintenanceState::ApplyingSnapshot, false)]
+#[case::destroying(FollowerMaintenanceState::Destroying, false)]
+fn test_raft_io_reorder_follower_maintenance_append_checks_local_state(
+    #[case] state: FollowerMaintenanceState,
+    #[case] overwrite: bool,
+) {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    ctx.cfg.io_worker_keyspace_fairness = true;
+    let last_index = fsm.peer.get_store().last_index();
+    let last_term = fsm.peer.get_store().last_term();
+    let index = last_index + 1;
+    if overwrite {
+        let previous = Entry {
+            index,
+            term: fsm.peer.term() + 1,
+            ..Default::default()
+        };
+        let ready = follower_append_ready(&mut fsm, &mut ctx, vec![previous.clone()]);
+        persist_follower_append(&mut fsm, &mut ctx, ready);
+        assert_eq!(
+            ctx.global
+                .engines
+                .raft
+                .get_raft_entry(fsm.peer.peer_id(), index),
+            Some(previous)
+        );
+    }
+
+    let entry = marked_follower_flush(&fsm, index);
+    let mut append = follower_append(&fsm, vec![entry.clone()]);
+    if overwrite {
+        // The higher-term append replaces the old uncommitted suffix.
+        append.set_index(last_index);
+        append.set_log_term(last_term);
+    }
+    fsm.peer.step(&mut ctx, append).unwrap();
+    let mut ready = fsm.peer.raft_group.ready();
+    assert_eq!(ready.entries(), std::slice::from_ref(&entry));
+    assert!(ready.committed_entries().is_empty());
+    state.enter(&mut fsm, &mut ctx);
+    let preprocessed = fsm.peer.last_applying_idx;
+    fsm.peer
+        .mut_store()
+        .handle_raft_ready(&mut ctx, &mut ready, preprocessed);
+    assert_eq!(
+        ctx.persist.is_barrier(),
+        overwrite || !matches!(state, FollowerMaintenanceState::Stable),
+        "follower maintenance append must respect the local ordering guard",
+    );
+    assert_eq!(
+        ctx.persist
+            .raft_logs()
+            .map(rfengine::RaftLogOp::to_entry)
+            .collect::<Vec<_>>(),
+        [entry]
+    );
+    mark_shutdown();
+}
+
+#[rstest::rstest]
+#[case::stable(FollowerMaintenanceState::Stable)]
+#[case::preprocessed_epoch(FollowerMaintenanceState::PreprocessedEpochAhead)]
+#[case::pending_merge(FollowerMaintenanceState::PendingMerge)]
+#[case::destroying(FollowerMaintenanceState::Destroying)]
+fn test_raft_io_reorder_follower_maintenance_commit_rechecks_local_state(
+    #[case] state: FollowerMaintenanceState,
+) {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    ctx.cfg.io_worker_keyspace_fairness = true;
+    ctx.cfg.enable_kv_engine_meta_diff = false;
+    let entry = marked_follower_flush(&fsm, fsm.peer.get_store().last_index() + 1);
+    let ready = follower_append_ready(&mut fsm, &mut ctx, vec![entry.clone()]);
+    persist_follower_append(&mut fsm, &mut ctx, ready);
+
+    // Keep the payload and its committed index unchanged. Only the local
+    // transition occurs between the uncommitted append and this heartbeat.
+    state.enter(&mut fsm, &mut ctx);
+    let mut heartbeat = raft_proto::eraftpb::Message::default();
+    heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+    heartbeat.set_from(2);
+    heartbeat.set_to(fsm.peer.peer_id());
+    heartbeat.set_term(entry.term);
+    heartbeat.set_commit(entry.index);
+    fsm.peer.step(&mut ctx, heartbeat).unwrap();
+    let mut ready = fsm.peer.raft_group.ready();
+    assert!(ready.entries().is_empty());
+    assert_eq!(ready.committed_entries(), std::slice::from_ref(&entry));
+    fsm.peer
+        .handle_raft_committed_entries(&mut ctx, ready.take_committed_entries(), None);
+
+    assert_eq!(
+        ctx.persist.is_barrier(),
+        !matches!(state, FollowerMaintenanceState::Stable),
+        "commit-only maintenance must recheck the local ordering guard",
+    );
+    let meta = load_engine_meta_from_wb(&ctx.persist, ctx.store_id(), fsm.peer.peer_id()).unwrap();
+    assert_eq!(meta.seq, entry.index);
+    assert!(ctx.persist.raft_logs().next().is_none());
     mark_shutdown();
 }
 
@@ -2142,19 +2547,8 @@ fn test_raft_io_reorder_committed_only_ready_and_duplicate_keep_barrier() {
         );
 
         // Persist the uncommitted entry before any metadata preprocessing occurs.
-        let mut ready = follower_append_ready(&mut fsm, vec![entry.clone()]);
-        let ready_number = ready.number();
-        let preprocessed = fsm.peer.last_applying_idx;
-        fsm.peer
-            .mut_store()
-            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
-        let raft = raft_ctx.global.engines.raft.clone();
-        let mut appended = std::mem::take(&mut raft_ctx.persist);
-        raft.write(std::mem::take(appended.unclassified_writes()))
-            .unwrap();
-        fsm.peer.raft_group.advance_append_async(ready);
-        fsm.peer.raft_group.on_persist_ready(ready_number);
-        raft_ctx.persist = PersistBatch::new();
+        let ready = follower_append_ready(&mut fsm, &mut raft_ctx, vec![entry.clone()]);
+        persist_follower_append(&mut fsm, &mut raft_ctx, ready);
 
         // A heartbeat commits the old entry without appending it again.
         let mut heartbeat = raft_proto::eraftpb::Message::default();
@@ -2191,14 +2585,29 @@ fn test_raft_io_reorder_committed_only_ready_and_duplicate_keep_barrier() {
 
 #[test]
 fn test_raft_io_reorder_snapshot_without_parent_is_barrier() {
+    check_snapshot_target(true, false);
+}
+
+#[test]
+fn test_raft_io_reorder_rejects_snapshot_for_another_region_before_mutation() {
+    for fair in [false, true] {
+        check_snapshot_target(fair, true);
+    }
+}
+
+fn check_snapshot_target(fair: bool, mismatch: bool) {
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-    raft_ctx.cfg.io_worker_keyspace_fairness = true;
+    raft_ctx.cfg.io_worker_keyspace_fairness = fair;
     assert_eq!(
         fsm.peer.get_store().recovery_parent_id(&raft_ctx.persist),
         None
     );
-    let region = fsm.peer.region().clone();
+    let original = fsm.peer.region().clone();
+    let mut region = original.clone();
+    if mismatch {
+        region.id += 1;
+    }
     let mut change_set = fsm
         .peer
         .get_store()
@@ -2206,6 +2615,7 @@ fn test_raft_io_reorder_snapshot_without_parent_is_barrier() {
         .as_ref()
         .unwrap()
         .to_change_set();
+    let previous_meta = change_set.clone();
     change_set.clear_parent();
     let index = fsm.peer.get_store().last_index() + 10;
     let term = fsm.peer.term() + 1;
@@ -2234,11 +2644,42 @@ fn test_raft_io_reorder_snapshot_without_parent_is_barrier() {
     let mut ready = fsm.peer.raft_group.ready();
     assert!(!ready.snapshot().is_empty());
     let preprocessed = fsm.peer.last_applying_idx;
-    fsm.peer
-        .mut_store()
-        .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed);
-    assert!(raft_ctx.persist.is_barrier());
-    // No recovery-parent cleanup is needed; the snapshot itself is a barrier.
+    let before = fsm.peer.get_store().raft_state;
+    let apply_index = fsm.peer.get_store().applied_index();
+    let mut restore = || {
+        fsm.peer
+            .mut_store()
+            .handle_raft_ready(&mut raft_ctx, &mut ready, preprocessed)
+    };
+    if mismatch {
+        // The Ready handler deliberately fails closed on an invalid snapshot.
+        // Require this specific rejection, not just any panic in the fixture.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(restore));
+        let payload = result.err().expect("foreign snapshot accepted");
+        let message = payload.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains(&format!(
+                "mismatch region id {} != {}",
+                region.id, original.id
+            )),
+            "{}",
+            message
+        );
+        assert_eq!(fsm.peer.region(), &original);
+        let store = fsm.peer.get_store();
+        assert_eq!(store.raft_state, before);
+        assert_eq!(store.applied_index(), apply_index);
+        assert_eq!(
+            store.shard_meta.as_ref().unwrap().to_change_set(),
+            previous_meta
+        );
+        assert!(!store.is_applying_snapshot());
+        assert!(raft_ctx.persist.is_empty());
+    } else {
+        assert!(restore().is_some());
+        assert_eq!(fsm.peer.get_store().last_index(), index);
+    }
+    assert_eq!(raft_ctx.persist.is_barrier(), fair);
     mark_shutdown();
 }
 

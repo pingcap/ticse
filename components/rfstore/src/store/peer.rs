@@ -22,7 +22,7 @@ use kvengine::{
     STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
-    table::InnerKey,
+    table::{BoundedDataSet, InnerKey},
     util::{PropertiesHelper, estimated_entries_by_table_count},
 };
 use kvproto::{
@@ -1612,6 +1612,23 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
+        // Reject the entire message before a WAL round trip could change
+        // an entry's term or give it a different persistence permission.
+        let msg_type = m.get_msg_type();
+        if matches!(msg_type, MessageType::MsgAppend | MessageType::MsgPropose) {
+            if let Some(entry) = m
+                .get_entries()
+                .iter()
+                .find(|e| !rfengine::RaftLogOp::supports_entry(e))
+            {
+                return Err(box_err!(
+                    "unsupported Raft WAL entry: term {}, context length {} at index {}",
+                    entry.term,
+                    entry.context.len(),
+                    entry.index
+                ));
+            }
+        }
         self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
             self.peer_heartbeats.insert(m.get_from(), Instant::now());
@@ -1621,7 +1638,6 @@ impl Peer {
             // As another role know we're not missing.
             self.leader_missing_time.take();
         }
-        let msg_type = m.get_msg_type();
         if msg_type == MessageType::MsgReadIndex {
             fail_point!("on_step_read_index_msg");
             ctx.global
@@ -2894,10 +2910,11 @@ impl PreprocessRef<'_> {
         if self.maintenance_can_reorder(ctx, entry) {
             let meta = self.shard_meta();
             let independent = if let Some((cmd, cs)) = decoded.as_mut() {
-                ordinary_maintenance_request(cmd, meta, self.region, Some(cs))
+                ordinary_maintenance_envelope(cmd, self.region)
+                    && ordinary_maintenance_change_set(cs, meta)
             } else {
                 protobuf::parse_from_bytes::<RaftCmdRequest>(&entry.data)
-                    .is_ok_and(|cmd| ordinary_maintenance_request(&cmd, meta, self.region, None))
+                    .is_ok_and(|cmd| decode_ordinary_maintenance(&cmd, meta, self.region).is_some())
             };
             if independent {
                 return true;
@@ -4909,7 +4926,7 @@ impl Peer {
                 && source != ProposalSource::IneligibleChangeSet
                 && rlog::is_engine_meta_log(data)
                 && self.get_store().shard_meta.as_ref().is_some_and(|meta| {
-                    ordinary_maintenance_request(req, meta, self.region(), None)
+                    decode_ordinary_maintenance(req, meta, self.region()).is_some()
                 })
             {
                 ctx.insert(ProposalContext::MAINTENANCE_CANDIDATE);
@@ -6234,7 +6251,7 @@ pub(super) fn independent_maintenance_entry(
     eligible_maintenance_meta(entry, cfg, raft, meta, region).is_some_and(|meta| {
         append_allows_reordering()
             && protobuf::parse_from_bytes::<RaftCmdRequest>(&entry.data)
-                .is_ok_and(|req| ordinary_maintenance_request(&req, meta, region, None))
+                .is_ok_and(|req| decode_ordinary_maintenance(&req, meta, region).is_some())
     })
 }
 
@@ -6259,21 +6276,36 @@ fn eligible_maintenance_meta<'a>(
     })
 }
 
-fn ordinary_maintenance_request(
+fn decode_ordinary_maintenance(
     req: &RaftCmdRequest,
     meta: &ShardMeta,
     region: &Region,
-    decoded: Option<&mut kvenginepb::ChangeSet>,
-) -> bool {
+) -> Option<kvenginepb::ChangeSet> {
     if !ordinary_maintenance_envelope(req, region) {
-        return false;
+        return None;
     }
-    if let Some(cs) = decoded {
-        return ordinary_maintenance_change_set(cs, meta);
-    }
-    rlog::CustomRaftLog::new_from_data(req.get_custom_request().get_data())
+    let mut cs = rlog::CustomRaftLog::new_from_data(req.get_custom_request().get_data())
         .get_change_set()
-        .is_ok_and(|mut cs| ordinary_maintenance_change_set(&mut cs, meta))
+        .ok()?;
+    ordinary_maintenance_change_set(&mut cs, meta).then_some(cs)
+}
+
+/// A split can leave both children referencing the same SST. Verify physical
+/// bounds on every replica, including for candidates marked by older
+/// leaders. If preprocessing already removed an input, keep the barrier.
+fn has_local_compaction_inputs(meta: &ShardMeta, comp: &kvenginepb::Compaction) -> bool {
+    let bound = meta.data_bound();
+    comp.top_deletes
+        .iter()
+        .chain(&comp.bottom_deletes)
+        .all(|id| {
+            meta.all_files().get(id).is_some_and(|file| {
+                file.is_sst_file()
+                    && !file.smallest.is_empty()
+                    && file.smallest <= file.biggest
+                    && bound.contains_bound(file.data_bound())
+            })
+        })
 }
 
 /// Match the complete post-hook envelope before parsing the ChangeSet.
@@ -6364,6 +6396,7 @@ fn ordinary_maintenance_change_set(cs: &mut kvenginepb::ChangeSet, meta: &ShardM
             || !comp.get_blob_tables().is_empty()
             || comp.get_top_deletes().is_empty()
             || comp.get_table_creates().is_empty()
+            || !has_local_compaction_inputs(meta, comp)
         {
             return false;
         }
@@ -6423,6 +6456,15 @@ mod tests {
             io_worker_keyspace_fairness: true,
             ..Default::default()
         };
+        meta.range = kvengine::ShardRange::new(b"", b"z");
+        meta.add_file(
+            60,
+            kvengine::FileMeta {
+                smallest: b"a".to_vec().into(),
+                biggest: b"m".to_vec().into(),
+                ..Default::default()
+            },
+        );
         let check = |cs: &kvenginepb::ChangeSet, m: &ShardMeta| {
             let mut req = RaftCmdRequest::default();
             req.mut_header().set_region_id(region.id);
@@ -6463,6 +6505,12 @@ mod tests {
         c.mut_table_creates().push(table);
         for cs in [&flush, &compaction] {
             assert!(check(cs, &meta));
+            meta.id += 1;
+            assert!(!check(cs, &meta));
+            meta.id -= 1;
+            meta.ver += 1;
+            assert!(!check(cs, &meta));
+            meta.ver -= 1;
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;
@@ -6490,6 +6538,272 @@ mod tests {
         assert!(!check(&flush, &meta));
         compaction.mut_compaction().size_driven_rewrite = false;
         assert!(!check(&compaction, &meta));
+    }
+
+    #[test]
+    fn test_maintenance_marker_requires_unmodified_envelope_and_authorized_source() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _dir) = new_test_engines();
+        let region = initial_region(1, 1, 1);
+        let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let mut ctx = new_test_raft_ctx(engines, None);
+        ctx.cfg.io_worker_keyspace_fairness = true;
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        let mut flush = kvengine::new_change_set(meta.id, meta.ver);
+        flush.mut_flush().version = meta.base_version;
+        flush.mut_flush().mut_l0_create().id = 12;
+        fsm.peer.mut_store().shard_meta = Some(meta);
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(region.id);
+        req.mut_header()
+            .set_region_epoch(region.get_region_epoch().clone());
+        req.mut_header().set_peer(region.peers[0].clone());
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&flush);
+        req.set_custom_request(builder.build());
+        let mut marker = |mut request, source| {
+            fsm.peer
+                .pre_propose(&mut ctx, &mut request, source)
+                .unwrap()
+                .bits()
+        };
+        // Both controls use the identical payload. An earlier veto survives
+        // even if a hook produces an otherwise eligible command.
+        let mut trim = req.clone();
+        let mut trim_builder = CustomBuilder::new();
+        trim_builder.set_trigger_trim_over_bound(&Default::default());
+        trim.set_custom_request(trim_builder.build());
+        assert!(!ordinary_maintenance_envelope(&trim, &region));
+        assert_eq!(marker(trim, ProposalSource::Other), 0x08);
+        assert_eq!(marker(req.clone(), ProposalSource::Other), 0x88);
+        assert_eq!(
+            marker(req.clone(), ProposalSource::IneligibleChangeSet),
+            0x08
+        );
+        let mutations: &[fn(&mut RaftCmdRequest)] = &[
+            |r| r.mut_header().region_id += 1,
+            |r| r.mut_header().read_quorum = true,
+            |r| r.mut_header().uuid.push(1),
+            |r| r.mut_header().sync_log = true,
+            |r| r.mut_header().replica_read = true,
+            |r| r.mut_header().applied_index = 1,
+            |r| r.mut_header().flag_data.push(1),
+            |r| r.mut_header().priority = kvproto::kvrpcpb::CommandPri::High,
+            |r| r.mut_header().resource_group_name = "test".into(),
+            |r| r.mut_requests().push(Default::default()),
+            |r| {
+                r.mut_admin_request();
+            },
+            |r| {
+                r.mut_status_request();
+            },
+            |r| r.mut_unknown_fields().add_varint(100, 1),
+            |r| {
+                r.mut_custom_request()
+                    .mut_unknown_fields()
+                    .add_varint(100, 1)
+            },
+            |r| r.mut_custom_request().mut_data()[1] = 1,
+        ];
+        for change in mutations {
+            let mut modified = req.clone();
+            change(&mut modified);
+            assert_eq!(
+                marker(modified.clone(), ProposalSource::Other),
+                0x08,
+                "{modified:?}"
+            );
+        }
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_committed_maintenance_checks_decoded_and_replayed_requests() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        let previous = tikv_util::thread_group::current_properties();
+        set_properties(Some(GroupProperties::default()));
+        tikv_util::defer!({
+            mark_shutdown();
+            set_properties(previous);
+        });
+        let (engines, _dir) = new_test_engines();
+        let region = initial_region(1, 1, 1);
+        let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+        let mut ctx = new_test_raft_ctx(engines, None);
+        ctx.cfg.io_worker_keyspace_fairness = true;
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        let plain = kvengine::new_change_set(meta.id, meta.ver);
+        let mut flush = plain.clone();
+        flush.mut_flush().version = meta.base_version;
+        flush.mut_flush().mut_l0_create().id = 12;
+        fsm.peer.mut_store().shard_meta = Some(meta);
+
+        // Normal commits have an already decoded ChangeSet. Duplicates must
+        // derive the same decision by parsing the entry again.
+        let mut check = |mut cs: kvenginepb::ChangeSet, mixed: bool, allowed: bool| {
+            let mut cmd = RaftCmdRequest::default();
+            cmd.mut_header().set_region_id(region.id);
+            cmd.mut_header()
+                .set_region_epoch(region.get_region_epoch().clone());
+            cmd.mut_header().set_peer(region.peers[0].clone());
+            cmd.mut_header().set_read_quorum(mixed);
+            let mut builder = CustomBuilder::new();
+            builder.set_change_set(&cs);
+            cmd.set_custom_request(builder.build());
+            let mut entry = Entry {
+                context: vec![0x88].into(),
+                data: cmd.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            };
+            for kind in [
+                eraftpb::EntryType::EntryNormal,
+                eraftpb::EntryType::EntryConfChange,
+                eraftpb::EntryType::EntryConfChangeV2,
+            ] {
+                entry.entry_type = kind;
+                let eligible = allowed && kind == eraftpb::EntryType::EntryNormal;
+                for replay in [false, true] {
+                    ctx.persist = Default::default();
+                    let mut pre = PreprocessContext::from_raft_context(&mut ctx);
+                    let permit = PreprocessRef::from_peer(&mut fsm.peer)
+                        .record_committed_maintenance_ordering(
+                            &mut pre,
+                            &entry,
+                            BarrierReason::for_entry(&entry),
+                            (!replay).then_some((&cmd, &mut cs)),
+                        );
+                    assert_eq!(permit, eligible, "{kind:?}, replay={replay}, {cs:?}");
+                    assert_eq!(ctx.persist.is_barrier(), !eligible);
+                }
+            }
+        };
+        check(flush.clone(), false, true);
+        check(flush, true, false);
+        check(plain.clone(), false, false);
+        let mut initial = plain.clone();
+        initial.mut_initial_flush();
+        check(initial, false, false);
+        let mut compaction = plain.clone();
+        compaction.mut_compaction();
+        check(compaction, false, false);
+        let mut major = plain.clone();
+        major.mut_major_compaction();
+        check(major, false, false);
+        let mut columnar = plain;
+        columnar.mut_columnar_compaction();
+        check(columnar, false, false);
+    }
+
+    #[test]
+    fn test_ordinary_maintenance_validates_every_output_and_extension() {
+        let mut meta = ShardMeta::default();
+        meta.id = 12;
+        meta.ver = 2;
+        meta.base_version = 9;
+        meta.range = kvengine::ShardRange::new(b"", b"z");
+        for id in [10, 11] {
+            meta.add_file(
+                id,
+                kvengine::FileMeta {
+                    smallest: b"a".to_vec().into(),
+                    biggest: b"m".to_vec().into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let check = |mut cs: kvenginepb::ChangeSet, allowed| {
+            let original = cs.clone();
+            assert_eq!(
+                ordinary_maintenance_change_set(&mut cs, &meta),
+                allowed,
+                "{original:?}"
+            );
+            assert_eq!(cs, original, "validation must not modify the payload");
+        };
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        let flush = cs.mut_flush();
+        flush.version = meta.base_version;
+        flush.mut_l0_creates().push(Default::default());
+        flush.mut_l0_creates()[0].id = 11;
+        flush.mut_l0_creates().push(Default::default());
+        flush.mut_l0_creates()[1].id = 12;
+        check(cs.clone(), true);
+        let changes: &[fn(&mut kvenginepb::ChangeSet)] = &[
+            |c| c.mut_flush().version -= 1,
+            |c| c.mut_flush().clear_l0_creates(),
+            |c| c.mut_flush().mut_l0_creates()[1].id = 0,
+            |c| {
+                c.mut_flush().mut_l0_creates()[1]
+                    .mut_unknown_fields()
+                    .add_varint(100, 1)
+            },
+            |c| c.mut_flush().mut_unknown_fields().add_varint(100, 1),
+            |c| {
+                c.mut_flush()
+                    .mut_properties()
+                    .mut_unknown_fields()
+                    .add_varint(100, 1)
+            },
+            |c| {
+                c.mut_flush()
+                    .mut_properties()
+                    .mut_keys()
+                    .push(kvengine::TERM_KEY.to_owned())
+            },
+        ];
+        for change in changes {
+            let mut invalid = cs.clone();
+            change(&mut invalid);
+            check(invalid, false);
+        }
+
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        let comp = cs.mut_compaction();
+        comp.size_driven_rewrite = true;
+        comp.mut_top_deletes().push(10);
+        comp.mut_bottom_deletes().push(11);
+        for id in [12, 13] {
+            comp.mut_table_creates().push(TableCreate {
+                id,
+                level: 1,
+                ..Default::default()
+            });
+        }
+        check(cs.clone(), true);
+        let changes: &[fn(&mut kvenginepb::ChangeSet)] = &[
+            |c| c.mut_compaction().conflicted = true,
+            |c| c.mut_compaction().mut_unknown_fields().add_varint(100, 1),
+            |c| {
+                c.mut_compaction()
+                    .mut_blob_tables()
+                    .push(Default::default())
+            },
+            |c| c.mut_compaction().clear_top_deletes(),
+            |c| c.mut_compaction().clear_table_creates(),
+            |c| c.mut_compaction().mut_table_creates()[1].id = 0,
+            |c| c.mut_compaction().mut_table_creates()[1].id = 11,
+            |c| {
+                c.mut_compaction().mut_table_creates()[1]
+                    .mut_unknown_fields()
+                    .add_varint(100, 1)
+            },
+        ];
+        for change in changes {
+            let mut invalid = cs.clone();
+            change(&mut invalid);
+            check(invalid, false);
+        }
     }
 
     #[test]
@@ -6540,6 +6854,9 @@ mod tests {
         let mut flagged = req.clone();
         flagged.mut_header().set_sync_log(true);
         assert!(!is_plain_memtable_switch(&flagged));
+        let mut wrong_type = req.clone();
+        wrong_type.mut_custom_request().mut_data()[0] = CustomRaftLogType::EngineMeta as u8;
+        assert!(!is_plain_memtable_switch(&wrong_type));
         let mut bytes = req.get_custom_request().get_data().to_vec();
         bytes.push(0);
         req.mut_custom_request().set_data(bytes);

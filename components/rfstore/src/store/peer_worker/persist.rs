@@ -96,6 +96,13 @@ pub struct PersistBatch {
     barrier: Option<BarrierReason>,
 }
 
+/// Pending work determines whether the main worker may hand off an inbox.
+pub(super) enum PersistWork {
+    Empty,
+    ReadyOnly,
+    KeepOnMain,
+}
+
 /// Only the persistence-worker module may consume the payload and its policy.
 pub(super) struct PersistBatchParts {
     pub(super) raft_wb: WriteBatch,
@@ -137,13 +144,30 @@ impl PersistBatch {
     /// Includes notification-only and dependency-only work, and explicit
     /// fences.
     pub fn has_work(&self) -> bool {
-        !self.readies.is_empty() || self.has_non_ready_work()
+        !matches!(self.work(), PersistWork::Empty)
     }
 
-    /// Writes, deferred releases, and fences stay batched on the main worker
-    /// when it considers handing off an inbox.
-    pub(super) fn has_non_ready_work(&self) -> bool {
-        !self.raft_wb.is_empty() || !self.remove_dependents.is_empty() || self.barrier.is_some()
+    /// Classify every field here so submission and auxiliary handoff cannot
+    /// disagree when a new post-persist action is added.
+    pub(super) fn work(&self) -> PersistWork {
+        let Self {
+            raft_wb,
+            readies,
+            raft_wb_entry_trackers,
+            remove_dependents,
+            maintenance_entries,
+            barrier,
+        } = self;
+        // Trackers and maintenance permissions only annotate other work.
+        debug_assert_eq!(raft_wb_entry_trackers.len(), readies.len());
+        debug_assert!(maintenance_entries.is_empty() || !raft_wb.is_empty() || barrier.is_some());
+        if !raft_wb.is_empty() || !remove_dependents.is_empty() || barrier.is_some() {
+            PersistWork::KeepOnMain
+        } else if readies.is_empty() {
+            PersistWork::Empty
+        } else {
+            PersistWork::ReadyOnly
+        }
     }
 
     /// Appends one peer's log, accepting only the understood entry permission.
@@ -309,6 +333,27 @@ mod tests {
             context: ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_barrier_survives_clearing_last_maintenance_write() {
+        let mut batch = PersistBatch::new();
+        batch.append_reorder_eligible_maintenance(10, 100, 42, &permitted_entry(1));
+        batch.unclassified_writes().clear_peer(10);
+        assert!(batch.raft_wb.is_empty());
+        assert_eq!(batch.maintenance_entries, [(10, 1)]);
+        assert!(batch.is_barrier());
+        assert!(matches!(batch.work(), PersistWork::KeepOnMain));
+        assert!(batch.has_work());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "maintenance_entries.is_empty()")]
+    fn test_detached_maintenance_permission_is_invalid() {
+        let mut batch = PersistBatch::new();
+        batch.maintenance_entries.push((1, 1));
+        batch.has_work();
     }
 
     #[test]

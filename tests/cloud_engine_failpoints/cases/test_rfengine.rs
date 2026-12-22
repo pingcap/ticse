@@ -541,3 +541,110 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
     );
     cluster.stop();
 }
+
+fn repair_config(root: &Path) -> RfEngineConfig {
+    let mut cfg = RfEngineConfig::default();
+    cfg.disable_compaction = true;
+    cfg.target_file_size = ReadableSize::kb(64);
+    cfg.wal_sync_dir = root.join("primary").display().to_string();
+    cfg.wal_secondary_dir = root.join("secondary").display().to_string();
+    cfg
+}
+
+#[test]
+#[ignore = "subprocess entry point for interrupted WAL repair"]
+fn interrupt_repair() {
+    let root = std::path::PathBuf::from(std::env::var_os("RAFT_REPAIR_ROOT").unwrap());
+    let boundary = if std::env::var_os("RAFT_REPAIR_WRITTEN").is_some() {
+        "rfengine::before_repair_sync"
+    } else {
+        "rfengine::before_repair_write"
+    };
+    let _fp = FailpointGuard::new().cfg_callback(boundary, || std::process::exit(83));
+    let _engine = RfEngine::open(&root.join("data"), &repair_config(&root), None, None).unwrap();
+    panic!("repair boundary was not reached");
+}
+
+#[test]
+fn test_double_wal_repair_retry_after_failure_or_exit() {
+    use std::{os::unix::fs::FileExt, process::Command};
+
+    for stale in ["primary", "secondary"] {
+        for failure in ["before-write", "before-sync", "sync-error"] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let cfg = repair_config(root);
+            let open = || RfEngine::open(&root.join("data"), &cfg, None, None);
+            let engine = open().unwrap();
+            let batch = |index: u64| {
+                let mut wb = WriteBatch::new();
+                for (peer, ks) in [(10, 42), (20, 44)] {
+                    let entry = Entry {
+                        index,
+                        term: 1,
+                        data: vec![ks as u8, index as u8].into(),
+                        ..Default::default()
+                    };
+                    wb.append_raft_log(peer, peer * 10, ks, &entry);
+                    wb.set_state(peer, peer * 10, ks, b"seq", &index.to_le_bytes());
+                }
+                wb
+            };
+            engine.write(batch(1)).unwrap();
+            let (epoch, offset) = engine.get_epoch_offset();
+            engine.write(batch(2)).unwrap();
+            let end = engine.get_epoch_offset();
+            assert_eq!(epoch, end.0);
+            engine.close_writer();
+            drop(engine);
+            let path = root
+                .join(stale)
+                .join(format!("{}.wal", epoch as usize % cfg.epoch_rotate_len));
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.write_all_at(&[0; rfengine::BATCH_HEADER_SIZE], offset)
+                .unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            if failure == "sync-error" {
+                let _guard = FailpointGuard::new().cfg("rfengine::before_repair_sync", "return");
+                let Err(err) = open() else {
+                    panic!("repair error ignored")
+                };
+                assert!(
+                    err.to_string().contains("injected WAL repair sync failure"),
+                    "{:?}",
+                    err
+                );
+            } else {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "cases::test_rfengine::interrupt_repair",
+                    ])
+                    .env("RAFT_REPAIR_ROOT", root)
+                    .env_remove("RAFT_REPAIR_WRITTEN");
+                if failure == "before-sync" {
+                    child.env("RAFT_REPAIR_WRITTEN", "1");
+                }
+                assert_eq!(child.status().unwrap().code(), Some(83));
+            }
+            for _ in 0..2 {
+                let engine = open().unwrap();
+                assert_eq!(engine.get_epoch_offset(), end);
+                for (peer, ks) in [(10, 42), (20, 44)] {
+                    assert_eq!(
+                        engine.get_state(peer, b"seq").unwrap().as_ref(),
+                        &2u64.to_le_bytes()
+                    );
+                    for index in [1, 2] {
+                        let entry = engine.get_raft_entry(peer, index).unwrap();
+                        assert_eq!(entry.data.as_ref(), &[ks, index as u8]);
+                    }
+                }
+                engine.close_writer();
+            }
+        }
+    }
+}

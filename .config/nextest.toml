@@ -1,3 +1,6 @@
+[test-groups]
+raft-io-processes = { max-threads = 1 }
+
 [profile.ci]
 retries = 3
 fail-fast = false
@@ -6,6 +9,10 @@ failure-output = "final"
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'package(tests) and binary(cloud_engine_failpoints) and test(/^cases::test_raft_io_crash::/)'
+test-group = 'raft-io-processes'
 
 [[profile.ci.overrides]]
 filter = 'package(cdc)'

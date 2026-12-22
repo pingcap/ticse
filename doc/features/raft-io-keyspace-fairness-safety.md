@@ -70,8 +70,10 @@ unknown log kinds. Old entries without the marker remain barriers.
 With fairness enabled, an ordinary L0 flush or a size-triggered row SST
 rewrite can carry the maintenance candidate bit together with PRE_PROCESS
 (`0x88`). Each replica checks the request, shard epoch, initial-flush state,
-recovery edges, and lifecycle state at append and commit. Only that peer and
-log index can authorize the stored log and its corresponding manifest update.
+recovery edges, and lifecycle state at append and commit. A row rewrite also
+requires local SST metadata with nonempty, ordered bounds entirely within
+this Region for every top and bottom input. A replica missing a file after
+preprocessing conservatively keeps the barrier. Only that peer and log index can authorize the stored log and its corresponding manifest update.
 Initial flushes, split or merge work, and other ChangeSets keep their barrier.
 
 Check all newly appended `Ready.entries` before WAL submission, including
@@ -229,9 +231,10 @@ the selected physical batch before receiving again. A later enqueue therefore
 cannot overtake a previously selected but unfinished unit. Ledger expiry only
 removes empty keyspace queues; it cannot remove pending tasks or peer counts.
 Minimum charges, rejoin credit, and saturating charge arithmetic affect which
-eligible independent unit is chosen, not dependency eligibility. Sequence
-comparison assumes the submission counter does not wrap during one IO-worker
-lifetime.
+eligible independent unit is chosen, not dependency eligibility. The queue reserves u64::MAX to mean no pending barrier. On reaching
+that value it renumbers all outstanding entries, including barriers, in
+arrival order before issuing the next sequence. Charges and peer counts
+stay unchanged.
 
 **Independent effects commute.** Appends, overwrites, truncation, and state
 replacement for distinct peers do not overwrite one another's records. Two
@@ -262,11 +265,14 @@ Raft quorum rules, and application-level cross-Region protocols are unchanged.
 
 ## Test oracles and completeness limits
 
-The bounded queue test enumerates every five-unit sequence over two peers,
-three keyspaces including 0, and an explicit global barrier: `7^5` ownership
-sequences × 42 legal push/pop interleavings × 3 cost patterns × 5 byte limits
-(0, 4, 64, 128, and unbounded) = **10,588,410 traces**. Its oracle checks
-semantic same-peer/barrier predecessors, no loss or duplication, complete
+The bounded queue test models five-unit sequences over two peers, three
+keyspaces including 0, and an explicit global barrier. The labeled space has
+`7^5` ownership sequences × 42 legal push/pop interleavings × 3 cost patterns
+× 5 byte limits (0, 4, 64, 128, and unbounded), or **10,588,410 traces**.
+Renaming peer and keyspace IDs preserves the modeled predecessor relation.
+The test runs **921,060 canonical traces** after eliminating equivalent
+ownership sequences. Its oracle checks semantic same-peer/barrier
+predecessors, no loss or duplication, complete
 drain, and that independent reordering actually occurs. A non-fitting selection
 retains its pending unit and starts a fresh batch. Exact fits, empty units, and
 oversized units exercise the size bound without splitting a unit.
@@ -278,7 +284,11 @@ truncation boundary, and state version. Lifecycle tests freeze the Store just
 before and after the first physical persist exposing any split or merge
 participant, child replacement, or child tombstone. The after image precedes
 persisted-ready notifications. Full rfengine/KV-engine recovery runs on both
-copies. The before image must recover the prior transition state, and the after
+copies. With Raft compaction disabled, the fixture copies the WAL files and
+MANIFEST, then reopens with a cold KV cache against the original DFS. Local
+cache renames during flush cannot invalidate the capture. Missing preallocated
+WAL slots or MANIFEST fail the test.
+The before image must recover the prior transition state, and the after
 image must recover every durable participant of the transition together.
 
 The 512 KiB real-worker fixture checks physical WAL batches across five
@@ -295,7 +305,7 @@ that exceeds the remaining space by one byte.
 | --- | --- | --- |
 | [Store-local state exploration](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs) | **15,543/15,543 crash edges** from 15,745 reachable states. FIFO/fair selection retains one-/three-unit controls, and fair selection also uses byte limits 0, 1, 3, 4, and 8. The seven units have estimated sizes 0, 2, 3, 1, 7, 0, and 1 and include independent work, repeated attribution changes through keyspace 0, a split, child replacement, and parent cleanup. Each reachable phase except the stopped phase has a crash edge. An in-flight write has old-prefix and complete-batch outcomes. | Every reachable image and recovery preserves predecessors, atomic envelopes, notification durability, and reconstruction of the parent edge. Byte-limited batches exceed their limit only for one indivisible unit. The oracle rejects invalid ordering, partial envelopes, early notifications, missing edges, and oversized co-batches. |
 | [Real IO worker and single synchronous WAL](../../components/rfstore/src/store/peer_worker/persistence_wal_recovery.rs) | **14 images**, with fairness OFF/ON. For append in the same epoch, test the old prefix, a bad final-record checksum, and a complete record. For rotation, also test an initialized new epoch with no complete record. Each image reopens twice. | The two peers' barrier effects appear together or are both absent. Previously persisted records survive. Recovery repairs the bad tail, and the second reopen recovers the same records. |
-| [Region lifecycle](../../tests/cloud_engine_failpoints/cases/test_raft_io_fairness.rs) | **24 paired cases, 48 images**. Four split shapes, four commit-merge directions, and four child snapshot/destroy shapes, each with fairness OFF/ON. The suite also checks destruction with a residual self-edge. | The split parent and merge participants recover with their original ranges before the transition, then recover the whole transition atomically. A child recovers with its parent dependency before replacement/destruction. The recovered edge disappears only once the replacement or tombstone is durable. Acknowledged unaffected writes survive. |
+| [Region lifecycle](../../tests/cloud_engine_failpoints/cases/test_raft_io_fairness.rs) | **72 paired cases**. Four split shapes, four commit-merge directions, and four child snapshot/destroy shapes, each with fairness OFF/ON and batch targets of 1 byte, 512 KiB, and 1 MiB. The suite also checks destruction with a residual self-edge. | The split parent and merge participants recover with their original ranges before the transition, then recover the whole transition atomically. A child recovers with its parent dependency before replacement/destruction. The recovered edge disappears only once the replacement or tombstone is durable. Acknowledged unaffected writes survive. |
 | [Background compaction](../../tests/cloud_engine_failpoints/cases/test_rfengine.rs) | Two images with different-keyspace peers, before directory sync of the compacted files and after manifest publication. This exercises the shared rfengine contract directly. | Reopen reconstructs the exact log entries and peer state from the old WAL or the published compacted files plus newer WAL. |
 
 The state model abstracts durable writes as old-or-complete, treats scheduling
@@ -308,11 +318,12 @@ predecessors. Queue-order and notification constraints are exercised by the
 separate worker and lifecycle fixtures. The denominators describe separate
 scopes and cannot be combined into a percentage for production failures.
 
-Power loss inside a filesystem operation, a second crash during the repair
-write itself, arbitrary media corruption, dual-WAL divergence, and mixed-version
-or multi-node failure schedules are outside these fault matrices. Full PD
-deletion/recreation and backup/restore control-plane races depend on their own
-protocols. Left-derive is outside current CSE split generation, which retains
+The later WAL and upgrade sections define additional validation for divergent
+copies and mixed-version rollout. Power loss inside a filesystem operation,
+a second crash during the repair write, arbitrary media corruption, and
+broader multi-node failure schedules remain outside the recorded matrices.
+Full PD deletion/recreation and backup/restore control-plane races depend on
+their own protocols. These split crash images use right derive, which retains
 the rightmost range.
 
 ## Adding a future global ordering feature
@@ -334,10 +345,156 @@ mutable raw storage through an independent method or provide a whole-batch
 permission override. Equal keyspace IDs, distinguishable peer IDs, ownership
 validation, and existing permission labels are not semantic independence proofs.
 
-Add a regression showing that omitted classification still retains the complete
-barrier, plus a first-persist crash-image/full-recovery test with fairness OFF
-and ON. A negative control should disable the actual enforcing guard and fail
-at the dependency assertion; removing a redundant explicit declaration may
-remain safe because the generic writer also enforces a barrier. A feature that
-cannot express its dependency through these constraints needs an explicit
-dependency protocol before its work becomes eligible for reordering.
+A feature whose dependency extends across envelopes needs an explicit
+commit and recovery protocol before its work becomes eligible for reordering.
+
+### New Raft write entry point checklist
+
+Copy this checklist into the PR for changes to a live write producer,
+proposal marker, persistence API, barrier, or post-persist action. Apply it
+also when an existing producer gains a new durable effect or when a new field
+can change eligibility. For an inapplicable item, record the reason in the PR.
+
+- [ ] **Entry point and proposal authority.** Name each producer and the
+  functions taking it through encode, post-hook proposal, follower append,
+  commit-only preprocessing, and submission, where applicable. Include
+  callers sharing the same log type, and state which producer can grant
+  permission and which routes stay ordered.
+- [ ] **Dependency and completion contract.** List the affected Region and
+  peer streams, current and historical keyspace ownership, SST/file references,
+  parent edges and their generations, metadata, and post-persist actions.
+  State what must be durable before each effect becomes visible, including
+  which writes must share one envelope and when IO notifications or releases
+  can run. Explain why each permitted effect can recover independently of
+  another peer's effects.
+- [ ] **Rejection behavior.** List the requests and states that reject the
+  entire Raft message or retain the entire persistence envelope as a barrier.
+  Cover relevant envelope/marker shapes, epoch or ownership conflicts,
+  unclassified/unknown work, and recovery edges. State what happens on late
+  or duplicate work, WAL replay, and mixed versions if affected. A raw write,
+  append overwrite, or batch merge must preserve an existing veto. A new
+  completion field must be classified in both Ready handling and pending work.
+- [ ] **Named regressions.** Give each impacted decision a test and expected
+  outcome. For a permitted route, exercise the real producer and an independent
+  peer that advances ahead of it without changing either peer's results. For a
+  guarded route, keep other inputs eligible and assert the full rejection or
+  barrier with neighboring ordinary work. For cross-peer atomicity, exercise
+  before/after first-persist images and reopen with fairness Off and On. For
+  changed WAL representations, check the arguments and flags after encode,
+  reopen, and follower append. Include same-peer FIFO and matching notifications
+  or dependency generations as relevant.
+- [ ] **Validation evidence.** Link exact test names, commands, source SHA,
+  configurations, and results. For a changed protection, show the regression
+  detects omission of the effective guard or record which independent guard
+  still enforces the invariant. Classify unverified outcomes explicitly, with
+  why they were unexercised and which fixture or proof would resolve them.
+  Update the [critical branch audit](raft-io-keyspace-fairness-coverage.md) for
+  any affected decision. Register the exact unit name or integration shape
+  in the [executed-case check](../../scripts/check-raft-io-tests.py). Update the
+  expected count only with the corresponding reviewed cases.
+
+Record the evidence per case as **producer and decision | durable dependency |
+rejection or barrier | regression and asserted outcome | gaps and reason**.
+Do not grant independent scheduling until the affected dependency and
+rejection cases are supported by that evidence.
+
+## Executable liveness and implementation refinement
+
+[The liveness oracles](../../components/rfstore/src/store/peer_worker/persistence_fairness_properties.rs)
+fix a finite population and a continuously eligible target head. Its charge A
+is sampled before selection. Only heads preceding the earliest barrier are
+eligible. For a competitor with initial charge B at most A, at most
+`floor((A - B) / minimum_charge) + 1` successful selections can precede the
+target. Sum these counts and add one for the target. The queue and oracle take
+the same injected minimum charge. A rejected non-fitting selection neither
+pops nor charges work and does not count toward this bound. Ties use
+`(throughput, sequence, keyspace)`.
+
+Seeded random states, fixed populations through 65 tenants, oversized units,
+idle-ledger expiry and reentry, and saturated charges have direct assertions.
+The arithmetic bound assumes no new tenant joins and no charge saturation. Saturation has its own FIFO tie-break regression. Progress
+also assumes IO returns and preceding barriers eventually complete. An
+indivisible large unit has no wall-clock latency guarantee here.
+
+[The model refinement test](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs)
+builds actual persistence envelopes and uses the production builder and queue.
+It replays all 429 balanced seven-operation enqueue/select plans in each mode.
+There are 264 legal traces after excluding plans that enqueue parent cleanup
+before dependency release. Every chosen unit must belong to the abstract
+model's allowed head set. Each selected unit is paired with modeled write,
+notification, dependency-release and restart boundaries, including both
+outcomes of an interrupted write. The model does not duplicate the throughput
+selector. This bridge uses a physical batch of one unit. The production queue
+enumeration and WAL tests separately cover byte-limited merging and recovery.
+These bounds do not change the existing 15,543-case crash-model denominator.
+
+## WAL representations and divergent copies
+
+The Entry round-trip property exhaustively classifies protobuf fields. Within
+the supported format, terms fit u32, types are known and contexts contain at
+most one byte. Index, data and type survive encoding. A zero context becomes
+empty. The deprecated sync_log bit and protobuf bookkeeping are not retained.
+MsgAppend and MsgPropose reject the entire message if any entry has an
+out-of-range term or a multi-byte context, before stepping Raft. A local
+producer bypassing that gate fails at the encoder before any lossy WAL
+record is emitted. There is no format change or support for larger terms.
+
+[The WAL recovery tests](../../components/rfstore/src/store/peer_worker/persistence_wal_recovery.rs)
+include 50 divergent images across FIFO/fair selection and rotation. They
+exercise primary/secondary synchronous WALs and synchronous/asynchronous WALs.
+Images contain an older prefix, a checksum-invalid tail or an empty rotated
+file. One valid synchronous copy must restore the complete atomic barrier.
+When neither synchronous copy contains the new write, only the old prefix
+survives. An asynchronous copy cannot make an absent synchronous write durable.
+Each image is opened twice. The fixture closes writers before copying and
+replaces destination images completely, including obsolete rotated files.
+These are manufactured disk images, not a model of every filesystem or device
+failure. An IO error propagated from persist follows the existing fail-stop
+path before IO-owned completion notification.
+
+## Rolling upgrade boundary
+
+The process regression accepts independently built old/new TiKV binaries. It
+uses three real TiKV processes, a mock PD RPC service and mock object storage,
+continues transactional writes, changes every node's version and leadership,
+enables fairness after upgrade, disables it before rollback, checks the old
+configuration, reuses the original disks and verifies data again after reopen.
+Run the ignored test in test_cloud_server with RAFT_IO_UPGRADE_OLD_BIN and
+RAFT_IO_UPGRADE_NEW_BIN. RAFT_IO_UPGRADE_EVIDENCE_DIR retains process logs.
+
+The upgrade starts at cloud-engine c8871780ff, which includes #7180
+(f7caf806f300225324244e54141ae4d21ca2ffae). Starts before #7180 do not emit
+0x88. The rolling test keeps fairness off during mixed versions. The
+post-split fixture independently forces older-leader candidates on updated
+followers in both modes. Shared, missing and malformed inputs retain their
+barrier, and valid local input remains eligible when enabled. An older
+replica cannot be made to perform a new check by upgrading its neighbours.
+Keep the switch off on old binaries. The rollback fixture removes the
+fairness key and the four later export and L0 compression keys before using
+the old config schema. The workload does not enable Raft log backup.
+
+## Shutdown and fault checks
+
+A successful final asynchronous send may race with the receiver's empty
+observation. The receive path rechecks the queue after observing zero senders
+with acquire ordering, including after waker registration. The sender owns
+the queue through wake. Callers must avoid creating an ownership cycle by
+leaving a sender in a message on its own undrained channel. The last-sender
+and last-message tests exercise different races.
+
+A Raft log backup publication uses PRE_PROCESS. The live commit path records
+the barrier before interpreting the publication. Full and differential
+metadata, epoch or revision mismatch and a duplicate entry must all keep
+that veto. An export fence also constrains Raft log GC.
+
+[Three-voter fault tests](../../tests/cloud_engine_failpoints/cases/test_raft_io_crash.rs)
+kill a TiKV process between successful MVCC persistence and the IO worker's
+notifications. The harness verifies the actual target setting, role and
+SIGKILL. A second test injects a synchronous WAL write error before the
+write system call and requires a logged error and server exit code 1.
+In both cases the harness requires the other two voters to make progress,
+restarts the failed voter on its original
+disk, transfers leadership and checks all acknowledged keys. The in-flight
+prewrite has no promised result. Separate tests check follower log catch-up
+without a snapshot, and actual snapshot installation after merge followed by
+a log-only tail. See the [matrix and limits](raft-io-keyspace-fairness-coverage.md#executed-case-contract).
