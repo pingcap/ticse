@@ -32,7 +32,7 @@ jobs:
       - name: Install `rust` toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: nightly-2025-02-28
+          toolchain: nightly-2025-06-19
           components: clippy, rustfmt
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
