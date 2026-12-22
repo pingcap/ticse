@@ -332,7 +332,7 @@ impl RemoteCopRpcCodec {
         body: Vec<u8>,
     ) -> Result<TimedDecodeResult> {
         if !self.config.should_offload_codec(body.len()) {
-            return Ok(decode_remote_response(&body));
+            return Ok(decode_remote_response(&body, None));
         }
         let mut queued_body_quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
         if queued_body_quota.alloc(body.len()).is_err() {
@@ -341,7 +341,7 @@ impl RemoteCopRpcCodec {
                 .inc();
             return self
                 .handle
-                .try_run_inline(keyspace_id, || decode_remote_response(&body))
+                .try_run_inline(keyspace_id, || decode_remote_response(&body, None))
                 .ok_or(Error::MemoryQuotaExceeded);
         }
         let dispatch = self.handle.dispatch_codec(
@@ -349,8 +349,12 @@ impl RemoteCopRpcCodec {
             RpcTaskType::RemoteCopDecode,
             None,
             metering,
-            (body, queued_body_quota),
-            RemoteCopCodec(self.config.clone()),
+            RemoteDecodeTask {
+                body,
+                quota: queued_body_quota,
+                submitted_at: Instant::now(),
+            },
+            RemoteCopCodec,
         );
         let ((output, _quota), _) = timeout_at(deadline, dispatch)
             .await?
@@ -1246,30 +1250,45 @@ fn move_legacy_worker_pool_details(details: &mut ExecDetailsV2) {
     }
 }
 
-struct RemoteCopCodec(RpcWorkerRuntimeConfig);
+/// Measure both intervals at the decoder so result delivery and resuming the
+/// caller cannot inflate codec wait.
+struct DecodeTiming {
+    wait: Duration,
+    run: Duration,
+}
 
-/// The decoded response and elapsed time inside the decoder. Measuring here
-/// excludes waiting for codec capacity and for the request to resume.
-type TimedDecodeResult = ProtobufResult<(Response, Duration)>;
+type TimedDecodeResult = ProtobufResult<(Response, DecodeTiming)>;
 
-fn decode_remote_response(body: &[u8]) -> TimedDecodeResult {
+fn decode_remote_response(body: &[u8], submitted_at: Option<Instant>) -> TimedDecodeResult {
     let start = Instant::now();
     let mut response = Response::default();
     response.merge_from_bytes(body)?;
-    Ok((response, start.saturating_elapsed()))
+    let run = start.saturating_elapsed();
+    let wait = submitted_at
+        .map(|submitted| start.saturating_duration_since(submitted))
+        .unwrap_or_default();
+    Ok((response, DecodeTiming { wait, run }))
 }
 
-/// The same reservation covers the queued body and the result awaiting
-/// delivery.
-type WithBodyQuota<T> = (T, OwnedAllocated);
+struct RemoteDecodeTask {
+    body: Vec<u8>,
+    /// The reservation follows the queued body and then the result until
+    /// delivery.
+    quota: OwnedAllocated,
+    submitted_at: Instant,
+}
 
-impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<TimedDecodeResult>> for RemoteCopCodec {
-    fn codec((body, quota): WithBodyQuota<Vec<u8>>) -> (WithBodyQuota<TimedDecodeResult>, usize) {
-        ((decode_remote_response(&body), quota), body.len())
+struct RemoteCopCodec;
+
+impl CodecMethod<RemoteDecodeTask, (TimedDecodeResult, OwnedAllocated)> for RemoteCopCodec {
+    fn codec(task: RemoteDecodeTask) -> ((TimedDecodeResult, OwnedAllocated), usize) {
+        let result = decode_remote_response(&task.body, Some(task.submitted_at));
+        ((result, task.quota), task.body.len())
     }
 
-    fn estimate_offload(&self, (body, _): &WithBodyQuota<Vec<u8>>) -> bool {
-        self.0.should_offload_codec(body.len())
+    fn estimate_offload(&self, _: &RemoteDecodeTask) -> bool {
+        // RemoteCopRpcCodec already checked the live threshold before reserving quota.
+        true
     }
 }
 
@@ -1360,7 +1379,7 @@ impl RemoteDagDispatcher {
                     )
                     .await
             }
-            None => Ok(decode_remote_response(&body)),
+            None => Ok(decode_remote_response(&body, None)),
         }
     }
 
@@ -1450,11 +1469,11 @@ impl RequestHandler for RemoteDagDispatcher {
                 let received_at = response.received_at;
                 let memory_size = response.body.capacity();
                 let response_body_bytes = response.body.len() as u64;
-                let (mut resp, decode_run) =
+                let (mut resp, decode_timing) =
                     self.decode_response(response).await?.map_err(|err| {
                         Error::Other(format!("{}: decode response failed: {err}", self.tag))
                     })?;
-                let decode_wait = received_at.saturating_elapsed().saturating_sub(decode_run);
+                let decode_total = received_at.saturating_elapsed();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1489,8 +1508,9 @@ impl RequestHandler for RemoteDagDispatcher {
                     received_at.saturating_duration_since(dispatch_start),
                 ));
                 remote.set_attempts(attempts);
-                remote.set_response_decode_wait_nanos(duration_to_ns(decode_wait));
-                remote.set_response_decode_run_nanos(duration_to_ns(decode_run));
+                remote.set_response_decode_total_nanos(duration_to_ns(decode_total));
+                remote.set_response_decode_wait_nanos(duration_to_ns(decode_timing.wait));
+                remote.set_response_decode_run_nanos(duration_to_ns(decode_timing.run));
                 let scan_detail_v2 = details.get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
@@ -3695,13 +3715,15 @@ mod tests {
         executor
     }
 
-    #[test]
-    fn test_remote_response_resume_delay_counts_as_decode_wait() {
+    // Poll once and let the underlying work finish without resuming the caller.
+    fn poll_once_and_wait_for_wake<F: Future + ?Sized>(
+        runtime: &tokio::runtime::Runtime,
+        request: Pin<&mut F>,
+        on_pending: impl FnOnce(),
+    ) {
         use std::task::{Context, Wake, Waker};
 
         use tokio::sync::Notify;
-
-        use crate::coprocessor::test_util::ScriptedWorker;
 
         struct OnCompletion(Notify);
         impl Wake for OnCompletion {
@@ -3709,6 +3731,21 @@ mod tests {
                 self.0.notify_one();
             }
         }
+
+        let completed = Arc::new(OnCompletion(Notify::new()));
+        let waker = Waker::from(Arc::clone(&completed));
+        assert!(request.poll(&mut Context::from_waker(&waker)).is_pending());
+        on_pending();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), completed.0.notified())
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_inline_decode_resume_delay_counts_only_toward_total() {
+        use crate::coprocessor::test_util::ScriptedWorker;
 
         let mut response = Response::default();
         response
@@ -3740,27 +3777,14 @@ mod tests {
             TsSet::Empty,
             remote_ctx,
             worker.url.clone(),
-            "decode-wait".to_owned(),
+            "inline-decode".to_owned(),
             Deadline::from_now(Duration::from_secs(10)),
         );
 
-        // Register the request's waker before driving the HTTP task. Only
-        // resume the request after the completed task has woken it.
-        let completed = Arc::new(OnCompletion(Notify::new()));
-        let waker = Waker::from(Arc::clone(&completed));
+        // Delay the read-pool task after HTTP completion, before inline decode.
         let mut request = dispatcher.handle_request();
         let start = Instant::now();
-        assert!(
-            request
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), completed.0.notified())
-                .await
-                .unwrap();
-        });
+        poll_once_and_wait_for_wake(&runtime, request.as_mut(), || {});
         let max_dispatch_nanos = duration_to_ns(start.saturating_elapsed());
         let delay = Duration::from_millis(50);
         sleep(delay);
@@ -3774,8 +3798,10 @@ mod tests {
             max_dispatch_nanos,
             remote
         );
+        assert_eq!(remote.get_response_decode_wait_nanos(), 0);
         assert!(
-            remote.get_response_decode_wait_nanos() >= duration_to_ns(delay),
+            remote.get_response_decode_total_nanos()
+                >= duration_to_ns(delay) + remote.get_response_decode_run_nanos(),
             "{:?}",
             remote
         );
@@ -3909,7 +3935,22 @@ mod tests {
         assert!(queued.as_mut().now_or_never().is_none());
         drop(queued);
         assert_eq!(large.memory_quota.in_use(), body.len());
-        release_tx.send(()).unwrap();
+        // A second decode waits behind the blocked worker. Hold back the
+        // caller again after delivery to check that wait ends at decoder start.
+        let admitted = new_codec(body.len());
+        let mut pending = Box::pin(admitted.decode(keyspace_id, None, deadline, body.clone()));
+        let delay = Duration::from_millis(20);
+        let start = Instant::now();
+        poll_once_and_wait_for_wake(&runtime, pending.as_mut(), || {
+            sleep(delay);
+            release_tx.send(()).unwrap();
+        });
+        let before_resume = start.saturating_elapsed();
+        sleep(delay);
+        let (decoded, timing) = block_on(pending).unwrap().unwrap();
+        assert_eq!(decoded, response);
+        assert!((delay..=before_resume).contains(&timing.wait));
+        assert_eq!(admitted.memory_quota.in_use(), 0);
         block_on(server_decode).unwrap();
         let wait_start = Instant::now();
         while large.memory_quota.in_use() != 0 {
@@ -3918,12 +3959,14 @@ mod tests {
         }
 
         // With execution capacity available, both inline and offloaded decodes succeed.
-        for codec in [small.as_ref(), &large] {
-            let (decoded, run) = block_on(codec.decode(keyspace_id, None, deadline, body.clone()))
-                .unwrap()
-                .unwrap();
+        for (codec, inline) in [(small.as_ref(), true), (&large, false)] {
+            let (decoded, timing) =
+                block_on(codec.decode(keyspace_id, None, deadline, body.clone()))
+                    .unwrap()
+                    .unwrap();
             assert_eq!(decoded, response);
-            assert!(!run.is_zero());
+            assert!(!timing.run.is_zero());
+            assert_eq!(timing.wait.is_zero(), inline);
         }
         assert_eq!(large.memory_quota.in_use(), 0);
         assert_eq!(skipped_for_quota(), skipped_before + 2);

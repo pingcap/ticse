@@ -501,8 +501,11 @@ Admission ends when the limiter grants the permit. Worker handle time includes
 the initial pool wait. Cumulative queue wait also covers later rescheduling and
 can overlap execution, so adding it to the stage durations double counts time.
 For remote DAGs dispatch ends when the HTTP task receives the full body.
-Copying the body and resuming the request count toward decode wait. If the
-worker omits V2, the endpoint adds remote timings to the store tracker's V2.
+Decode total runs from that point until the caller has the decoded result.
+It includes the body copy, result delivery and caller rescheduling. Decode
+wait covers only task submission to decoder start and is zero for direct
+inline decoding. Both wait and run are part of the total.
+If the worker omits V2, the endpoint adds remote timings to the store tracker's V2.
 Legacy worker pool samples move to `worker_pool_task_details` before the
 endpoint records the store's task in `read_pool_task_details`.
 

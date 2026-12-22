@@ -634,6 +634,12 @@ fn test_remote_coprocessor_offloads_heavy_response_decode() {
     let remote = resp.get_exec_details_v2().get_remote_coprocessor_details();
     assert!(remote.get_response_decode_wait_nanos() > 0, "{:?}", remote);
     assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_response_decode_total_nanos()
+            >= remote.get_response_decode_wait_nanos() + remote.get_response_decode_run_nanos(),
+        "{:?}",
+        remote
+    );
 }
 
 #[test]
@@ -707,7 +713,14 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
         "{:?}",
         remote
     );
+    // The small response is decoded inline without waiting for a codec task.
+    assert_eq!(remote.get_response_decode_wait_nanos(), 0);
     assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_response_decode_total_nanos() >= remote.get_response_decode_run_nanos(),
+        "{:?}",
+        remote
+    );
     assert!(remote.has_worker_pool_task_details(), "{:?}", remote);
     assert!(
         remote.get_worker_pool_task_details().get_poll_count() > 0,
