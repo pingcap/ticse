@@ -500,9 +500,11 @@ The worker reports its task and stages in `ExecDetailsV2.remote_coprocessor_deta
 Admission ends when the limiter grants the permit. Worker handle time includes
 the initial pool wait. Cumulative queue wait also covers later rescheduling and
 can overlap execution, so adding it to the stage durations double counts time.
-For remote DAGs the store adds its own preparation, dispatch and decode timings.
-It moves a legacy worker's top-level pool sample into `worker_pool_task_details`
-before the endpoint records the store's task in `read_pool_task_details`.
+For remote DAGs dispatch ends when the HTTP task receives the full body.
+Copying the body and resuming the request count toward decode wait. If the
+worker omits V2, the endpoint adds remote timings to the store tracker's V2.
+Legacy worker pool samples move to `worker_pool_task_details` before the
+endpoint records the store's task in `read_pool_task_details`.
 
 ### Timeouts, response size, and DFS cache
 

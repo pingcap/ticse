@@ -34,7 +34,7 @@ use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_H
 use kvproto::{
     coprocessor::{KeyRange, Request, Response},
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
-    kvrpcpb::ExecDetailsV2,
+    kvrpcpb::{ExecDetailsV2, RemoteCoprocessorDetails},
     metapb,
 };
 use protobuf::{Message, ProtobufResult};
@@ -174,6 +174,8 @@ pub struct RemoteRequest {
 struct RemoteResponse {
     body: Vec<u8>,
     read_flow: FlowStatistics,
+    /// End of dispatch, before the body copy and the request task's next poll.
+    received_at: Instant,
 }
 
 fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
@@ -224,6 +226,7 @@ async fn remote_request(
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                let received_at = Instant::now();
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -236,6 +239,7 @@ async fn remote_request(
                 Ok(RemoteResponse {
                     body: body.to_vec(),
                     read_flow,
+                    received_at,
                 })
             })
             .await
@@ -1155,6 +1159,13 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.remote.set_codec_metering(metering);
     }
 
+    fn take_remote_coprocessor_details(&mut self) -> Option<RemoteCoprocessorDetails> {
+        if self.local.is_some() {
+            return None;
+        }
+        self.remote.take_remote_coprocessor_details()
+    }
+
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
         if let Some(local) = self.local.as_mut() {
             return local.set_copr_runtime_budget(budget);
@@ -1333,7 +1344,9 @@ impl RemoteDagDispatcher {
     /// when the endpoint shares one.
     async fn decode_response(
         &mut self,
-        RemoteResponse { body, read_flow }: RemoteResponse,
+        RemoteResponse {
+            body, read_flow, ..
+        }: RemoteResponse,
     ) -> Result<TimedDecodeResult> {
         self.read_flow = read_flow;
         match &self.remote_ctx.rpc_codec {
@@ -1434,14 +1447,14 @@ impl RequestHandler for RemoteDagDispatcher {
         let dispatch_start = Instant::now();
         match self.dispatch(req_body).await {
             Ok((response, attempts)) => {
-                let decode_start = Instant::now();
+                let received_at = response.received_at;
                 let memory_size = response.body.capacity();
                 let response_body_bytes = response.body.len() as u64;
                 let (mut resp, decode_run) =
                     self.decode_response(response).await?.map_err(|err| {
                         Error::Other(format!("{}: decode response failed: {err}", self.tag))
                     })?;
-                let decode_wait = decode_start.saturating_elapsed().saturating_sub(decode_run);
+                let decode_wait = received_at.saturating_elapsed().saturating_sub(decode_run);
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1453,8 +1466,15 @@ impl RequestHandler for RemoteDagDispatcher {
                     self.snap.get_write_sequence(),
                     met_uncacheable_lock || met_newer_ts,
                 );
-                let details = resp.mut_exec_details_v2();
-                move_legacy_worker_pool_details(details);
+                let details = if let Some(details) = resp.exec_details_v2.as_mut() {
+                    move_legacy_worker_pool_details(details);
+                    self.exec_details = Some(details.clone());
+                    details
+                } else {
+                    // Early worker errors can omit V2. Keep it absent on the
+                    // response so the endpoint uses the store tracker's V2.
+                    self.exec_details.insert(ExecDetailsV2::default())
+                };
                 let remote = details.mut_remote_coprocessor_details();
                 remote.set_request_bytes(request_bytes);
                 remote.set_response_body_bytes(response_body_bytes);
@@ -1466,15 +1486,14 @@ impl RequestHandler for RemoteDagDispatcher {
                 ));
                 remote.set_memtable_export_nanos(duration_to_ns(export_duration));
                 remote.set_dispatch_nanos(duration_to_ns(
-                    decode_start.saturating_duration_since(dispatch_start),
+                    received_at.saturating_duration_since(dispatch_start),
                 ));
                 remote.set_attempts(attempts);
                 remote.set_response_decode_wait_nanos(duration_to_ns(decode_wait));
                 remote.set_response_decode_run_nanos(duration_to_ns(decode_run));
-                let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
+                let scan_detail_v2 = details.get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
-                self.exec_details = Some(resp.get_exec_details_v2().clone());
                 Ok(HandlerOutput::ready_traced(
                     MEMTRACE_ROOT.trace_guard(resp, memory_size),
                 ))
@@ -1494,6 +1513,13 @@ impl RequestHandler for RemoteDagDispatcher {
 
     fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
         self.codec_metering = Some(metering);
+    }
+
+    fn take_remote_coprocessor_details(&mut self) -> Option<RemoteCoprocessorDetails> {
+        self.exec_details
+            .as_mut()?
+            .remote_coprocessor_details
+            .take()
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -3670,6 +3696,92 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_response_resume_delay_counts_as_decode_wait() {
+        use std::task::{Context, Wake, Waker};
+
+        use tokio::sync::Notify;
+
+        use crate::coprocessor::test_util::ScriptedWorker;
+
+        struct OnCompletion(Notify);
+        impl Wake for OnCompletion {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        let mut response = Response::default();
+        response
+            .mut_exec_details_v2()
+            .mut_time_detail_v2()
+            .set_process_wall_time_ns(123);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(StatusCode::OK, response.write_to_bytes().unwrap())],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig::default())),
+            Arc::new(SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let ranges = vec![(snap.clone_start_key(), snap.clone_end_key())];
+        let mut dispatcher = RemoteDagDispatcher::new(
+            Default::default(),
+            snap,
+            ranges,
+            TsSet::Empty,
+            remote_ctx,
+            worker.url.clone(),
+            "decode-wait".to_owned(),
+            Deadline::from_now(Duration::from_secs(10)),
+        );
+
+        // Register the request's waker before driving the HTTP task. Only
+        // resume the request after the completed task has woken it.
+        let completed = Arc::new(OnCompletion(Notify::new()));
+        let waker = Waker::from(Arc::clone(&completed));
+        let mut request = dispatcher.handle_request();
+        let start = Instant::now();
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), completed.0.notified())
+                .await
+                .unwrap();
+        });
+        let max_dispatch_nanos = duration_to_ns(start.saturating_elapsed());
+        let delay = Duration::from_millis(50);
+        sleep(delay);
+        let output = runtime.block_on(request).unwrap();
+        let details = output.response.get_exec_details_v2();
+        assert_eq!(details.get_time_detail_v2().get_process_wall_time_ns(), 123);
+        let remote = details.get_remote_coprocessor_details();
+        assert!(
+            (1..=max_dispatch_nanos).contains(&remote.get_dispatch_nanos()),
+            "expected dispatch to finish within {} ns, got {:?}",
+            max_dispatch_nanos,
+            remote
+        );
+        assert!(
+            remote.get_response_decode_wait_nanos() >= duration_to_ns(delay),
+            "{:?}",
+            remote
+        );
+    }
+
+    #[test]
     fn test_remote_response_waits_for_decode_only_within_memory_quota() {
         use futures::{FutureExt as _, executor::block_on};
 
@@ -3780,6 +3892,7 @@ mod tests {
             .decode_response(RemoteResponse {
                 body: body.clone(),
                 read_flow: read_flow_from_headers(&headers).unwrap(),
+                received_at: Instant::now(),
             })
             .now_or_never();
         assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));

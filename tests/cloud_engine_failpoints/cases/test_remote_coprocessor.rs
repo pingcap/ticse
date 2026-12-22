@@ -161,6 +161,12 @@ fn test_remote_cop_prefetch_failure_returns_error_detail() {
         "expected the injected error detail, got {:?}",
         resp
     );
+    // The worker failed before producing V2. Keep both the store tracker's
+    // execution metrics and the timings of the remote attempt.
+    let details = resp.get_exec_details_v2();
+    assert!(details.has_time_detail_v2(), "{:?}", details);
+    assert!(details.has_remote_coprocessor_details(), "{:?}", details);
+    assert_eq!(details.get_remote_coprocessor_details().get_attempts(), 1);
 }
 
 #[test]
