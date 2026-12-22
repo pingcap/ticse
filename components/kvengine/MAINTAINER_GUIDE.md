@@ -1562,8 +1562,10 @@ Why:
   fixed concurrent-read buffer with a small segment-size multiplier.
 - Experimental `ia.tenant-memory-admission` (off by default) splits that
   disk budget and DFS slots into ordinary and demand-only pools. Admission
-  uses full keyspace IDs and metrics use 16 buckets plus unknown. A failed
-  slot pair waits without bytes or loading lock. Source and normalized backing
+  uses full keyspace IDs and metrics use 16 buckets plus unknown. A tenant
+  has one ordinary slot waiter at a time to avoid conflicting FIFO handoffs.
+  Waiters hold no bytes or loading lock. The turn ends before I/O and
+  protected reads can bypass it. Source and normalized backing
   reserve two segment lengths until handoff. The last Bytes view returns the
   backing charge. Protected demand bypasses FIFO. Writeback takes a second
   task/byte limit on the same backing through completion without waiting.

@@ -44,6 +44,10 @@ struct Limits {
 }
 
 struct Tenant {
+    // Serialize just the slot handoff, never the actual I/O. If two FIFO
+    // semaphores both have waiters for this tenant they can hand off their
+    // permits forever without a single task getting a complete pair.
+    dispatch: tokio::sync::Mutex<()>,
     limits: Limits,
     prefetch: Pool,
     bucket: String,
@@ -119,6 +123,7 @@ impl DiskAdmission {
             tenants.retain(|_, entry| entry.strong_count() != 0);
         }
         let tenant = Arc::new(Tenant {
+            dispatch: tokio::sync::Mutex::new(()),
             limits: Limits {
                 ordinary: Pool::new(self.tenant_slots, 4096 * MIB),
                 protected: Pool::new(TENANT_RESERVED_SLOTS, 64 * MIB),
@@ -133,9 +138,10 @@ impl DiskAdmission {
         tenant
     }
 
-    /// Wait only for a saturated DFS semaphore. Recheck both levels before
-    /// committing, without a segment lock, a byte reservation or a partial
-    /// slot pair. Demand may immediately use a separate, non-cacheable lane.
+    /// Wait only for a dispatch turn or saturated DFS semaphore. Recheck both
+    /// levels before committing, without a segment lock, a byte reservation
+    /// or a partial slot pair. Demand may immediately use a separate,
+    /// non-cacheable lane.
     pub(super) async fn admit(
         &self,
         id: Option<u32>,
@@ -147,16 +153,18 @@ impl DiskAdmission {
         let bytes = n.checked_mul(2).ok_or(Error::InvalidFileSize)?;
         let global = &self.global.ordinary;
         let local = &tenant.limits.ordinary;
-        let mut ordinary = Slots::take(global, local);
+        let mut turn = tenant.dispatch.try_lock().ok();
+        let mut ordinary = turn.as_ref().map(|_| Slots::take(global, local));
         let (slots, mut charge, protected) = loop {
             let full = match ordinary {
-                Ok(slots) => {
+                Some(Ok(slots)) => {
                     if let Some(charge) = Charge::take(global, local, bytes) {
                         break (slots, charge, false);
                     }
                     None
                 }
-                Err(full) => Some(full),
+                Some(Err(full)) => Some(full),
+                None => None,
             };
             if !prefetch && id.is_some() {
                 let reserved = &self.global.protected;
@@ -166,6 +174,12 @@ impl DiskAdmission {
                         break (slots, charge, true);
                     }
                 }
+            }
+            if turn.is_none() {
+                tenant.record("wait_turn");
+                turn = Some(tenant.dispatch.lock().await);
+                ordinary = Some(Slots::take(global, local));
+                continue;
             }
             // No byte waits: a reader may pin the very allocation that
             // eviction would need to release.
@@ -181,7 +195,7 @@ impl DiskAdmission {
                 } else {
                     &local.slots
                 };
-                ordinary = other
+                let pair = other
                     .clone()
                     .try_acquire_owned()
                     .map(|second| Slots {
@@ -189,6 +203,7 @@ impl DiskAdmission {
                         _second: second,
                     })
                     .map_err(|_| other);
+                ordinary = Some(pair);
                 continue;
             }
             if prefetch {
@@ -198,6 +213,7 @@ impl DiskAdmission {
             tenant.record("reject_memory");
             return Err(Error::MemoryLimitExceeded(bytes));
         };
+        drop(turn);
         let prefetch_guard = if prefetch {
             let Ok(slot) = tenant.prefetch.slots.clone().try_acquire_owned() else {
                 tenant.record("skip_count");
@@ -469,6 +485,44 @@ mod tests {
             .unwrap();
         assert!(large.reservation.backing.try_write().is_none());
         assert_eq!(a.limits.writeback.slots.available_permits(), 24);
+    }
+
+    #[tokio::test]
+    async fn same_tenant_waiting_at_both_limits_makes_progress() {
+        let budget = DiskAdmission::new(RESERVED_BYTES + 16, 33, 9).unwrap();
+        let first = budget.admit(Some(2), 8, true).await.unwrap().unwrap();
+        let read = || Box::pin(budget.admit(Some(3), 8, true));
+        let mut leader = read();
+        let mut queue = vec![read(), read()];
+        assert!(leader.as_mut().now_or_never().is_none());
+        for job in &mut queue {
+            assert!(job.as_mut().now_or_never().is_none());
+        }
+        drop(first);
+        let next = leader.await.unwrap().unwrap();
+        // Without a dispatch turn these later requests would queue on the
+        // tenant semaphore while the earlier ones queue on the global one.
+        for _ in 0..2 {
+            let mut job = read();
+            assert!(job.as_mut().now_or_never().is_none());
+            queue.push(job);
+        }
+        drop(next);
+        // Alternate the two queues so neither drains just from poll order.
+        queue.swap(1, 2);
+        for _ in 0..8 {
+            queue.retain_mut(|job| match job.as_mut().now_or_never() {
+                Some(done) => {
+                    drop(done.unwrap().unwrap());
+                    false
+                }
+                None => true,
+            });
+            tokio::task::yield_now().await;
+        }
+        assert!(queue.is_empty(), "requests stalled across DFS queues");
+        assert_eq!(budget.global.ordinary.slots.available_permits(), 1);
+        assert_eq!(budget.global.ordinary.bytes.used(), 0);
     }
 
     #[tokio::test]
