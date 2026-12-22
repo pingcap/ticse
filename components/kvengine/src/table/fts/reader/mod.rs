@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod brute_force;
 mod brute_force_cond;
 mod delta;
 mod index;
@@ -20,7 +19,6 @@ mod index_columnar;
 mod join;
 mod misc;
 
-pub use brute_force::*;
 pub use brute_force_cond::*;
 pub use delta::*;
 pub use index::*;
