@@ -21,7 +21,7 @@ use std::{
     future::{Future, poll_fn},
     io,
     marker::PhantomData,
-    net::Ipv4Addr,
+    net::IpAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
@@ -457,6 +457,21 @@ pub(crate) struct Trial {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+fn parse_trial_host(raw: Option<&str>) -> io::Result<IpAddr> {
+    let value = raw.unwrap_or("127.0.0.1");
+    value.parse::<IpAddr>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CSE_READ_TRIAL_HOST must be a valid IP address",
+        )
+    })
+}
+
+fn trial_bind_host() -> io::Result<IpAddr> {
+    let raw = std::env::var("CSE_READ_TRIAL_HOST").ok();
+    parse_trial_host(raw.as_deref())
+}
+
 impl Trial {
     pub(crate) fn prepare<T: super::RaftStoreRouter, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
@@ -486,8 +501,9 @@ impl Trial {
                 )
             })?;
         // Reserve both ports before publishing the store as ready.
+        let host = trial_bind_host()?;
         let bind = |port| -> io::Result<_> {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            let listener = std::net::TcpListener::bind((host, port))?;
             listener.set_nonblocking(true)?;
             Ok(listener)
         };
@@ -532,7 +548,7 @@ impl Trial {
                     };
                     let a = TcpListener::from_std(control).unwrap();
                     let b = TcpListener::from_std(trial).unwrap();
-                    eprintln!("trial listening {port} {workers}");
+                    eprintln!("trial listening {host}:{port} {workers}");
                     tokio::select! {
                         () = listen(a,tokio,storage.clone(),extra.clone(),admission.clone()) => {},
                         () = listen(b,go,storage,extra,admission) => {},
@@ -560,5 +576,27 @@ impl Drop for Trial {
         drop(self.start.take());
         drop(self.stop.take());
         self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_trial_host;
+
+    #[test]
+    fn trial_host_defaults_to_loopback() {
+        assert_eq!(parse_trial_host(None).unwrap().to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn trial_host_accepts_wildcard_and_ipv6() {
+        assert_eq!(parse_trial_host(Some("0.0.0.0")).unwrap().to_string(), "0.0.0.0");
+        assert_eq!(parse_trial_host(Some("::")).unwrap().to_string(), "::");
+    }
+
+    #[test]
+    fn trial_host_rejects_invalid_value() {
+        let err = parse_trial_host(Some("not-an-ip")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

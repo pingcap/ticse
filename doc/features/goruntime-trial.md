@@ -19,21 +19,24 @@ Start the resulting binary with your usual local development arguments and
 these environment variables, choosing two free consecutive ports.
 
 ```sh
-CSE_READ_TRIAL_PORT=50162 CSE_READ_TRIAL_THREADS=2 \
+CSE_READ_TRIAL_HOST=127.0.0.1 CSE_READ_TRIAL_PORT=50162 CSE_READ_TRIAL_THREADS=2 \
 TIDB_GOROUTINE_IDLE_SPIN_US=0 target/release/tikv-server "$@"
 ```
 
 | Endpoint | Transport and executor |
 | --- | --- |
 | Configured store address | Original grpcio service |
-| 127.0.0.1 at the base port | tonic on Tokio |
-| 127.0.0.1 at base plus one | tonic on tidb-goruntime |
+| `CSE_READ_TRIAL_HOST` at the base port | tonic on Tokio |
+| `CSE_READ_TRIAL_HOST` at base plus one | tonic on tidb-goruntime |
 
-The base port must be in 1024–65534. Without the variable there are no
-extra listeners. The thread count applies to **each** trial pool and
-defaults to two. Restart the process to change it. The feature also
-instruments native BatchCommands for comparison. Ordinary builds exclude
-the runtime, the listeners and the counters.
+`CSE_READ_TRIAL_HOST` defaults to `127.0.0.1` (loopback only). For isolated
+pod-network testbeds it can be set to `0.0.0.0` or a specific interface IP;
+because the trial endpoints have no authentication, do not expose them to
+shared or untrusted networks. The base port must be in 1024–65534. Without
+`CSE_READ_TRIAL_PORT` there are no extra listeners. The thread count applies
+to **each** trial pool and defaults to two. Restart the process to change it.
+The feature also instruments native BatchCommands for comparison. Ordinary
+builds exclude the runtime, the listeners and the counters.
 
 ## Check the endpoints
 
