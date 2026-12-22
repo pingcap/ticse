@@ -242,6 +242,9 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         assert!(details.has_remote_coprocessor_details());
         let remote = details.get_remote_coprocessor_details();
         assert_eq!(remote.has_worker_pool_task_details(), fairness);
+        if !ia || tp != REQ_TYPE_DAG {
+            assert_eq!(remote.get_worker_prefetch_nanos(), 0, "{:?}", remote);
+        }
         // Initial queueing after the permit is part of handle time only.
         let stages = remote.get_worker_admission_wait_nanos()
             + remote.get_worker_snapshot_nanos()

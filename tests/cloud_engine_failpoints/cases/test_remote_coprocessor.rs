@@ -2543,6 +2543,44 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64, fa
     );
 }
 
+fn worker_handle_time_outside_stages(
+    remote: &kvproto::kvrpcpb::RemoteCoprocessorDetails,
+) -> Duration {
+    let stages = remote.get_worker_admission_wait_nanos()
+        + remote.get_worker_snapshot_nanos()
+        + remote.get_worker_prefetch_nanos()
+        + remote.get_worker_process_nanos();
+    Duration::from_nanos(remote.get_worker_handle_nanos().saturating_sub(stages))
+}
+
+#[rstest::rstest]
+#[case::skipped(WorkerSnapshot::Memtable)]
+#[case::active(WorkerSnapshot::Ia)]
+fn test_http_worker_prefetch_time_excludes_delay_before_process(#[case] storage: WorkerSnapshot) {
+    let fixture = WorkerHttpFixture::with_execution(true, storage, 2, 1, REQ_TYPE_DAG);
+    // Delay one real segment read, then pause after the optional prefetch stage.
+    let _guard = FailpointGuard::new()
+        .cfg("cop_prefetch_segment", "1*sleep(40)")
+        .cfg("worker_cop_before_process", "sleep(80)");
+    let response = fixture.finish(fixture.send(1));
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    let prefetch = Duration::from_nanos(remote.get_worker_prefetch_nanos());
+    if storage.uses_ia() {
+        assert!(prefetch >= Duration::from_millis(20), "{:?}", remote);
+    } else {
+        assert!(prefetch.is_zero(), "{:?}", remote);
+    }
+    // Allow for the coarse worker clock. The second pause belongs only to handle
+    // time.
+    assert!(
+        worker_handle_time_outside_stages(remote) >= Duration::from_millis(60),
+        "{:?}",
+        remote
+    );
+}
+
 #[test]
 fn test_http_worker_admission_excludes_pool_queue_wait() {
     // Occupy the sole pool thread while another request can still get a permit.
@@ -2571,11 +2609,7 @@ fn test_http_worker_admission_excludes_pool_queue_wait() {
     let remote = response
         .get_exec_details_v2()
         .get_remote_coprocessor_details();
-    let stages = remote.get_worker_admission_wait_nanos()
-        + remote.get_worker_snapshot_nanos()
-        + remote.get_worker_prefetch_nanos()
-        + remote.get_worker_process_nanos();
-    let gap = Duration::from_nanos(remote.get_worker_handle_nanos().saturating_sub(stages));
+    let gap = worker_handle_time_outside_stages(remote);
     assert!(gap >= Duration::from_millis(10), "{:?}", remote);
     assert!(
         remote

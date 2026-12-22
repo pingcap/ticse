@@ -1424,12 +1424,14 @@ async fn handle_remote_coprocessor_internal(
     let tracked = async move {
         let _tracker = tracker;
         tikv_util::cooperative_checkpoint().await;
-        let prefetch_start = Instant::now_coarse();
+        let prefetch_stage_start = Instant::now_coarse();
+        let mut ia_prefetch_duration = Duration::ZERO;
         let mut prefetched_segments = Vec::new();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             // ON polls the DFS future inline. Dropping prefetch cancels IO
             // together with its permits, so it needs no preparation shield.
             fail::fail_point!("worker_cop_before_prefetch");
+            let prefetch_start = Instant::now_coarse();
             let prefetch_result = tikv::coprocessor::prefetch_ia_remote_segments(
                 &tag,
                 &snap_ctx,
@@ -1438,6 +1440,7 @@ async fn handle_remote_coprocessor_internal(
                 deadline,
             )
             .await;
+            ia_prefetch_duration = prefetch_start.saturating_elapsed();
             match prefetch_result {
                 Ok((cache_hit, retained)) => {
                     prefetched_segments = retained;
@@ -1560,8 +1563,9 @@ async fn handle_remote_coprocessor_internal(
         }
 
         let finish_time = Instant::now_coarse();
-        let snap_duration = prefetch_start.saturating_duration_since(snap_start);
-        let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
+        let snap_duration = prefetch_stage_start.saturating_duration_since(snap_start);
+        // The log and histogram also include the checkpoint before processing.
+        let prefetch_duration = process_start.saturating_duration_since(prefetch_stage_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
         let result = result.unwrap();
@@ -1582,7 +1586,7 @@ async fn handle_remote_coprocessor_internal(
         remote_details.set_worker_handle_nanos(duration_to_ns(handle_duration));
         remote_details.set_worker_admission_wait_nanos(duration_to_ns(permit_wait_duration));
         remote_details.set_worker_snapshot_nanos(duration_to_ns(snap_duration));
-        remote_details.set_worker_prefetch_nanos(duration_to_ns(prefetch_duration));
+        remote_details.set_worker_prefetch_nanos(duration_to_ns(ia_prefetch_duration));
         remote_details.set_worker_process_nanos(duration_to_ns(process_duration));
         with_tls_tracker(|tracker| {
             if let Some(details) = tracker.read_pool_task_details() {
