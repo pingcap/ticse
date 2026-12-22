@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups};
+use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups, KeyspaceCacheSnapshot};
 use pd_client::keyspace_config::KeyspaceConfigProvider;
 
 /// Keyspace meta config keys written by the control plane.
@@ -32,15 +32,14 @@ const KEYSPACE_CONFIG_MAIN_CLUSTER_ID: &str = "serverless_main_cluster_id";
 /// keyspace, and cache groups of instances and their branches.
 pub struct IaKeyspaceCacheConfigs {
     provider: Arc<KeyspaceConfigProvider>,
-    /// Groups built by `run` from the synced configs, `None` before that.
-    groups: Mutex<Option<Arc<KeyspaceCacheGroups>>>,
+    snapshot: Mutex<Option<KeyspaceCacheSnapshot>>,
 }
 
 impl IaKeyspaceCacheConfigs {
     pub fn new(provider: Arc<KeyspaceConfigProvider>) -> Self {
         Self {
             provider,
-            groups: Mutex::default(),
+            snapshot: Mutex::default(),
         }
     }
 
@@ -51,13 +50,39 @@ impl IaKeyspaceCacheConfigs {
         let mut changes = self.provider.subscribe();
         loop {
             if self.provider.is_synced() {
-                let groups = build_cache_groups(&self.provider.get_map());
-                // Compare outside the lock that IA admissions take. This task
-                // is the only writer.
-                let current = self.groups.lock().unwrap().clone();
-                if current.as_deref() != Some(&groups) {
-                    *self.groups.lock().unwrap() = Some(Arc::new(groups));
+                let map = self.provider.get_map();
+                let groups = build_cache_groups(&map);
+                let current = self.cache_groups();
+                let groups = if *current == groups {
+                    current
+                } else {
+                    Arc::new(groups)
+                };
+                let mut ratios = HashMap::new();
+                for (id, config) in map {
+                    let Some(value) = config.get(KEYSPACE_CONFIG_IA_CACHE_RATIO) else {
+                        continue;
+                    };
+                    match parse_ratio(value) {
+                        Ok(ratio) => {
+                            ratios.insert(id, ratio);
+                        }
+                        Err(err) => {
+                            warn!("invalid IA keyspace cache ratio, using the global ratio";
+                            "keyspace_id" => id, "value" => value, "err" => err)
+                        }
+                    }
                 }
+                // Drop the old map outside the admission lock.
+                let old = self
+                    .snapshot
+                    .lock()
+                    .unwrap()
+                    .replace(KeyspaceCacheSnapshot {
+                        groups,
+                        ratios: Arc::new(ratios),
+                    });
+                drop(old);
             }
             if changes.changed().await.is_err() {
                 return;
@@ -67,29 +92,17 @@ impl IaKeyspaceCacheConfigs {
 }
 
 impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
-    /// Synced once the groups are built from the synced configs, so IA never
-    /// reconciles with the groups of a partial view.
-    fn is_synced(&self) -> bool {
-        self.groups.lock().unwrap().is_some()
-    }
-
-    /// An invalid value is logged and treated as unset.
-    fn cache_ratio(&self, keyspace_id: u32) -> Option<f64> {
-        let value = self
-            .provider
-            .get(keyspace_id, KEYSPACE_CONFIG_IA_CACHE_RATIO)?;
-        match parse_ratio(&value) {
-            Ok(ratio) => Some(ratio),
-            Err(err) => {
-                warn!("invalid IA keyspace cache ratio, using the global ratio";
-                    "keyspace_id" => keyspace_id, "value" => value, "err" => err);
-                None
-            }
-        }
+    fn snapshot(&self) -> Option<KeyspaceCacheSnapshot> {
+        self.snapshot.lock().unwrap().clone()
     }
 
     fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
-        self.groups.lock().unwrap().clone().unwrap_or_default()
+        self.snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.groups.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -164,6 +177,217 @@ fn parse_ratio(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod reconnect {
+        use std::time::Duration;
+
+        use futures::{FutureExt, StreamExt, stream};
+        use kvengine::{
+            dfs::InMemFs,
+            ia::{
+                manager::IaManager,
+                util::{IaCapacity, IaManagerOptionsBuilder},
+            },
+            metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY,
+            stats::StoreUsageStats,
+        };
+        use kvproto::keyspacepb::KeyspaceMeta;
+        use pd_client::{KeyspacesStream, PdClient, PdFuture};
+
+        use super::*;
+
+        struct Snapshot(&'static str, bool);
+        impl security::GetSecurityManager for Snapshot {}
+        impl PdClient for Snapshot {
+            fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+                let mut batch: Vec<_> = [841, 842, 843, 844]
+                    .iter()
+                    .map(|&id| {
+                        let mut meta = KeyspaceMeta::default();
+                        meta.set_id(id);
+                        meta.mut_config()
+                            .insert(KEYSPACE_CONFIG_IA_CACHE_RATIO.into(), self.0.into());
+                        meta
+                    })
+                    .collect();
+                if self.1 {
+                    batch[0]
+                        .mut_config()
+                        .insert(KEYSPACE_CONFIG_CLUSTER_ID.into(), "123".into());
+                }
+                let mut branch = KeyspaceMeta::default();
+                branch.set_id(845);
+                branch.set_config(keyspace_config(&[
+                    (KEYSPACE_CONFIG_IS_BRANCH, "True"),
+                    (KEYSPACE_CONFIG_MAIN_CLUSTER_ID, "123"),
+                ]));
+                batch.push(branch);
+                let stream = stream::iter(vec![Ok(batch)])
+                    .chain(stream::pending())
+                    .boxed();
+                Box::pin(async move { Ok(stream) })
+            }
+        }
+
+        // Drive one full WatchKeyspaces response through the real provider and
+        // group publisher. Dropping the pending watch models a disconnected stream.
+        fn subscribe(configs: &Arc<IaKeyspaceCacheConfigs>, ratio: &'static str) {
+            let watch = configs
+                .provider
+                .clone()
+                .run(Arc::new(Snapshot(ratio, false)));
+            assert!(watch.now_or_never().is_none());
+            assert!(configs.clone().run().now_or_never().is_none());
+            assert!(configs.snapshot().is_some());
+        }
+
+        #[test]
+        fn test_running_publisher_moves_branch_and_ratio_in_one_snapshot() {
+            let configs = Arc::new(IaKeyspaceCacheConfigs::new(Arc::default()));
+            let mut publisher = Box::pin(configs.clone().run());
+            assert!(publisher.as_mut().now_or_never().is_none());
+            let publish = |ratio, has_parent| {
+                let watch = configs
+                    .provider
+                    .clone()
+                    .run(Arc::new(Snapshot(ratio, has_parent)));
+                assert!(watch.now_or_never().is_none());
+            };
+            publish("0.1", false);
+            assert!(publisher.as_mut().now_or_never().is_none());
+            let before = configs.snapshot().unwrap();
+            publish("0.75", true);
+            assert!(publisher.as_mut().now_or_never().is_none());
+            let after = configs.snapshot().unwrap();
+            assert_eq!(after.groups.queue_ids[&845], 841);
+            assert_eq!(after.ratios[&841], 0.75);
+            assert_eq!(before.groups.queue_ids[&845], 845);
+            assert_eq!(before.ratios[&841], 0.1);
+        }
+
+        #[test]
+        fn test_invalid_pd_update_drops_override_without_mutating_old_snapshot() {
+            let configs = Arc::new(IaKeyspaceCacheConfigs::new(Arc::default()));
+            assert!(configs.snapshot().is_none());
+            subscribe(&configs, "0.1");
+            let old = configs.snapshot().unwrap();
+            assert_eq!(old.groups.queue_ids[&845], 845);
+            assert!(!old.ratios.contains_key(&845));
+            subscribe(&configs, "NaN");
+            let invalid = configs.snapshot().unwrap();
+            assert!(invalid.ratios.is_empty());
+            assert!(Arc::ptr_eq(&old.groups, &invalid.groups));
+            subscribe(&configs, "0");
+            assert_eq!(configs.snapshot().unwrap().ratios[&841], 0.0);
+            assert!(invalid.ratios.is_empty());
+            assert_eq!(old.ratios[&841], 0.1);
+        }
+
+        struct Reconnect {
+            configs: Arc<IaKeyspaceCacheConfigs>,
+            pending: Mutex<Option<&'static str>>,
+        }
+        impl KeyspaceCacheConfigs for Reconnect {
+            fn snapshot(&self) -> Option<KeyspaceCacheSnapshot> {
+                let snapshot = self.configs.snapshot()?;
+                // Publish the new map after acquisition but before the manager
+                // reads either ratio. Both values must still come from the old map.
+                if let Some(next) = self.pending.lock().unwrap().take() {
+                    subscribe(&self.configs, next);
+                    assert!(Arc::ptr_eq(&snapshot.groups, &self.cache_groups()));
+                }
+                Some(snapshot)
+            }
+
+            fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
+                self.configs.cache_groups()
+            }
+        }
+
+        #[test]
+        fn test_pd_snapshot_is_atomic() {
+            check_snapshot([841, 842], "0", "1", 0);
+        }
+
+        #[test]
+        fn test_pd_product_tiers() {
+            check_snapshot([843, 844], "0.1", "0.75", 10);
+        }
+
+        fn check_snapshot(ids: [u32; 2], old: &'static str, new: &'static str, initial: i64) {
+            let gib = 1_u64 << 30;
+            for reconnect in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let options = IaManagerOptionsBuilder::default()
+                    .capacity(IaCapacity::MemoryAndDiskCap(
+                        100_u64.into(),
+                        vec![dir.path().to_path_buf()],
+                        (100 * gib).into(),
+                    ))
+                    .segment_size(1)
+                    .dfs_concurrency(1, 1)
+                    .dynamic_capacity(true)
+                    .keyspace_isolation(true)
+                    .build()
+                    .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let handle = rt.handle().clone();
+                let mgr =
+                    IaManager::new(options, Arc::new(InMemFs::new()), None, rt.into()).unwrap();
+                let flush = || {
+                    handle
+                        .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+                        .unwrap()
+                };
+                mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+                flush();
+                let configs = Arc::new(IaKeyspaceCacheConfigs::new(Arc::default()));
+                // T1: Both keyspaces start with the same ratio.
+                subscribe(&configs, old);
+                let source = Arc::new(Reconnect {
+                    configs: configs.clone(),
+                    pending: Mutex::new(None),
+                });
+                mgr.set_keyspace_cache_configs(source.clone()).unwrap();
+                let mut stats = StoreUsageStats::default();
+                stats.ia_data_size_by_keyspace = HashMap::from(ids.map(|id| (id, 100 * gib)));
+                let reconcile = || {
+                    mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+                    flush();
+                    ids.map(|id| {
+                        ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                            .with_label_values(&[&id.to_string()])
+                            .get()
+                    })
+                };
+                // A missing queue need not reset a previous test's metric.
+                for id in ids {
+                    ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                        .with_label_values(&[&id.to_string()])
+                        .set(0);
+                }
+                assert_eq!(reconcile(), [initial * gib as i64; 2]);
+                if reconnect {
+                    *source.pending.lock().unwrap() = Some(new);
+                } else {
+                    subscribe(&configs, new);
+                }
+                let first = reconcile();
+                // T3: Every later lookup sees the same complete snapshot.
+                let mut last = first;
+                for _ in 0..100 {
+                    last = reconcile();
+                }
+                let expected = if reconnect { initial } else { 50 };
+                assert_eq!(first, [expected * gib as i64; 2]);
+                assert_eq!(last, [(50 * gib) as i64; 2]);
+            }
+        }
+    }
 
     fn keyspace_config(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

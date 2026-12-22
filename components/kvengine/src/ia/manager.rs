@@ -337,16 +337,16 @@ pub struct IaManagerOptions {
     pub transition_wait_timeout: Duration,
 }
 
-/// Per-keyspace IA cache configs, such as the keyspace configs synced from
-/// PD.
-pub trait KeyspaceCacheConfigs: Send + Sync {
-    /// Whether the configs cover every keyspace. Until then, a missing ratio
-    /// does not mean the keyspace uses the global ratio.
-    fn is_synced(&self) -> bool;
+/// Groups and valid ratio overrides from one complete PD update.
+#[derive(Clone, Default)]
+pub struct KeyspaceCacheSnapshot {
+    pub groups: Arc<KeyspaceCacheGroups>,
+    pub ratios: Arc<HashMap<u32, f64>>,
+}
 
-    /// Returns the valid ratio that `keyspace_id` sets, or `None` to use the
-    /// global ratio.
-    fn cache_ratio(&self, keyspace_id: u32) -> Option<f64>;
+pub trait KeyspaceCacheConfigs: Send + Sync {
+    /// None until the first complete update.
+    fn snapshot(&self) -> Option<KeyspaceCacheSnapshot>;
 
     /// Keyspaces that share one main queue, such as an instance and its
     /// branches, which read the same files.
@@ -1588,22 +1588,21 @@ impl IaManagerCore {
         let Some(cache_size) = self.fifo.main_queue_size() else {
             return Ok(());
         };
-        let Some(configs) = self
+        let Some(KeyspaceCacheSnapshot { groups, ratios }) = self
             .fifo
             .keyspace_cache_configs
             .get()
-            .filter(|c| c.is_synced())
+            .and_then(|c| c.snapshot())
         else {
             return Ok(());
         };
         let main_queue_max_cap =
             self.opts
                 .main_queue_max_cap(total, available, Some(cache_size))?;
-        let groups = configs.cache_groups();
         let queue_sizes = Self::queue_data_sizes(data_sizes, &groups, keyspace_files);
         let wanted = Self::wanted_keyspace_caps(
             &queue_sizes,
-            |queue_id| configs.cache_ratio(queue_id),
+            |queue_id| ratios.get(&queue_id).copied(),
             self.opts.cache_cap_to_total_data_size_ratio.load(),
         );
         let wanted_total = wanted
@@ -5581,12 +5580,13 @@ pub mod tests {
     }
 
     impl KeyspaceCacheConfigs for TestCacheConfigs {
-        fn is_synced(&self) -> bool {
-            self.synced.load(Ordering::Relaxed)
-        }
-
-        fn cache_ratio(&self, keyspace_id: u32) -> Option<f64> {
-            self.ratios.lock().unwrap().get(&keyspace_id).copied()
+        fn snapshot(&self) -> Option<KeyspaceCacheSnapshot> {
+            self.synced
+                .load(Ordering::Relaxed)
+                .then(|| KeyspaceCacheSnapshot {
+                    groups: self.cache_groups(),
+                    ratios: Arc::new(self.ratios.lock().unwrap().clone()),
+                })
         }
 
         fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {

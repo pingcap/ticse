@@ -1936,6 +1936,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::ia::manager::KeyspaceCacheSnapshot;
 
     #[test]
     fn test_fifo_diagnostics_identify_owner_and_bound_restore_output() {
@@ -3146,12 +3147,11 @@ mod tests {
     }
 
     impl KeyspaceCacheConfigs for TestCacheGroups {
-        fn is_synced(&self) -> bool {
-            true
-        }
-
-        fn cache_ratio(&self, _: u32) -> Option<f64> {
-            None
+        fn snapshot(&self) -> Option<KeyspaceCacheSnapshot> {
+            Some(KeyspaceCacheSnapshot {
+                groups: self.cache_groups(),
+                ..Default::default()
+            })
         }
 
         fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
