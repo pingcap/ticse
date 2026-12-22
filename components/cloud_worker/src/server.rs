@@ -1384,6 +1384,8 @@ async fn handle_remote_coprocessor_internal(
     fail::fail_point!("worker_cop_before_snapshot");
     let snap_access_res =
         SnapAccess::construct_snapshot(&tag, &snap_ctx, &mem_data, &snap_data, mem_limiter).await;
+    // Stop before the next checkpoint can put the task back in the pool queue.
+    let snapshot_build_duration = snap_start.saturating_elapsed();
     if let Some(control) = &control {
         // Preparation has drained even on error. Honor cancellation/deadline
         // before recording a snapshot failure or starting prefetch.
@@ -1423,6 +1425,7 @@ async fn handle_remote_coprocessor_internal(
 
     let tracked = async move {
         let _tracker = tracker;
+        fail::fail_point!("worker_cop_after_snapshot");
         tikv_util::cooperative_checkpoint().await;
         let prefetch_stage_start = Instant::now_coarse();
         let mut ia_prefetch_duration = Duration::ZERO;
@@ -1563,8 +1566,8 @@ async fn handle_remote_coprocessor_internal(
         }
 
         let finish_time = Instant::now_coarse();
+        // The logs and histograms include the checkpoint after each stage.
         let snap_duration = prefetch_stage_start.saturating_duration_since(snap_start);
-        // The log and histogram also include the checkpoint before processing.
         let prefetch_duration = process_start.saturating_duration_since(prefetch_stage_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
@@ -1585,7 +1588,7 @@ async fn handle_remote_coprocessor_internal(
         let remote_details = exec_details.mut_remote_coprocessor_details();
         remote_details.set_worker_handle_nanos(duration_to_ns(handle_duration));
         remote_details.set_worker_admission_wait_nanos(duration_to_ns(permit_wait_duration));
-        remote_details.set_worker_snapshot_nanos(duration_to_ns(snap_duration));
+        remote_details.set_worker_snapshot_nanos(duration_to_ns(snapshot_build_duration));
         remote_details.set_worker_prefetch_nanos(duration_to_ns(ia_prefetch_duration));
         remote_details.set_worker_process_nanos(duration_to_ns(process_duration));
         with_tls_tracker(|tracker| {

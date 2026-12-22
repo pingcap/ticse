@@ -2553,6 +2553,28 @@ fn worker_handle_time_outside_stages(
     Duration::from_nanos(remote.get_worker_handle_nanos().saturating_sub(stages))
 }
 
+#[test]
+fn test_http_worker_snapshot_time_excludes_delay_after_construction() {
+    let fixture =
+        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Memtable, 2, 1, REQ_TYPE_DAG);
+    // Delay snapshot preparation, then simulate a wait at the next checkpoint.
+    let _guard = FailpointGuard::new()
+        .cfg("worker_cop_before_snapshot", "sleep(40)")
+        .cfg("worker_cop_after_snapshot", "sleep(80)");
+    let response = fixture.finish(fixture.send(1));
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    // Allow for the coarse clock. Only the first delay belongs to the snapshot.
+    let snapshot = Duration::from_nanos(remote.get_worker_snapshot_nanos());
+    assert!(snapshot >= Duration::from_millis(20), "{:?}", remote);
+    assert!(
+        worker_handle_time_outside_stages(remote) >= Duration::from_millis(60),
+        "{:?}",
+        remote
+    );
+}
+
 #[rstest::rstest]
 #[case::skipped(WorkerSnapshot::Memtable)]
 #[case::active(WorkerSnapshot::Ia)]

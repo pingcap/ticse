@@ -500,10 +500,11 @@ The worker reports its task and stages in `ExecDetailsV2.remote_coprocessor_deta
 Admission ends when the limiter grants the permit. Worker handle time includes
 the initial pool wait. Cumulative queue wait also covers later rescheduling and
 can overlap execution, so adding it to the stage durations double counts time.
+`worker_snapshot_nanos` ends when snapshot construction returns.
 `worker_prefetch_nanos` measures only the IA prefetch call and is zero when
-the worker skips it. The `prefetch_duration` log and histogram cover the
-full interval from snapshot completion to processing, including the checkpoint
-after prefetch.
+the worker skips it. Handle time includes the checkpoint after each stage.
+The `snap_duration` and `prefetch_duration` logs and histograms also include
+the checkpoint following their respective stages.
 For remote DAGs dispatch ends when the HTTP task receives the full body.
 It includes retry backoff. `dispatch_backoff_nanos` sums the selected delays
 for network errors and retryable 503s, excluding any wait to resume after expiry.
