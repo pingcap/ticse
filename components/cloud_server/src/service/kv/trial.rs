@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local-only comparison of reads and BatchCommands on two HTTP/2 executors.
+//! Local-only comparison of client RPCs on two HTTP/2 executors.
 //! The normal grpcio listener remains responsible for cluster setup and other
 //! TiKV work.
 
@@ -28,7 +28,7 @@ use std::{
     thread,
 };
 
-use api_version::KvFormat;
+use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use bytes::{Buf, BufMut};
 use futures::{Stream, future::BoxFuture};
 use grpcio_health::proto::{HealthCheckRequest, HealthCheckResponse};
@@ -36,14 +36,18 @@ use hyper::{Body, Request, Response, rt::Executor, server::conn::Http, service::
 use kvproto::{
     kvrpcpb::{
         BatchGetRequest, BatchGetResponse, GetRequest, GetResponse, MvccGetByKeyRequest,
-        MvccGetByKeyResponse, StoreSafeTsRequest, StoreSafeTsResponse,
+        MvccGetByKeyResponse, SplitRegionRequest, SplitRegionResponse, StoreSafeTsRequest,
+        StoreSafeTsResponse, UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse,
     },
     tikvpb::{BatchCommandsRequest, BatchCommandsResponse},
 };
 use protobuf::Message;
 use tidb_goruntime::proc;
 use tikv::{
-    server::{config::TxnProtocolAdmissionConfig, metrics::GRPC_MSG_HISTOGRAM_STATIC},
+    server::{
+        config::TxnProtocolAdmissionConfig,
+        metrics::{GRPC_MSG_FAIL_COUNTER, GRPC_MSG_HISTOGRAM_STATIC},
+    },
     storage::{Storage, lock_manager::LockManager},
 };
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::Instant};
@@ -64,9 +68,9 @@ use super::{
     BatchReceiver, BatcherBuilder, CallerInfo, Endpoint, GRPC_MSG_MAX_BATCH_BYTES,
     GRPC_MSG_MAX_BATCH_SIZE, GRPC_MSG_NOTIFY_SIZE, GRPC_REQ_BATCH_COMMANDS_SIZE,
     GRPC_RESP_BATCH_COMMANDS_SIZE, HealthController, HealthFeedbackAttacher, MeasuredBatchResponse,
-    ThreadLoadPool, WakePolicy, batch_commands_request, future_batch_get, future_get,
-    future_mvcc_get_by_key, handle_batch_commands_request, handle_measures_for_batch_commands,
-    unbounded,
+    RaftStoreRouter, ThreadLoadPool, WakePolicy, batch_commands_request, future_batch_get,
+    future_get, future_mvcc_get_by_key, future_split_region, future_unsafe_destroy_range,
+    handle_batch_commands_request, handle_measures_for_batch_commands, unbounded,
 };
 use crate::RaftKv;
 
@@ -97,7 +101,8 @@ pub(super) fn count(listener: &str, requests: &[batch_commands_request::Request]
 }
 
 #[derive(Clone)]
-struct Extras {
+struct Extras<T> {
+    router: T,
     copr: Endpoint<RaftKv>,
     enable: bool,
     store: u64,
@@ -107,10 +112,10 @@ struct Extras {
     load: Arc<ThreadLoadPool>,
 }
 
-struct Batch<L: LockManager, F: KvFormat>(Arc<Reads<L, F>>);
+struct Batch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(Arc<Reads<T, L, F>>);
 
-impl<L: LockManager, F: KvFormat> tonic::server::StreamingService<BatchCommandsRequest>
-    for Batch<L, F>
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
+    tonic::server::StreamingService<BatchCommandsRequest> for Batch<T, L, F>
 {
     type Response = BatchCommandsResponse;
     type ResponseStream = Pin<Box<dyn Stream<Item = Result<Self::Response, Status>> + Send>>;
@@ -238,19 +243,21 @@ impl<I: Message, O: Message> Encoder for Wire<I, O> {
     }
 }
 
-struct Reads<L: LockManager, F: KvFormat> {
+struct Reads<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> {
     storage: Mutex<Storage<RaftKv, L, F>>,
     admission: TxnProtocolAdmissionConfig,
     peer: String,
-    extra: Mutex<Extras>,
+    extra: Mutex<Extras<T>>,
     listener: &'static str,
 }
 
-struct Unary<L: LockManager, F: KvFormat>(Arc<Reads<L, F>>);
+struct Unary<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(Arc<Reads<T, L, F>>);
 
 macro_rules! read_method {
     ($input:ident, $output:ident, $method:ident, $metric:ident, $detail:ident) => {
-        impl<L: LockManager, F: KvFormat> UnaryService<$input> for Unary<L, F> {
+        impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> UnaryService<$input>
+            for Unary<T, L, F>
+        {
             type Response = $output;
             type Future = BoxFuture<'static, Result<tonic::Response<$output>, Status>>;
             fn call(&mut self, req: tonic::Request<$input>) -> Self::Future {
@@ -287,7 +294,9 @@ read_method!(
 );
 
 // Match this TiCSE version's get_store_safe_ts implementation.
-impl<L: LockManager, F: KvFormat> UnaryService<StoreSafeTsRequest> for Unary<L, F> {
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> UnaryService<StoreSafeTsRequest>
+    for Unary<T, L, F>
+{
     type Response = StoreSafeTsResponse;
     type Future = BoxFuture<'static, Result<tonic::Response<Self::Response>, Status>>;
     fn call(&mut self, _req: tonic::Request<StoreSafeTsRequest>) -> Self::Future {
@@ -297,7 +306,9 @@ impl<L: LockManager, F: KvFormat> UnaryService<StoreSafeTsRequest> for Unary<L, 
 
 // Answer as the grpcio listener's health service does. That service registers
 // only the empty name, and its status comes from this same controller.
-impl<L: LockManager, F: KvFormat> UnaryService<HealthCheckRequest> for Unary<L, F> {
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> UnaryService<HealthCheckRequest>
+    for Unary<T, L, F>
+{
     type Response = HealthCheckResponse;
     type Future = BoxFuture<'static, Result<tonic::Response<Self::Response>, Status>>;
     fn call(&mut self, req: tonic::Request<HealthCheckRequest>) -> Self::Future {
@@ -312,6 +323,70 @@ impl<L: LockManager, F: KvFormat> UnaryService<HealthCheckRequest> for Unary<L, 
     }
 }
 
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> UnaryService<SplitRegionRequest>
+    for Unary<T, L, F>
+{
+    type Response = SplitRegionResponse;
+    type Future = BoxFuture<'static, Result<tonic::Response<Self::Response>, Status>>;
+    fn call(&mut self, req: tonic::Request<SplitRegionRequest>) -> Self::Future {
+        let begin = Instant::now_coarse();
+        let split = future_split_region(
+            &self.0.extra.lock().unwrap().router,
+            self.0.peer.clone(),
+            req.into_inner(),
+        );
+        Box::pin(async move {
+            let resp = split.await.map_err(|_| {
+                GRPC_MSG_FAIL_COUNTER.split_region.inc();
+                Status::internal("split region failed")
+            })?;
+            GRPC_MSG_HISTOGRAM_STATIC
+                .split_region
+                .observe(begin.saturating_elapsed().as_secs_f64());
+            Ok(tonic::Response::new(resp))
+        })
+    }
+}
+
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
+    UnaryService<UnsafeDestroyRangeRequest> for Unary<T, L, F>
+{
+    type Response = UnsafeDestroyRangeResponse;
+    type Future = BoxFuture<'static, Result<tonic::Response<Self::Response>, Status>>;
+    fn call(&mut self, req: tonic::Request<UnsafeDestroyRangeRequest>) -> Self::Future {
+        let begin = Instant::now_coarse();
+        let storage = self.0.storage.lock().unwrap().clone();
+        let destroy = future_unsafe_destroy_range(
+            &storage,
+            &self.0.extra.lock().unwrap().router,
+            req.into_inner(),
+        );
+        let Some(destroy) = destroy else {
+            return Box::pin(async { Err(Status::invalid_argument("")) });
+        };
+        let (tx, rx) = oneshot::channel();
+        // Run on the scheduler pool like the grpcio handler: this reads
+        // snapshots, and must finish even if the client goes away.
+        storage.get_scheduler().force_spawn(
+            async move {
+                let _ = tx.send(destroy.await);
+            },
+            DEFAULT_KEYSPACE_ID,
+            0,
+        );
+        Box::pin(async move {
+            let Ok(Ok(resp)) = rx.await else {
+                GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
+                return Err(Status::internal("unsafe destroy range failed"));
+            };
+            GRPC_MSG_HISTOGRAM_STATIC
+                .unsafe_destroy_range
+                .observe(begin.saturating_elapsed().as_secs_f64());
+            Ok(tonic::Response::new(resp))
+        })
+    }
+}
+
 read_method!(
     BatchGetRequest,
     BatchGetResponse,
@@ -320,9 +395,9 @@ read_method!(
     no_time_detail
 );
 
-async fn dispatch<L: LockManager, F: KvFormat>(
+async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     req: Request<Body>,
-    reads: Arc<Reads<L, F>>,
+    reads: Arc<Reads<T, L, F>>,
 ) -> Result<Response<BoxBody>, Infallible> {
     let reply = match req.uri().path() {
         "/tikvpb.Tikv/MvccGetByKey" => {
@@ -348,6 +423,23 @@ async fn dispatch<L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "health"])
                 .inc();
             Grpc::new(Wire::<HealthCheckRequest, HealthCheckResponse>(PhantomData))
+                .unary(Unary(reads), req)
+                .await
+        }
+        "/tikvpb.Tikv/SplitRegion" => {
+            TRIAL_REQUESTS
+                .with_label_values(&[reads.listener, "split_region"])
+                .inc();
+            Grpc::new(Wire::<SplitRegionRequest, SplitRegionResponse>(PhantomData))
+                .max_decoding_message_size(128 * 1024 * 1024)
+                .unary(Unary(reads), req)
+                .await
+        }
+        "/tikvpb.Tikv/UnsafeDestroyRange" => {
+            TRIAL_REQUESTS
+                .with_label_values(&[reads.listener, "destroy_range"])
+                .inc();
+            Grpc::new(Wire::<UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse>(PhantomData))
                 .unary(Unary(reads), req)
                 .await
         }
@@ -418,10 +510,15 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
     }
 }
 
-async fn serve<L: LockManager, F: KvFormat, IO: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+async fn serve<
+    T: RaftStoreRouter + 'static,
+    L: LockManager,
+    F: KvFormat,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+>(
     stream: IO,
     pool: Worker,
-    reads: Arc<Reads<L, F>>,
+    reads: Arc<Reads<T, L, F>>,
 ) {
     let mut server = Http::new().with_executor(pool);
     server.http2_only(true);
@@ -431,11 +528,11 @@ async fn serve<L: LockManager, F: KvFormat, IO: AsyncRead + AsyncWrite + Unpin +
     }
 }
 
-async fn listen<L: LockManager, F: KvFormat>(
+async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     listener: TcpListener,
     pool: Worker,
     storage: Storage<RaftKv, L, F>,
-    extra: Extras,
+    extra: Extras<T>,
     admission: TxnProtocolAdmissionConfig,
 ) {
     loop {
@@ -484,7 +581,7 @@ pub(crate) struct Trial {
 }
 
 impl Trial {
-    pub(crate) fn prepare<T: super::RaftStoreRouter, L: LockManager, F: KvFormat>(
+    pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
     ) -> io::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
@@ -522,6 +619,7 @@ impl Trial {
         let storage = service.storage.clone();
         let admission = service.txn_protocol_admission.clone();
         let extra = Extras {
+            router: service.ch.clone(),
             copr: service.copr.clone(),
             enable: service.enable_req_batch,
             store: service.store_id,
