@@ -950,7 +950,7 @@ mod tests {
         let boundary = reader.plan_scan_tasks(b"c", b"d").unwrap();
         assert_eq!(boundary.len(), 1);
         assert_eq!(boundary[0].shard_id, 2);
-        assert!(reader.shard_ranges(b"e", b"f").is_err());
+        reader.shard_ranges(b"e", b"f").unwrap_err();
         let mut first_rows = Vec::new();
         let mut second_rows = Vec::new();
         object_dfs

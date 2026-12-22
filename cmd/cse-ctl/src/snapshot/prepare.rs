@@ -286,7 +286,7 @@ mod tests {
             "root/backup/../other",
             "root/packed_backup/test",
         ] {
-            assert!(native_path(key).is_err());
+            native_path(key).unwrap_err();
         }
     }
 
@@ -322,12 +322,10 @@ mod tests {
             );
             fs::remove_file(local.path(2, opts.file_type)).unwrap();
             for invalid in [key, format!("{LOCAL}../manifest.pb")] {
-                assert!(
-                    local
-                        .get_object(invalid, String::new(), Default::default())
-                        .await
-                        .is_err()
-                );
+                local
+                    .get_object(invalid, String::new(), Default::default())
+                    .await
+                    .unwrap_err();
             }
         });
     }
