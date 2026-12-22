@@ -617,6 +617,17 @@ impl S3Fifo {
         }
     }
 
+    fn admission_cap(&self, queue_id: u32) -> i64 {
+        let (used, cap) = self.queue_state.main_queue_usage(queue_id);
+        // Only isolated queues protect restored excess. Shared queues trim on
+        // promotion.
+        if queue_id != SHARED_MAIN_QUEUE && used > cap {
+            0
+        } else {
+            cap
+        }
+    }
+
     // Pressure reclamation checks space first and performs only bounded scans;
     // `promote_to_main` additionally trims the keyspace's main queue to its cap.
     fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) -> bool {
@@ -626,7 +637,7 @@ impl S3Fifo {
 
         match self.segment_data_ctx.get_segment_data(ident) {
             Some(FileSegmentData::InMem(_))
-                if ident.size() > self.queue_state.main_queue_usage(keyspace_id).1 as u64 =>
+                if ident.size() > self.admission_cap(keyspace_id) as u64 =>
             {
                 // Do not write a segment that the main queue cannot retain.
                 self.segment_data_ctx.remove_segment_data(ident);
@@ -656,10 +667,8 @@ impl S3Fifo {
     }
 
     /// Returns whether queue `queue_id` may admit `ident` within the disk
-    /// budget. When the node is full, or caps step down from above the budget
-    /// and the queue is above its target, the queue makes room by evicting at
-    /// least the segment's size of its own segments, so it never takes room
-    /// granted to growing queues; without enough own bytes it evicts nothing.
+    /// budget. During shrink, an above-target queue must not consume
+    /// space promised to growing queues.
     fn evict_own_segments_within_disk_budget(
         &mut self,
         ident: FileSegmentIdent,
@@ -670,23 +679,28 @@ impl S3Fifo {
         let queue_size = state.main_queue_usage(queue_id).0;
         let budget = state.main_queue_max_cap;
         let cached_total = state.main_queue_total_size() + state.unrestored_size;
-        let node_full = cached_total.saturating_add(size) > budget;
-        let above_target = state.keyspace_targets.as_ref().is_some_and(|targets| {
-            state.main_queues[&SHARED_MAIN_QUEUE].capacity() > budget
-                && queue_size + size > targets.get(&queue_id).copied().unwrap_or(0)
-        });
-        if !node_full && !above_target {
+        let mut free = budget.saturating_sub(cached_total).max(0);
+        if state.main_queues[&SHARED_MAIN_QUEUE].capacity() > budget {
+            if let Some(targets) = &state.keyspace_targets {
+                // Limit net growth, not the size of a replacement. A queue
+                // above its target must still replace every incoming byte.
+                let target = targets.get(&queue_id).copied().unwrap_or(0);
+                free = free.min((target - queue_size).max(0));
+            }
+        }
+        let required = size - free;
+        if required <= 0 {
             return true;
         }
-        if queue_size < size {
+        if queue_size < required {
             return false;
         }
-        // Safe: the queue holds `queue_size >= size > 0` bytes.
+        // Safe: the queue holds at least the positive shortfall.
         let queue = self.queue_state.main_queues.get_mut(&queue_id).unwrap();
         let mut evicted = Vec::new();
         let mut freed = 0;
-        while freed < size {
-            // Safe: the queue still holds more than `size - freed` bytes.
+        while freed < required {
+            // Safe: the queue still holds at least `required - freed` bytes.
             let (tail, _) = queue.pop_with_zero_freq().unwrap();
             freed += tail.size() as i64;
             evicted.push(tail);
@@ -800,8 +814,7 @@ impl S3Fifo {
         self.trim_main_queues(keyspace_ids);
     }
 
-    /// Evict from the main queues of `keyspace_ids` until each fits its
-    /// capacity.
+    /// Trim admissions to the live cap. Reconciliation drains restored excess.
     fn trim_main_queues(&mut self, keyspace_ids: impl IntoIterator<Item = u32>) {
         let mut evicted = Vec::new();
         for keyspace_id in keyspace_ids {
@@ -889,18 +902,16 @@ impl S3Fifo {
         for (&keyspace_id, queue) in &self.queue_state.main_queues {
             if keyspace_id != SHARED_MAIN_QUEUE {
                 let size = queue.total_size.load(Ordering::Relaxed);
-                // Only keyspaces with a share before the restart keep a cap
-                // above their restored bytes.
+                // Restored files may belong to a different queue after restart.
                 let cap = match persisted.as_ref() {
-                    Some(persisted) => persisted.caps.get(&keyspace_id).copied().unwrap_or(size),
+                    Some(persisted) => persisted.caps.get(&keyspace_id).copied().unwrap_or(0),
                     None => size.max(initial_cap),
                 };
                 queue.cap.store(cap, Ordering::Relaxed);
             }
         }
         drop(persisted);
-        // Recovery reads admitted before restore plus the restored segments
-        // can exceed a persisted cap.
+        // Trim early admissions without forcing out the restored working set.
         self.trim_main_queue();
         self.publish_keyspace_cap_total();
         self.update_main_queue_metrics();
@@ -947,10 +958,6 @@ impl S3Fifo {
             }
         }
         let merges = self.regroup_keyspace_queues(groups);
-        // Before the first split after a restart, reset each queue to the
-        // persisted caps of the queues merged into it, or to its restored
-        // bytes without any, so neither the startup floor nor bytes admitted
-        // before this split count as a kept share.
         if first_reconcile {
             let moved_caps: Vec<(u32, i64)> = merges
                 .iter()
@@ -960,20 +967,28 @@ impl S3Fifo {
                 let to_cap = persisted_caps.entry(to).or_default();
                 *to_cap = to_cap.saturating_add(cap);
             }
-            for (keyspace_id, queue) in &mut self.queue_state.main_queues {
-                if *keyspace_id == SHARED_MAIN_QUEUE {
-                    continue;
-                }
-                let cap = persisted_caps.get(keyspace_id).copied().unwrap_or_else(|| {
-                    let size = queue.total_size.load(Ordering::Relaxed);
-                    size.min(queue.restored_size)
-                });
-                queue.cap.store(cap, Ordering::Relaxed);
-                queue.restored_size = 0;
-            }
+            self.restore_initial_caps(&persisted_caps);
         }
         let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
         self.set_keyspace_targets(&targets, shrink_step);
+    }
+
+    // File discovery order must not decide who gets spare capacity. Only
+    // legacy manifests without isolation data bootstrap from restored bytes.
+    fn restore_initial_caps(&mut self, persisted: &HashMap<u32, i64>) {
+        for (&id, queue) in &mut self.queue_state.main_queues {
+            if id == SHARED_MAIN_QUEUE {
+                continue;
+            }
+            let cap = if self.queue_state.keyspace_queues_loaded {
+                persisted.get(&id).copied().unwrap_or(0)
+            } else {
+                let restored = std::mem::take(&mut queue.restored_size);
+                queue.total_size.load(Ordering::Relaxed).min(restored)
+            };
+            queue.cap.store(cap, Ordering::Relaxed);
+            queue.update_restored_size();
+        }
     }
 
     /// Merges each keyspace queue into the queue its group uses now, without
@@ -1095,9 +1110,15 @@ impl S3Fifo {
                 .store(cap, Ordering::Relaxed);
         }
         self.queue_state.keyspace_targets = Some(targets.clone());
+        let before = self.queue_state.main_queue_total_size();
         self.trim_main_queue();
-        self.evict_above_targets(targets, shrink_step);
+        // Both eviction paths spend the same per-round allowance.
+        let trimmed = before - self.queue_state.main_queue_total_size();
+        if trimmed < shrink_step {
+            self.evict_above_targets(targets, shrink_step - trimmed);
+        }
         self.queue_state.main_queues.retain(|&keyspace_id, queue| {
+            queue.update_restored_size();
             let keep = keyspace_id == SHARED_MAIN_QUEUE
                 || queue.capacity() > 0
                 || !queue.items.is_empty()
@@ -1113,8 +1134,11 @@ impl S3Fifo {
         });
         self.publish_keyspace_cap_total();
         self.update_main_queue_metrics();
+        let mut caps = self.keyspace_caps();
+        // A queue retained only for old segments has no share to persist.
+        caps.retain(|_, cap| *cap > 0);
         *self.reconciled_keyspace_queues.lock().unwrap() = Some(ReconciledKeyspaceQueues {
-            caps: self.keyspace_caps(),
+            caps,
             group_keys: self.cache_groups.group_keys.clone(),
         });
     }
@@ -1138,10 +1162,21 @@ impl S3Fifo {
                 excesses.push((queue_id, cached - target));
             }
         }
+        let pressure = committed - i128::from(self.queue_state.main_queue_max_cap);
+        let mut allowance = i128::from(shrink_step);
+        if pressure > 0 {
+            allowance = allowance.min(pressure);
+        } else {
+            // Even with free disk, drain restored bytes above both cap and target.
+            // Bytes the queue will need as a stale share expires can stay.
+            excesses.retain_mut(|(id, excess)| {
+                let (used, cap) = self.queue_state.main_queue_usage(*id);
+                *excess = (*excess).min(i128::from(used - cap));
+                *excess > 0
+            });
+        }
         let excess_total: i128 = excesses.iter().map(|&(_, excess)| excess).sum();
-        let evict_total = i128::from(shrink_step)
-            .min(committed - i128::from(self.queue_state.main_queue_max_cap))
-            .min(excess_total);
+        let evict_total = allowance.min(excess_total);
         if evict_total <= 0 {
             return;
         }
@@ -1498,7 +1533,8 @@ struct Queue {
     total_size: Arc<AtomicI64>,
     /// Sum of all main-queue sizes; `None` for the small queue.
     main_queue_size: Option<Arc<AtomicI64>>,
-    /// Bytes inserted by startup restore, until the first reconciliation.
+    /// Restored bytes protected from immediate trimming until the cap catches
+    /// up. These bytes confer no admission rights or persisted capacity.
     restored_size: i64,
 }
 
@@ -1520,6 +1556,19 @@ impl Queue {
 
     fn get(&self, ident: FileSegmentIdent) -> Option<&QueueItemMeta> {
         self.items.get(&ident)
+    }
+
+    // Protect only the restored working set that exceeds its assigned cap.
+    fn update_restored_size(&mut self) {
+        if self.restored_size == 0 {
+            return;
+        }
+        self.restored_size = self
+            .restored_size
+            .min(self.total_size.load(Ordering::Relaxed));
+        if self.restored_size <= self.capacity() {
+            self.restored_size = 0;
+        }
     }
 
     fn add_size(&self, delta: i64) {
@@ -1841,7 +1890,9 @@ impl QueueState {
     }
 
     fn evict_main(main_queue: &mut Queue) -> Option<FileSegmentIdent> {
-        if !main_queue.is_oversize() {
+        if main_queue.total_size.load(Ordering::Relaxed)
+            <= main_queue.capacity().max(main_queue.restored_size)
+        {
             return None;
         }
         debug!("fifo.evict_main");
@@ -1885,6 +1936,45 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_fifo_diagnostics_identify_owner_and_bound_restore_output() {
+        let segment = keyspace_ident(731, 0);
+        let admit = FifoTask::Admit {
+            ident: segment,
+            keyspace_id: 731,
+        };
+        assert!(format!("{admit:?}").contains("keyspace_id: 731"));
+        let load = FifoTask::LoadKeyspaceQueues(ReconciledKeyspaceQueues {
+            caps: HashMap::from([(731, 90)]),
+            ..Default::default()
+        });
+        assert!(format!("{load:?}").contains("731: 90"));
+        let start = FifoTask::StartRestore {
+            unrestored_size: 45,
+            main_queue_max_cap: 100,
+        };
+        assert!(format!("{start:?}").contains("unrestored_size: 45"));
+        // A restore can contain millions of segments. Only log the count.
+        let restore = FifoTask::RestoreKeyspaces(vec![(segment, Some(731)); 32]);
+        assert_eq!(format!("{restore:?}"), "RestoreKeyspaces { segments: 32 }");
+        let reconcile = FifoTask::ReconcileKeyspaceCaps {
+            groups: Arc::default(),
+            wanted: HashMap::from([(731, 80)]),
+            target_total: 80,
+            shrink_step: 4,
+            main_queue_max_cap: 100,
+        };
+        let details = format!("{reconcile:?}");
+        for field in [
+            "731: 80",
+            "target_total: 80",
+            "shrink_step: 4",
+            "main_queue_max_cap: 100",
+        ] {
+            assert!(details.contains(field), "{}", details);
+        }
+    }
 
     #[test]
     fn test_cancelled_memory_admission_releases_quota() {
@@ -2644,20 +2734,42 @@ mod tests {
         fifo.restore_keyspaces(vec![(restored[0], Some(2)), (restored[1], Some(3))]);
         assert_eq!(
             fifo.keyspace_caps(),
-            HashMap::from([(1, 900), (2, 100), (3, 1)])
+            HashMap::from([(1, 900), (2, 100), (3, 0)])
         );
 
-        // Keyspaces 2 and 3 want more, but the node is full. Even with a
-        // shrink step smaller than the floor, keyspaces 1 and 2 keep their
-        // caps from before the restart and keyspace 3 keeps its cached byte.
+        // Split five spare bytes by shortfall (200:300), ignoring the floor.
         let wanted = HashMap::from([(1, 900), (2, 300), (3, 300)]);
         for _ in 0..10 {
-            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 1001, 50);
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 1005, 50);
             assert_eq!(
                 fifo.keyspace_caps(),
-                HashMap::from([(1, 900), (2, 100), (3, 1)])
+                HashMap::from([(1, 900), (2, 102), (3, 3)])
             );
         }
+    }
+
+    #[test]
+    fn test_restart_divides_spare_bytes_without_diluting_persisted_shares() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+            caps: HashMap::from([(1, 90)]),
+            ..Default::default()
+        });
+        let mut segments = Vec::new();
+        for (owner, bytes) in [(2, 8), (3, 12)] {
+            let ident = FileSegmentIdent::new(owner as u64, 0, bytes);
+            ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+            segments.push((ident, Some(owner)));
+        }
+        fifo.restore_keyspaces(segments);
+        let wanted = HashMap::from([(1, 100), (2, 100), (3, 100)]);
+        fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100, 50);
+        assert_eq!(
+            fifo.keyspace_caps(),
+            HashMap::from([(1, 90), (2, 4), (3, 4)])
+        );
     }
 
     #[test]
@@ -2933,7 +3045,7 @@ mod tests {
         // The group keeps its persisted cap on a full node, and the new
         // instance's segment stays in its own queue.
         let groups = cache_groups(&[(2, 2)], &[(2, 100)]);
-        let wanted = HashMap::from([(1, 1), (2, 1000), (3, 200)]);
+        let wanted = HashMap::from([(1, 1), (2, 800), (3, 200)]);
         fifo.reconcile_keyspace_caps(groups, &wanted, 1001, 50);
         assert_eq!(
             fifo.keyspace_caps(),
@@ -3206,14 +3318,14 @@ mod tests {
             (new_instance_segment, Some(1)),
         ]);
 
-        // On a full node the group keeps its cap, and the new instance keeps
-        // only its restored byte.
+        // The group keeps its share. Six spare bytes follow the new instance
+        // and group shortfalls (1000:200), regardless of restored bytes.
         let groups = cache_groups(&[(2, 2)], &[(2, 100)]);
         let wanted = HashMap::from([(1, 1000), (2, 1000), (3, 200)]);
-        fifo.reconcile_keyspace_caps(groups, &wanted, 1001, 50);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 1006, 50);
         assert_eq!(
             fifo.keyspace_caps(),
-            HashMap::from([(1, 1), (2, 800), (3, 200)])
+            HashMap::from([(1, 5), (2, 801), (3, 200)])
         );
     }
 
@@ -3312,6 +3424,339 @@ mod tests {
         assert_eq!(fifo.queue_state.main_queue_usage(1).0, 40);
         assert!(fifo.get_item(keyspace_ident(1, 0)).is_none());
         assert!(fifo.get_item(keyspace_ident(1, 49)).is_some());
+    }
+
+    #[test]
+    fn test_replacement_at_target_while_neighbor_shrinks() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        fifo.queue_state.main_queue_max_cap = 100;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 6), (2, 94)]), 4);
+        let old = FileSegmentIdent::new(1, 0, 2);
+        let neighbor = FileSegmentIdent::new(2, 0, 40);
+        admit_keyspace_segment(&mut fifo, &ctx, 1, old);
+        admit_keyspace_segment(&mut fifo, &ctx, 2, neighbor);
+        fifo.queue_state.main_queue_max_cap = 60;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 6), (2, 54)]), 4);
+        assert_eq!(fifo.queue_state.main_queue_usage(2), (40, 90));
+        let incoming = FileSegmentIdent::new(1, 2, 8);
+        admit_keyspace_segment(&mut fifo, &ctx, 1, incoming);
+        assert!(fifo.get_item(incoming).is_some());
+        assert!(fifo.get_item(old).is_none());
+        assert!(fifo.get_item(neighbor).is_some());
+        assert_eq!(fifo.queue_state.main_queue_total_size(), 46);
+    }
+
+    #[test]
+    fn test_restart_missing_share_cannot_replace_restored_bytes() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        for owner in [1, 2] {
+            let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+            fifo.queue_state.main_queue_max_cap = 100;
+            fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+                caps: HashMap::from([(1, 60), (3, 40)]),
+                ..Default::default()
+            });
+            let shared = FileSegmentIdent::new(1, 0, 25);
+            ctx.set_segment_data_for_test(shared, FileSegmentData::InStore);
+            fifo.restore_keyspaces(vec![(shared, Some(owner))]);
+            let fresh = FileSegmentIdent::new(2, 0, 5);
+            admit_keyspace_segment(&mut fifo, &ctx, 2, fresh);
+            assert!(fifo.get_item(fresh).is_none());
+            assert!(fifo.get_item(shared).is_some());
+            let wanted = HashMap::from([(1, 60), (2, 60), (3, 40)]);
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100, 50);
+            assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 60), (3, 40)]));
+        }
+    }
+
+    #[test]
+    fn test_restart_shared_owner_preserves_shares_with_spare_capacity() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let wanted = HashMap::from([(1, 60), (2, 60), (3, 60)]);
+        for owner in [1, 2] {
+            let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+            fifo.queue_state.main_queue_max_cap = 108;
+            fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+                caps: HashMap::from([(1, 60), (3, 40)]),
+                ..Default::default()
+            });
+            let shared = FileSegmentIdent::new(1, 0, 25);
+            ctx.set_segment_data_for_test(shared, FileSegmentData::InStore);
+            fifo.restore_keyspaces(vec![(shared, Some(owner))]);
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 108, 50);
+            let caps = fifo.keyspace_caps();
+            assert_eq!(caps, HashMap::from([(1, 60), (2, 6), (3, 42)]));
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 108, 50);
+            assert_eq!(fifo.keyspace_caps(), caps);
+        }
+    }
+
+    #[test]
+    fn test_restart_allows_replacement_while_shrinking_within_persisted_caps() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        // Slight competing growth and a node-wide cut both used to leave
+        // restored queues above the live cap for multiple rounds.
+        for (initial, wanted, budget, rounds) in
+            [([80, 20], [20, 21], 100, 15), ([50, 50], [50, 50], 60, 5)]
+        {
+            let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+            fifo.queue_state.main_queue_max_cap = 100;
+            fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+                caps: HashMap::from([(1, initial[0]), (2, initial[1])]),
+                ..Default::default()
+            });
+            let mut restored = Vec::new();
+            // At most 100 one-byte segments across both queues.
+            for (id, size) in [(1, initial[0]), (2, initial[1])] {
+                for offset in 0..size {
+                    let ident = keyspace_ident(id, offset as u64);
+                    ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+                    restored.push((ident, Some(id)));
+                }
+            }
+            fifo.restore_keyspaces(restored);
+            fifo.queue_state.main_queue_max_cap = budget;
+            let targets = HashMap::from([(1, wanted[0]), (2, wanted[1])]);
+            let total = budget.min(wanted[0] + wanted[1]);
+            for round in 1..=rounds {
+                fifo.reconcile_keyspace_caps(Default::default(), &targets, total, 4);
+                let fresh = keyspace_ident(1, 100 + round);
+                admit_keyspace_segment(&mut fifo, &ctx, 1, fresh);
+                assert!(fifo.get_item(fresh).is_some(), "round {round}");
+                let (used, cap) = fifo.queue_state.main_queue_usage(1);
+                assert_eq!(used, cap);
+            }
+        }
+    }
+
+    #[test]
+    fn test_shared_queue_replaces_before_pending_trim() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        let cap = fifo.queue_state.main_queues[&SHARED_MAIN_QUEUE].cap.clone();
+        cap.store(10, Ordering::Relaxed);
+        for offset in 0..10 {
+            admit_keyspace_segment(
+                &mut fifo,
+                &ctx,
+                SHARED_MAIN_QUEUE,
+                keyspace_ident(1, offset),
+            );
+        }
+        assert_eq!(
+            fifo.queue_state.main_queue_usage(SHARED_MAIN_QUEUE),
+            (10, 10)
+        );
+        // Online updates publish the cap before the queued trim runs.
+        cap.store(8, Ordering::Relaxed);
+        let fresh = keyspace_ident(1, 10);
+        admit_keyspace_segment(&mut fifo, &ctx, SHARED_MAIN_QUEUE, fresh);
+        fifo.trim_to_capacity();
+        assert!(fifo.get_item(fresh).is_some());
+        assert_eq!(fifo.queue_state.main_queue_usage(SHARED_MAIN_QUEUE), (8, 8));
+    }
+
+    #[test]
+    fn test_restart_trims_restored_excess_only_during_reconciliation() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        for persisted in [0, 4] {
+            let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+            fifo.queue_state.main_queue_max_cap = 100;
+            let mut caps = HashMap::from([(1, 96)]);
+            if persisted > 0 {
+                caps.insert(2, persisted);
+            }
+            fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+                caps,
+                ..Default::default()
+            });
+            let segments = (0..25)
+                .map(|i| {
+                    let id = keyspace_ident(2, i);
+                    ctx.set_segment_data_for_test(id, FileSegmentData::InStore);
+                    (id, Some(2))
+                })
+                .collect();
+            fifo.restore_keyspaces(segments);
+            assert_eq!(fifo.queue_state.main_queue_usage(2).0, 25);
+            let early = keyspace_ident(2, 99);
+            admit_keyspace_segment(&mut fifo, &ctx, 2, early);
+            assert!(fifo.get_item(early).is_none());
+            let wanted = HashMap::from([(1, 96), (2, 4)]);
+            for expected in [21, 17, 13, 9, 5, 4] {
+                fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100, 4);
+                assert_eq!(fifo.queue_state.main_queue_usage(2), (expected, 4));
+                fifo.trim_to_capacity();
+                let fresh = keyspace_ident(2, 100);
+                admit_keyspace_segment(&mut fifo, &ctx, 2, fresh);
+                assert_eq!(fifo.get_item(fresh).is_some(), expected == 4);
+                assert_eq!(fifo.queue_state.main_queue_usage(2), (expected, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn test_restart_keeps_wanted_bytes_while_stale_share_expires() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.queue_state.main_queue_max_cap = 100;
+        fifo.load_keyspace_queues(ReconciledKeyspaceQueues {
+            caps: HashMap::from([(1, 60), (2, 40)]),
+            ..Default::default()
+        });
+        let segments = (0..40)
+            .map(|i| {
+                let id = keyspace_ident(3, i);
+                ctx.set_segment_data_for_test(id, FileSegmentData::InStore);
+                (id, Some(3))
+            })
+            .collect();
+        fifo.restore_keyspaces(segments);
+        let wanted = HashMap::from([(1, 60), (3, 40)]);
+        for round in 1..=10 {
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100, 4);
+            assert_eq!(fifo.queue_state.main_queue_usage(3), (40, round * 4));
+            assert_eq!(fifo.keyspace_caps().values().sum::<i64>(), 100);
+        }
+    }
+
+    #[test]
+    fn test_partial_trim_counts_towards_each_shrink_step() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        fifo.queue_state.main_queue_max_cap = 100;
+        let wanted = HashMap::from([(1, 100)]);
+        fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100, 4);
+        for offset in 0..98 {
+            admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, offset));
+        }
+        assert_eq!(fifo.queue_state.main_queue_usage(1), (98, 100));
+        fifo.queue_state.main_queue_max_cap = 80;
+        // Trimming to the cap already frees two of the four units per step.
+        for expected in [(94, 96), (90, 92)] {
+            fifo.reconcile_keyspace_caps(Default::default(), &wanted, 80, 4);
+            assert_eq!(fifo.queue_state.main_queue_usage(1), expected);
+        }
+    }
+
+    #[test]
+    fn test_admission_rejects_insufficient_free_space_and_shrinking_target_overflow() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        // With two bytes in the queue, a five-byte replacement needs three free bytes.
+        for (neighbor_size, shrinking) in [(56, false), (40, true)] {
+            let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+            fifo.restore_keyspaces(Vec::new());
+            fifo.queue_state.main_queue_max_cap = 100;
+            fifo.set_keyspace_targets(&HashMap::from([(1, 10), (2, 90)]), 4);
+            let old = FileSegmentIdent::new(1, 0, 2);
+            let neighbor = FileSegmentIdent::new(2, 0, neighbor_size);
+            admit_keyspace_segment(&mut fifo, &ctx, 1, old);
+            admit_keyspace_segment(&mut fifo, &ctx, 2, neighbor);
+            fifo.queue_state.main_queue_max_cap = 60;
+            // Test both the new disk limit and a target smaller than the pending cap.
+            if shrinking {
+                fifo.set_keyspace_targets(&HashMap::from([(1, 4), (2, 56)]), 4);
+            }
+            assert_eq!(
+                fifo.queue_state.main_queue_total_size(),
+                2 + neighbor_size as i64
+            );
+            assert!(fifo.get_item(neighbor).is_some());
+            let before = fifo.queue_state.main_queue_usage(1);
+            assert_eq!(before.0, 2);
+            assert!(before.1 >= 5);
+            let incoming = FileSegmentIdent::new(1, 2, 7);
+            admit_keyspace_segment(&mut fifo, &ctx, 1, incoming);
+            assert!(fifo.get_item(incoming).is_none());
+            assert!(fifo.get_item(old).is_some());
+            assert!(fifo.get_item(neighbor).is_some());
+            assert_eq!(fifo.queue_state.main_queue_usage(1), before);
+        }
+    }
+
+    #[test]
+    fn test_multiple_trims_do_not_trigger_extra_eviction() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        fifo.queue_state.main_queue_max_cap = 90;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 30), (2, 30), (3, 30)]), 4);
+        for offset in 0..28 {
+            admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, offset));
+        }
+        for offset in [0, 10, 20] {
+            admit_keyspace_segment(
+                &mut fifo,
+                &ctx,
+                3,
+                FileSegmentIdent::new(3, offset, offset + 10),
+            );
+        }
+        assert_eq!(fifo.queue_state.main_queue_total_size(), 58);
+        fifo.queue_state.main_queue_max_cap = 60;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 20), (2, 20), (3, 20)]), 4);
+        assert_eq!(fifo.queue_state.main_queue_usage(1), (0, 26));
+        assert_eq!(fifo.queue_state.main_queue_usage(2), (26, 26));
+        assert_eq!(fifo.queue_state.main_queue_usage(3), (20, 26));
+        assert_eq!(fifo.queue_state.main_queue_total_size(), 46);
+    }
+
+    #[test]
+    fn test_legacy_manifest_shrinks_from_restored_usage() {
+        let runtime = Runtime::new().unwrap();
+        let pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.queue_state.main_queue_max_cap = 60;
+        let segments = (0..80)
+            .map(|i| {
+                let id = keyspace_ident(1, i);
+                ctx.set_segment_data_for_test(id, FileSegmentData::InStore);
+                (id, Some(1))
+            })
+            .collect();
+        fifo.restore_keyspaces(segments);
+        fifo.reconcile_keyspace_caps(Default::default(), &HashMap::from([(1, 80)]), 60, 4);
+        assert_eq!(fifo.queue_state.main_queue_usage(1), (76, 76));
+    }
+
+    #[test]
+    fn test_full_queue_single_shrink_step() {
+        let rt = Runtime::new().unwrap();
+        let pool = WorkerPool::from(rt.handle().clone());
+        let gib = 1_i64 << 30;
+        let segment = 4_u64 << 20;
+        let (mut fifo, ctx) = new_keyspace_fifo(&pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        fifo.queue_state.main_queue_max_cap = 100 * gib;
+        let wanted = HashMap::from([(831, 100 * gib)]);
+        fifo.reconcile_keyspace_caps(Default::default(), &wanted, 100 * gib, 4 * gib);
+        // Use logical sizes, as in the neighbouring FIFO tests. No disk allocation.
+        for i in 0..25600 {
+            let id = FileSegmentIdent::new(831, i * segment, (i + 1) * segment);
+            admit_keyspace_segment(&mut fifo, &ctx, 831, id);
+        }
+        assert_eq!(
+            fifo.queue_state.main_queue_usage(831),
+            (100 * gib, 100 * gib)
+        );
+        fifo.queue_state.main_queue_max_cap = 80 * gib;
+        fifo.reconcile_keyspace_caps(Default::default(), &wanted, 80 * gib, 4 * gib);
+        let (used, cap) = fifo.queue_state.main_queue_usage(831);
+        assert_eq!(cap, 96 * gib);
+        assert_eq!(used, cap, "credit the bytes already trimmed");
     }
 
     #[test]

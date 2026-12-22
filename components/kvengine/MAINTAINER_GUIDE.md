@@ -1835,7 +1835,10 @@ Why:
   live main cap is the sum of the keyspace caps. New queues start at the lesser
   of 256 segments, their last target, and room under the node target; after
   reconciliation, a keyspace without a target admits no disk-cache segments.
-  Each queue evicts only its own segments and never borrows idle capacity. A segment belongs to
+  Each queue evicts only its own segments. Replacement uses available disk
+  space first unless a shrinking queue would exceed its target. Regular
+  trimming counts toward the round's additional eviction allowance.
+  A segment belongs to
   the keyspace whose `IaFile` first admits it; later hits from other keyspaces
   do not move it. Local filenames carry no keyspace, so startup only indexes
   restored segments, and `Engine::open` attributes them from shard file lists
@@ -1846,10 +1849,24 @@ Why:
   takes its queue and cap. From manifest load until the first split after a
   restart, a keyspace with a persisted cap admits up to it and others admit no
   disk-cache segments. The first split resets each keyspace queue to its
-  persisted cap, or to its restored bytes without one, so neither the
-  256-segment startup floor (used without persisted caps) nor bytes admitted
-  before it count as a kept share and a restart does not move shares between
-  keyspaces.
+  remapped persisted cap. Missing entries start at zero and compete for spare
+  capacity by unmet demand. Only legacy manifests without isolation data use
+  restored bytes as the initial share. Neither the 256-segment startup floor
+  nor reads before the first split grant a share.
+- Keep the v1 IA manifest prefix stable. The 9-byte header (version and
+  main capacity) can stand alone. With isolation, it is followed by the small
+  capacity, queue count and exactly that many 20-byte records (queue ID,
+  capacity, group key). All integers are little-endian. Append optional
+  fields only after the complete list, including the count for an empty list.
+  Readers can ignore unknown trailing bytes and writers can drop them on
+  rewrite. Never rely on those bytes for correctness after a downgrade.
+- Restored bytes count against the disk budget and remain readable. Only an
+  isolated queue with restored bytes above its remapped cap needs protection.
+  A queue within that cap can replace entries during normal shrink.
+  Reconciliation drains restored bytes above both the cap and target
+  within the existing shrink allowance.
+  A stale manifest can delay a share increase, so the queue keeps bytes it
+  needs for its target while other shares shrink.
 - With isolation off, the ratio-derived main queue target is rounded down to a
   `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online
@@ -1863,8 +1880,7 @@ Why:
 - With the small queue enabled, a larger new remote segment is rejected before
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
-  live cap. Existing and restart-restored main-store segments remain readable
-  and are governed by normal main-queue trimming.
+  live cap. Existing main-store segments remain readable until eviction.
 - [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
   Local writes and eviction can release memory without a DFS slot. Memory
   stores reserve first so quota waiters leave DFS available to admitted reads.

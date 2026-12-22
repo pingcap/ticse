@@ -2227,7 +2227,8 @@ impl Manifest {
             let small_queue_cap = data.get_i64_le();
             let mut keyspace_queues = ReconciledKeyspaceQueues::default();
             let count = data.get_u32_le() as usize;
-            if data.len() != count * MANIFEST_KEYSPACE_QUEUE_SIZE {
+            // Future versions may append fields after the declared queues.
+            if count > data.len() / MANIFEST_KEYSPACE_QUEUE_SIZE {
                 return Err(Error::IaMgr(
                     "manifest keyspace queues size mismatch".to_string(),
                 ));
@@ -3490,6 +3491,15 @@ pub mod tests {
             U8_SIZE + I64_SIZE + I64_SIZE + U32_SIZE + 2 * MANIFEST_KEYSPACE_QUEUE_SIZE
         );
 
+        // A truncated queue list must still fail even if extensions are allowed.
+        let mut encoded = manifest.marshal();
+        for len in U8_SIZE + I64_SIZE + 1..encoded.len() {
+            assert!(Manifest::unmarshal(&encoded[..len]).is_err(), "len={}", len);
+        }
+
+        encoded.extend_from_slice(&[0xAB; MANIFEST_KEYSPACE_QUEUE_SIZE + 6]);
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
+
         // A tail without keyspace queues still keeps the small queue cap.
         let manifest = Manifest {
             main_queue_cap: 0,
@@ -3498,8 +3508,10 @@ pub mod tests {
                 keyspace_queues: ReconciledKeyspaceQueues::default(),
             }),
         };
-        let manifest1 = Manifest::unmarshal(&manifest.marshal()).unwrap();
-        assert_eq!(manifest1, manifest);
+        let mut encoded = manifest.marshal();
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
+        encoded.extend_from_slice(b"future");
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
     }
 
     #[test]
@@ -5682,6 +5694,9 @@ pub mod tests {
                 .unwrap();
             assert_eq!(data.as_ref(), b"ab");
         }
+        // Concurrent tests share the aggregate, but both outcomes are present.
+        let rate = mgr.cache_hit_rate();
+        assert!(rate > 0.0 && rate < 1.0);
         let label = ["601"];
         assert_eq!(
             ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
@@ -5778,6 +5793,158 @@ pub mod tests {
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
         assert!(mgr.set_keyspace_cache_configs(ratios).is_err());
+    }
+
+    fn isolated_disk_manager(dir: &Path, budget: u64) -> IaManager {
+        let opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                0_u64.into(),
+                vec![dir.to_path_buf()],
+                budget.into(),
+            ))
+            .segment_size(6 << 20)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .keyspace_isolation(true)
+            .cache_cap_to_total_data_size_ratio(1.0)
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(opts, Arc::new(InMemFs::new()), None, rt.into()).unwrap();
+        let configs = Arc::new(TestCacheConfigs::default());
+        configs.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(configs).unwrap();
+        mgr
+    }
+
+    fn reconcile_disk_caps(mgr: &IaManager, sizes: &HashMap<u32, u64>) -> HashMap<u32, i64> {
+        mgr.notify_keyspace_data_sizes(sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        flush_fifo(mgr);
+        mgr.fifo.reconciled_keyspace_queues().unwrap().caps
+    }
+
+    fn fetch_disk_segment(mgr: &IaManager, key: u32, ident: FileSegmentIdent, create: bool) {
+        let m = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            if create {
+                m.fs.create(
+                    ident.file_id,
+                    Bytes::from(vec![1; ident.size() as usize]),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+                .unwrap();
+            }
+            m.get_segment_handle(ident, FileType::Sst, key, None, false, true)
+                .await
+                .unwrap();
+        });
+        flush_fifo(mgr);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_manifest_does_not_credit_shared_bytes_twice() {
+        let mib = 1_u64 << 20;
+        let sizes = HashMap::from([(801, 60 * mib), (802, 60 * mib), (803, 40 * mib)]);
+        let expected = HashMap::from([(801, (60 * mib) as i64), (803, (40 * mib) as i64)]);
+        for owner in [801, 802] {
+            let dir = tempfile::tempdir().unwrap();
+            let files: Vec<_> = (10..15)
+                .map(|id| FileSegmentIdent::new(id, 0, 5 * mib))
+                .collect();
+            {
+                let mgr = isolated_disk_manager(dir.path(), 100 * mib);
+                mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+                flush_fifo(&mgr);
+                reconcile_disk_caps(&mgr, &HashMap::from([(801, 60 * mib), (803, 40 * mib)]));
+                assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);
+                // Five files are cached by A before the shared-file owner is rediscovered.
+                for &ident in &files {
+                    fetch_disk_segment(&mgr, 801, ident, true);
+                    assert!(mgr.is_segment_cached(ident));
+                }
+                mgr.core
+                    .last_persist_manifest_time
+                    .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+                mgr.core.persist_manifest();
+            }
+            let mgr = isolated_disk_manager(dir.path(), 100 * mib);
+            flush_fifo(&mgr);
+            assert_eq!(
+                mgr.fifo.reconciled_keyspace_queues().unwrap().caps,
+                expected
+            );
+            let owners = files.iter().map(|ident| (ident.file_id, owner)).collect();
+            mgr.restore_segment_keyspaces(&owners).unwrap();
+            flush_fifo(&mgr);
+            assert!(files.iter().all(|&id| mgr.is_segment_cached(id)));
+            mgr.update_cache_capacity_config(None, None, None, Some(ReadableSize(5 * mib)))
+                .unwrap();
+            let after = reconcile_disk_caps(&mgr, &sizes);
+            let cached = || {
+                files
+                    .iter()
+                    .filter(|&&id| mgr.is_segment_cached(id))
+                    .count()
+            };
+            assert_eq!(cached(), if owner == 801 { 5 } else { 4 });
+            assert_eq!(
+                after, expected,
+                "restart must preserve C and the zero share"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_replacement_with_free_bytes() {
+        check_replacement([811, 812], [0, 4]);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_partial_neighbor_allows_replacement() {
+        // One extra MiB in B changes the shortfall from zero to one.
+        check_replacement([813, 814], [2, 3]);
+    }
+
+    fn check_replacement([owner, neighbor]: [u32; 2], occupancies: [u64; 2]) {
+        let mib = 1_u64 << 20;
+        for occupied in occupancies {
+            let busy = occupied > 0;
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = isolated_disk_manager(dir.path(), 10 * mib);
+            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            flush_fifo(&mgr);
+            let sizes = HashMap::from([(owner, 6 * mib), (neighbor, 4 * mib)]);
+            let caps = reconcile_disk_caps(&mgr, &sizes);
+            assert_eq!(
+                (caps[&owner], caps[&neighbor]),
+                ((6 * mib) as i64, (4 * mib) as i64)
+            );
+            let a = FileSegmentIdent::new(11, 0, 2 * mib);
+            let b = FileSegmentIdent::new(12, 0, occupied.max(1) * mib);
+            let incoming = FileSegmentIdent::new(13, 0, 6 * mib);
+            fetch_disk_segment(&mgr, owner, a, true);
+            if busy {
+                fetch_disk_segment(&mgr, neighbor, b, true);
+            }
+            assert!(mgr.is_segment_cached(a));
+            assert_eq!(mgr.is_segment_cached(b), busy);
+            let misses =
+                ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.with_label_values(&[&owner.to_string()]);
+            let before = misses.get();
+            for i in 0..3 {
+                fetch_disk_segment(&mgr, owner, incoming, i == 0);
+            }
+            assert_eq!(mgr.is_segment_cached(b), busy);
+            assert!(mgr.is_segment_cached(incoming));
+            assert!(!mgr.is_segment_cached(a));
+            assert_eq!(misses.get() - before, 1);
+        }
     }
 
     #[test]
