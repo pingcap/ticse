@@ -17,6 +17,7 @@ extern crate test;
 pub mod apply;
 pub mod codecutil;
 pub mod compaction;
+mod compactor;
 mod concat_iterator;
 pub mod config;
 pub mod config_manager;

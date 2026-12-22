@@ -1002,9 +1002,14 @@ Why:
 
 Fallback behavior:
 
-- If no remote compactor is configured, compaction runs locally.
+- `dfs.remote-compactor-addr` and periodic worker registrations independently
+  supply endpoints. Clearing the configured URL or deregistering a worker
+  removes only that source, even when both use the same URL. New work runs
+  locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
+- Temporary failures trigger retries with exponential backoff. Each retry
+  selects an eligible endpoint after its delay; changing the route does not
+  cancel a request already sent.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
@@ -1423,6 +1428,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
