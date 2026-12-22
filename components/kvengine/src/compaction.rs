@@ -4958,6 +4958,9 @@ fn load_table_files_from_local(
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
             FileType::EncryptionDict => new_encryption_dict_filename(id),
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                unreachable!("Raft log segment is not a table file")
+            }
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -11795,9 +11798,13 @@ mod tests {
         footer.unmarshal(&data[data.len() - BlobTable::footer_size()..]);
         let table_meta_off = footer.index_offset;
         req.input_size += data.len() as u64;
-        fs.create(file_id, data, dfs::Options::default())
-            .await
-            .unwrap();
+        fs.create(
+            file_id,
+            data,
+            dfs::Options::default().with_type(FileType::Blob),
+        )
+        .await
+        .unwrap();
         req.input_files.insert(
             file_id,
             FileMeta {
@@ -11843,14 +11850,15 @@ mod tests {
         rt.block_on(async {
             let mut req = empty_compaction_request();
             build_blob_input(&mut req, &fs, 21, 4, 1024).await;
-            let data = fs.read_file(21, dfs::Options::default()).await.unwrap();
+            let blob_opts = dfs::Options::default().with_type(FileType::Blob);
+            let data = fs.read_file(21, blob_opts).await.unwrap();
             let footer_off = data.len() - BlobTable::footer_size();
             let mut footer = BlobFooter::default();
             footer.unmarshal(&data[footer_off..]);
             footer.properties_offset = data.len() as u32 + (1 << 20);
             let mut corrupted = data[..footer_off].to_vec();
             footer.marshal(&mut corrupted);
-            fs.create(21, Bytes::from(corrupted), dfs::Options::default())
+            fs.create(21, Bytes::from(corrupted), blob_opts)
                 .await
                 .unwrap();
             req.compaction_tp = CompactionType::Major(MajorCompaction {
@@ -12198,9 +12206,13 @@ mod tests {
             footer.index_offset
         };
         req.input_size += blob_data.len() as u64;
-        fs.create(blob_id, blob_data, dfs::Options::default())
-            .await
-            .unwrap();
+        fs.create(
+            blob_id,
+            blob_data,
+            dfs::Options::default().with_type(FileType::Blob),
+        )
+        .await
+        .unwrap();
         req.input_files.insert(
             blob_id,
             FileMeta {

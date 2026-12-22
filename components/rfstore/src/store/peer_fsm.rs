@@ -3811,15 +3811,15 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
-        let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
-            || engines.raft.has_dependents(region_id)
+            || self.ctx.global.engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
             return;
         }
 
+        let engines = &self.ctx.global.engines;
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
@@ -3852,6 +3852,12 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unapplied logs.
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
+
+        let truncated_idx = self.peer.get_store().truncated_index();
+        let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
+        // During an export outage, logs may be retained past the Raft log GC
+        // size limit because publication has not reached the truncate index.
+        to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
         let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
@@ -3908,15 +3914,15 @@ impl<'a> PeerMsgHandler<'a> {
         }
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
 
-        // Check if we need to handle pending_truncate.
+        // A split dependency can defer restore truncation past the last post-apply.
+        // Retry on the GC tick so an idle learner can catch up by snapshot.
         if let Some((_, idx)) = self.peer.pending_truncate {
-            if idx <= applied_idx {
+            if idx <= applied_idx.min(export_fence) {
                 to_truncate_idx = idx;
                 self.peer.pending_truncate = None;
             }
         }
 
-        let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.

@@ -135,7 +135,8 @@ impl SysQuota {
         );
     }
 
-    fn sysinfo_memory_limit_in_bytes() -> u64 {
+    /// Returns total physical memory on the host, independent of cgroup limits.
+    pub fn sysinfo_memory_limit_in_bytes() -> u64 {
         let system = sysinfo::System::new_with_specifics(RefreshKind::new().with_memory());
         system.total_memory()
     }

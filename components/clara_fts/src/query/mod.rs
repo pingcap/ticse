@@ -552,6 +552,18 @@ mod tests {
         field
     }
 
+    fn path_index_field(col_id: i64, delimiter: &str, enable_bm25: bool) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        let option = field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1);
+        option.set_enable_bm25(enable_bm25);
+        option
+            .mut_path_hierarchy()
+            .set_delimiter(delimiter.to_string());
+        field
+    }
+
     fn doc_ids(results: &[crate::ScoredResult]) -> Vec<u32> {
         results.iter().map(|result| result.doc_id).collect()
     }
@@ -851,6 +863,8 @@ mod tests {
             vec![field_ref(202, "NGRAM_V1")],
         ));
         let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        assert!(query.bm25_terms().is_empty());
+        assert!(query.bm25_fields().is_empty());
         assert!(
             query
                 .document_tokenizers()
@@ -870,38 +884,143 @@ mod tests {
         let index_fields = vec![standard_index_field(101, true)];
         let mut writer =
             crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-        writer.add_document_fields([(Field::from_field_id(0), "rust search")])?;
+        let field = Field::from_field_id(0);
+        let text = "rust sql search";
+        writer.add_document_fields([(field, text)])?;
+        writer.add_document_fields([(field, "sql search")])?;
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+        let mut document = tantivy::TantivyDocument::new();
+        document.add_text(field, text);
+
+        for (sig, query_text) in [
+            (tipb::ScalarFuncSig::FtsMatchWord, "rust"),
+            (tipb::ScalarFuncSig::FtsMatchPrefix, "rust sql sea"),
+        ] {
+            let mut info = PlainFtsQueryInfo::default().as_query_info();
+            info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+            info.mut_match_expr().push(match_leaf(
+                sig,
+                "filter",
+                query_text,
+                vec![field_ref(101, "STANDARD_V1")],
+            ));
+            let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+            assert_eq!(query.document_fields().len(), 1);
+            assert!(query.bm25_terms().is_empty());
+            assert!(query.bm25_fields().is_empty());
+
+            // Install empty statistics so unexpected token-total lookups fail.
+            assert!(query.prepare_bm25_once(Bm25Stats::empty(&query))?);
+            let mut results = Vec::new();
+            reader.search(&query, &mut results)?;
+            assert_eq!(doc_ids(&results), vec![0]);
+            assert_eq!(results[0].score, 0.0);
+
+            let mut brute = crate::BruteScoredSearcher::new(&query)?;
+            assert_eq!(
+                brute.evaluate_document(&document)?,
+                DocumentEvaluation::Match(0.0)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_nested_filters_preserve_matches_and_only_prepare_scored_terms() -> Result<()> {
+        let body = Field::from_field_id(0);
+        let path = Field::from_field_id(1);
+        let layout = crate::IndexLayout::new(vec![
+            crate::SingleFieldLayout::new_with_field_and_bm25(body, "0", true),
+            crate::SingleFieldLayout::new_with_field_and_bm25(path, "1", false),
+        ]);
+        let index_fields = vec![
+            standard_index_field(101, true),
+            path_index_field(202, "/", false),
+        ];
+        let documents = [
+            ("rust sql", "/src/lib.rs"),
+            ("rust sql", "/tests/test.rs"),
+            ("rust draft", "/src/draft.rs"),
+            ("sql", "/src/query.rs"),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        for (text, filename) in documents {
+            writer.add_document_fields([(body, text), (path, filename)])?;
+        }
         let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
+        // Use the unfiltered score for "rust OR sql" as the reference.
+        let word = |text| {
+            match_leaf(
+                tipb::ScalarFuncSig::FtsMatchWord,
+                "inherit",
+                text,
+                vec![field_ref(101, "STANDARD_V1")],
+            )
+        };
         let mut info = PlainFtsQueryInfo::default().as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
-        info.mut_match_expr().push(match_leaf(
-            tipb::ScalarFuncSig::FtsMatchWord,
-            "filter",
-            "rust",
-            vec![field_ref(101, "STANDARD_V1")],
-        ));
-        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
-        assert_eq!(query.bm25_terms().len(), 1);
-        assert_eq!(query.bm25_fields().len(), 1);
+        info.mut_match_expr().push(word("rust sql"));
+        let scored = Query::new_with_index_layout(info.clone(), &index_fields, &layout)?;
+        let mut results = Vec::new();
+        reader.search(&scored, &mut results)?;
+        let expected_score = score_for_doc(&results, 0);
+        assert!(expected_score > 0.0);
 
+        // Require both the shared term "rust" and the path, and exclude drafts.
+        let mut filter = tipb::Expr::new();
+        filter.set_tp(tipb::ExprType::ScalarFunc);
+        filter.set_sig(tipb::ScalarFuncSig::LogicalAnd);
+        filter.set_val(br#"{"version":1,"score_mode":"filter"}"#.to_vec());
+        filter.mut_children().push(word("rust"));
+        filter.mut_children().push(match_leaf(
+            tipb::ScalarFuncSig::FtsMatchWord,
+            "inherit",
+            "/src",
+            vec![field_ref(202, "PATH_HIERARCHY_V1")],
+        ));
+        info.mut_match_expr().push(filter);
+        let mut exclude = tipb::Expr::new();
+        exclude.set_tp(tipb::ExprType::ScalarFunc);
+        exclude.set_sig(tipb::ScalarFuncSig::UnaryNotInt);
+        exclude.set_val(br#"{"version":1}"#.to_vec());
+        exclude.mut_children().push(word("draft"));
+        info.mut_match_expr().push(exclude);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        assert_eq!(query.document_fields().len(), 2);
+        assert_eq!(query.bm25_fields(), &[body]);
+        assert_eq!(
+            query.bm25_terms(),
+            &[
+                Term::from_field_text(body, "rust"),
+                Term::from_field_text(body, "sql"),
+            ]
+        );
+
+        // Both paths must return only the first document at its original score.
         let mut stats = Bm25Stats::empty(&query);
         reader.accumulate_bm25_stats(&query, &mut stats)?;
         assert!(query.prepare_bm25_once(stats)?);
-
-        let mut results = Vec::new();
         reader.search(&query, &mut results)?;
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].doc_id, 0);
-        assert_eq!(results[0].score, 0.0);
+        assert_eq!(doc_ids(&results), vec![0]);
+        assert!((results[0].score - expected_score).abs() < 1e-6);
 
-        let mut document = tantivy::TantivyDocument::new();
-        document.add_text(Field::from_field_id(0), "rust search");
         let mut brute = crate::BruteScoredSearcher::new(&query)?;
-        assert_eq!(
-            brute.evaluate_document(&document)?,
-            DocumentEvaluation::Match(0.0)
-        );
+        for (i, (text, filename)) in documents.into_iter().enumerate() {
+            let mut document = tantivy::TantivyDocument::new();
+            document.add_text(body, text);
+            document.add_text(path, filename);
+            let evaluation = brute.evaluate_document(&document)?;
+            if i == 0 {
+                let DocumentEvaluation::Match(score) = evaluation else {
+                    panic!("first document should match");
+                };
+                assert!((score - expected_score).abs() < 1e-6);
+            } else {
+                assert_eq!(evaluation, DocumentEvaluation::NoMatch);
+            }
+        }
         Ok(())
     }
 

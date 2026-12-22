@@ -5,7 +5,7 @@ use std::{fmt::Formatter, mem};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
-use kvengine::{IdVer, ShardMeta, table::SnapVersion};
+use kvengine::{IdVer, ShardMeta, TXN_FILE_REF, dfs::FileType, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
@@ -41,6 +41,7 @@ pub enum CustomRaftLogType {
     SharedLockLockPut = 14,
     SharedLockLockDelete = 15,
     SharedLockModifies = 16,
+    UpdateRaftLogBackupRegionState = 17,
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
@@ -62,6 +63,7 @@ impl From<u8> for CustomRaftLogType {
             14 => CustomRaftLogType::SharedLockLockPut,
             15 => CustomRaftLogType::SharedLockLockDelete,
             16 => CustomRaftLogType::SharedLockModifies,
+            17 => CustomRaftLogType::UpdateRaftLogBackupRegionState,
             _ => panic!("unexpected custom raft log type: {:?}", v),
         }
     }
@@ -319,6 +321,23 @@ impl<'a> CustomRaftLog<'a> {
         Ok(cs)
     }
 
+    /// Iterates over direct KV engine file references for archive export.
+    /// Initial snapshots carry ingested files.
+    pub fn referenced_files(&self) -> crate::Result<impl Iterator<Item = (FileType, u64)>> {
+        let (chunk_ids, change_set) = if self.is_txn_file_ref() {
+            (self.get_txn_file_ref()?.take_chunk_ids(), None)
+        } else if is_engine_meta_log(self.get_raw()) {
+            let cs = self.get_change_set()?;
+            (flush_txn_chunk_ids(&cs)?, Some(cs))
+        } else {
+            (Vec::new(), None)
+        };
+        Ok(chunk_ids
+            .into_iter()
+            .map(|id| (FileType::TxnChunk, id))
+            .chain(change_set.into_iter().flat_map(change_set_files)))
+    }
+
     // The top-level `ResolveLock` log is also reused by cloud_server's
     // `kv_commit` path when commit needs stale pessimistic lock cleanup. In
     // that case, normal commit items are encoded as `Commit`, and delete-only
@@ -398,6 +417,13 @@ impl<'a> CustomRaftLog<'a> {
 
     pub fn is_txn_file_ref(&self) -> bool {
         is_txn_file_ref(self.data)
+    }
+
+    /// Decodes the CAS predecessor and complete published backup state.
+    pub fn get_raft_log_backup_state_update(
+        &self,
+    ) -> crate::Result<rfenginepb::RaftLogBackupStateUpdate> {
+        Ok(protobuf::parse_from_bytes(&self.data[HEADER_SIZE..])?)
     }
 
     pub fn get_txn_file_ref(&self) -> crate::Result<kvenginepb::TxnFileRef> {
@@ -625,6 +651,9 @@ impl<'a> CustomRaftLog<'a> {
             CustomRaftLogType::SwitchMemTable => f.write_str("SwitchMemTable"),
             CustomRaftLogType::TriggerTrimOverBound => f.write_str("TriggerTrimOverBound"),
             CustomRaftLogType::TxnFileRef => f.write_str("TxnFileRef"),
+            CustomRaftLogType::UpdateRaftLogBackupRegionState => {
+                f.write_str("UpdateRaftLogBackupRegionState")
+            }
         }
     }
 
@@ -706,9 +735,9 @@ impl<'a> CustomRaftLog<'a> {
                     AffectMemtable::None
                 }
             }
-            CustomRaftLogType::SwitchMemTable | CustomRaftLogType::TriggerTrimOverBound => {
-                AffectMemtable::None
-            }
+            CustomRaftLogType::SwitchMemTable
+            | CustomRaftLogType::TriggerTrimOverBound
+            | CustomRaftLogType::UpdateRaftLogBackupRegionState => AffectMemtable::None,
             _ => AffectMemtable::Write,
         }
     }
@@ -826,6 +855,20 @@ impl CustomBuilder {
         self.set_type(CustomRaftLogType::TriggerTrimOverBound);
     }
 
+    /// Encodes a complete state after its objects have been published.
+    pub fn set_raft_log_backup_state_update(
+        &mut self,
+        update: &rfenginepb::RaftLogBackupStateUpdate,
+    ) {
+        assert_eq!(self.buf.len(), HEADER_SIZE);
+        let state = update.get_state();
+        assert!(state.get_initial_snapshot().data.is_some());
+        assert!(state.exported_index >= state.get_initial_snapshot().index);
+        self.buf
+            .extend_from_slice(&update.write_to_bytes().unwrap());
+        self.set_type(CustomRaftLogType::UpdateRaftLogBackupRegionState);
+    }
+
     pub fn set_txn_file(&mut self, txn_file_ref: &kvenginepb::TxnFileRef) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         let data = txn_file_ref.write_to_bytes().unwrap();
@@ -891,8 +934,123 @@ pub fn is_switch_mem_table(data: &[u8]) -> bool {
     data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8))
 }
 
+fn flush_txn_chunk_ids(cs: &kvenginepb::ChangeSet) -> crate::Result<Vec<u64>> {
+    let mut chunk_ids = Vec::new();
+    for props in [
+        cs.get_flush().get_properties(),
+        cs.get_initial_flush().get_properties(),
+    ] {
+        let Some((_, value)) = props
+            .get_keys()
+            .iter()
+            .zip(props.get_values())
+            .find(|(key, _)| key.as_str() == TXN_FILE_REF)
+        else {
+            continue;
+        };
+        let refs: kvenginepb::TxnFileRefs = protobuf::parse_from_bytes(value)?;
+        chunk_ids.extend(
+            refs.txn_file_refs
+                .into_vec()
+                .into_iter()
+                .flat_map(|txn_ref| txn_ref.chunk_ids),
+        );
+    }
+    Ok(chunk_ids)
+}
+
+macro_rules! file_refs {
+    ($($kind:ident => $source:expr),+ $(,)?) => {
+        std::iter::empty()
+            $(.chain(($source).into_vec().into_iter().map(|file| (FileType::$kind, file.id))))+
+    };
+}
+
+fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (FileType, u64)> {
+    let flush = cs.take_flush();
+    let compaction = cs.take_compaction();
+    let mut major = cs.take_major_compaction();
+    let fts = cs.take_fts_update();
+    let vector_index = cs.take_update_vector_index();
+    let schema = schema_file(cs.take_update_schema_meta().file_id);
+    let table_changes = [
+        major.take_sstable_change(),
+        cs.take_destroy_range(),
+        cs.take_truncate_ts(),
+        cs.take_trim_over_bound(),
+        cs.take_columnar_compaction().take_columnar_change(),
+    ];
+    let mut next = Some(cs);
+    let snapshots = std::iter::from_fn(move || {
+        let cs = next.take()?;
+        next = cs.parent.into_option();
+        Some([
+            cs.snapshot,
+            cs.initial_flush,
+            cs.restore_shard,
+            cs.snapshot_diff,
+        ])
+    })
+    .flatten()
+    .filter_map(protobuf::SingularPtrField::into_option);
+    let legacy_l0 = flush
+        .l0_create
+        .into_option()
+        .map(|file| (FileType::Sst, file.id));
+    file_refs! {
+        Sst => flush.l0_creates,
+        Sst => compaction.table_creates,
+        Blob => compaction.blob_tables,
+        Blob => major.new_blob_tables,
+        VectorIndex => vector_index.added,
+        FtsPackedFile => fts.l0_add_files,
+        FtsPackedFile => fts.l1_add_files,
+        FtsDedicatedFile => fts.l2_add_files,
+    }
+    .chain(legacy_l0)
+    .chain(schema)
+    .chain(IntoIterator::into_iter(table_changes).flat_map(|change| {
+        file_refs! {
+            Sst => change.table_creates,
+            Columnar => change.columnar_creates,
+        }
+    }))
+    .chain(snapshots.flat_map(snapshot_files))
+}
+
+fn snapshot_files(snap: kvenginepb::Snapshot) -> impl Iterator<Item = (FileType, u64)> {
+    let schema = schema_file(snap.get_schema_meta().file_id);
+    file_refs! {
+        Sst => snap.l0_creates,
+        Sst => snap.table_creates,
+        Blob => snap.blob_creates,
+        Columnar => snap.columnar_creates,
+        FtsPackedFile => snap.fts_l0_files,
+        FtsPackedFile => snap.fts_l1_files,
+        FtsDedicatedFile => snap.fts_l2_files,
+    }
+    .chain(
+        snap.vector_indexes
+            .into_vec()
+            .into_iter()
+            .flat_map(|index| {
+                file_refs! { VectorIndex => index.files }
+            }),
+    )
+    .chain(schema)
+}
+
+fn schema_file(id: u64) -> Option<(FileType, u64)> {
+    (id != 0).then_some((FileType::Schema, id))
+}
+
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
     data[0] == CustomRaftLogType::TriggerTrimOverBound as u8
+}
+
+/// Whether a custom payload only updates published backup coverage.
+pub fn is_raft_log_backup_region_state(data: &[u8]) -> bool {
+    data[0] == CustomRaftLogType::UpdateRaftLogBackupRegionState as u8
 }
 
 pub fn is_txn_file_ref(data: &[u8]) -> bool {
@@ -1047,6 +1205,7 @@ mod tests {
             (14, CustomRaftLogType::SharedLockLockPut),
             (15, CustomRaftLogType::SharedLockLockDelete),
             (16, CustomRaftLogType::SharedLockModifies),
+            (17, CustomRaftLogType::UpdateRaftLogBackupRegionState),
         ];
         for (i, expected) in valid_types {
             let tp: CustomRaftLogType = i.into();
@@ -1055,7 +1214,7 @@ mod tests {
         }
 
         // Test invalid and reserved types will panic.
-        for i in [0, 11, 17, 18, 19, 20] {
+        for i in [0, 11, 18, 19, 20] {
             let result = std::panic::catch_unwind(|| {
                 let _: CustomRaftLogType = i.into();
             });
