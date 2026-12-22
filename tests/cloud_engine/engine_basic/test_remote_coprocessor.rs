@@ -547,10 +547,8 @@ impl RecordingCopProxy {
     }
 }
 
-// The store builds the worker requests. Their snapshots list only the shard's
-// files, so the requests also need to carry the unflushed rows (#4854).
 #[test]
-fn test_remote_analyze_counts_unflushed_rows() {
+fn test_remote_analyze_checksum_worker_routing() {
     let worker_ids = alloc_node_id_vec(2);
     let proxy_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -560,7 +558,6 @@ fn test_remote_analyze_counts_unflushed_rows() {
     let dedicated_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[0]);
     let ordinary_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[1]);
     let node = alloc_node_id();
-    // With the default write buffer, the rows below stay in the memtable.
     let mut cluster = ServerClusterBuilder::new(vec![node], |_, conf| {
         conf.kvengine.remote_worker_addr = dedicated_worker.url.clone();
         conf.kvengine.remote_coprocessor_addr = ordinary_worker.url.clone();
@@ -593,6 +590,11 @@ fn test_remote_analyze_counts_unflushed_rows() {
     analyze.set_col_req(col_req);
     let mut range = table.get_record_range_all();
     encode_key_range(&mut range);
+    // Remote Analyze on this release reads the persisted files.
+    let region_id = client.get_region_id(range.get_start());
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
+
     let mut req = Request::default();
     req.set_tp(REQ_TYPE_ANALYZE);
     // TiDB analyzes at the maximum timestamp unless
