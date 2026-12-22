@@ -231,8 +231,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(owner: usize) -> Self {
-        Self { read: Direction::new(owner), write: Direction::new(owner) }
+    fn new(owner: usize, writable: bool) -> Self {
+        let write = Direction::new(owner);
+        if writable {
+            write.state.store(READY, Ordering::Release);
+        }
+        Self { read: Direction::new(owner), write }
     }
 }
 
@@ -346,17 +350,33 @@ struct Registration {
 
 impl Registration {
     fn new(raw: RawFd) -> io::Result<Self> {
+        Self::with_interest(raw, mio::Interest::READABLE | mio::Interest::WRITABLE)
+    }
+
+    /// Without `WRITABLE` the descriptor counts as writable until a write
+    /// reports otherwise ([`Self::watch_writes`]).
+    fn with_interest(raw: RawFd, interest: mio::Interest) -> io::Result<Self> {
         let owner = registering_worker();
         let net = netpoll(owner);
         let token = Token(net.next.fetch_add(1, Ordering::Relaxed));
-        let entry = Arc::new(Entry::new(owner));
+        let entry = Arc::new(Entry::new(owner, !interest.is_writable()));
         net.entries.lock().insert(token, Arc::clone(&entry));
-        let both = mio::Interest::READABLE | mio::Interest::WRITABLE;
-        if let Err(error) = net.registry.register(&mut SourceFd(&raw), token, both) {
+        if let Err(error) = net.registry.register(&mut SourceFd(&raw), token, interest) {
             net.entries.lock().remove(&token);
             return Err(error);
         }
         Ok(Self { raw, token, entry })
+    }
+
+    /// Adds or removes the write filter. Adding it reports a descriptor that
+    /// is already writable, so a wait armed first cannot miss the space.
+    fn watch_writes(&self, watch: bool) -> io::Result<()> {
+        let interest = if watch {
+            mio::Interest::READABLE | mio::Interest::WRITABLE
+        } else {
+            mio::Interest::READABLE
+        };
+        netpoll(self.entry.write.owner).registry.reregister(&mut SourceFd(&self.raw), self.token, interest)
     }
 }
 
@@ -457,14 +477,46 @@ pub struct TcpStream {
     socket: std::net::TcpStream,
     reader: Option<EventListener>,
     writer: Option<EventListener>,
+    /// The selector reports write space. Kept only while a write is blocked:
+    /// macOS posts an edge-triggered write event for every acknowledged
+    /// response, which wakes an idle worker with nothing to do.
+    watching_writes: bool,
 }
 
 impl TcpStream {
     /// Register a nonblocking socket that the server accepted on a different reactor.
     pub fn from_accepted(socket: std::net::TcpStream) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        let registration = Registration::new(socket.as_raw_fd())?;
-        Ok(Self { registration, socket, reader: None, writer: None })
+        let registration = Registration::with_interest(socket.as_raw_fd(), mio::Interest::READABLE)?;
+        Ok(Self { registration, socket, reader: None, writer: None, watching_writes: false })
+    }
+
+    fn poll_write_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut op: impl FnMut(&std::net::TcpStream) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let Self { registration, socket, writer, watching_writes, .. } = self;
+        let result = registration.entry.write.poll_io(
+            cx,
+            writer,
+            || {
+                let result = op(socket);
+                if !*watching_writes
+                    && result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                {
+                    registration.watch_writes(true)?;
+                    *watching_writes = true;
+                }
+                result
+            },
+            |_| false,
+        );
+        if *watching_writes && matches!(result, Poll::Ready(Ok(_))) {
+            registration.watch_writes(false)?;
+            *watching_writes = false;
+        }
+        result
     }
 
     /// Start a nonblocking connection and wait for completion on this worker's selector.
@@ -499,6 +551,8 @@ impl TcpStream {
             socket,
             reader: None,
             writer: None,
+            // Connecting waited for the write filter. The first write drops it.
+            watching_writes: true,
         })
     }
 }
@@ -531,13 +585,7 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.registration.entry.write.poll_io(
-            cx,
-            &mut this.writer,
-            || (&this.socket).write(buf),
-            |_| false,
-        )
+        self.get_mut().poll_write_with(cx, |mut socket| socket.write(buf))
     }
 
     fn poll_write_vectored(
@@ -545,13 +593,7 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        this.registration.entry.write.poll_io(
-            cx,
-            &mut this.writer,
-            || (&this.socket).write_vectored(bufs),
-            |_| false,
-        )
+        self.get_mut().poll_write_with(cx, |mut socket| socket.write_vectored(bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -598,6 +640,47 @@ mod tests {
         client.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"ping");
         client.shutdown(Shutdown::Write).unwrap();
+        result.recv_timeout(timeout).unwrap();
+    }
+
+    #[test]
+    fn an_accepted_socket_watches_writes_only_while_one_is_blocked() {
+        const LEN: usize = 32 << 20;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(10);
+        client.set_read_timeout(Some(timeout)).unwrap();
+        let (blocked, when_blocked) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        spawn_io(async move {
+            let mut stream = TcpStream::from_accepted(socket).unwrap();
+            stream.write_all(b"small").await.unwrap();
+            assert!(!stream.watching_writes);
+            let data = vec![7; LEN];
+            let mut sent = 0;
+            // The client reads nothing until a write has blocked.
+            poll_fn(|cx| loop {
+                match Pin::new(&mut stream).poll_write(cx, &data[sent..]) {
+                    Poll::Ready(n) => sent += n.unwrap(),
+                    Poll::Pending => {
+                        assert!(stream.watching_writes);
+                        let _ = blocked.send(());
+                        return Poll::Pending;
+                    }
+                }
+                if sent == LEN {
+                    return Poll::Ready(());
+                }
+            })
+            .await;
+            assert!(!stream.watching_writes);
+            done.send(()).unwrap();
+        });
+        when_blocked.recv_timeout(timeout).unwrap();
+        let mut received = vec![0; b"small".len() + LEN];
+        client.read_exact(&mut received).unwrap();
+        assert!(received[5..].iter().all(|b| *b == 7));
         result.recv_timeout(timeout).unwrap();
     }
 

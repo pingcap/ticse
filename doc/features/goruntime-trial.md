@@ -77,7 +77,9 @@ The scheduler subset under `vendor/tidb-goruntime` comes from
 [ngaut/tidb at 856e5be868](https://github.com/ngaut/tidb/tree/856e5be868ccc3ab78d20502bfb36317565f7d20/rust/crates/tidb-goruntime).
 The local changes provide the standalone manifest, select only scheduler
 dependencies, omit a spin helper for the excluded lock module, and add
-accepted-socket registration and a loopback test. Run the focused test with
+accepted-socket registration and loopback tests. They also watch a socket for
+write space only while a write is blocked, because macOS otherwise wakes an
+idle worker for every acknowledged response. Run the focused test with
 
 ```sh
 cargo test --manifest-path vendor/tidb-goruntime/Cargo.toml --lib accepted_socket_round_trips
