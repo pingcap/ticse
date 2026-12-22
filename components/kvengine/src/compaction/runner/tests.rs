@@ -19,14 +19,25 @@ use super::*;
 use crate::{
     apply::ChangeSet,
     compaction::MAJOR_COMPACTION_MIN_REQUEST_VERSION,
-    dfs, store_u64,
+    dfs, store_bool, store_u64,
     test_engine::{self, TestEngine},
 };
 
 fn setup(slots: usize, fallback: bool) -> (TestEngine, CompactRunner, Instant) {
+    setup_with_local_limit(slots, fallback, None)
+}
+
+fn setup_with_local_limit(
+    slots: usize,
+    fallback: bool,
+    local_limit: Option<usize>,
+) -> (TestEngine, CompactRunner, Instant) {
     let (engine, _) =
         test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
             opts.num_compactors = slots;
+            opts.num_local_compactors = local_limit.and_then(std::num::NonZeroUsize::new);
+            // Local-first tests drive their own runner and metrics snapshots.
+            opts.for_restore = local_limit.is_some();
             opts.allow_fallback_local = fallback;
         });
     let (_tx, rx) = tikv_util::mpsc::unbounded();
@@ -62,11 +73,30 @@ fn assert_slots(runner: &CompactRunner, occupied: usize) {
         runner
             .entries
             .values()
-            .filter(|entry| { matches!(entry.phase, Phase::Running { .. } | Phase::Draining(_)) })
+            .filter(|entry| {
+                matches!(entry.phase, Phase::Running { .. } | Phase::Draining { .. })
+            })
             .count(),
         occupied,
     );
     assert!(occupied <= runner.engine.opts.num_compactors);
+    assert_eq!(
+        runner.occupied_local_slots,
+        runner
+            .entries
+            .values()
+            .filter(|entry| matches!(
+                entry.phase,
+                Phase::Running { remote: false, .. } | Phase::Draining { remote: false, .. }
+            ))
+            .count()
+    );
+    assert!(
+        runner.occupied_local_slots
+            <= runner
+                .local_limit
+                .unwrap_or(runner.engine.opts.num_compactors)
+    );
 }
 
 fn starts(runner: &mut CompactRunner) -> Vec<AttemptFinish> {
@@ -348,7 +378,7 @@ fn test_clear_drains_exactly_once_across_reactivation(#[case] active_at_finish: 
     let old_id = old.id;
     assert!(runner.clear(id_ver));
     assert!(!runner.clear(id_ver));
-    assert!(matches!(runner.entries[&id_ver].phase, Phase::Draining(id) if id == old_id));
+    assert!(matches!(runner.entries[&id_ver].phase, Phase::Draining { id, .. } if id == old_id));
     assert_slots(&runner, 1);
     shard.set_active(false);
     let barrier = shard.get_meta_sequence() + 1;
@@ -625,7 +655,7 @@ fn test_only_attributed_ordinary_failures_evict_a_registration() {
 #[rstest]
 #[case(false)]
 #[case(true)]
-fn test_spawned_attempt_keeps_assigned_remote_route(#[case] is_retry: bool) {
+fn test_spawned_attempt_selects_remote_at_first_rpc(#[case] is_retry: bool) {
     use hyper::{
         Body, Response, Server,
         service::{make_service_fn, service_fn},
@@ -694,7 +724,310 @@ fn test_spawned_attempt_keeps_assigned_remote_route(#[case] is_retry: bool) {
     release.send(()).unwrap();
     assert_eq!(
         requests.recv_timeout(Duration::from_secs(10)).unwrap(),
-        "/retired"
+        "/replacement"
     );
     server.abort();
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_local_first_retry_prefers_free_local_slot(#[case] fallback: bool) {
+    let (engine, mut runner, now) = setup_with_local_limit(2, fallback, Some(1));
+    let local = engine.get_shard(1).unwrap();
+    let overflow = add_shard(&engine, 2);
+    set_major(&local, 3.0);
+    set_major(&overflow, 2.0);
+    engine
+        .comp_client
+        .set_configured_compactor("http://worker/compact".into());
+    runner.trigger(local.id_ver());
+    runner.trigger(overflow.id_ver());
+    runner.schedule_if_needed(true, None, now);
+    let mut attempts = starts(&mut runner);
+    assert_eq!(attempts.len(), 2);
+    let mut remote = attempts.pop().unwrap();
+    let local_attempt = attempts.pop().unwrap();
+    assert!(!local_attempt.assigned_remote);
+    assert!(remote.assigned_remote);
+    remote.remote_call = RemoteCall::Failed;
+    complete(
+        &mut runner,
+        remote,
+        AttemptOutcome::Executed(Some(Err(Error::RemoteCompactorIsBusy("busy".into())))),
+        now,
+    );
+    let deadline = retry(&runner, overflow.id_ver()).ready_at.unwrap();
+    engine.comp_client.set_configured_compactor(String::new());
+    assert_eq!(runner.schedule_if_needed(true, None, deadline), None);
+    assert_slots(&runner, 1);
+    runner.publish_metrics();
+    {
+        let metrics = engine.compaction_metrics.lock().unwrap();
+        assert_eq!(metrics.pending, 1);
+        assert_eq!(metrics.oldest_pending, Some(now));
+        assert_eq!(metrics.running_by_location(), (1, 0));
+    }
+    local.set_active(false);
+    assert!(runner.clear(local.id_ver()));
+    assert_slots(&runner, 1);
+    complete(&mut runner, local_attempt, AttemptOutcome::Aborted, now);
+    assert_eq!(runner.schedule_if_needed(true, None, now), Some(deadline));
+    // A restored worker does not prevent using the newly available local slot.
+    engine
+        .comp_client
+        .set_configured_compactor("http://replacement/compact".into());
+    runner.schedule_if_needed(true, Some(deadline), deadline);
+    let retry = starts(&mut runner).pop().unwrap();
+    assert_eq!(retry.shard.id_ver(), overflow.id_ver());
+    assert!(!retry.assigned_remote);
+    assert_slots(&runner, 1);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_local_fallback_waits_for_capacity(#[case] incompatible: bool) {
+    let (engine, mut runner, mut now) = setup_with_local_limit(4, true, Some(1));
+    let local = engine.get_shard(1).unwrap();
+    set_major(&local, 5.0);
+    runner.trigger(local.id_ver());
+    engine
+        .comp_client
+        .set_configured_compactor("http://worker/compact".into());
+    for id in 2..=4 {
+        let shard = add_shard(&engine, id);
+        set_major(&shard, id as f64);
+        runner.trigger(shard.id_ver());
+    }
+    runner.schedule_if_needed(true, None, now);
+    let mut attempts = starts(&mut runner);
+    let local_attempt = attempts.remove(0);
+    assert!(!local_attempt.assigned_remote);
+    for round in 1..=if incompatible { 1 } else { FAST_RETRIES } {
+        assert_eq!(attempts.len(), 3);
+        for mut attempt in attempts {
+            assert!(attempt.assigned_remote);
+            attempt.remote_call = RemoteCall::Failed;
+            let error = if incompatible {
+                Error::IncompatibleRemoteCompactor {
+                    url: "http://worker/compact".into(),
+                    msg: "unsupported".into(),
+                }
+            } else {
+                Error::RemoteCompactorIsBusy("busy".into())
+            };
+            complete(
+                &mut runner,
+                attempt,
+                AttemptOutcome::Executed(Some(Err(error))),
+                now,
+            );
+        }
+        assert_slots(&runner, 1);
+        if !incompatible {
+            now = retry(&runner, IdVer::new(2, local.ver)).ready_at.unwrap();
+        }
+        runner.schedule_if_needed(true, None, now);
+        attempts = starts(&mut runner);
+        if incompatible || round == FAST_RETRIES {
+            assert!(attempts.is_empty());
+        }
+    }
+    // A lower-priority fresh operation can use remote capacity while the
+    // fallback jobs wait for the occupied local slot.
+    let fresh = add_shard(&engine, 5);
+    set_major(&fresh, 0.5);
+    runner.trigger(fresh.id_ver());
+    runner.schedule_if_needed(true, None, now);
+    let additional = starts(&mut runner);
+    assert_eq!(additional.len(), 1);
+    assert!(additional[0].assigned_remote);
+    local.set_active(false);
+    runner.clear(local.id_ver());
+    assert_slots(&runner, 2);
+    complete(&mut runner, local_attempt, AttemptOutcome::Aborted, now);
+    runner.schedule_if_needed(true, None, now);
+    let next = starts(&mut runner);
+    assert_eq!(next.len(), 1);
+    assert!(!next[0].assigned_remote);
+    assert_slots(&runner, 2);
+    runner.publish_metrics();
+    let metrics = engine.compaction_metrics.lock().unwrap();
+    assert_eq!(metrics.pending, 2);
+    assert_eq!(metrics.running_by_location(), (1, 1));
+}
+
+#[test]
+fn test_remote_selection_is_deferred_and_unavailable_requeues() {
+    let (engine, mut runner, now) = setup_with_local_limit(2, false, Some(1));
+    let client = &engine.comp_client;
+    client.set_configured_compactor("http://a/compact".into());
+    client.add_remote_compactor("http://b/compact".into());
+    let before = client.get_remote_compactor();
+    let mut placement = Retry::default();
+    let selection = placement
+        .destination(client, now, true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.get_remote_compactor().remote_url, before.remote_url);
+    assert_eq!(
+        selection.select(client).unwrap().remote_url,
+        before.remote_url
+    );
+    assert_ne!(client.get_remote_compactor().remote_url, before.remote_url);
+
+    let local = engine.get_shard(1).unwrap();
+    let overflow = add_shard(&engine, 2);
+    set_major(&local, 3.0);
+    set_major(&overflow, 2.0);
+    runner.trigger(local.id_ver());
+    runner.trigger(overflow.id_ver());
+    runner.schedule_if_needed(true, None, now);
+    let mut attempts = starts(&mut runner);
+    let mut remote = attempts.pop().unwrap();
+    assert!(remote.assigned_remote);
+    client.set_configured_compactor(String::new());
+    client.remove_registered_compactor("http://b/compact");
+    assert!(selection.select(client).is_none());
+    remote.destination = None;
+    complete(
+        &mut runner,
+        remote,
+        AttemptOutcome::Executed(Some(Err(Error::RemoteCompactorUnavailable))),
+        now,
+    );
+    assert_eq!(retry(&runner, overflow.id_ver()).failures, 0);
+    assert_eq!(runner.schedule_if_needed(true, None, now), None);
+    assert_slots(&runner, 1);
+    client.add_remote_compactor("http://replacement/compact".into());
+    runner.schedule_if_needed(true, None, now);
+    assert!(starts(&mut runner)[0].assigned_remote);
+    assert_slots(&runner, 2);
+}
+
+#[test]
+fn test_obsolete_completion_reconciles_published_priority() {
+    let (engine, mut runner, now) = setup(1, false);
+    let shard = engine.get_shard(1).unwrap();
+    set_major(&shard, 1.0);
+    runner.trigger(shard.id_ver());
+    runner.schedule_if_needed(true, None, now);
+    let old = starts(&mut runner).pop().unwrap();
+    runner.clear(shard.id_ver());
+    *shard.compaction_priority.wl() = None;
+    assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
+    assert!(!runner.trigger(shard.id_ver()));
+    complete(&mut runner, old, AttemptOutcome::Aborted, now);
+    assert!(!shard.is_compacting());
+    assert!(matches!(
+        runner.entries[&shard.id_ver()].pending().unwrap().priority,
+        CompactionPriority::L0 {
+            file_candidate: Some(42),
+            ..
+        }
+    ));
+    assert_slots(&runner, 0);
+}
+
+#[rstest]
+#[case(1, 1)]
+#[case(4, 4)]
+#[case(5, 4)]
+fn test_local_limit_is_capped(#[case] requested: usize, #[case] expected: usize) {
+    let (_, runner, _) = setup_with_local_limit(4, false, Some(requested));
+    assert_eq!(runner.local_limit, Some(expected));
+}
+
+#[test]
+fn test_local_first_queue_drains_on_route_change() {
+    let (engine, mut runner, now) = setup_with_local_limit(4, false, Some(1));
+    let local = engine.get_shard(1).unwrap();
+    set_major(&local, 10.0);
+    runner.trigger(local.id_ver());
+    let mut pending = Vec::new();
+    for id in 2..=6 {
+        let shard = add_shard(&engine, id);
+        set_major(&shard, (7 - id) as f64);
+        runner.trigger(shard.id_ver());
+        let entry = runner.entries.get_mut(&shard.id_ver()).unwrap();
+        let Phase::Pending(job) = &mut entry.phase else {
+            unreachable!()
+        };
+        job.queued_at = now - Duration::from_secs(10 - id);
+        pending.push(shard.id_ver());
+    }
+    // With no workers, utilizable capacity is just the one local slot.
+    runner.schedule_if_needed(true, None, now);
+    assert_slots(&runner, 1);
+    assert!(!starts(&mut runner)[0].assigned_remote);
+    runner.publish_metrics();
+    {
+        let metrics = engine.compaction_metrics.lock().unwrap();
+        assert_eq!(metrics.pending, 5);
+        assert_eq!(metrics.oldest_pending, Some(now - Duration::from_secs(8)));
+        assert_eq!(metrics.running_by_location(), (1, 0));
+    }
+    engine
+        .comp_client
+        .add_remote_compactor("http://worker/compact".into());
+    runner.schedule_if_needed(true, None, now);
+    assert_slots(&runner, 4);
+    let attempts = starts(&mut runner);
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|attempt| attempt.shard.id_ver())
+            .collect::<Vec<_>>(),
+        pending[..3]
+    );
+    assert!(attempts.iter().all(|attempt| attempt.assigned_remote));
+    runner.publish_metrics();
+    let metrics = engine.compaction_metrics.lock().unwrap();
+    assert_eq!(metrics.pending, 2);
+    assert_eq!(metrics.oldest_pending, Some(now - Duration::from_secs(5)));
+    assert_eq!(metrics.running_by_location(), (1, 3));
+}
+
+#[test]
+fn test_inactive_completion_before_clear_discards_output() {
+    let (engine, mut runner, now) = setup(1, false);
+    let shard = engine.get_shard(1).unwrap();
+    let id_ver = shard.id_ver();
+    set_major(&shard, 1.0);
+    runner.trigger(id_ver);
+    runner.schedule_if_needed(true, None, now);
+    let attempt = starts(&mut runner).pop().unwrap();
+    shard.set_active(false);
+    let mut result = pb::ChangeSet::new();
+    result.set_shard_id(id_ver.id);
+    result.set_shard_ver(id_ver.ver);
+    result.set_major_compaction(pb::MajorCompaction::new());
+    complete(
+        &mut runner,
+        attempt,
+        AttemptOutcome::Executed(Some(Ok(result))),
+        now,
+    );
+    assert_slots(&runner, 0);
+    assert!(!runner.entries.contains_key(&id_ver));
+    assert!(!shard.is_compacting());
+}
+
+#[test]
+fn test_aborted_attempt_releases_slot_and_retries() {
+    let (engine, mut runner, now) = setup_with_local_limit(1, false, Some(1));
+    let shard = engine.get_shard(1).unwrap();
+    set_major(&shard, 1.0);
+    runner.trigger(shard.id_ver());
+    runner.schedule_if_needed(true, None, now);
+    let aborted = starts(&mut runner).pop().unwrap();
+    complete(&mut runner, aborted, AttemptOutcome::Aborted, now);
+    assert_slots(&runner, 0);
+    assert!(!shard.is_compacting());
+    let deadline = retry(&runner, shard.id_ver()).ready_at.unwrap();
+    assert_eq!(runner.schedule_if_needed(true, None, now), Some(deadline));
+    runner.schedule_if_needed(false, Some(deadline), deadline);
+    assert_slots(&runner, 1);
+    assert_eq!(starts(&mut runner).len(), 1);
 }

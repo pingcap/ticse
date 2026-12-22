@@ -37,17 +37,14 @@ use tikv_util::codec::{
 };
 
 use super::VIRTUAL_SCORE_COLUMN_ID;
-use crate::{
-    next_version_async,
-    table::{
-        self, Error, InnerKey, Iterator as TableIterator, Result,
-        blobtable::BlobTables,
-        columnar::{
-            Block, ColumnBuffer, ColumnarFilterReader, append_v1_datum, decode_decimal_as_int,
-            parse_default_val, parse_v1_datum_map,
-        },
-        schema_file::Schema,
+use crate::table::{
+    self, Error, InnerKey, Iterator as TableIterator, Result,
+    blobtable::BlobTables,
+    columnar::{
+        Block, ColumnBuffer, ColumnarFilterReader, append_v1_datum, decode_decimal_as_int,
+        parse_default_val, parse_v1_datum_map,
     },
+    schema_file::Schema,
 };
 
 /// A join reader that materializes the final TableScan projection from row
@@ -226,7 +223,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         if version >= iter.version() {
             return Ok(true);
         }
-        while next_version_async!(iter)? {
+        while table::with_not_ready_retry(|| iter.next_version()).await? {
             if version >= iter.version() {
                 return Ok(true);
             }
@@ -258,7 +255,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
 
         let seek_key = InnerKey::from_inner_buf(&self.row_key_buf);
         for iter in self.iters.iter_mut() {
-            iter.seek_async(seek_key).await?;
+            table::with_not_ready_retry(|| iter.seek(seek_key)).await?;
             if !iter.valid() {
                 continue;
             }
@@ -773,16 +770,8 @@ mod tests {
             self.inner.next()
         }
 
-        fn is_next_sync(&self) -> bool {
-            self.inner.is_next_sync()
-        }
-
         fn next_version(&mut self) -> crate::table::Result<bool> {
             self.inner.next_version()
-        }
-
-        fn is_next_version_sync(&self) -> bool {
-            self.inner.is_next_version_sync()
         }
 
         fn rewind(&mut self) -> crate::table::Result<()> {
@@ -792,10 +781,6 @@ mod tests {
         fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
             self.seek_count.fetch_add(1, Ordering::Relaxed);
             self.inner.seek(key)
-        }
-
-        fn is_cf_sync(&self, cf: usize) -> bool {
-            self.inner.is_cf_sync(cf)
         }
 
         fn key(&self) -> InnerKey<'_> {

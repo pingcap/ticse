@@ -4,7 +4,7 @@
 use criterion::{BatchSize, Bencher, Criterion, black_box};
 use engine_traits::CF_DEFAULT;
 use test_util::KvGenerator;
-use tikv::storage::kv::{BTreeEngine, Engine, Snapshot};
+use tikv::storage::kv::{BTreeEngine, Engine};
 use txn_types::{Key, Value};
 
 use super::{BenchConfig, DEFAULT_ITERATIONS, DEFAULT_KV_GENERATOR_SEED, EngineFactory};

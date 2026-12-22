@@ -157,8 +157,10 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
-- Range end keys are exclusive; keyspace-boundary end keys need special
-  handling.
+- Ranges are half-open in byte order. Handle keyspace ends before decoding
+  row keys. Columnar conversion and scans must [round both integer bounds](src/table/columnar/mod.rs)
+  to the first row at or after each key. A split at `row(h) + 0x00` leaves
+  `h` with the left shard, even when both shards share an SST.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
   v2 that means the outer key, including the keyspace prefix when one exists.
   Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
@@ -211,7 +213,9 @@ Why:
 - `Shard` contains range, version, and in-memory state.
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
-- `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta` is persisted metadata used at startup and recovery. Backup
+  coverage shares its metadata image, so snapshot replacement and recovery
+  cannot combine it with another image's progress.
 
 Why separate ShardData and ShardMeta:
 
@@ -529,8 +533,9 @@ Why:
   errors. Scans report them during positioning or advancing for eager reads,
   and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
-  synchronously, so it is used only when every blob table is local; a snapshot
-  with async (IA) blob tables is async and resolves blobs with async reads.
+  synchronously, so it is used only when every blob table is local. An async
+  row scan probes IA blob records locally and awaits the same demand-fill path
+  as a missing SST block before publishing the row.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -624,58 +629,67 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
-  and descending MVCC version. Key advancement visits only subtrees matching
-  the root key. Processing the matching indices in descending order preserves
-  the remaining indices when a child moves down or is replaced by the tail.
-  Discard the cursor on navigation errors because a child may have moved.
+- Ordinary row scans build one [heap merge](src/table/merge_iterator.rs) over
+  memtables, L0s and stable levels, including IA. Construction is synchronous.
+  The merge factory returns a single source directly and an empty cursor for no sources.
 
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key. Synchronous heap
   merges emit each key/version once across their children.
-- Exhausting old versions retains the last value on that key until navigation.
-- Read path uses `seek_to_version` to find the visible version.
+- `next_version()` keeps the current entry readable on exhaustion or
+  `NotReady`. This lets `seek_to_version` resume at the last version reached,
+  even when earlier versions have already been skipped.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
   `value_len`; forwarding iterators must delegate all three to their child.
   `value()` is reserved for callers that need the payload, since an encoded-row
   implementation may reconstruct that payload on demand.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 
 - Explicit version iteration avoids accidentally skipping MVCC data;
 - Iterators are reused across row, columnar, and vector pipelines.
 
-### 9.3 Async vs Sync Iterators
+### 9.3 Table Navigation And Cache Fills
 
-- Some tables are async-backed (IA or remote).
-- Iterator traits provide sync and async variants for seek/next.
-- Call sites must respect `is_next_sync` and `is_next_version_sync`.
-- SST and Concat navigation probe resident ranges synchronously. An uncached
-  range returns `Error::NotReady`, and the async navigation entry points fill
-  and retry that primitive. Replay retains the requested ranges through the
-  operation even if IA bypasses cache admission.
-- Concat commits a child transition after positioning it. Current and
-  historical SST block read failures retain fail-stop behavior.
-- WRITE_CF delta scans group memtable and L0 iterators behind one
-  `is_always_sync` merge child, then merge that child with stable-level
-  iterators in the outer async merge.
-
-Why:
-
-- Async is needed when reads can block on remote fetches;
-- Dual-mode traits reuse the same logic in both paths.
-- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
-  by the number of stable levels plus one, instead of the number of memtables,
-  L0s, and stable levels combined.
+- SST `seek`, `rewind` and `next` return success with an invalid cursor at EOF.
+  A cold block also leaves the cursor invalid, but returns `Error::NotReady`
+  with the required file range. History reads retain the current entry (§9.2).
+  [`table::with_not_ready_retry`](src/table/file_retry.rs) runs the operation
+  directly and installs a replay scope only after the first miss.
+  Synchronous SST and blob data reads can use resident IA segments,
+  including local disk. Missing ranges return to the caller for async fill.
+- After a miss, repeat the same row navigation call, including `advance_to`.
+  Initial positioning may replay the heap seek at the clamped start. Once
+  scanning, resume the interrupted move or value read so skipped keys stay
+  behind the cursor. Release only this scan's fills after each successful step.
+  Keep the original write checkpoint and range reuse decision across retries.
+  A different positioning request supersedes pending work and uses the last
+  successfully committed bounds.
+- Raw table consumers, including streaming compaction, can retry one primitive
+  in place. Heap merge collects root-key matches in heap-index order and advances
+  them in reverse, keeping unfinished indices across a miss. Concat commits a
+  child transition after positioning it. This keeps forward-only
+  streams from reading a previous segment during recovery. After version
+  exhaustion, retry only the key step of an all-version advance.
+- Current and historical SST fill failures retain fail-stop behavior. Blob
+  fill errors propagate to the row caller. A cancelled fill or a terminal
+  error requires discarding the cursor.
+- The WRITE_CF delta reader groups synchronous sources before
+  merging with stable levels to keep the outer heap bounded.
 
 ### 9.4 Range Reuse
 
-- A monotonic `set_range` reuses cursors only when the captured memtable's
-  started version is no newer than the iterator's completed-write checkpoint.
-  Otherwise every source is sought again, including sources at EOF. No
-  separate writable-memtable probe is needed.
+- Only the `Positioned` row cursor state permits reuse. A monotonic
+  `set_range` can reuse it when the memtable's started version is no newer
+  than the iterator's completed-write checkpoint. Otherwise every source
+  is sought again, including sources at EOF. A forward scan leaves the
+  exclusive upper bound available for the next adjacent range. An explicit
+  seek past the scan boundary can skip keys in the next range and disables
+  reuse in either direction.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes
@@ -733,6 +747,21 @@ Each SSTable contains:
 - `entries` and `tombs` properties describe only latest-version data-block
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
+
+[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs) encodes
+and sizes layouts chosen by the builder. Column offsets are cumulative. Keys
+and raw values use checkpointed lengths, with no stream for fixed key suffixes.
+One, two or three states among value, NULL and missing require zero, one or two
+bitmaps respectively. Only value bitmaps carry `u16` ranks, omitting checkpoint
+zero. Row ranks remain `u32`.
+
+[`SplitColumnsBlockView`](src/table/sstable/split_columns_block_codec.rs) shares
+one immutable directory per block. Row summaries supply logical lengths and
+field counts without reading cells. To reconstruct RowV2, merge inline and
+column fields by ID, omitting missing fields and preserving NULL and empty
+values. Each reader owns its scratch buffer. Only the immediate successor of
+a successfully prepared row can reuse its cursors. Invalidate the buffer on
+decode failure or block replacement, even when the row number stays the same.
 
 Why:
 
@@ -1035,9 +1064,9 @@ clears the barrier and any local apply wait.
 
 The runner reconciles cached demand by operation identity and selects the
 highest eligible scores in one bounded pass. Retries release their slots and
-keep their deadlines across score changes and recovery blocks. A remote-only
-retry with no routes waits for a route change. An incompatible endpoint can
-be probed after its cooldown.
+keep their deadlines across score changes and recovery blocks. Pending work
+with no eligible location waits for capacity or a route change. An
+incompatible endpoint can be probed after its cooldown.
 
 ### 15.2 Priority Types
 
@@ -1095,30 +1124,35 @@ Why:
 
 Fallback behavior:
 
-- `dfs.remote-compactor-addr` and periodic worker registrations independently
-  supply endpoints. Clearing the configured URL or deregistering a worker
-  removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints.
-- Incompatible remote compactor can trigger a local fallback (if enabled).
-- The runner queues local and remote failures with exponential backoff and a
-  shared budget of five fast retries per operation. With local fallback enabled,
-  the fifth retry runs locally. A fallback stays local for the remaining retries.
-  Retryable failures after the fifth retry use a jittered 150–300 second
-  cooldown, so an idle shard can recover without a peer tick. A remote retry
-  awaiting a compatible worker also uses this cooldown when fallback is disabled.
-- Waiting retries hold no running slot. The runner chooses local execution or
-  an eligible endpoint when it spawns each attempt. Request preparation and
-  submission use that destination. If a worker scales in after spawn, a
-  retryable failure returns to the runner for a new placement decision.
-- Restore compactions use the local executor, including when the restore engine
-  has a remote URL and local fallback is disabled.
-- A registered worker can be removed after three ordinary failures on the same
-  operation. Local errors, busy responses, and incompatible responses do not
-  count toward eviction.
-- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
-  task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+- The configured URL and periodic worker registrations independently supply
+  endpoints. Clearing the URL or deregistering a worker removes only that
+  source, even when both use the same URL.
+- When `kvengine.num-local-compactors` is set, every admission prefers an
+  available local slot, including retries with local fallback disabled.
+  Overflow waits for total capacity and an eligible remote endpoint. The
+  effective local limit is capped by `num_compactors`.
+- The runner reserves a location at admission and the first RPC selects the
+  worker, preserving rotation for metadata-only work. If no eligible endpoint
+  remains, the attempt releases its slot and returns to the admission queue
+  with its retry state intact.
+- Local and remote failures share five fast retries per operation. With
+  fallback enabled, an incompatible worker or the exhausted fast remote
+  retry budget converts the job to local-only execution. All local execution
+  requires a local slot. Retryable failures after the fifth retry use a
+  jittered 150–300 second cooldown. Remote-only retries with no endpoints
+  wait for a route change and incompatible endpoints retain a timed probe.
+- Waiting retries hold no running slot. Restore compactions use the local
+  executor, including when the restore engine has a remote URL and local
+  fallback is disabled.
+- A registered worker can be removed after three ordinary failures on the
+  same operation. Local errors, busy responses, and incompatible responses
+  do not count toward eviction.
+- Running and draining attempts retain their assigned location and slot
+  until matching completion. Obsolete completion clears the compacting flag
+  and reconciles the published priority without refreshing shard state.
+- Demand metrics count pending jobs including delayed retries and blocked
+  jobs, with oldest age computed at scrape time. Running counts include
+  draining attempts and use their assigned location.
 
 Why:
 
@@ -1533,14 +1567,11 @@ Invariants:
   inside that reader's indexed/fallback chain deliberately share the same
   lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
   not be shared across table readers or shard snapshots.
-- Whole-table fallback builds the complete query from the tracked index's
-  physical layout even when columnar reads are disabled or the indexed reader
-  cannot be constructed. Legacy and match-expression queries both require a
-  resolved tracked layout; an unresolved layout is an error and must never be
-  inferred from the number of fields in the current schema. The legacy layout
-  is exactly one text `"body"` field using a standard or multilingual analyzer.
-  Ordinal layout supports one or more physical fields and is required for
-  multi-field definitions.
+- FTS queries require columnar reads, a resolved tracked layout, and a matching
+  index definition in the current table schema. A dropped index can remain
+  tracked until its `FtsDropIndex` update applies. Reject reads for that index as
+  soon as the definition disappears because incremental indexing uses the
+  active index definitions to advance the shared L0 watermark.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
@@ -1561,8 +1592,8 @@ Invariants:
   are deliberately excluded. Query evaluators and BM25 state remain reader-local.
   Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
   estimate without copying terms or positions. Charges survive eviction until the
-  last reader releases the entry; pressure bypasses retention without preparing
-  twice. Whole-table fallback does not populate this cache. See
+  last reader releases the entry. Under pressure, entries bypass retention and
+  reuse the prepared document for the current evaluation. See
   [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
@@ -1804,6 +1835,9 @@ Why:
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
   and are governed by normal main-queue trimming.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1859,7 +1893,7 @@ Why:
   before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
-- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+- Memory-store prefetch reserves the missing batch before IO. Prefetch, handles
   and mmap slices keep backing discoverable until release, despite FIFO eviction.
   Eviction still invalidates mmap cache guards. Source/copy space and backing use the
   shared counter; protected prefetch is capped at half its capacity by a separate
@@ -1905,6 +1939,15 @@ Why:
   across accounts. Copy-source routes must prove equivalence to ordinary reads
   before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
   cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
@@ -1949,7 +1992,9 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Local directories can be multiple; files are distributed by hash.
+- File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
+  [critical config check](../../src/config.rs) preserves both membership and
+  order across restarts. Changing either would remap existing files.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
@@ -2087,7 +2132,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Block-cache lookup and miss counters cover data blocks, filters, and indexes.
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve

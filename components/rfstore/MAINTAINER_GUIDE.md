@@ -532,7 +532,9 @@ In raft thread persistence.
 - `persist_states` transfers writes, Readies, trackers, dependency work, and
   policy together, applies the writes to rfengine, and submits opaque validated
   units. Only the IO builder constructs independently schedulable units.
-- Cross-peer atomic state changes remain one barrier unit.
+- Cross-peer atomic state changes remain one barrier unit. Export-state writes
+  use the same conservative envelope so fairness cannot reorder them past the
+  metadata or log truncation they accompany.
 
 IO worker flow.
 - `IoWorker` receives persistence units and merges selected write batches.
@@ -548,6 +550,108 @@ Why persistence is split.
 - Raft loop must not block on IO to maintain responsiveness.
 - IO batching improves throughput and reduces sync overhead.
 - The `Persisted` callback synchronizes raft state transitions.
+
+Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
+- Export publication stays asynchronous to normal Raft processing. Published
+  coverage is replicated by a custom Raft command and constrains log GC.
+- The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
+  keyspace config. Export requires a complete single-keyspace shard range and
+  a positive interval from a synced provider. Backup requests reconsider
+  eligibility without policy-driven peer wakeups.
+- The export worker estimates the store-wide backlog of eligible local
+  leaders every five seconds. RegionInfoAccessor supplies the approximate
+  leader list, and rfengine's in-memory log sample also estimates offloaded
+  entries without reading log files.
+- Policy changes preserve published progress. A newer initial snapshot can
+  bridge a gap left by log GC. A Region version change requires a new initial
+  snapshot.
+  The provider retains its last synced config until it receives a fresh full
+  list from PD.
+- Export prepares each Region from one rfengine peer read view. A split can
+  update both the old version's Raft state and the shard version in one batch,
+  and a metadata rewrite can fold the diffs into the base and clear their keys.
+  The subsequent log read can still encounter concurrent log GC.
+- Checksum zero-allocation permits allocations whose total size is fixed at
+  compile time. If checksum processing requires input-dependent allocations
+  before production, replace application checksums with objstorage file-level
+  checksums. Future agents must not treat application checksums as a production
+  requirement.
+  Block references carry checksums of their compressed bytes so range reads can
+  verify integrity before decompression, without reading the entire segment or
+  reserializing entries. The envelope and inline snapshots have no application
+  checksum. DFS object addressing is the sole source of segment identity;
+  serialized envelopes must not introduce a competing identity check.
+  Segment cluster/store IDs are debug provenance reserved for future use;
+  readers must not validate them.
+- Publication owns initial-snapshot selection and generation. Backup-triggered
+  publications may request a refresh when the data sequence advances.
+  Every new snapshot republishes its complete tail from the
+  local Raft log. Each read uses `raft-log-export-region-size-limit` as a
+  soft byte limit, including the entry that crosses it. A partial read is
+  discarded. If a newer snapshot shortens the range, export retries from
+  `data_sequence` once. An incomplete tail fails only that Region.
+  The snapshot's segment meta ID is a lower bound for replay: subsequent
+  exports allocate their meta IDs after capturing the snapshot reference.
+  Snapshot restore and Peer destruction proceed independently of export.
+  GC reaching the exported index preserves the next replay entry, so ordinary
+  flushes retain the initial snapshot while Region identity stays stable.
+  Snapshot telemetry counts actual export constructions with one exclusive cause;
+  required initial snapshots take precedence over requested refresh. Version
+  changes invalidate the previous initial snapshot; metadata recovery and
+  snapshot replacement retain the coverage carried by their metadata image.
+- Entry blocks evolve independently of publication metadata and writer
+  provenance. Published archives share the two-class layout of independently
+  compressed blocks. Replay uses the byte range and Raft index range in each
+  block reference, independent of metadata order.
+- Typed DFS writes let archive files inherit the backend's upload checksum and
+  storage class policies. Data files precede segment metadata, including
+  snapshot-only publications.
+  Snapshot references become visible only after segment publication. They use a
+  segment ID and zero-based entry ordinal, independently of Region identity or
+  the snapshot's Raft index. The worker waits for the progress commands to
+  apply before accepting the next flush or estimating the backlog again.
+- Every proposed export state is complete and independently recoverable from
+  already published objects. Once the objects are published, the worker submits
+  the progress command through the normal Raft proposal path even if the backup
+  policy changed. All replicas process committed commands independently of local
+  backup policy.
+- A progress command immediately after known coverage certifies its own index
+  as a replay no-op. `exported_index` remains the capture boundary and
+  `nop_after_index` records the archive boundary. Equal indexes indicate an
+  empty no-op suffix. Idle captures reuse this coverage. Raft log GC retains
+  the no-op suffix so the next active publication can archive it with later
+  entries and keep the replay range contiguous.
+- Only a successful publication CAS advances the backup revision. Keep ingest
+  independent of backup progress so mixed-version replicas agree before export
+  is enabled. Enable publication only after all replicas understand the command.
+  CAS checks the captured epoch and revision. Misses count per Peer. Repeated
+  misses on one Peer can stall its log GC.
+- An incremental export crossing any ingest rebuilds the snapshot from the same
+  metadata view, even at an unchanged data sequence. This covers accepted ingests
+  (including subsequent compaction) without reproducing admission decisions.
+  The snapshot's metadata sequence deduplicates those changes during replay.
+  Ordinary writes above the data sequence still need the full tail. A capture
+  preceding a concurrent ingest can install safely because its GC fence stays
+  below the ingest. Backup snapshots omit publication state.
+- The periodic backup caller owns the backup read boundary. The backup request
+  coordinator completes ordinary leader snapshot reads after timestamp
+  preparation and submits the successful Peer IDs and Region versions directly
+  to the export worker in one batch. Each result must cover its snapshot's
+  applied index because apply can run ahead of rfengine's read view.
+  The worker uses asynchronous role updates
+  to skip stale leaders and checks the durable shard range against backup policy.
+- Offline replay treats export-state commands as no-ops, preserving their
+  indexes and terms.
+- Dependencies comprise both incremental entry references and the initial
+  snapshot's files, retaining their original cluster identity. External services
+  own object retention and GC; export never archives or collects those objects.
+  Flush SSTs remain dependencies so replay can reuse their physical output.
+  Flush properties can repeat transaction-file references, so their chunk
+  dependencies advance to the flush's Raft index.
+  Compaction outputs stay outside this set because replay retains their inputs.
+  When a custom log or a ChangeSet gains a file reference, update
+  `CustomRaftLog::referenced_files` and check whether the exporter's replay
+  filter should retain it.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1474,6 +1578,8 @@ Worker pools and batching.
   configuration range. The bound also leaves framing headroom below rfengine's
   `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
+- `raft_log_export_compression_type` controls entries-only data-file
+  compression, defaults to `lz4`, and also accepts `none` for compatibility.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.
@@ -1552,7 +1658,9 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
-- IA storage-size samples always report the full IA KV size. The deprecated
+- PD heartbeats use a one-byte floor for IA and total KV size when the shard
+  storage class allows IA, so PD can identify those regions before they have
+  IA data. Local storage-size samples use the measured estimates. The deprecated
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
@@ -1698,6 +1806,18 @@ Unexpected region destruction.
 - Check store FSM logs for `delay_destroy` and `DependentsEmpty`.
 
 ## Tests and references
+
+Keep stateful DSLs under `raft_log_backup::testing`, with fixtures and
+scenario values beside the [cases](src/store/raft_log_backup/exporting/worker.rs)
+in the same source file's `mod tests`; avoid separate test directories or path
+redirects.
+DSLs accept existing runtime objects and use their state; they must not depend
+on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
+is shared with native BR through `testexport`, following production dependencies.
+Keep wire-format expectations and the MVCC oracle independent of history construction.
+Before running tests after harness changes, repeat the dependency and redundancy
+review until a complete pass finds no further extraction or reuse to perform.
+
 Tests and references to keep handy.
 - `tests/rfstore/mod.rs` for rfstore specific tests.
 - `tests/cloud_engine` suites for integration flows.

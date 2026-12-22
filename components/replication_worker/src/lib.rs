@@ -936,9 +936,7 @@ impl Tikv for ReplicationService {
             tikv_util::set_current_region(region_id);
             let snap_access = snap_access?;
             // TODO: handle locks.
-            let mut iter = snap_access
-                .new_iterator_async(WRITE_CF, false, false, read_ts, false)
-                .await;
+            let mut iter = snap_access.new_iterator(WRITE_CF, false, false, read_ts, false);
             iter.set_range_async(scan_range.outer_start_key, scan_range.outer_end_key)
                 .await?;
             let mut kv_pairs = vec![];

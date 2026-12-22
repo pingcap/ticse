@@ -32,16 +32,17 @@ use super::{CompactionClient, CompactionPriority, RemoteCompactor};
 use crate::{
     Engine, Error, IdVer, Result, Shard, is_compaction_change_set,
     metrics::{
-        ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL,
-        ENGINE_COMPACTION_RESULT_COUNTER,
+        CompactionMetrics, ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL,
+        ENGINE_COLUMNAR_SYNC_BYTES_TOTAL, ENGINE_COMPACTION_RESULT_COUNTER,
     },
-    store_bool, table,
+    table,
 };
 
 impl Engine {
     pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx);
         runner.run();
+        *self.compaction_metrics.lock().unwrap() = CompactionMetrics::default();
     }
 }
 
@@ -89,8 +90,12 @@ enum Phase {
         id: u64,
         meta_seq: u64,
         job: Job,
+        remote: bool,
     },
-    Draining(u64),
+    Draining {
+        id: u64,
+        remote: bool,
+    },
     AwaitApply,
 }
 
@@ -143,7 +148,10 @@ impl ShardEntry {
                 }
             }
             (_, Some((_, priority))) => {
-                self.phase = Phase::Pending(Job::new(priority));
+                let queued_at = self
+                    .pending()
+                    .map_or_else(Instant::now, |job| job.queued_at);
+                self.phase = Phase::Pending(Job::new(priority, queued_at));
                 DemandChange::NewOperation
             }
             (Phase::Pending(_), None) => {
@@ -166,13 +174,15 @@ impl ShardEntry {
 struct Job {
     priority: CompactionPriority,
     retry: Retry,
+    queued_at: Instant,
 }
 
 impl Job {
-    fn new(priority: CompactionPriority) -> Self {
+    fn new(priority: CompactionPriority, queued_at: Instant) -> Self {
         Self {
             priority,
             retry: Retry::default(),
+            queued_at,
         }
     }
 }
@@ -243,13 +253,31 @@ impl Retry {
             .map(|(_, deadline)| *deadline)
     }
 
-    fn admission(&self, client: &CompactionClient, now: Instant) -> Admission {
+    fn admission(
+        &self,
+        client: &CompactionClient,
+        now: Instant,
+        local_first: bool,
+        local_available: bool,
+    ) -> Admission {
         let delay = self.ready_at.filter(|deadline| *deadline > now);
-        if !matches!(self.route, RetryRoute::Remote { .. }) || client.allow_fallback_local {
-            return Admission::after(delay);
+        if (local_first && local_available) || matches!(self.route, RetryRoute::LocalFallback) {
+            return if local_available {
+                Admission::after(delay)
+            } else {
+                Admission::Gated
+            };
         }
 
         let routes = client.remote_compactors.lock().unwrap();
+        if matches!(self.route, RetryRoute::Fresh) {
+            return if routes.has_eligible_compactor() || local_available {
+                Admission::after(delay)
+            } else {
+                Admission::Gated
+            };
+        }
+
         let mut next_probe = None;
         for remote in routes.eligible() {
             let Some(probe) = self.probe_at(remote).filter(|probe| *probe > now) else {
@@ -257,41 +285,55 @@ impl Retry {
             };
             keep_earliest(&mut next_probe, probe);
         }
+        if client.allow_fallback_local && local_available {
+            return Admission::after(delay);
+        }
         match next_probe {
             Some(probe) => Admission::At(delay.map_or(probe, |deadline| deadline.max(probe))),
             None => Admission::Gated,
         }
     }
 
-    // Only dispatch rotates the endpoints. A remote-only retry can lose its
-    // last eligible route between candidate collection and this lookup.
+    // Admission reserves a location. Selecting a worker later, at the first
+    // RPC, avoids rotating endpoints for metadata-only attempts.
     fn destination(
         &mut self,
         client: &CompactionClient,
         now: Instant,
-    ) -> Option<Option<RemoteCompactor>> {
+        local_first: bool,
+        local_available: bool,
+    ) -> Option<Option<RemoteSelection>> {
+        if (local_first && local_available) || matches!(self.route, RetryRoute::LocalFallback) {
+            return local_available.then_some(None);
+        }
+        let routes = client.remote_compactors.lock().unwrap();
         match &self.route {
-            RetryRoute::Fresh => Some(client.select_remote_compactor(None)),
-            RetryRoute::LocalFallback => Some(None),
+            RetryRoute::Fresh => {
+                if routes.has_eligible_compactor() {
+                    Some(Some(RemoteSelection::default()))
+                } else {
+                    local_available.then_some(None)
+                }
+            }
             RetryRoute::Remote { preferred } => {
-                let selected = client
-                    .remote_compactors
-                    .lock()
-                    .unwrap()
-                    .select_where(preferred.as_ref(), |remote| {
-                        self.probe_at(remote).is_none_or(|probe| probe <= now)
-                    });
-                if let Some(remote) = selected {
+                if routes
+                    .eligible()
+                    .any(|remote| self.probe_at(remote).is_none_or(|probe| probe <= now))
+                {
                     self.incompatible_until
                         .retain(|(_, deadline)| *deadline > now);
-                    Some(Some(remote))
-                } else if client.allow_fallback_local {
+                    Some(Some(RemoteSelection {
+                        preferred: preferred.clone(),
+                        incompatible_until: self.incompatible_until.clone(),
+                    }))
+                } else if client.allow_fallback_local && local_available {
                     self.route = RetryRoute::LocalFallback;
                     Some(None)
                 } else {
                     None
                 }
             }
+            RetryRoute::LocalFallback => unreachable!(),
         }
     }
 
@@ -308,12 +350,16 @@ impl Retry {
             Failure::Schema(version) => Some(version),
             _ => None,
         };
-        if let Some(remote) = &finish.destination {
+        if finish.assigned_remote {
             let mut preferred = match &self.route {
                 RetryRoute::Remote { preferred } => preferred.clone(),
-                _ => Some(remote.clone()),
+                _ => finish.destination.clone(),
             };
-            if finish.remote_call == RemoteCall::Failed {
+            if let Some(remote) = finish
+                .destination
+                .as_ref()
+                .filter(|_| finish.remote_call == RemoteCall::Failed)
+            {
                 preferred = match reason {
                     Failure::Error if !self.record_remote_failure(client, remote) => {
                         Some(remote.clone())
@@ -329,6 +375,7 @@ impl Retry {
                 if client.allow_fallback_local {
                     self.route = RetryRoute::LocalFallback;
                 } else {
+                    let remote = finish.destination.as_ref().unwrap();
                     self.incompatible_until
                         .retain(|(worker, _)| worker.remote_url != remote.remote_url);
                     self.incompatible_until.push((
@@ -401,6 +448,30 @@ fn is_compaction_blocked(shard: &Shard) -> bool {
     recovery::is_in_recovery_mode() && !recovery::in_white_list(shard.keyspace_id)
 }
 
+#[derive(Default)]
+struct RemoteSelection {
+    preferred: Option<RemoteCompactor>,
+    incompatible_until: Vec<(RemoteCompactor, Instant)>,
+}
+
+impl RemoteSelection {
+    fn select(&self, client: &CompactionClient) -> Option<RemoteCompactor> {
+        if self.incompatible_until.is_empty() {
+            return client.select_remote_compactor(self.preferred.as_ref());
+        }
+        let now = Instant::now();
+        client
+            .remote_compactors
+            .lock()
+            .unwrap()
+            .select_where(self.preferred.as_ref(), |remote| {
+                !self.incompatible_until.iter().any(|(worker, deadline)| {
+                    worker.remote_url == remote.remote_url && *deadline > now
+                })
+            })
+    }
+}
+
 enum AttemptOutcome {
     Stale,
     Aborted,
@@ -411,6 +482,7 @@ pub(crate) struct AttemptFinish {
     id: u64,
     shard: Arc<Shard>,
     outcome: AttemptOutcome,
+    assigned_remote: bool,
     destination: Option<RemoteCompactor>,
     remote_call: RemoteCall,
     schema_version: i64,
@@ -437,16 +509,37 @@ pub(super) struct CompactionExecution {
     engine: Engine,
     id: u64,
     shard: Arc<Shard>,
-    pub(super) destination: Option<RemoteCompactor>,
+    remote: Option<RemoteSelection>,
+    destination: RefCell<Option<RemoteCompactor>>,
     pub(super) remote_call: Cell<RemoteCall>,
     outcome: RefCell<AttemptOutcome>,
     schema_version: Cell<i64>,
 }
 
 tokio::task_local! {
-    // Keep preparation and submission on the same route. Restore uses neither
-    // the background scheduler nor its task-local execution state.
+    // The runner reserves a location; the first RPC chooses an endpoint.
+    // Restore runs outside the background scheduler.
     pub(super) static BACKGROUND_COMPACTION: CompactionExecution;
+}
+
+impl CompactionExecution {
+    pub(super) fn select_remote(
+        &self,
+        client: &CompactionClient,
+    ) -> Result<Option<RemoteCompactor>> {
+        let Some(selection) = &self.remote else {
+            return Ok(None);
+        };
+        let mut destination = self.destination.borrow_mut();
+        if destination.is_none() {
+            *destination = Some(
+                selection
+                    .select(client)
+                    .ok_or(Error::RemoteCompactorUnavailable)?,
+            );
+        }
+        Ok(destination.clone())
+    }
 }
 
 impl Drop for CompactionExecution {
@@ -458,7 +551,8 @@ impl Drop for CompactionExecution {
                 id: self.id,
                 shard: self.shard.clone(),
                 outcome: mem::replace(self.outcome.get_mut(), AttemptOutcome::Aborted),
-                destination: self.destination.take(),
+                assigned_remote: self.remote.is_some(),
+                destination: self.destination.get_mut().take(),
                 remote_call: self.remote_call.get(),
                 schema_version: self.schema_version.get(),
                 finished_at: Instant::now(),
@@ -476,6 +570,8 @@ struct CompactRunner {
     rx: tikv_util::mpsc::Receiver<CompactMsg>,
     entries: HashMap<IdVer, ShardEntry>,
     occupied_slots: usize,
+    occupied_local_slots: usize,
+    local_limit: Option<usize>,
     attempt_id: u64,
     candidates: Vec<Candidate>,
     jitter: fn(RangeInclusive<u64>) -> u64,
@@ -488,6 +584,15 @@ struct CompactRunner {
 
 impl CompactRunner {
     fn new(engine: Engine, rx: tikv_util::mpsc::Receiver<CompactMsg>) -> Self {
+        let total_limit = engine.opts.num_compactors;
+        let local_limit = engine.opts.num_local_compactors.map(|limit| {
+            let requested = limit.get();
+            if requested > total_limit {
+                warn!("kvengine.num-local-compactors exceeds the total compaction limit";
+                    "requested" => requested, "total" => total_limit);
+            }
+            requested.min(total_limit)
+        });
         let thread_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("compact-runner")
             .worker_threads(engine.opts.num_compactors)
@@ -501,6 +606,8 @@ impl CompactRunner {
             rx,
             entries: HashMap::default(),
             occupied_slots: 0,
+            occupied_local_slots: 0,
+            local_limit,
             attempt_id: 0,
             candidates: Vec::new(),
             jitter: |bounds| rand::thread_rng().gen_range(bounds),
@@ -550,7 +657,12 @@ impl CompactRunner {
                     Err(TryRecvError::Disconnected) => return,
                 }
             }
-            wakeup = self.schedule_if_needed(changed, wakeup, Instant::now());
+            let now = Instant::now();
+            let due = wakeup.is_some_and(|deadline| deadline <= now);
+            wakeup = self.schedule_if_needed(changed, wakeup, now);
+            if changed || due {
+                self.publish_metrics();
+            }
         }
     }
 
@@ -590,6 +702,23 @@ impl CompactRunner {
         } else {
             wakeup
         }
+    }
+
+    fn publish_metrics(&self) {
+        let mut snapshot = CompactionMetrics {
+            running: self.occupied_slots,
+            assigned_remote: self.occupied_slots - self.occupied_local_slots,
+            ..Default::default()
+        };
+        for job in self.entries.values().filter_map(ShardEntry::pending) {
+            snapshot.pending += 1;
+            keep_earliest(&mut snapshot.oldest_pending, job.queued_at);
+        }
+        *self.engine.compaction_metrics.lock().unwrap() = snapshot;
+    }
+
+    fn local_available(&self) -> bool {
+        self.occupied_local_slots < self.local_limit.unwrap_or(self.engine.opts.num_compactors)
     }
 
     fn lookup(&mut self, id_ver: IdVer) -> Option<Arc<Shard>> {
@@ -653,9 +782,17 @@ impl CompactRunner {
         };
         let barrier = entry.pause_until.max(pause_until);
         let invalidated = match &entry.phase {
-            Phase::Running { id, meta_seq, .. } if barrier.is_some_and(|seq| seq > *meta_seq) => {
-                entry.phase = Phase::Draining(*id);
-                store_bool(&shard.compacting, false);
+            Phase::Running {
+                id,
+                meta_seq,
+                remote,
+                ..
+            } if barrier.is_some_and(|seq| seq > *meta_seq) => {
+                entry.phase = Phase::Draining {
+                    id: *id,
+                    remote: *remote,
+                };
+                shard.set_compacting(false);
                 true
             }
             _ => false,
@@ -676,16 +813,16 @@ impl CompactRunner {
         let entry = slot.get_mut();
         let had_pause = entry.pause_until.take().is_some();
         match entry.phase {
-            Phase::Running { id, .. } => {
-                entry.phase = Phase::Draining(id);
+            Phase::Running { id, remote, .. } => {
+                entry.phase = Phase::Draining { id, remote };
             }
-            Phase::Draining(_) => return had_pause,
+            Phase::Draining { .. } => return had_pause,
             _ => {
                 slot.remove();
             }
         }
         if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
         }
         true
     }
@@ -699,7 +836,7 @@ impl CompactRunner {
                 entry.phase = Phase::Idle;
                 released = true;
                 if let Some(shard) = live.as_ref().filter(|_| live_matches) {
-                    store_bool(&shard.compacting, false);
+                    shard.set_compacting(false);
                 }
             }
             if !live_matches && matches!(entry.phase, Phase::Idle) {
@@ -719,6 +856,8 @@ impl CompactRunner {
         debug_assert!(limit > 0 && self.candidates.is_empty());
         let mut wakeup = None;
         let mut omitted = false;
+        let local_first = self.local_limit.is_some();
+        let local_available = self.local_available();
         let engine = &self.engine;
         let client = &engine.comp_client;
         #[cfg(test)]
@@ -736,7 +875,9 @@ impl CompactRunner {
             entry.reconcile(shard.as_deref());
             if let (Some(job), Some(shard)) = (entry.pending(), shard) {
                 if entry.pause_until.is_none() && !is_compaction_blocked(&shard) {
-                    let admission = job.retry.admission(client, now);
+                    let admission = job
+                        .retry
+                        .admission(client, now, local_first, local_available);
                     if matches!(admission, Admission::Ready) {
                         omitted |= retain_candidate(
                             candidates,
@@ -768,6 +909,8 @@ impl CompactRunner {
     }
 
     fn try_dispatch(&mut self, id_ver: IdVer, now: Instant, wakeup: &mut Option<Instant>) {
+        let local_first = self.local_limit.is_some();
+        let local_available = self.local_available();
         let shard = self.lookup(id_ver);
         let entry = self.entries.get_mut(&id_ver).unwrap();
         let change = entry.reconcile(shard.as_deref());
@@ -793,13 +936,20 @@ impl CompactRunner {
             return;
         };
         let client = &self.engine.comp_client;
-        let admission = job.retry.admission(client, now);
+        let admission = job
+            .retry
+            .admission(client, now, local_first, local_available);
         if !matches!(admission, Admission::Ready) {
             admission.update_wakeup(wakeup);
             return;
         }
-        let Some(destination) = job.retry.destination(client, now) else {
-            job.retry.admission(client, now).update_wakeup(wakeup);
+        let Some(destination) = job
+            .retry
+            .destination(client, now, local_first, local_available)
+        else {
+            job.retry
+                .admission(client, now, local_first, local_available)
+                .update_wakeup(wakeup);
             return;
         };
         let Phase::Pending(job) = mem::take(&mut entry.phase) else {
@@ -808,13 +958,18 @@ impl CompactRunner {
         self.attempt_id += 1;
         let id = self.attempt_id;
         let priority = job.priority.clone();
+        let remote = destination.is_some();
         entry.phase = Phase::Running {
             id,
             meta_seq: shard.get_meta_sequence(),
             job,
+            remote,
         };
         self.occupied_slots += 1;
-        store_bool(&shard.compacting, true);
+        if !remote {
+            self.occupied_local_slots += 1;
+        }
+        shard.set_compacting(true);
         self.spawn(id, shard, priority, destination);
     }
 
@@ -823,17 +978,19 @@ impl CompactRunner {
         id: u64,
         shard: Arc<Shard>,
         priority: CompactionPriority,
-        destination: Option<RemoteCompactor>,
+        destination: Option<RemoteSelection>,
     ) {
         #[cfg(test)]
         if let Some(attempts) = &mut self.recorded_attempts {
+            let client = &self.engine.comp_client;
             attempts.push(AttemptFinish {
                 id,
                 schema_version: current_schema_version(&shard),
                 finished_at: Instant::now(),
                 shard,
                 outcome: AttemptOutcome::Aborted,
-                destination,
+                assigned_remote: destination.is_some(),
+                destination: destination.as_ref().and_then(|route| route.select(client)),
                 remote_call: RemoteCall::NotSent,
             });
             return;
@@ -844,7 +1001,8 @@ impl CompactRunner {
             engine: engine.clone(),
             id,
             shard: shard.clone(),
-            destination,
+            remote: destination,
+            destination: RefCell::new(None),
             remote_call: Cell::new(RemoteCall::NotSent),
             outcome: RefCell::new(AttemptOutcome::Aborted),
             schema_version: Cell::new(0),
@@ -865,12 +1023,18 @@ impl CompactRunner {
         let Some(entry) = self.entries.get(&id_ver) else {
             return false;
         };
-        if !matches!(entry.phase, Phase::Running { id, .. } | Phase::Draining(id) if id == finish.id)
-        {
-            return false;
-        }
-
+        let remote = match entry.phase {
+            Phase::Running { id, remote, .. } | Phase::Draining { id, remote }
+                if id == finish.id =>
+            {
+                remote
+            }
+            _ => return false,
+        };
         self.occupied_slots -= 1;
+        if !remote {
+            self.occupied_local_slots -= 1;
+        }
         let mut entry = self.entries.remove(&id_ver).unwrap();
         let phase = mem::take(&mut entry.phase);
         let shard = self.lookup(id_ver);
@@ -878,11 +1042,12 @@ impl CompactRunner {
             .as_ref()
             .is_some_and(|shard| Arc::ptr_eq(shard, &finish.shard));
         match phase {
-            Phase::Draining(_) => {
-                store_bool(&finish.shard.compacting, false);
+            Phase::Draining { .. } => {
+                finish.shard.set_compacting(false);
                 entry.reconcile(shard.as_deref());
             }
-            Phase::Running { job, .. } => {
+            Phase::Running { mut job, .. } => {
+                job.queued_at = finish.finished_at;
                 entry.phase = Phase::Pending(job);
                 if current
                     && finish.shard.ready_to_compact()
@@ -903,10 +1068,10 @@ impl CompactRunner {
                             return true;
                         }
                     }
-                    store_bool(&finish.shard.compacting, false);
+                    finish.shard.set_compacting(false);
                     self.finish_without_output(&mut entry, finish);
                 } else {
-                    store_bool(&finish.shard.compacting, false);
+                    finish.shard.set_compacting(false);
                     if !current {
                         entry.phase = Phase::Idle;
                     }
@@ -925,7 +1090,8 @@ impl CompactRunner {
         let shard = &finish.shard;
         let outcome = mem::replace(&mut finish.outcome, AttemptOutcome::Stale);
         let (label, reason) = match outcome {
-            AttemptOutcome::Stale => {
+            AttemptOutcome::Stale
+            | AttemptOutcome::Executed(Some(Err(Error::RemoteCompactorUnavailable))) => {
                 entry.reconcile(Some(shard));
                 return;
             }

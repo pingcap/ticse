@@ -284,7 +284,7 @@
   subsequent apply-driven events.
 
 ### Incremental scan handler details
-- Uses `new_delta_write_iterator_async(checkpoint_ts)` over the write CF.
+- Uses `new_delta_write_iterator(checkpoint_ts)` over the write CF.
 - Skips index keys and deletes, and ignores versions <= `checkpoint_ts`.
 - Resolves the selected version's blob reference before emitting its value.
   An unreadable current blob fails registration.
