@@ -17,12 +17,22 @@
 
 use std::{net::TcpListener, sync::Arc};
 
+use api_version::ApiV2;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, RpcStatusCode};
 use grpcio_health::{HealthClient, ServingStatus, proto::HealthCheckRequest};
+use kvproto::{
+    kvrpcpb::{SplitRegionRequest, UnsafeDestroyRangeRequest},
+    tikvpb::TikvClient,
+};
 use test_cloud_server::ServerCluster;
 use tikv::config::TikvConfig;
+use tikv_util::codec::bytes::encode_bytes;
 
-use crate::alloc_node_id;
+use crate::{alloc_node_id, i_to_val, new_destroy_range_req};
+
+fn trial_key(i: usize) -> Vec<u8> {
+    format!("x123key_{:03}", i).into_bytes()
+}
 
 struct TrialCluster {
     cluster: ServerCluster,
@@ -99,6 +109,77 @@ fn test_trial_health_check() {
             }
             err => panic!("unexpected error {:?}", err),
         }
+    }
+    trial.cluster.stop();
+}
+
+#[test]
+fn test_trial_split_region() {
+    let mut trial = TrialCluster::new(|_| {});
+    for (channel, i) in [(trial.tokio(), 200), (trial.goruntime(), 300)] {
+        let tikv = TikvClient::new(channel);
+        let key = trial_key(i);
+        let mut client = trial.cluster.new_client();
+        let region_id = client.get_region_id(&key);
+        let mut req = SplitRegionRequest::default();
+        req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
+        req.mut_split_keys().push(key.clone());
+
+        let resp = tikv.split_region(&req).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(resp.get_regions().len(), 2);
+        let encoded = encode_bytes(&key);
+        assert_eq!(resp.get_regions()[0].get_end_key(), encoded);
+        assert_eq!(resp.get_regions()[1].get_start_key(), encoded);
+
+        // The epoch is now stale, so a repeat must report a region error.
+        assert!(tikv.split_region(&req).unwrap().has_region_error());
+        trial.cluster.wait_keys_split(&trial_key(i - 1), &key);
+    }
+    trial.cluster.stop();
+}
+
+#[test]
+fn test_trial_unsafe_destroy_range() {
+    let mut trial = TrialCluster::new(|_| {});
+    let mut client = trial.cluster.new_client();
+    client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+    client.put_kv(100..500, trial_key, i_to_val);
+    let has_data = |prefix: &str| {
+        let snap = trial.cluster.get_snap(trial.node_id, b"x123key_");
+        snap.has_data_in_prefix(prefix.as_bytes()).unwrap()
+    };
+
+    for (channel, prefix) in [
+        (trial.tokio(), "x123key_20"),
+        (trial.goruntime(), "x123key_30"),
+    ] {
+        let tikv = TikvClient::new(channel);
+        let good = new_destroy_range_req(prefix.as_bytes());
+        let refused = [
+            (&b""[..], good.get_end_key()),
+            (good.get_start_key(), &b""[..]),
+            // Not the next prefix, so not a prefix range.
+            (good.get_start_key(), &b"x123key_49"[..]),
+        ];
+        for (start, end) in refused {
+            let mut req = UnsafeDestroyRangeRequest::default();
+            req.set_start_key(start.to_vec());
+            req.set_end_key(end.to_vec());
+            match tikv.unsafe_destroy_range(&req).unwrap_err() {
+                grpcio::Error::RpcFailure(status) => {
+                    assert_eq!(status.code(), RpcStatusCode::INVALID_ARGUMENT)
+                }
+                err => panic!("unexpected error {:?}", err),
+            }
+        }
+        assert!(has_data(prefix));
+
+        let resp = tikv.unsafe_destroy_range(&good).unwrap();
+        assert!(resp.get_error().is_empty(), "{:?}", resp);
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(!has_data(prefix));
+        assert!(has_data("x123key_40"));
     }
     trial.cluster.stop();
 }
