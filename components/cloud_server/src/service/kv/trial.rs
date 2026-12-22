@@ -608,14 +608,26 @@ impl Trial {
                     "CSE_READ_TRIAL_THREADS must be positive",
                 )
             })?;
-        // Reserve both ports before publishing the store as ready.
+        let pool = std::env::var_os("CSE_READ_TRIAL_POOL").unwrap_or_else(|| "both".into());
+        let (use_tokio, use_go) = match pool.to_str() {
+            Some("both") => (true, true),
+            Some("tokio") => (true, false),
+            Some("goruntime") => (false, true),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CSE_READ_TRIAL_POOL must be both, tokio or goruntime",
+                ));
+            }
+        };
+        // Reserve the ports before publishing the store as ready.
         let bind = |port| -> io::Result<_> {
             let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
             listener.set_nonblocking(true)?;
             Ok(listener)
         };
-        let control = bind(port)?;
-        let trial = bind(port + 1)?;
+        let control = use_tokio.then(|| bind(port)).transpose()?;
+        let trial = use_go.then(|| bind(port + 1)).transpose()?;
         let storage = service.storage.clone();
         let admission = service.txn_protocol_admission.clone();
         let extra = Extras {
@@ -636,13 +648,19 @@ impl Trial {
                 if ready.blocking_recv().is_err() {
                     return;
                 }
-                proc::set_gomaxprocs(workers);
-                let rt = Builder::new_multi_thread()
-                    .worker_threads(workers)
-                    .thread_name("trial-tokio")
-                    .enable_all()
-                    .build()
-                    .unwrap();
+                if use_go {
+                    proc::set_gomaxprocs(workers);
+                }
+                // The goroutine pool alone needs Tokio only to accept sockets
+                // and supply runtime context, which this thread can do.
+                let mut rt = if use_tokio {
+                    let mut rt = Builder::new_multi_thread();
+                    rt.worker_threads(workers).thread_name("trial-tokio");
+                    rt
+                } else {
+                    Builder::new_current_thread()
+                };
+                let rt = rt.enable_all().build().unwrap();
                 rt.block_on(async move {
                     let (cancel, shutdown) = watch::channel(false);
                     let tokio = Worker {
@@ -654,12 +672,21 @@ impl Trial {
                         go: true,
                         ..tokio.clone()
                     };
-                    let a = TcpListener::from_std(control).unwrap();
-                    let b = TcpListener::from_std(trial).unwrap();
+                    let mut listeners = vec![];
+                    for (socket, worker) in [(control, tokio), (trial, go)] {
+                        if let Some(socket) = socket {
+                            listeners.push(listen(
+                                TcpListener::from_std(socket).unwrap(),
+                                worker,
+                                storage.clone(),
+                                extra.clone(),
+                                admission.clone(),
+                            ));
+                        }
+                    }
                     eprintln!("trial listening {port} {workers}");
                     tokio::select! {
-                        () = listen(a,tokio,storage.clone(),extra.clone(),admission.clone()) => {},
-                        () = listen(b,go,storage,extra,admission) => {},
+                        _ = futures::future::join_all(listeners) => {},
                         _ = exit => {},
                     }
                     cancel.send_replace(true);

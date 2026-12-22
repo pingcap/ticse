@@ -15,7 +15,10 @@
 //! The trial reads its settings from the process environment, so these tests
 //! need nextest, or a `goruntime_trial` filter with one test thread.
 
-use std::{net::TcpListener, sync::Arc};
+use std::{
+    net::{TcpListener, TcpStream},
+    sync::Arc,
+};
 
 use api_version::ApiV2;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, RpcStatusCode};
@@ -111,6 +114,33 @@ fn test_trial_health_check() {
         }
     }
     trial.cluster.stop();
+}
+
+#[test]
+fn test_trial_pool_selection() {
+    for (pool, use_tokio, use_go) in [
+        ("both", true, true),
+        ("tokio", true, false),
+        ("goruntime", false, true),
+    ] {
+        std::env::set_var("CSE_READ_TRIAL_POOL", pool);
+        let mut trial = TrialCluster::new(|_| {});
+        std::env::remove_var("CSE_READ_TRIAL_POOL");
+        for (channel, port, expected) in [
+            (trial.tokio(), trial.port, use_tokio),
+            (trial.goruntime(), trial.port + 1, use_go),
+        ] {
+            let listening = TcpStream::connect(("127.0.0.1", port)).is_ok();
+            assert_eq!(listening, expected, "pool {} port {}", pool, port);
+            if expected {
+                let resp = HealthClient::new(channel)
+                    .check(&HealthCheckRequest::default())
+                    .unwrap();
+                assert_eq!(resp.get_status(), ServingStatus::Serving);
+            }
+        }
+        trial.cluster.stop();
+    }
 }
 
 #[test]
