@@ -1447,15 +1447,19 @@ mod tests {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        runtime
-            .block_on(fs.create(
-                FILE_ID,
-                Bytes::from(vec![0u8; 256]),
-                dfs::Options::default(),
-            ))
-            .unwrap();
         let fetcher = new_segment_fetcher_for_test(fs.clone());
         runtime.block_on(async {
+            let data = Bytes::from(vec![0u8; 256]);
+            for file_type in [FileType::Sst, FileType::Blob] {
+                fs.create(
+                    FILE_ID,
+                    data.clone(),
+                    dfs::Options::default().with_type(file_type),
+                )
+                .await
+                .unwrap();
+            }
+
             let file_meta = FileMeta {
                 cf: 0,
                 level: 2,

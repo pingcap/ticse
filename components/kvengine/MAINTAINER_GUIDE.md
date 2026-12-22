@@ -213,7 +213,9 @@ Why:
 - `Shard` contains range, version, and in-memory state.
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
-- `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta` is persisted metadata used at startup and recovery. Backup
+  coverage shares its metadata image, so snapshot replacement and recovery
+  cannot combine it with another image's progress.
 
 Why separate ShardData and ShardMeta:
 

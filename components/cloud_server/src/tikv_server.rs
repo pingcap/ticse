@@ -179,6 +179,7 @@ pub struct TikvServer {
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
+    keyspace_config: Arc<KeyspaceConfigProvider>,
     system: Option<RaftBatchSystem>,
     router: RaftRouter,
     resolver: resolve::PdStoreAddrResolver,
@@ -216,6 +217,10 @@ struct Servers {
 
 #[cfg(feature = "testexport")]
 impl TikvServer {
+    /// Returns the keyspace configuration shared with rfstore.
+    pub fn keyspace_config(&self) -> &Arc<KeyspaceConfigProvider> {
+        &self.keyspace_config
+    }
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
     }
@@ -399,12 +404,9 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
-        // The one keyspace config provider of this TiKV. Components that read
-        // keyspace config take it from here instead of watching PD themselves.
+        let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
         if config.pd.watch_keyspace_config {
-            background_worker.spawn_async_task(
-                Arc::new(KeyspaceConfigProvider::default()).run(pd_client.clone()),
-            );
+            background_worker.spawn_async_task(keyspace_config.clone().run(pd_client.clone()));
         }
 
         let resolver =
@@ -483,6 +485,7 @@ impl TikvServer {
 
         info!("created tikv server");
         TikvServer {
+            keyspace_config,
             config,
             reload_context: Arc::new(reload_context),
             cfg_controller: Some(cfg_controller),
@@ -1133,6 +1136,8 @@ impl TikvServer {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
+            self.keyspace_config.clone(),
+            self.region_info_accessor.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
