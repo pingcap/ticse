@@ -459,10 +459,17 @@ mod tests {
         let zero = context
             .resolve(&format!("memory-usage-limit = '0B'\n{omitted_text}"))
             .unwrap();
-        assert!(
+        // This release treats an explicit zero as a configured limit, both
+        // during validation and when calculating the early threshold.
+        assert_eq!(zero.config.memory_usage_limit, Some(ReadableSize(0)));
+        assert_eq!(
+            zero.startup.changed_fields(&omitted.startup),
+            ["memory-usage-limit"]
+        );
+        assert_eq!(
             zero.changed_fields(&omitted.config, &omitted.startup)
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            ["memory-usage-limit"]
         );
     }
 
