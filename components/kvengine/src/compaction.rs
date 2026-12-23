@@ -316,9 +316,13 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
         .collect()
 }
 
-/// Bounds connection setup only: a worker replies after the whole compaction,
-/// which can take minutes.
+/// Bounds everything before the request is sent, including name resolution.
+/// The response has no limit, because a worker replies after the whole
+/// compaction, which can take minutes.
 const REMOTE_COMPACTOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Ends a request whose worker host vanished while it waits for the response.
+const REMOTE_COMPACTOR_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct CompactionClient {
@@ -375,7 +379,8 @@ impl CompactionClient {
             .http_client_with_options(
                 HttpClientOptions::default()
                     .pool_max_idle_per_host(0)
-                    .connect_timeout(REMOTE_COMPACTOR_CONNECT_TIMEOUT),
+                    .connect_timeout(REMOTE_COMPACTOR_CONNECT_TIMEOUT)
+                    .tcp_keepalive(REMOTE_COMPACTOR_TCP_KEEPALIVE),
             )
             .unwrap();
         Self {
@@ -594,13 +599,23 @@ impl CompactionClient {
         let tag = ShardTag::from_comp_req(comp_req);
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
+        let cancelled = async {
+            tokio::select! {
+                biased;
+                _ = self.wait_compactor_removed(remote_url) => {
+                    RemoteCompactorRemoved(remote_url.to_owned())
+                }
+                _ = tokio::time::sleep(REMOTE_COMPACTOR_CONNECT_TIMEOUT) => {
+                    RemoteCompaction(format!("connecting to {remote_url} timed out"))
+                }
+            }
+        };
         let response = self
             .client
             .as_ref()
             .unwrap()
-            .request_unless_cancelled(req, self.wait_compactor_removed(remote_url))
-            .await
-            .ok_or_else(|| RemoteCompactorRemoved(remote_url.to_owned()))??;
+            .request_unless_cancelled(req, cancelled)
+            .await??;
         let status = response.status();
         info!("{} got response from remote compactor", tag;
             "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
@@ -10873,6 +10888,106 @@ mod tests {
         });
     }
 
+    // Fills the accept queue so that the kernel leaves further connects pending.
+    async fn stalled_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = vec![];
+        while let Ok(stream) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            queued.push(stream.unwrap());
+        }
+        (listener, queued)
+    }
+
+    #[test]
+    fn test_remote_compact_limits_name_resolution() {
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
+        let client = &engine.comp_client;
+        let url = "http://localhost:1/compact";
+        assert!(client.add_remote_compactor(url.to_owned()));
+
+        // Occupy the only thread that can resolve names.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_release, blocked) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || blocked.recv());
+
+        let result = runtime.block_on(async {
+            tokio::time::timeout(
+                REMOTE_COMPACTOR_CONNECT_TIMEOUT * 2,
+                client.remote_compact(&empty_compaction_request(), url),
+            )
+            .await
+            .unwrap()
+        });
+        // Unlike a removal, this error is retried with a backoff and counted.
+        assert!(matches!(result, Err(RemoteCompaction(_))), "{:?}", result);
+    }
+
+    #[test]
+    fn test_compaction_client_sets_connection_options() {
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
+        let client = &engine.comp_client;
+        engine.fs.get_runtime().block_on(async {
+            // Without the deadline of `remote_compact`, only the connector can end a
+            // stalled connect.
+            let (stalled, _queued) = stalled_listener().await;
+            let uri = format!("http://{}/", stalled.local_addr().unwrap());
+            tokio::time::timeout(
+                REMOTE_COMPACTOR_CONNECT_TIMEOUT * 2,
+                client.client.as_ref().unwrap().get(uri.parse().unwrap()),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+
+            // A connected request outlives the connect timeout and has TCP keepalive.
+            let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker_addr = worker.local_addr().unwrap();
+            let url = format!("http://{worker_addr}/compact");
+            assert!(client.add_remote_compactor(url.clone()));
+            let req = empty_compaction_request();
+            let request = tokio::time::timeout(
+                REMOTE_COMPACTOR_CONNECT_TIMEOUT * 2,
+                client.remote_compact(&req, &url),
+            );
+            let (result, accepted) = tokio::join!(request, async {
+                let accepted = worker.accept().await.unwrap();
+                #[cfg(target_os = "linux")]
+                {
+                    // The retransmission timer hides keepalive until all data is
+                    // acknowledged.
+                    sleep_async(Duration::from_millis(500)).await;
+                    let (local, remote) = (
+                        format!(":{:04X}", accepted.1.port()),
+                        format!(":{:04X}", worker_addr.port()),
+                    );
+                    let sockets = std::fs::read_to_string("/proc/net/tcp").unwrap();
+                    let socket: Vec<_> = sockets
+                        .lines()
+                        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                        .find(|socket| socket[1].ends_with(&local) && socket[2].ends_with(&remote))
+                        .unwrap();
+                    // Timer 2 is keepalive.
+                    assert!(socket[5].starts_with("02:"), "{:?}", socket);
+                }
+                accepted
+            });
+            result.unwrap_err();
+            drop(accepted);
+        });
+    }
+
     #[rstest]
     fn test_removed_compactor_stops_only_unconnected_requests(
         #[values(false, true)] registered: bool,
@@ -10917,18 +11032,8 @@ mod tests {
                 Box::pin(client.compact(req))
             };
 
-            // Fill the accept queue so that the kernel leaves further connects pending.
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-            let stalled = socket.listen(1).unwrap();
-            let stalled_addr = stalled.local_addr().unwrap();
-            let mut queued = vec![];
-            while let Ok(stream) =
-                tokio::time::timeout(PENDING, tokio::net::TcpStream::connect(stalled_addr)).await
-            {
-                queued.push(stream.unwrap());
-            }
-            let stalled_url = format!("http://{stalled_addr}/compact");
+            let (stalled, _queued) = stalled_listener().await;
+            let stalled_url = format!("http://{}/compact", stalled.local_addr().unwrap());
 
             // The worker reports each request and replies when told to.
             let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel();

@@ -39,7 +39,6 @@ use hyper::{
     Body, Uri,
     client::HttpConnector,
     server::conn::{AddrIncoming, AddrStream},
-    service::Service,
 };
 use hyper_rustls::HttpsConnector;
 use hyper_util::{client::legacy::Client as Hyper1Client, rt::TokioExecutor};
@@ -60,7 +59,7 @@ use crate::{
 };
 
 type Hyper1HttpConnector = hyper_util::client::legacy::connect::HttpConnector;
-type Hyper1TlsConnector = HttpsConnector<Hyper1HttpConnector>;
+type Hyper1HttpsConnector = HttpsConnector<Hyper1HttpConnector>;
 type Hyper1Body = StreamBody<futures_util::stream::BoxStream<'static, Result<Frame<Bytes>>>>;
 type Hyper1HttpsClient = Hyper1Client<Hyper1HttpsConnector, Hyper1Body>;
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>> + Send>>;
@@ -71,6 +70,7 @@ type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>>
 pub struct HttpClientOptions {
     pool_max_idle_per_host: Option<usize>,
     connect_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
 }
 
 impl HttpClientOptions {
@@ -80,10 +80,18 @@ impl HttpClientOptions {
         self
     }
 
-    /// Bounds connection setup, including the TLS handshake for HTTPS. It does
-    /// not bound the request once connected.
+    /// Bounds the TCP connect, shared among the resolved addresses so that one
+    /// dead address cannot use it up. Name resolution and the TLS handshake
+    /// are not included, see [`HttpClient::request_unless_cancelled`].
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Enables TCP keepalive after `idle`. The probe interval and count stay at
+    /// the system defaults, because hyper 0.14 cannot set them for HTTP.
+    pub fn tcp_keepalive(mut self, idle: Duration) -> Self {
+        self.tcp_keepalive = Some(idle);
         self
     }
 
@@ -92,13 +100,13 @@ impl HttpClientOptions {
         if let Some(max_idle) = self.pool_max_idle_per_host {
             builder.pool_max_idle_per_host(max_idle);
         }
-        if self.connect_timeout.is_none() {
+        if self.connect_timeout.is_none() && self.tcp_keepalive.is_none() {
+            // Enables TCP keepalive for pooled clients by itself.
             return builder.build_http();
         }
-        // shortcut: `build_http` also enables TCP keepalive for pooled clients, set it
-        // here when a client combines pooling with a connect timeout.
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(self.connect_timeout);
+        connector.set_keepalive(self.tcp_keepalive);
         builder.build(connector)
     }
 
@@ -108,34 +116,6 @@ impl HttpClientOptions {
             builder.pool_max_idle_per_host(max_idle);
         }
         builder.build(connector)
-    }
-}
-
-/// Bounds TCP connect and TLS handshake together. `HttpConnector` can bound
-/// only the TCP part.
-#[derive(Clone)]
-pub struct Hyper1HttpsConnector {
-    inner: Hyper1TlsConnector,
-    connect_timeout: Option<Duration>,
-}
-
-impl Service<http1::Uri> for Hyper1HttpsConnector {
-    type Response = <Hyper1TlsConnector as Service<http1::Uri>>::Response;
-    type Error = <Hyper1TlsConnector as Service<http1::Uri>>::Error;
-    type Future = <Hyper1TlsConnector as Service<http1::Uri>>::Future;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<StdResult<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, uri: http1::Uri) -> Self::Future {
-        let connecting = self.inner.call(uri);
-        match self.connect_timeout {
-            Some(timeout) => {
-                Box::pin(async move { tokio::time::timeout(timeout, connecting).await? })
-            }
-            None => connecting,
-        }
     }
 }
 
@@ -233,17 +213,13 @@ impl SecurityManager {
             let mut http = Hyper1HttpConnector::new();
             // The TLS connector enforces the scheme.
             http.enforce_http(false);
-            // Shares the timeout among resolved addresses, so one dead address cannot use
-            // it up.
             http.set_connect_timeout(options.connect_timeout);
-            let connector = Hyper1HttpsConnector {
-                inner: hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config(tls_config)
-                    .https_only()
-                    .enable_http1()
-                    .wrap_connector(http),
-                connect_timeout: options.connect_timeout,
-            };
+            http.set_keepalive(options.tcp_keepalive);
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_http1()
+                .wrap_connector(http);
             let client = options.build_hyper1_client(connector);
             Ok(HttpClient::Https(client))
         }
@@ -769,14 +745,15 @@ impl HttpClient {
         }
     }
 
-    /// Sends `req`, or returns `None` if `cancelled` completes before the
-    /// request gets a connection. A connected request runs to completion, since
-    /// the server may already be working on it.
-    pub async fn request_unless_cancelled(
+    /// Sends `req`, or returns the output of `cancelled` as the outer error if
+    /// it completes before the request gets a connection, which includes name
+    /// resolution and the TLS handshake. A connected request runs to
+    /// completion, since the server may already be working on it.
+    pub async fn request_unless_cancelled<C>(
         &self,
         mut req: hyper::Request<Body>,
-        cancelled: impl Future<Output = ()>,
-    ) -> Option<Result<hyper::Response<Body>>> {
+        cancelled: impl Future<Output = C>,
+    ) -> StdResult<Result<hyper::Response<Body>>, C> {
         match self {
             HttpClient::Http(client) => {
                 let connection = hyper::client::connect::capture_connection(&mut req);
@@ -789,7 +766,7 @@ impl HttpClient {
             HttpClient::Https(client) => {
                 let mut req = match convert_request(req) {
                     Ok(req) => req,
-                    Err(err) => return Some(Err(err)),
+                    Err(err) => return Ok(Err(err)),
                 };
                 let connection = hyper_util::client::legacy::connect::capture_connection(&mut req);
                 let response = async { convert_response(client.request(req).await?) };
@@ -803,22 +780,23 @@ impl HttpClient {
 }
 
 /// Hyper records the connection in the same poll that starts sending the
-/// request, so `is_connected` is exact between polls of `response`.
-async fn cancel_before_connected<T>(
+/// request, so `is_connected` is exact between polls of `response`. Polling
+/// `cancelled` first keeps a visible cancellation from sending the request.
+async fn cancel_before_connected<T, C>(
     response: impl Future<Output = T>,
-    cancelled: impl Future<Output = ()>,
+    cancelled: impl Future<Output = C>,
     is_connected: impl Fn() -> bool,
-) -> Option<T> {
+) -> StdResult<T, C> {
     tokio::pin!(response);
-    tokio::select! {
+    let cancellation = tokio::select! {
         biased;
-        response = &mut response => return Some(response),
-        _ = cancelled => {}
-    }
+        cancellation = cancelled => cancellation,
+        response = &mut response => return Ok(response),
+    };
     if is_connected() {
-        Some(response.await)
+        Ok(response.await)
     } else {
-        None
+        Err(cancellation)
     }
 }
 
@@ -1566,7 +1544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_timeout_bounds_only_connection_setup() {
+    async fn test_connect_timeout_bounds_only_tcp_connect() {
         let dir = tempfile::tempdir().unwrap();
         for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
             let timeout = Duration::from_secs(1);
@@ -1586,13 +1564,6 @@ mod tests {
             let (listener, _queued) = stalled_listener().await;
             let port = listener.local_addr().unwrap().port();
             get(port).await.unwrap().unwrap_err();
-
-            // TCP connects, but the peer never answers the TLS handshake.
-            if matches!(client, HttpClient::Https(_)) {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let port = listener.local_addr().unwrap().port();
-                get(port).await.unwrap().unwrap_err();
-            }
 
             // A connected peer may respond later than the timeout.
             let addr = spawn_slow_server(&mgr, timeout * 2);
@@ -1621,13 +1592,116 @@ mod tests {
             let (listener, _queued) = stalled_listener().await;
             let port = listener.local_addr().unwrap().port();
             for cancel_after in [Duration::ZERO, Duration::from_millis(100)] {
-                assert!(get(port, cancel_after).await.unwrap().is_none());
+                get(port, cancel_after).await.unwrap().unwrap_err();
+            }
+
+            // TCP connects, but the peer never answers the TLS handshake.
+            if matches!(client, HttpClient::Https(_)) {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let result = get(port, Duration::from_millis(100)).await.unwrap();
+                result.unwrap_err();
             }
 
             // A cancellation while the server prepares its response is ignored.
             let addr = spawn_slow_server(&mgr, Duration::from_secs(2));
             let response = get(addr.port(), Duration::from_secs(1)).await.unwrap();
             assert_eq!(response.unwrap().unwrap().status(), StatusCode::OK);
+        }
+    }
+
+    // A cancellation becomes visible together with hyper being ready to send, or
+    // together with the response.
+    #[tokio::test]
+    async fn test_ready_cancellation_wins_only_before_sending() {
+        use futures_util::poll;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SETTLE: Duration = Duration::from_millis(50);
+
+        for responded in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri = format!("http://{}/", listener.local_addr().unwrap());
+            let client = SecurityManager::default()
+                .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
+                .unwrap();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let request = Request::post(uri).body(Body::from("{}")).unwrap();
+            let mut send = Box::pin(client.request_unless_cancelled(request, cancelled));
+
+            // Connect, then let hyper's connection task get ready to send.
+            assert!(poll!(&mut send).is_pending());
+            let (mut peer, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(SETTLE).await;
+            assert!(poll!(&mut send).is_pending());
+            tokio::time::sleep(SETTLE).await;
+
+            let mut buf = [0; 512];
+            if responded {
+                assert!(poll!(&mut send).is_pending());
+                assert!(peer.read(&mut buf).await.unwrap() > 0);
+                peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(SETTLE).await;
+            }
+
+            cancel.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), send)
+                .await
+                .unwrap();
+            if responded {
+                assert_eq!(result.unwrap().unwrap().status(), StatusCode::OK);
+            } else {
+                result.unwrap_err().unwrap();
+                assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
+            }
+        }
+    }
+
+    // Remaining time of the keepalive timer, `None` if keepalive is off.
+    #[cfg(target_os = "linux")]
+    fn keepalive_timer(client: SocketAddr, server: SocketAddr) -> Option<Duration> {
+        let sockets = fs::read_to_string("/proc/net/tcp").unwrap();
+        let (local, remote) = (
+            format!(":{:04X}", client.port()),
+            format!(":{:04X}", server.port()),
+        );
+        let socket: Vec<_> = sockets
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|socket| socket[1].ends_with(&local) && socket[2].ends_with(&remote))
+            .unwrap();
+        // Timer 2 is keepalive, and its expiry is in units of 1/100 s.
+        let expiry = socket[5].strip_prefix("02:")?;
+        Some(Duration::from_millis(
+            u64::from_str_radix(expiry, 16).unwrap() * 10,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_tcp_keepalive_is_enabled_on_connected_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let idle = Duration::from_secs(60);
+        let default = HttpClientOptions::default().pool_max_idle_per_host(0);
+        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
+            for (options, enabled) in [(default, false), (default.tcp_keepalive(idle), true)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let server = listener.local_addr().unwrap();
+                let client = mgr.http_client_with_options(options).unwrap();
+                let request = tokio::spawn(client.get(mgr.build_uri(server.to_string()).unwrap()));
+                let (_peer, client) = listener.accept().await.unwrap();
+                // The retransmission timer hides keepalive until all data is acknowledged.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+
+                let timer = keepalive_timer(client, server);
+                assert_eq!(timer.is_some(), enabled);
+                if let Some(timer) = timer {
+                    assert!(timer <= idle && timer > idle / 2, "{:?}", timer);
+                }
+                request.abort();
+            }
         }
     }
 }

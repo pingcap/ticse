@@ -1127,7 +1127,10 @@ Fallback behavior:
   selects an eligible endpoint after its delay. Removing an endpoint stops
   requests still connecting to it, which reselect or fall back without a delay.
   A connected request keeps running because its worker may be computing or
-  draining. For the same reason, only connection setup has a timeout.
+  draining. For the same reason, one timeout covers everything before the
+  request is sent, including name resolution, and none covers the response.
+  That timeout is a temporary failure, unlike a removal, so a dead address
+  backs off. TCP keepalive ends connected requests whose worker host vanished.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
