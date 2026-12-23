@@ -209,6 +209,11 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
+    /// Compress L0 data blocks with LZ4 during memtable flush. Requires
+    /// restart.
+    #[online_config(skip)]
+    pub enable_l0_lz4_compression: bool,
+
     /// Use Crossbeam-backed memtables for serving shards. Set to false to use
     /// Arena for those memtables. This is a startup-only rollout switch.
     #[online_config(skip)]
@@ -355,6 +360,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_l0_lz4_compression: false,
             enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
@@ -388,6 +394,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the SST compression type for newly flushed L0 files.
+    pub(crate) fn l0_flush_compression(&self) -> u8 {
+        if self.enable_l0_lz4_compression {
+            LZ4_COMPRESSION
+        } else {
+            NO_COMPRESSION
+        }
+    }
+
     fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
         let opts = &self.blob_table_build_options;
         if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
@@ -518,6 +533,17 @@ mod tests {
             Config::default().remote_coprocessor_topn_max_pushdown_rows,
             DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
         );
+    }
+
+    #[test]
+    fn test_l0_lz4_compression_is_disabled_by_default_and_startup_only() {
+        let cfg = Config::default();
+        assert_eq!(cfg.l0_flush_compression(), NO_COMPRESSION);
+
+        let enabled: Config =
+            serde_json::from_str(r#"{"enable-l0-lz4-compression":true}"#).unwrap();
+        assert_eq!(enabled.l0_flush_compression(), LZ4_COMPRESSION);
+        assert!(cfg.diff(&enabled).is_empty());
     }
 
     #[test]
