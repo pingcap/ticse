@@ -23,7 +23,8 @@ use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use health_controller::HealthController;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
-use raftstore::{coprocessor::CoprocessorHost, store::TxnExt};
+use pd_client::keyspace_config::KeyspaceConfigProvider;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::{
@@ -77,7 +78,7 @@ type SimulateChannelTransport = SimulateTransport<ChannelTransport>;
 pub struct NodeCluster {
     trans: ChannelTransport,
     pd_client: Arc<TestPdClient>,
-    nodes: HashMap<u64, Node>,
+    nodes: HashMap<u64, (Node, RegionInfoAccessor)>,
     local_readers: HashMap<u64, LocalReader>,
     simulate_trans: HashMap<u64, SimulateChannelTransport>,
     concurrency_managers: HashMap<u64, ConcurrencyManager>,
@@ -108,7 +109,7 @@ impl NodeCluster {
     }
 
     pub fn get_node(&mut self, node_id: u64) -> Option<&mut Node> {
-        self.nodes.get_mut(&node_id)
+        self.nodes.get_mut(&node_id).map(|(node, _)| node)
     }
 
     pub fn get_concurrency_manager(&self, node_id: u64) -> ConcurrencyManager {
@@ -158,7 +159,8 @@ impl Simulator for NodeCluster {
             .unwrap_or_else(|e| panic!("failed to bootstrap node id: {}", e));
 
         // Create coprocessor.
-        let coprocessor_host = CoprocessorHost::default();
+        let mut coprocessor_host = CoprocessorHost::default();
+        let region_info = RegionInfoAccessor::new(&mut coprocessor_host);
 
         let cm = ConcurrencyManager::new(1.into());
         let cm_clone = cm.clone();
@@ -189,7 +191,11 @@ impl Simulator for NodeCluster {
         let txn_file_lock_resolve_limiter =
             TxnFileLockResolveLimiter::new(rf_store_cfg.txn_file_lock_active_resolve.concurrency);
 
-        node.start(
+        let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
+        if cfg.pd.watch_keyspace_config {
+            bg_worker.spawn_async_task(keyspace_config.clone().run(self.pd_client.clone()));
+        }
+        let started = node.start(
             engines,
             Box::new(simulate_trans.clone()),
             pd_worker,
@@ -202,7 +208,13 @@ impl Simulator for NodeCluster {
             HealthController::default(),
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
-        )?;
+            keyspace_config,
+            region_info.clone(),
+        );
+        if started.is_err() {
+            region_info.stop();
+        }
+        started?;
         assert!(node_id == 0 || node_id == node.id());
 
         let node_id = node.id();
@@ -216,15 +228,16 @@ impl Simulator for NodeCluster {
             .unwrap()
             .insert(node_id, SimulateTransport::new(local_reader.clone()));
         self.local_readers.insert(node_id, local_reader);
-        self.nodes.insert(node_id, node);
+        self.nodes.insert(node_id, (node, region_info));
         self.simulate_trans.insert(node_id, simulate_trans);
 
         Ok(node_id)
     }
 
     fn stop_node(&mut self, node_id: u64) {
-        if let Some(mut node) = self.nodes.remove(&node_id) {
+        if let Some((mut node, region_info)) = self.nodes.remove(&node_id) {
             node.stop();
+            region_info.stop();
         }
         self.local_readers.remove(&node_id);
         self.txn_file_lock_resolve_limiters.remove(&node_id);
@@ -237,8 +250,7 @@ impl Simulator for NodeCluster {
             .get(&node_id)
             .unwrap()
             .clone();
-        self.nodes
-            .get_mut(&node_id)
+        self.get_node(node_id)
             .unwrap()
             .mut_raft_batch_system()
             .get_rfstore_config_manager(txn_file_lock_resolve_limiter)
@@ -287,7 +299,7 @@ impl Simulator for NodeCluster {
     }
 
     fn get_router(&self, node_id: u64) -> Option<RaftRouter> {
-        self.nodes.get(&node_id).map(|node| node.get_router())
+        self.nodes.get(&node_id).map(|(node, _)| node.get_router())
     }
 
     fn add_send_filter(&mut self, node_id: u64, filter: Box<dyn Filter>) {

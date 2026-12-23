@@ -556,7 +556,7 @@ async fn execute_remote_coprocessor_batch_item(
             .inc();
         return Ok(Err(tikv::coprocessor::Error::DeadlineExceeded));
     };
-    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+    let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
     fail::fail_point!("worker_cop_batch_before_execute");
     let output = parse_request_and_handle_remote_cop_for_batch(

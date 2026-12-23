@@ -355,9 +355,9 @@ match the top request's type and payload, and checks every item against the
 blacklist before any permit or snapshot is acquired.
 Each item then runs on the worker runtime with its own tracker,
 resource-metering tag, and keyspace permit, serially or concurrently as the
-envelope requests. Items do not use the optional `coprocessor-fairness` pool,
-even when it is on: the store sends batches to its `remote-worker-addr` worker,
-and that pool targets DAG requests on the `remote-coprocessor-addr` worker.
+envelope requests. Batch items use the worker runtime even when the optional
+`coprocessor-fairness` pool is on. The store prefers `remote-worker-addr` for
+Analyze and uses `remote-coprocessor-addr` when the dedicated address is empty.
 A coordinator and its task sets enforce the deadline on the
 items, including while an item is inside a long poll. A serial batch gives its
 items the request budget minus one item's share. At that deadline it keeps the
@@ -1017,11 +1017,10 @@ every supplied entry is validated before persistence. Failed initialization
 retries. Unchanged schedules retain progress. Runtime progress contains only
 `next_run`; execution results are logged and published manifests supply backup
 queries. Each tick attempts due keyspaces in name order in sequential groups
-of at most 1,000, with one snapshot timestamp and attempt budget per group.
-Failed groups remain due while the tick continues to later names.
-Successful keyspaces advance to the first aligned slot after `backup_ts`'s
-physical time, independent of task completion; failed ones remain due for the
-next tick.
+of at most 1,000. Worker time determines which slots are due at tick start.
+Successful keyspaces advance to the first aligned slot after their batch
+started. Each batch shares one PD snapshot timestamp and attempt budget.
+Failed keyspaces remain due while the tick continues to later names.
 A memory-only `changed` flag tracks unsaved
 time updates. Tick-end persistence skips unchanged state, clears the flag after
 success, and retains it after failure so a later tick retries the latest times.
@@ -1037,7 +1036,8 @@ with the default interval of `"0s"` (GC disabled).
 Manual and scheduled online packs take shared read guards. DFS GC takes the write guard. Blocking work owns its guard through completion.
 Lightweight backups and offline packs rely on the existing lifecycle retention
 window. See the [GC review decisions](../../doc/features/packed-backup-schedule.md#gc-review-decisions).
-Online packs register a PD TSO bound before selecting `backup_ts`.
+Pack registration, frontier queries, and `backup_ts`
+selection all require PD's `GetMinTS` RPC and use the minimum across TSO groups.
 PD reads run outside a single synchronous state lock. Registration clamps its
 bound to the published frontier; reference counts retain shared bounds until
 all corresponding packs finish. Frontier reads advance monotonically, bounded
@@ -1075,7 +1075,8 @@ The GC thread reads its protection window at startup (default one day). See
   for historical IO and are merged with scan results. Only the recent catalog
   is reconstructed on restart. Reads enforce the 72-hour cutoff, and the BR
   maintenance thread evicts expired entries even with scheduling disabled. Results
-  have no API pagination or live PD lookups. The latest query returns the largest
+  contain one manifest per keyspace and backup timestamp. Listing
+  requires no pagination or live PD lookup. The latest query returns the largest
   TSO for one keyspace within 72 hours, scanning DFS when a clock rollback
   leaves part of the window uncovered and no newer cached entry exists. External manifest deletion can
   leave a stale path in recent and latest results until expiry or catalog rebuild.
@@ -1130,7 +1131,7 @@ partially successful batch can contain the following array.
     "backup": {
       "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
       "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
-      "path": "bucket/packed_backup/online/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+      "path": "bucket/packed_backup/online/manual/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
     }
   },
   {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}

@@ -51,6 +51,7 @@ use crate::{
     storage::{
         kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
         metrics::set_tls_has_read_stats_ticker,
+        txn::sched_pool,
     },
 };
 
@@ -1607,6 +1608,10 @@ impl<R: FlowStatsReporter> ReporterTicker<R> {
     fn flush_metrics_on_tick(&mut self) {
         crate::storage::metrics::tls_flush(&self.reporter);
         crate::coprocessor::metrics::tls_flush(&self.reporter);
+        // SchedulerPool::Merged runs scheduler tasks on unified-read-pool threads.
+        if sched_pool::tls_metrics_initialized() {
+            sched_pool::tls_flush(&self.reporter);
+        }
     }
 }
 

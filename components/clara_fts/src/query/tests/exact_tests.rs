@@ -46,18 +46,6 @@ fn logical_or(left: tipb::Expr, right: tipb::Expr) -> tipb::Expr {
     expr
 }
 
-fn path_index_field(col_id: i64, delimiter: &str, enable_bm25: bool) -> FullTextIndexFieldDef {
-    let mut field = FullTextIndexFieldDef::new();
-    field.set_col_id(col_id);
-    let option = field.mut_index_field_option();
-    option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1);
-    option.set_enable_bm25(enable_bm25);
-    option
-        .mut_path_hierarchy()
-        .set_delimiter(delimiter.to_string());
-    field
-}
-
 fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
     let mut field = FullTextIndexFieldDef::new();
     field.set_col_id(col_id);
@@ -182,7 +170,7 @@ fn test_scored_exact_text_uses_raw_tokenizer_and_basic_postings() -> Result<()> 
 }
 
 #[test]
-fn test_scored_exact_filter_prepares_filter_only_field_token_totals() -> Result<()> {
+fn test_scored_exact_filter_skips_bm25_statistics() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![crate::SingleFieldLayout::new_with_field_and_bm25(
         Field::from_field_id(0),
         "0",
@@ -205,7 +193,7 @@ fn test_scored_exact_filter_prepares_filter_only_field_token_totals() -> Result<
     ));
     let query = Query::new_with_index_layout(info, &index_fields, &physical_layout)?;
     assert!(query.bm25_terms().is_empty());
-    assert_eq!(query.bm25_fields(), &[Field::from_field_id(0)]);
+    assert!(query.bm25_fields().is_empty());
 
     let mut stats = Bm25Stats::empty(&query);
     reader.accumulate_bm25_stats(&query, &mut stats)?;

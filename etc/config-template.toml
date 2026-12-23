@@ -570,6 +570,18 @@
 # watch-keyspace-config = false
 
 [kvengine]
+## Opt in to local-first compaction. The startup-only limit is capped by
+## rocksdb.max-background-jobs. Remote jobs that fall back locally keep their
+## original slot and can run alongside the configured number of local jobs.
+# num-local-compactors = 1
+
+## Additional KV data directories in file hash order, after storage.data-dir/db.
+## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
+## value clears it. Paths and order are immutable after the first startup.
+## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
+## separate volume for each directory, including storage.data-dir.
+# extra-dirs = []
+
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
@@ -676,6 +688,16 @@
 ## When the approximate size of Raft log entries exceeds this value, GC will be forced trigger.
 ## It's recommanded to set it to 3/4 of `region-split-size`.
 # raft-log-gc-size-limit = "72MB"
+
+## NextGen publishes pending Raft logs when their estimated size exceeds this limit.
+## The default is the smaller of 1 GiB and one sixteenth of host memory.
+# raft-log-export-pending-size-limit = "1GB"
+
+## NextGen soft limit for uncompressed Raft entries per Region per export (0 < limit <= 512MiB).
+## The last entry may exceed the limit. A longer range triggers a fresh snapshot
+## when it shortens the range. If the remaining logs still exceed the limit,
+## the Region waits for a later export. Changes require a restart.
+# raft-log-export-region-size-limit = "256MB"
 
 ## Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
 ## GC them after ticks `raft_log_reserve_max_ticks` times.
@@ -1745,9 +1767,11 @@
 ## Enabling this will improve performance, but slightly increase the transaction failure rate
 # pipelined = true
 
-## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
-## Enabling this will improve performance, but slightly increase the transaction failure rate.
-## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
+## In-memory pessimistic locking only takes effect when `pessimistic-txn.pipelined` is true.
+## If omitted, enable automatically once the reported cluster version reaches 26.3.11.
+## Set false to explicitly disable it, or true to retain the historical 6.0.0 version gate.
+## Enabling this improves performance, but may slightly increase the transaction failure rate.
+## The following is an explicit override, not the default:
 # in-memory = false
 
 [gc]

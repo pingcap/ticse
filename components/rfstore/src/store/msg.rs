@@ -404,6 +404,7 @@ pub(crate) enum RaftCommandKind {
     Default,
     InlineMvcc,
     LoadSplit,
+    SizeSplit,
 }
 
 impl RaftCommand {
