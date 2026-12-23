@@ -185,7 +185,7 @@ pub fn get_old_value(
                             key,
                             start_ts.into_inner() - 1,
                             statistics,
-                        );
+                        )?;
                         Ok(value)
                     }
                     // Unspecified and SeekWrite should not be added into cache.
@@ -198,7 +198,7 @@ pub fn get_old_value(
 
     // Cannot get old value from cache, seek for it in engine.
     old_value_cache.miss_count += 1;
-    let value = get_value_from_kvengine(snapshot, key, query_ts.into_inner() - 1, statistics);
+    let value = get_value_from_kvengine(snapshot, key, query_ts.into_inner() - 1, statistics)?;
     if value.is_none() {
         old_value_cache.miss_none_count += 1;
     }
@@ -210,7 +210,7 @@ fn get_value_from_kvengine(
     key: Key,
     ts: u64,
     statistics: &mut Statistics,
-) -> Option<Value> {
+) -> Result<Option<Value>> {
     let start = Instant::now();
     tikv_util::defer!(
         CDC_OLD_VALUE_DURATION_HISTOGRAM
@@ -219,13 +219,21 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
-    let item = snapshot.get(WRITE_CF, &key.into_raw().unwrap(), ts);
+    // TODO: Before enabling CDC with IA, resolve cold old-value reads
+    // asynchronously while preserving per-region event order.
+    let item = snapshot
+        .get(
+            WRITE_CF,
+            &key.into_raw().map_err(tikv::storage::mvcc::Error::from)?,
+            ts,
+        )
+        .map_err(tikv::storage::mvcc::Error::from)?;
     let val = item.get_value();
-    if val.is_empty() {
+    Ok(if val.is_empty() {
         None
     } else {
         Some(val.to_vec())
-    }
+    })
 }
 
 #[cfg(test)]
@@ -242,7 +250,7 @@ mod tests {
         let raw_key = key.clone().into_raw().unwrap();
         let snapshot = kv_engine.get_shard(1).unwrap().new_snap_access();
 
-        let item = snapshot.get(WRITE_CF, &raw_key, ts - 1);
+        let item = snapshot.get(WRITE_CF, &raw_key, ts - 1).unwrap();
         match value {
             Some(v) => {
                 assert_eq!(&*v, item.get_value());

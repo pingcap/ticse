@@ -14,7 +14,6 @@ use kvengine::{
 };
 use kvenginepb::{ChangeSet as PbChangeSet, Properties, Snapshot};
 use kvproto::kvrpcpb::Op;
-use rfstore::store::RegionSnapshot;
 use security::SecurityManager;
 use tempfile::TempDir;
 use tikv::storage::{
@@ -267,9 +266,8 @@ fn test_cloud_store_shared_lock_wrapper_is_read_compatible() {
     );
 
     let snapshot = engine.get_snap_access(shard_id).unwrap();
-    let region_snapshot = RegionSnapshot::from_snapshot(snapshot, None, None);
     let store = CloudStore::new(
-        region_snapshot,
+        snapshot,
         u64::MAX,
         TsSet::Empty,
         TsSet::Empty,

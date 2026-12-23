@@ -47,7 +47,7 @@ pub struct ShowTxnChunkConfig {
     pub dfs: DFSConfig,
 }
 
-pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
+pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) -> kvengine::table::Result<()> {
     let mut config = ShowTxnChunkConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -60,24 +60,29 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
         None => get_txn_chunk_data_from_dfs(args.id, config),
     };
     let file = Arc::new(InMemFile::new(args.id, data));
-    let txn_chunk = TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled)
-        .expect("failed to create txn chunk");
+    let txn_chunk = TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled)?;
     print_txn_chunk(&txn_chunk, 0);
 
-    if let Some(mut head) = args.head {
+    if let Some(head) = args.head {
         println!("Head {}:", head);
         let mut iter = TxnChunkIterator::new(txn_chunk, false);
-        iter.rewind();
-        while iter.valid() && head > 0 {
+        for i in 0..head {
+            if i == 0 {
+                iter.rewind()?;
+            } else {
+                iter.next()?;
+            }
+            if !iter.valid() {
+                break;
+            }
             println!(
                 "{}: {}",
                 Value::key(iter.key().deref()),
                 Value::value(iter.get_value())
             );
-            iter.next();
-            head -= 1;
         }
     }
+    Ok(())
 }
 
 fn get_txn_chunk_data_from_dfs(id: u64, config: ShowTxnChunkConfig) -> bytes::Bytes {
@@ -115,4 +120,59 @@ pub(crate) fn print_txn_chunk(txn_chunk: &TxnChunk, indent: usize) {
         indent,
         log_wrappers::hex_encode_upper(chunk_index.biggest().deref())
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::table::{
+        Error, InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
+    };
+
+    use super::*;
+
+    #[test]
+    fn test_head_only_decodes_requested_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("chunk");
+        let show = |head| {
+            execute_show_txn_chunk(ShowTxnChunkArgs {
+                config: PathBuf::new(),
+                id: 1,
+                local: Some(local.clone()),
+                head: Some(head),
+            })
+        };
+        // Give each record its own block and damage the last block after writing it.
+        for valid_prefix in [0, 1] {
+            let mut builder = TxnChunkBuilder::new(1, 1, None, TXN_FILE_FORMAT_V2);
+            for i in 0..=valid_prefix {
+                let value = if i == valid_prefix {
+                    b"bad-value"
+                } else {
+                    b"old-value"
+                };
+                builder
+                    .add_entry(
+                        InnerKey::from_inner_buf(&[b'a' + i as u8]),
+                        OP_PUT,
+                        PessimisticAction::SkipCheck,
+                        value,
+                    )
+                    .unwrap();
+            }
+            let mut data = Vec::new();
+            builder.finish(&mut data).unwrap();
+            let pos = data
+                .windows(b"bad-value".len())
+                .position(|w| w == b"bad-value")
+                .unwrap();
+            data[pos] ^= 1;
+            std::fs::write(&local, data).unwrap();
+            show(valid_prefix).unwrap();
+            assert!(matches!(
+                show(valid_prefix + 1),
+                Err(Error::InvalidChecksum(_))
+            ));
+        }
+    }
 }

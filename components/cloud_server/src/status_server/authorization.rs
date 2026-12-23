@@ -283,6 +283,7 @@ mod tests {
                     // Reuse one connection across protected and public requests.
                     for (method, path, expected) in [
                         (Method::POST, "/config", protected_status),
+                        (Method::PUT, "/config/reload", protected_status),
                         (Method::POST, "/encryption/gen-meta", protected_status),
                         (
                             Method::POST,

@@ -39,6 +39,7 @@ use kvengine::{
     dfs::{FileType, new_dfs_from_config},
     ia::{
         manager::IaManager,
+        types::FileSegmentIdent,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
     table::{
@@ -59,7 +60,7 @@ use protobuf::Message;
 use rand::Rng;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
-    ServerCluster,
+    MajorCompactionTarget, ServerCluster,
     client::{CommitAction, MutateOptions, PrewriteExt, TxnMutations},
     keyspace::CreateKeyspaceOptions,
     must_wait,
@@ -82,6 +83,7 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
+use super::storage_class::keyspace_cache::stored_segments;
 use crate::{
     alloc_node_id, destroy_range, request_dump_snapshot_on_store,
     request_dump_snapshot_on_store_with_options,
@@ -810,12 +812,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(schema_files.contains_key(&schema_file_id));
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let mut i = 0;
     while iter.valid() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
-        assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
-        iter.next();
+        assert_eq!(iter.val().unwrap(), &gen_row_val(&eval_ctx, i));
+        iter.next().unwrap();
         i += 1;
     }
     assert_eq!(i, 200);
@@ -1198,6 +1200,102 @@ fn test_dump_snapshot_skips_shared_lock_wrapper() {
 
     cluster.stop();
     oss.shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_after_split_at_int_row_successor() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, tables) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = tables[1];
+    let key = |i| gen_row_key(keyspace_id, table_id, i);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(1..21, key, |i| gen_row_val(&ctx, i));
+
+    // Compact first so L0 compaction cannot separate the rows before the
+    // columnar rebuild tests both bounds against the same SST.
+    let engine = cluster.get_kvengine(node_id);
+    let parent = client.get_region_id(&key(10));
+    cluster.flush_memtable(parent).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(parent, Duration::from_secs(10)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(parent),
+        false,
+        Duration::from_secs(30),
+    );
+    must_wait(
+        || engine.get_shard_stat(parent).is_major_compacted(),
+        30,
+        || format!("major compaction timed out for region {parent}"),
+    );
+    let parent_ssts = engine.get_shard(parent).unwrap().get_all_sst_files();
+    assert_eq!(parent_ssts.len(), 1);
+
+    // Split at TiDB's Key.Next() boundary.
+    let mut split = key(10);
+    split.push(0);
+    client.split(&split);
+    cluster.wait_keys_split(&key(10), &key(11));
+
+    // Enable columnar after the split so each shard rebuilds its own rows.
+    let schema: Schema = build_columnar_schema_buf(table_id).into();
+    let schema_file_id = 100;
+    let file = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, file.into(), opts))
+        .unwrap();
+    let addr = cluster.status_addr(node_id);
+    let ts = client.get_ts().into_inner();
+    for first in [1, 11] {
+        let region = client.get_region_id(&key(first));
+        must_wait(
+            || {
+                dfs.get_runtime().block_on(send_schema_file_request(
+                    &addr,
+                    keyspace_id,
+                    schema_file_id,
+                ));
+                engine
+                    .get_shard(region)
+                    .unwrap()
+                    .get_columnar_table_ids()
+                    .contains(&table_id)
+            },
+            10,
+            || format!("columnar rebuild timed out for region {region}"),
+        );
+        let snap = engine.get_shard(region).unwrap().new_snap_access();
+        assert_eq!(snap.get_all_sst_files(), parent_ssts, "region {region}");
+
+        // Read unbounded to expose any extra rows copied from the other shard.
+        let mut reader = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(
+                table_id,
+                &schema.columns,
+                None,
+                ts,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let block = block_on(reader.read_all());
+        assert_eq!(block.length(), 10, "region {region}");
+        for i in 0..block.length() {
+            assert_eq!(
+                block.get_handle_buf().get_int_handle_value(i),
+                (first + i) as i64
+            );
+        }
+    }
 }
 
 #[test]
@@ -1732,8 +1830,168 @@ fn test_columnar_ia_file() {
     oss.shutdown();
 }
 
+#[test]
+fn test_keyspace_ia_columnar_segment_survives_restart() {
+    let node = alloc_node_id();
+    let (mut cluster, schema, keyspace) = prepare_columnar_cluster_with_ia(node, true);
+    let ident = {
+        let engine = cluster.get_kvengine(node);
+        let mut client = cluster.new_client();
+        let ctx = Mutex::new(EvalContext::default());
+        client.put_kv(
+            0..3000,
+            |i: usize| gen_row_key(keyspace, schema.table_id, i),
+            |i: usize| gen_row_val(&ctx, i),
+        );
+        let shard_id = wait_columnar_built(&engine, schema.table_id);
+        let mut file = None;
+        must_wait(
+            || {
+                let shard = engine.get_shard(shard_id).unwrap();
+                assert_eq!(shard.keyspace_id, keyspace);
+                file = shard.get_all_col_files().first().copied();
+                file.is_some()
+            },
+            10,
+            || "columnar data file missing".into(),
+        );
+        let ident = FileSegmentIdent::new(file.unwrap(), 0, 64);
+        let IaCtx::Enabled(manager, _) = engine.ia_ctx() else {
+            unreachable!()
+        };
+        let dfs = cluster.get_dfs().unwrap();
+        must_wait(
+            || {
+                manager
+                    .notify_data_sizes(&engine.collect_store_usage_stats(), 0, 0)
+                    .unwrap();
+                dfs.get_runtime()
+                    .block_on(manager.get_segment_handle(
+                        ident,
+                        FileType::Columnar,
+                        keyspace,
+                        None,
+                        false,
+                        true,
+                    ))
+                    .unwrap();
+                stored_segments(&cluster, node).get(&ident) == Some(&keyspace)
+            },
+            20,
+            || "columnar segment did not reach the disk queue".into(),
+        );
+        ident
+    };
+    cluster.stop_node(node);
+    cluster.start_node(node, |_, _| {});
+    // Inspect the queue before another read can repopulate the segment.
+    must_wait(
+        || stored_segments(&cluster, node).get(&ident) == Some(&keyspace),
+        20,
+        || "restart lost the columnar segment or its keyspace".into(),
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_keyspace_ia_size_counts_columnar_files_once_across_split() {
+    let node_id = alloc_node_id();
+    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster_with_ia(node_id, true);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..3000,
+        |i: usize| gen_row_key(keyspace_id, schema.table_id, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
+    );
+    wait_columnar_built(&kvengine, schema.table_id);
+
+    // Columnar files are always opened as IA files, so the keyspace IA size that
+    // sizes its IA cache queue includes them even without row IA data.
+    let mut size_before_split = 0;
+    must_wait(
+        || {
+            let stats = kvengine.collect_store_usage_stats();
+            // One node, so every shard is active and leader sizes cover all files.
+            size_before_split = stats.leader_columnar_size;
+            size_before_split > 0
+                && stats.ia_data_size_by_keyspace.get(&keyspace_id) == Some(&size_before_split)
+        },
+        10,
+        || "keyspace IA size does not include its columnar files".into(),
+    );
+    assert_eq!(kvengine.collect_store_usage_stats().ia.data_size, 0);
+
+    // Split inside the table so columnar files crossing the split key are
+    // shared by both children.
+    client.split(&gen_row_key(keyspace_id, schema.table_id, 1500));
+
+    // The store columnar gauge counts each shared file in every child, so once
+    // it exceeds the pre-split size both children have refreshed their stats.
+    let mut stats = kvengine.collect_store_usage_stats();
+    must_wait(
+        || {
+            stats = kvengine.collect_store_usage_stats();
+            stats.leader_columnar_size > size_before_split
+        },
+        10,
+        || "split children do not share columnar files".into(),
+    );
+    let keyspace_ia_size = stats.ia_data_size_by_keyspace[&keyspace_id];
+    assert!(keyspace_ia_size > 0);
+    assert!(
+        keyspace_ia_size <= size_before_split,
+        "keyspace IA size {} exceeds pre-split size {}",
+        keyspace_ia_size,
+        size_before_split
+    );
+    cluster.stop();
+}
+
+// Only keyspace isolation reads the per-keyspace IA sizes and file lists, so
+// stats skip them with isolation off.
+#[test]
+fn test_keyspace_ia_files_are_skipped_without_keyspace_queues() {
+    let node_id = alloc_node_id();
+    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..3000,
+        |i: usize| gen_row_key(keyspace_id, schema.table_id, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
+    );
+    wait_columnar_built(&kvengine, schema.table_id);
+    let mut stats = kvengine.collect_store_usage_stats();
+    must_wait(
+        || {
+            stats = kvengine.collect_store_usage_stats();
+            stats.leader_columnar_size > 0
+        },
+        10,
+        || "columnar size is not reported".into(),
+    );
+    assert!(stats.ia_data_size_by_keyspace.is_empty());
+    assert!(stats.ia_files_by_keyspace.is_empty());
+    cluster.stop();
+}
+
 fn prepare_columnar_cluster(node_id: u16) -> (ServerCluster, Schema, u32) {
-    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+    prepare_columnar_cluster_with_ia(node_id, false)
+}
+
+fn prepare_columnar_cluster_with_ia(
+    node_id: u16,
+    keyspace_isolation: bool,
+) -> (ServerCluster, Schema, u32) {
+    let mut cluster = ServerCluster::new(vec![node_id], move |_, conf| {
+        conf.kvengine.ia.keyspace_isolation = keyspace_isolation;
+        if keyspace_isolation {
+            conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(0));
+            conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(64));
+        }
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;

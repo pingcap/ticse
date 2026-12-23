@@ -169,8 +169,10 @@ impl EngineCore {
             keyspace_shards: DashMap::new(),
             opts,
             per_keyspace_configs: Arc::new(HashMap::new()),
+            l0_flush_compression: table::NO_COMPRESSION,
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs,
             cache,
             comp_client,
@@ -180,6 +182,7 @@ impl EngineCore {
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
+            retired_files: Mutex::default(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
             cluster_gc_states,
@@ -346,6 +349,15 @@ impl EngineCore {
             ids.insert(file.get_id(), FileMeta::from_fts_l2_file(file));
         }
         let mut prepare_type = prepare_type;
+        // IA files cache segments in the main queue of the shard's keyspace.
+        let keyspace_id = match kvenginepb::get_any_snap_from_changeset(&cs) {
+            Some(snap) => {
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
+            }
+            None => self
+                .get_shard(cs.shard_id)
+                .map_or(0, |shard| shard.keyspace_id),
+        };
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids)?;
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
@@ -412,6 +424,7 @@ impl EngineCore {
             tag,
             cs.shard_id,
             cs.shard_ver,
+            keyspace_id,
             &ids,
             &mut cs,
             use_direct_io,
@@ -489,6 +502,7 @@ impl EngineCore {
         tag: ShardTag,
         shard_id: u64,
         shard_ver: u64,
+        keyspace_id: u32,
         ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
@@ -536,7 +550,15 @@ impl EngineCore {
                     })
                 }
                 FilePrepareType::Ia => self
-                    .try_open_local_ia_file(tag, id, fm, use_direct_io, io_type, &tiny_meta)?
+                    .try_open_local_ia_file(
+                        tag,
+                        id,
+                        fm,
+                        keyspace_id,
+                        use_direct_io,
+                        io_type,
+                        &tiny_meta,
+                    )?
                     .map(|f| {
                         PREPARE_COUNTER_VEC.local_ia_files.inc();
                         Arc::new(f) as _
@@ -546,6 +568,7 @@ impl EngineCore {
                         tag,
                         id,
                         fm,
+                        keyspace_id,
                         use_direct_io,
                         io_type,
                         current_ts.unwrap(),
@@ -618,6 +641,7 @@ impl EngineCore {
             } else {
                 self.recv_file_data(
                     cs,
+                    keyspace_id,
                     use_direct_io,
                     io_type,
                     &result_rx,
@@ -628,6 +652,7 @@ impl EngineCore {
         for _ in 0..msg_count {
             self.recv_file_data(
                 cs,
+                keyspace_id,
                 use_direct_io,
                 io_type,
                 &result_rx,
@@ -743,6 +768,7 @@ impl EngineCore {
     fn recv_file_data(
         &self,
         cs: &mut ChangeSet,
+        keyspace_id: u32,
         use_direct_io: bool,
         io_type: IoType,
         result_rx: &Receiver<Result<LoadRemoteResult>>,
@@ -768,6 +794,7 @@ impl EngineCore {
                 .save_and_open_ia_file(
                     id,
                     &fm,
+                    keyspace_id,
                     table_meta_data,
                     Some(permit),
                     use_direct_io,
@@ -778,7 +805,15 @@ impl EngineCore {
                     Arc::new(f) as _
                 })?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
-                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io, io_type)
+                .save_and_open_auto_ia_file(
+                    id,
+                    &fm,
+                    keyspace_id,
+                    prepared,
+                    permit,
+                    use_direct_io,
+                    io_type,
+                )
                 .map(|f| {
                     PREPARE_COUNTER_VEC.remote_auto_ia_files.inc();
                     Arc::new(f) as _
@@ -832,6 +867,7 @@ impl EngineCore {
             tag,
             shard_id,
             shard_ver,
+            shard.keyspace_id,
             &load_tables,
             &mut cs,
             use_direct_io,
@@ -891,6 +927,9 @@ impl EngineCore {
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                    unreachable!("RaftLogSegmentMeta not supported")
+                }
                 FileType::VectorIndex => {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
@@ -1096,6 +1135,7 @@ impl EngineCore {
         tag: ShardTag,
         id: u64,
         fm: &FileMeta,
+        keyspace_id: u32,
         use_direct_io: bool,
         io_type: IoType,
         tiny_meta: &TypedTinyMeta,
@@ -1150,6 +1190,7 @@ impl EngineCore {
                 ia_mgr,
                 tiny_meta,
                 true,
+                keyspace_id,
             ) {
                 return Ok(Some(ia_file));
             }
@@ -1224,6 +1265,7 @@ impl EngineCore {
         &self,
         id: u64,
         fm: &FileMeta,
+        keyspace_id: u32,
         table_meta_data: Bytes,
         permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
@@ -1256,7 +1298,14 @@ impl EngineCore {
             Some(data_len),
         )?;
         let table_meta_file = Arc::new(meta_file);
-        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?)
+        Ok(IaFile::open(
+            id,
+            fm,
+            table_meta_file,
+            ia_mgr.clone(),
+            true,
+            keyspace_id,
+        )?)
     }
 
     fn try_open_local_auto_ia_file(
@@ -1264,6 +1313,7 @@ impl EngineCore {
         tag: ShardTag,
         id: u64,
         fm: &FileMeta,
+        keyspace_id: u32,
         use_direct_io: bool,
         io_type: IoType,
         current_ts: u64,
@@ -1273,8 +1323,15 @@ impl EngineCore {
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
     )> {
-        let ia_file =
-            self.try_open_local_ia_file(tag, id, fm, use_direct_io, io_type, tiny_meta)?;
+        let ia_file = self.try_open_local_ia_file(
+            tag,
+            id,
+            fm,
+            keyspace_id,
+            use_direct_io,
+            io_type,
+            tiny_meta,
+        )?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
@@ -1333,6 +1390,7 @@ impl EngineCore {
         &self,
         id: u64,
         fm: &FileMeta,
+        keyspace_id: u32,
         prepared: PreparedFileResult,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
@@ -1349,12 +1407,20 @@ impl EngineCore {
         };
         let ia_file = if table_meta_file.path().is_none() {
             let table_meta_data = table_meta_file.read_all()?;
-            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io, io_type)?
+            self.save_and_open_ia_file(
+                id,
+                fm,
+                keyspace_id,
+                table_meta_data,
+                None,
+                use_direct_io,
+                io_type,
+            )?
         } else {
             let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
                 unreachable!("ia_ctx should be enabled");
             };
-            IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true)?
+            IaFile::open(id, fm, table_meta_file, ia_mgr.clone(), true, keyspace_id)?
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
@@ -1422,6 +1488,9 @@ impl EngineCore {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {
+                panic!("Raft log segments are not kvengine files")
+            }
         }
     }
 
@@ -1950,6 +2019,7 @@ mod tests {
                             tag,
                             shard_id,
                             1, // shard_ver
+                            0, // keyspace_id
                             &file_ids,
                             &mut cs,
                             false, // use_direct_io

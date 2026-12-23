@@ -23,6 +23,7 @@ pub struct FixtureStorage {
     is_key_only: bool,
     load_commit_ts: bool,
     scanned_bytes: usize,
+    cacheable: bool,
 }
 
 impl FixtureStorage {
@@ -35,6 +36,7 @@ impl FixtureStorage {
             is_key_only: false,
             load_commit_ts: false,
             scanned_bytes: 0,
+            cacheable: false,
         }
     }
 
@@ -42,6 +44,12 @@ impl FixtureStorage {
     /// metadata.
     pub fn with_commit_ts(mut self, commit_ts: BTreeMap<Vec<u8>, u64>) -> Self {
         self.commit_ts = Arc::new(commit_ts);
+        self
+    }
+
+    /// Allows this fixture to produce cacheable responses.
+    pub fn with_cacheable_data(mut self) -> Self {
+        self.cacheable = true;
         self
     }
 }
@@ -154,7 +162,7 @@ impl super::Storage for FixtureStorage {
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
-        None
+        self.cacheable.then_some(false)
     }
 }
 

@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn test_weak_metrics_handle_recreates_removed_handle() {
-        let registry = create_keyspace_metrics("lazy-keyspace-metrics-recreate");
+        let registry = create_keyspace_metrics("lazy-keyspace-metrics-recreate", |_| None);
         let mut metrics = WeakKeyspaceMetricsHandle::new(registry.clone(), 1, identity_resolver());
         assert_eq!(metrics.keyspace_id(), 1);
 
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn test_weak_metrics_handle_follows_key_changes() {
-        let registry = create_keyspace_metrics("lazy-keyspace-metrics-key-change");
+        let registry = create_keyspace_metrics("lazy-keyspace-metrics-key-change", |_| None);
         let current_key = Arc::new(AtomicU32::new(1));
         let resolve_count = Arc::new(AtomicUsize::new(0));
         let resolver: KeyspaceMetricsKeyResolver = {
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn test_long_task_metrics_follow_keyspace_route_changes() {
         const NAME: &str = "task-metrics-route-change";
-        let registry = create_keyspace_metrics(NAME);
+        let registry = create_keyspace_metrics(NAME, |_| None);
         let current_route = Arc::new(AtomicU32::new(1));
         let resolver: KeyspaceMetricsKeyResolver = {
             let current_route = current_route.clone();
@@ -364,15 +364,21 @@ mod tests {
     #[test]
     fn test_task_metrics_cleanup_removes_suspended_task_series_and_recreates() {
         const NAME: &str = "task-metrics-cleanup";
-        // Seven generic series and one poll-CPU series per RPC task type are
-        // created eagerly. Heavy-codec series are created on observation.
-        const EAGER_SERIES: usize = 7 + RpcTaskMetricType::COUNT;
-        let registry = create_keyspace_metrics(NAME);
+        // Seven generic series and two stream poll-CPU series are created eagerly.
+        const EAGER_SERIES: usize = 7 + 2;
+        let registry = create_keyspace_metrics(NAME, |_| None);
         let mut pending = observer(&registry, 1);
         pending.on_poll_end(Duration::from_micros(1), Duration::from_micros(2), false);
         drop(observer(&registry, 2));
         assert_eq!(exported_keyspace_series(NAME, "1"), EAGER_SERIES);
         assert_eq!(exported_keyspace_series(NAME, "2"), EAGER_SERIES);
+        registry
+            .get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(1))
+            .observe_rpc_worker_poll_cpu_duration(
+                RpcTaskMetricType::RemoteCopDecode,
+                Duration::from_micros(3),
+            );
+        assert_eq!(exported_keyspace_series(NAME, "1"), EAGER_SERIES + 1);
         let now = crate::yatp_pool::now_coarse_secs() + 700;
         // A suspended task only keeps a weak handle, so both keyspaces are
         // removable.
@@ -407,7 +413,7 @@ mod tests {
     #[test]
     fn test_dispatch_wait_includes_first_dispatch_but_excludes_suspension_and_repolls() {
         const NAME: &str = "task-metrics-dispatch";
-        let registry = create_keyspace_metrics(NAME);
+        let registry = create_keyspace_metrics(NAME, |_| None);
         let mut observer = observer(&registry, 17);
         let first = Instant::now();
         observer.record_dispatch(Some(first), Some(Duration::from_millis(1)));
@@ -425,7 +431,7 @@ mod tests {
     #[test]
     fn test_completed_task_wall_time_sums_polls_and_excludes_suspension() {
         const NAME: &str = "task-metrics-active-wall";
-        let registry = create_keyspace_metrics(NAME);
+        let registry = create_keyspace_metrics(NAME, |_| None);
         let mut observer = observer(&registry, 17);
         let wall = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
             .with_label_values(&[NAME, "17"]);
@@ -448,7 +454,7 @@ mod tests {
     #[test]
     fn test_cancelled_task_keeps_poll_usage_without_completed_task_sample() {
         const NAME: &str = "task-metrics-cancelled";
-        let registry = create_keyspace_metrics(NAME);
+        let registry = create_keyspace_metrics(NAME, |_| None);
         let mut observer = observer(&registry, 17);
         observer.on_poll_end(Duration::from_micros(10), Duration::from_micros(30), false);
         drop(observer);

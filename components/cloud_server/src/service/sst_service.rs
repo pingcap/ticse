@@ -660,8 +660,19 @@ where
                 }
             };
             let detector =
-                DuplicateDetector::new(snapshot, start_key, end_key, min_commit_ts, key_only)
-                    .unwrap();
+                match DuplicateDetector::new(snapshot, start_key, end_key, min_commit_ts, key_only)
+                {
+                    Ok(detector) => detector,
+                    Err(err) => {
+                        let mut resp = DuplicateDetectResponse::default();
+                        resp.set_key_error(err.into());
+                        if let Err(e) = sink.send((resp, WriteFlags::default())).await {
+                            warn!("failed to send duplicate detect error"; "err" => %e);
+                        }
+                        let _ = sink.close().await;
+                        return;
+                    }
+                };
             for resp in detector {
                 if let Err(e) = sink
                     .send((resp, WriteFlags::default().buffer_hint(true)))

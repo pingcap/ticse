@@ -15,6 +15,7 @@ use tikv::{
         lock_manager::*,
         resolve::{Callback, StoreAddrResolver},
     },
+    storage::txn::InMemoryPessimisticLockSetting,
 };
 use tikv_util::config::ReadableDuration;
 
@@ -100,13 +101,12 @@ fn test_lock_manager_cfg_update() {
     cfg.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::millis(DEFAULT_TIMEOUT);
     cfg.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(DEFAULT_DELAY);
     cfg.pessimistic_txn.pipelined = false;
-    cfg.pessimistic_txn.in_memory = false;
     cfg.validate().unwrap();
     let (cfg_controller, waiter, deadlock, mut lock_mgr) = setup(cfg);
 
     // update of other module's config should not effect lock manager config
     cfg_controller
-        .update_config("raftstore.raft-log-gc-threshold", "2000")
+        .update_config("storage.enable-get-in-read-pool", "true")
         .unwrap();
     validate_waiter(&waiter, move |timeout: ReadableDuration| {
         assert_eq!(timeout.as_millis(), DEFAULT_TIMEOUT);
@@ -143,22 +143,29 @@ fn test_lock_manager_cfg_update() {
             .load(Ordering::SeqCst)
     );
 
-    // update in-memory
-    assert!(
-        !lock_mgr
-            .get_storage_dynamic_configs()
-            .in_memory_pessimistic_lock
-            .load(Ordering::SeqCst)
-    );
-    cfg_controller
-        .update_config("pessimistic-txn.in-memory", "true")
-        .unwrap();
-    assert!(
-        lock_mgr
-            .get_storage_dynamic_configs()
-            .in_memory_pessimistic_lock
-            .load(Ordering::SeqCst)
-    );
+    // Preserve explicit choices even when Auto has not enabled the fast path.
+    let setting = lock_mgr
+        .get_storage_dynamic_configs()
+        .in_memory_pessimistic_lock;
+    assert_eq!(setting.load(), InMemoryPessimisticLockSetting::Auto);
+    for enabled in [false, true] {
+        cfg_controller
+            .update_config("pessimistic-txn.in-memory", &enabled.to_string())
+            .unwrap();
+        assert_eq!(setting.load(), Some(enabled).into());
+        let current = cfg_controller.get_current();
+        assert_eq!(current.pessimistic_txn.in_memory, Some(enabled));
+        let persisted = TikvConfig::from_file(current.cfg_path.as_ref(), None).unwrap();
+        assert_eq!(persisted.pessimistic_txn.in_memory, Some(enabled));
+    }
+
+    // Removing the field and reloading restores Auto on the same shared object.
+    let mut current = cfg_controller.get_current();
+    current.pessimistic_txn.in_memory = None;
+    current.write_to_file(&current.cfg_path).unwrap();
+    cfg_controller.update_from_toml_file().unwrap();
+    assert_eq!(setting.load(), InMemoryPessimisticLockSetting::Auto);
+    assert_eq!(cfg_controller.get_current().pessimistic_txn.in_memory, None);
 
     // update wake-up-delay-duration
     assert_eq!(

@@ -1,7 +1,12 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp, collections::HashSet, convert::TryFrom};
+use std::{
+    cmp,
+    collections::{HashMap, HashSet},
+    convert::TryFrom,
+    sync::Arc,
+};
 
 use api_version;
 use bytes::Bytes;
@@ -22,6 +27,7 @@ use crate::{
         ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
         flush_engine_metrics,
     },
+    shard::load_bool,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
 
@@ -144,6 +150,10 @@ pub struct ObsoleteFileBuckets {
     pub overlap: [u64; 7],
 }
 
+/// IA files of a shard, each with the share of its size that counts toward
+/// the shard's keyspace IA size.
+pub type IaFileSizes = Arc<[(u64 /* file_id */, u64 /* size */)]>;
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
@@ -156,6 +166,12 @@ pub(crate) struct ShardStoreUsageStats {
     /// Physical size of vector index files.
     pub vector_size: u64,
     pub ia: StorageClassStats,
+    /// This shard's share of its keyspace IA size: IA row data plus columnar,
+    /// vector index and FTS files.
+    pub keyspace_ia_size: u64,
+    /// The files that make up `keyspace_ia_size`, kept only with keyspace
+    /// isolation.
+    pub keyspace_ia_files: IaFileSizes,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub(crate) engine_metrics: EngineMetricsStats,
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -274,6 +290,13 @@ pub struct StoreUsageStats {
     /// Unique when summed across stores.
     pub leader_vector_size: u64,
     pub ia: StorageClassStats,
+    /// IA-backed data size of every keyspace on this store: IA row data plus
+    /// columnar, vector index and FTS files.
+    pub ia_data_size_by_keyspace: HashMap<u32, u64>,
+    /// IA files of every keyspace on this store, one list per shard.
+    pub ia_files_by_keyspace: HashMap<u32, Vec<IaFileSizes>>,
+    /// A split or removal invalidated the shard list during collection.
+    pub(crate) incomplete_shard_sample: bool,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     // Live engine state sampled during collection; never cached per shard.
@@ -472,8 +495,13 @@ impl super::Engine {
 
         for id_ver in self.get_all_shard_id_vers() {
             let Some(shard) = self.get_shard(id_ver.id) else {
+                store_stats.incomplete_shard_sample = true;
                 continue;
             };
+            // A refreshed child can reuse the old ID while its sibling is
+            // absent from the enumerated list. Keep reporting other metrics.
+            store_stats.incomplete_shard_sample |=
+                shard.ver != id_ver.ver || load_bool(&shard.split_parent);
             let data = shard.get_data();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
 
@@ -483,6 +511,17 @@ impl super::Engine {
                 .merge_cached_file_stats(&cached_stats.engine_metrics);
             store_stats.row_size += cached_stats.row_size;
             store_stats.ia.merge(&cached_stats.ia);
+            if cached_stats.keyspace_ia_size > 0 {
+                *store_stats
+                    .ia_data_size_by_keyspace
+                    .entry(shard.keyspace_id)
+                    .or_default() += cached_stats.keyspace_ia_size;
+                store_stats
+                    .ia_files_by_keyspace
+                    .entry(shard.keyspace_id)
+                    .or_default()
+                    .push(cached_stats.keyspace_ia_files.clone());
+            }
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
                     store_stats.cf_level_sizes[cf][level] += cached_stats.cf_level_sizes[cf][level];
@@ -551,7 +590,8 @@ impl super::Engine {
                 let pending_ops = shard.pending_ops.read().unwrap();
                 (
                     !pending_ops.del_prefixes.is_empty(),
-                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
+                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                        .expect("check destroy-range readiness"),
                 )
             };
             store_stats.num_has_del_prefixes_shards += usize::from(has_del_prefixes);
@@ -593,6 +633,10 @@ impl super::Engine {
                 .with_label_values(&[label])
                 .set(obsolete.overlap[i] as i64);
         }
+        // Synchronize with removal/enqueue so a just-removed shard's charge
+        // is visible even when it was absent from the live scan above.
+        store_stats.mem_tables_memory_usage +=
+            self.retired_files.lock().unwrap().memory_usage.used();
         store_stats.open_files = self.fd_cache.size() as i64;
         flush_engine_metrics(&store_stats);
         store_stats
@@ -1074,6 +1118,7 @@ pub struct LevelStatsLite {
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
+    pub lv2plus_latest_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
@@ -1121,7 +1166,28 @@ impl CachedFileMetrics {
     }
 }
 
+/// GC inputs for a single WRITE_CF L2+ layout.
+pub(crate) struct LevelGcStats {
+    pub max_ts: u64,
+    pub latest_tombs: u64,
+    pub entries: u64,
+    pub old_bytes: u64,
+    pub bytes: u64,
+    pub has_obsolete_entries: bool,
+}
+
 impl LevelStatsLite {
+    pub(crate) fn lv2plus_gc_stats(&self) -> LevelGcStats {
+        LevelGcStats {
+            max_ts: self.lv2plus_max_ts,
+            latest_tombs: self.lv2plus_latest_tombs,
+            entries: self.lv2plus_entries_write_cf,
+            old_bytes: self.lv2plus_old_data_size,
+            bytes: self.lv2plus_data_size,
+            has_obsolete_entries: self.lv2plus_tombs != 0 || self.lv2plus_old_entries != 0,
+        }
+    }
+
     pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
         self.data_size += other.data_size;
         self.blob_size += other.blob_size;
@@ -1133,6 +1199,7 @@ impl LevelStatsLite {
             self.ia_num_tables += other.ia_num_tables;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_latest_tombs += other.lv2plus_latest_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
@@ -1470,7 +1537,8 @@ impl super::Shard {
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
             has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
-            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
+            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                .expect("check destroy-range readiness"),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction
                 != MajorCompactionType::Disable,

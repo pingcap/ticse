@@ -28,7 +28,7 @@ use tikv::{
     storage::{
         Statistics,
         config::StorageRuntimeConfig,
-        kv::{Engine, SnapContext},
+        kv::{Engine, SnapContext, Snapshot},
         mvcc::Error as MvccError,
         txn::{CloudStore, EntryBatch, Error as TxnError, TxnEntryScanner, TxnEntryStore},
     },
@@ -322,7 +322,7 @@ impl BackupRange {
             .with_label_values(&["snapshot"])
             .observe(start_snapshot.saturating_elapsed().as_secs_f64());
         let cloud_store = CloudStore::new(
-            snapshot,
+            snapshot.get_kvengine_snap().unwrap().clone(),
             backup_ts.into_inner(),
             Default::default(),
             Default::default(),
@@ -430,6 +430,11 @@ pub struct ConfigManager(Arc<RwLock<BackupConfig>>);
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: online_config::ConfigChange) -> online_config::Result<()> {
         self.0.write().unwrap().update(change)
+    }
+
+    fn dry_run(&self, change: &online_config::ConfigChange) -> online_config::ConfigChange {
+        // Backup tasks and the soft limit refresh read the shared config.
+        change.clone()
     }
 }
 
