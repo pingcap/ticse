@@ -4816,7 +4816,6 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
             return Ok((0, true));
         }
         let mut total_read_rows = 0;
-        let mut segment_block = Block::new(&self.schema);
         loop {
             if self.current_segment.is_none() && !self.build_next_segment().await? {
                 return Ok((total_read_rows, total_read_rows == 0));
@@ -4832,17 +4831,16 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
                         .await?
                 }
                 ColumnarPackReadSegmentKind::Normal => {
-                    segment_block.reset();
-                    let (read_rows, drained) = self
-                        .normal_reader
+                    // The MVCC reader resets its destination and budgets a fresh
+                    // block. Return any accumulated rows before consuming this segment.
+                    if total_read_rows > 0 {
+                        return Ok((total_read_rows, false));
+                    }
+                    self.normal_reader
                         .as_mut()
                         .unwrap()
-                        .try_read_block(&mut segment_block, remaining_limit)
-                        .await?;
-                    if read_rows > 0 {
-                        block.append(&segment_block, 0, read_rows);
-                    }
-                    (read_rows, drained)
+                        .try_read_block(block, remaining_limit)
+                        .await?
                 }
             };
             if read_rows > 0 {
@@ -5214,7 +5212,17 @@ impl ColumnarCleanTableReader {
             }
             self.inited = true;
         }
-        let read_rows = min(limit, self.row_end - self.row_idx);
+        let mut read_rows = min(limit, self.row_end - self.row_idx);
+        // Packs can end at different rows. Plan a common prefix against the
+        // accumulated block before appending placeholders or consuming values.
+        for (reader, to) in self.columns_readers.iter_mut().zip(&block.columns) {
+            if to.fixed_size == 0 {
+                read_rows = reader.fitting_rows_in_pack(to, read_rows).await?;
+                if read_rows == 0 {
+                    return Ok((0, false));
+                }
+            }
+        }
         append_dummy_handle_versions(&self.schema, block, read_rows);
         for (idx, col_reader) in self.columns_readers.iter_mut().enumerate() {
             let (col_read_rows, col_is_skipped, _) =
