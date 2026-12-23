@@ -11,7 +11,6 @@ use std::{
 use cdc::{CdcObserver, Delegate, Task, Validate, recv_timeout};
 use cloud_server::CdcCreationContext;
 use concurrency_manager::ConcurrencyManager;
-use crossbeam::atomic::AtomicCell;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{
     CallOption, ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, ClientUnaryReceiver,
@@ -520,7 +519,7 @@ impl TestSuiteBuilder {
                 env,
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
-                Arc::new(AtomicCell::new(
+                Arc::new(crossbeam::atomic::AtomicCell::new(
                     cluster.cfg.raft_store.local_file_gc_timeout.0,
                 )),
             );
