@@ -428,6 +428,15 @@ impl ColumnarTableBuilder {
         }
     }
 
+    /// Make the current handle pack the last one in this table. Even after
+    /// filtering leaves a short block, `append_handle` must stop at the first
+    /// different handle so the caller can start a new file there.
+    pub(crate) fn finish_at_next_handle(&mut self) {
+        let rows = self.handle_builder.pack_buffer.length();
+        debug_assert!(rows > 0);
+        self.handle_builder.pack_max_row_count = rows;
+    }
+
     pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
         let (end_offset, finish_pack) =
             self.handle_builder

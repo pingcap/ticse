@@ -86,8 +86,8 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_int_handle_range,
-            is_virtual_generated_column,
+            GLOBAL_COMMON_HANDLE_END, MAX_COLUMNAR_LEVEL, RowToColumnarReader,
+            decode_int_handle_range, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -7528,7 +7528,21 @@ async fn compact_table_for_columnar(
     while res > 0 {
         block_offset = tbl_builder.append_block(&block, block_offset);
         let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
+        let block_consumed = block_offset == block.length();
+        if block_consumed {
+            block.reset();
+            block_offset = 0;
+            res = reader
+                .read_block(&mut block, columnar_config.pack_max_row_count)
+                .await?;
+        }
         if estimated_size > columnar_config.max_columnar_table_size {
+            // A variable-width pack can fill the file at a block boundary.
+            // The next block may still contain older versions of the same L2 key.
+            if target_lvl == MAX_COLUMNAR_LEVEL as u32 && block_consumed && res > 0 {
+                tbl_builder.finish_at_next_handle();
+                continue;
+            }
             output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
             file_builder.add_table(tbl_builder);
             *cnt += 1;
@@ -7549,15 +7563,6 @@ async fn compact_table_for_columnar(
                 file_builder.file_id,
                 target_lvl,
             );
-        }
-        if block_offset < block.length() {
-            res = block.length() - block_offset;
-        } else {
-            block.reset();
-            block_offset = 0;
-            res = reader
-                .read_block(&mut block, columnar_config.pack_max_row_count)
-                .await?;
         }
     }
     if !tbl_builder.is_empty() {
