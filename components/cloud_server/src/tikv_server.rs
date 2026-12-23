@@ -1174,7 +1174,7 @@ impl TikvServer {
                 server.env(),
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
-                node.mut_raft_batch_system().local_file_gc_lifetime(),
+                node.mut_raft_batch_system().local_file_gc_timeout(),
             );
             #[cfg(feature = "testexport")]
             if let Some(on_cdc_creation) = self.test_export.on_cdc_creation.take() {

@@ -9,10 +9,11 @@ use std::{
     fs::Metadata,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use collections::HashSet;
+use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use kvengine::{
     BLOB_FILE_SUFFIX, COLUMNAR_FILE_SUFFIX, IoContext, LOCK_FILE_SUFFIX, SCHEMA_FILE_SUFFIX,
@@ -31,10 +32,7 @@ use tikv_util::{
     worker::{LazyWorker, Runnable, RunnableWithTimer},
 };
 
-use crate::store::{
-    Config,
-    worker::{LocalFileGcLifetime, metrics::*},
-};
+use crate::store::{Config, worker::metrics::*};
 #[derive(Debug)]
 pub enum GcTask {
     Gc,
@@ -107,70 +105,18 @@ pub struct CollectFileIds {
     pub skip_gc_file_ids: HashSet<u64>,
 }
 
-/// Decides when a configured local file lifetime becomes the one GC enforces,
-/// and publishes it to readers through [`LocalFileGcLifetime`].
-///
-/// Both directions reach readers when the GC worker observes the new config at
-/// the start of a pass. A longer lifetime is published by the first pass that
-/// enforces it, after every pass that used the shorter one has finished. A
-/// shorter lifetime is published by the pass that observes it, but enforced
-/// only by a pass that starts at least a third of it after the publication.
-/// That leaves reader batches that passed their deadline check under the
-/// longer lifetime the same margin they would have under the shorter one.
-struct EnforcedLifetime {
-    enforced: Duration,
-    /// A shorter lifetime that is already published and is enforced from the
-    /// first pass that starts at or after the given instant. Repeated
-    /// observations of the same lifetime keep the instant, so unrelated
-    /// rfstore config updates cannot postpone the enforcement.
-    pending_decrease: Option<(Duration, StdInstant)>,
-    published: Arc<LocalFileGcLifetime>,
-}
-
-impl EnforcedLifetime {
-    fn new(lifetime: Duration, published: Arc<LocalFileGcLifetime>) -> Self {
-        published.publish(lifetime);
-        Self {
-            enforced: lifetime,
-            pending_decrease: None,
-            published,
-        }
-    }
-
-    /// Called at the start of each GC pass with the configured lifetime if the
-    /// rfstore config changed. Returns the lifetime the pass enforces.
-    fn begin_pass(&mut self, configured: Option<Duration>, pass_start: StdInstant) -> Duration {
-        if let Some(configured) = configured {
-            if configured >= self.enforced {
-                self.enforced = configured;
-                self.pending_decrease = None;
-                self.published.publish(configured);
-            } else if self.pending_decrease.map(|(lifetime, _)| lifetime) != Some(configured) {
-                self.published.publish(configured);
-                // Start the grace only after readers can see the decrease.
-                let published_at = StdInstant::now();
-                self.pending_decrease = Some((configured, published_at + configured / 3));
-            }
-        }
-        if let Some((lifetime, enforce_at)) = self.pending_decrease {
-            if pass_start >= enforce_at {
-                self.enforced = lifetime;
-                self.pending_decrease = None;
-            }
-        }
-        self.enforced
-    }
-}
-
 /// The GC worker periodically removes unused local files to release storage
 /// resources.
 pub struct GcRunner {
     kv: kvengine::Engine,
     ia_gc_runner: Option<IaGcRunner>,
     importer: Option<Arc<SstImporter>>,
-    /// The lifetime enforced by the current pass.
+    /// The local file lifetime that GC enforces.
     timeout: Duration,
-    lifetime: EnforcedLifetime,
+    /// The lifetime that new readers of retired local files may rely on.
+    published_timeout: Arc<AtomicCell<Duration>>,
+    /// When a decrease was published, until GC enforces it.
+    decrease_published_at: Option<Instant>,
     cfg_tracker: Option<Tracker<Config>>,
     retired_files: VecDeque<(Instant, Box<[u64]>)>,
 }
@@ -179,24 +125,11 @@ impl Runnable for GcRunner {
     type Task = GcTask;
 
     fn run(&mut self, task: GcTask) {
+        self.update_timeout();
+
         if matches!(task, GcTask::CollectRetiredFiles) {
-            // Only full passes observe, publish and enforce config changes, so
-            // a collection between passes expires retired IDs with the
-            // lifetime the last full pass enforced.
             self.collect_retired_files();
             return;
-        }
-
-        let configured = self
-            .cfg_tracker
-            .as_mut()
-            .and_then(|tracker| tracker.any_new().map(|c| c.local_file_gc_timeout.0));
-        let timeout = self.lifetime.begin_pass(configured, StdInstant::now());
-        if timeout != self.timeout {
-            self.timeout = timeout;
-            if let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() {
-                ia_gc_runner.set_meta_lifetime(ReadableDuration(self.timeout));
-            }
         }
 
         if let Err(err) = self.gc_kv_files() {
@@ -232,30 +165,28 @@ impl GcRunner {
         importer: Option<Arc<SstImporter>>,
         timeout: Duration,
     ) -> Self {
-        let lifetime = Arc::new(LocalFileGcLifetime::new(timeout));
-        Self::new_impl(kv, importer, timeout, lifetime, None)
+        let published_timeout = Arc::new(AtomicCell::new(timeout));
+        Self::new_impl(kv, importer, published_timeout, None)
     }
 
-    /// Creates a runner that follows online changes of
-    /// `local_file_gc_timeout` and publishes the lifetime it enforces to
-    /// `lifetime`.
+    /// Starts with the lifetime in `published_timeout` and publishes later
+    /// changes from `cfg_tracker` through it.
     pub fn new_with_tracker(
         kv: kvengine::Engine,
         importer: Option<Arc<SstImporter>>,
-        timeout: Duration,
-        lifetime: Arc<LocalFileGcLifetime>,
+        published_timeout: Arc<AtomicCell<Duration>>,
         cfg_tracker: Tracker<Config>,
     ) -> Self {
-        Self::new_impl(kv, importer, timeout, lifetime, Some(cfg_tracker))
+        Self::new_impl(kv, importer, published_timeout, Some(cfg_tracker))
     }
 
     fn new_impl(
         kv: kvengine::Engine,
         importer: Option<Arc<SstImporter>>,
-        timeout: Duration,
-        lifetime: Arc<LocalFileGcLifetime>,
+        published_timeout: Arc<AtomicCell<Duration>>,
         cfg_tracker: Option<Tracker<Config>>,
     ) -> Self {
+        let timeout = published_timeout.load();
         let ia_gc_runner = match kv.ia_ctx() {
             IaCtx::Enabled(ia_mgr, meta_paths) => {
                 let config = ia_gc_config_for_timeout(timeout);
@@ -269,9 +200,49 @@ impl GcRunner {
             ia_gc_runner,
             importer,
             timeout,
-            lifetime: EnforcedLifetime::new(timeout, lifetime),
+            published_timeout,
+            decrease_published_at: None,
             cfg_tracker,
             retired_files: VecDeque::new(),
+        }
+    }
+
+    /// Applies a config change between tasks, so no task sees two lifetimes.
+    ///
+    /// A reader takes the published lifetime once, when it starts, and must
+    /// finish within it. GC therefore never enforces a lifetime shorter than
+    /// one that a running reader may have taken:
+    /// - An increase is enforced and published at once. Tasks that used the
+    ///   shorter lifetime have finished.
+    /// - A decrease is published at once, but enforced only after the old
+    ///   lifetime has passed, when all readers that took a longer one are done.
+    fn update_timeout(&mut self) {
+        let new_timeout = self
+            .cfg_tracker
+            .as_mut()
+            .and_then(|tracker| tracker.any_new().map(|c| c.local_file_gc_timeout.0));
+        if let Some(new_timeout) = new_timeout {
+            if new_timeout >= self.timeout {
+                self.enforce_timeout(new_timeout);
+                self.published_timeout.store(new_timeout);
+            } else if new_timeout != self.published_timeout.load() {
+                self.published_timeout.store(new_timeout);
+                self.decrease_published_at = Some(Instant::now());
+            }
+        }
+        if self
+            .decrease_published_at
+            .is_some_and(|at| at.saturating_elapsed() >= self.timeout)
+        {
+            self.enforce_timeout(self.published_timeout.load());
+        }
+    }
+
+    fn enforce_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        self.decrease_published_at = None;
+        if let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() {
+            ia_gc_runner.set_meta_lifetime(ReadableDuration(timeout));
         }
     }
 
@@ -314,7 +285,6 @@ impl GcRunner {
         LOCAL_FILES
             .set((collect_fs_files.normal_files.len() + collect_fs_files.txn_files.len()) as i64);
 
-        fail_point!("gc_kv_files_before_collect_file_ids");
         let mut collect_file_ids = self.collect_file_ids()?;
         // Collect live references before retirement records to cover concurrent
         // removal.
@@ -903,143 +873,6 @@ mod tests {
 
     use super::*;
 
-    const SHORT: Duration = Duration::from_secs(30);
-    const LONG: Duration = Duration::from_secs(90);
-
-    fn enforced_lifetime(lifetime: Duration) -> (EnforcedLifetime, Arc<LocalFileGcLifetime>) {
-        let published = Arc::new(LocalFileGcLifetime::new(lifetime));
-        (
-            EnforcedLifetime::new(lifetime, published.clone()),
-            published,
-        )
-    }
-
-    #[test]
-    fn test_lifetime_increase_is_published_when_the_pass_enforces_it() {
-        let (mut lifetime, published) = enforced_lifetime(SHORT);
-        let pass_start = StdInstant::now();
-        let before_pass = pass_start - Duration::from_millis(1);
-
-        assert_eq!(lifetime.begin_pass(Some(LONG), pass_start), LONG);
-        assert_eq!(published.min_since(before_pass), SHORT);
-        std::thread::sleep(Duration::from_millis(1));
-        assert_eq!(published.min_since(StdInstant::now()), LONG);
-    }
-
-    #[test]
-    fn test_lifetime_decrease_is_published_at_once_and_enforced_later() {
-        let (mut lifetime, published) = enforced_lifetime(LONG);
-        let now = StdInstant::now();
-        let grace = SHORT / 3;
-
-        assert_eq!(lifetime.begin_pass(Some(SHORT), now), LONG);
-        assert_eq!(published.min_since(now), SHORT);
-        assert_eq!(lifetime.begin_pass(None, now + grace / 2), LONG);
-        assert_eq!(
-            lifetime.begin_pass(None, now + grace + Duration::from_secs(1)),
-            SHORT
-        );
-    }
-
-    #[test]
-    fn test_lifetime_decrease_grace_starts_at_publication() {
-        let (mut lifetime, _) = enforced_lifetime(LONG);
-        let grace = SHORT / 3;
-        // The pass sampled its start long before it published the decrease.
-        let stale_pass_start = StdInstant::now()
-            .checked_sub(grace * 2)
-            .expect("test needs a monotonic clock older than the grace");
-
-        assert_eq!(lifetime.begin_pass(Some(SHORT), stale_pass_start), LONG);
-        // The next pass starts right after the publication and must keep the
-        // longer lifetime for the whole grace.
-        assert_eq!(lifetime.begin_pass(None, StdInstant::now()), LONG);
-    }
-
-    #[test]
-    fn test_unrelated_config_updates_do_not_postpone_decrease() {
-        let (mut lifetime, _) = enforced_lifetime(LONG);
-        let now = StdInstant::now();
-        let after_grace = now + SHORT / 3 + Duration::from_secs(1);
-
-        assert_eq!(lifetime.begin_pass(Some(SHORT), now), LONG);
-        // Another rfstore setting changed, so the same lifetime is observed
-        // again before and after the grace.
-        assert_eq!(lifetime.begin_pass(Some(SHORT), now + SHORT / 6), LONG);
-        assert_eq!(lifetime.begin_pass(Some(SHORT), after_grace), SHORT);
-        assert_eq!(lifetime.begin_pass(Some(SHORT), after_grace), SHORT);
-    }
-
-    #[test]
-    fn test_lifetime_increase_cancels_pending_decrease() {
-        let (mut lifetime, _) = enforced_lifetime(LONG);
-        let now = StdInstant::now();
-
-        assert_eq!(lifetime.begin_pass(Some(SHORT), now), LONG);
-        assert_eq!(lifetime.begin_pass(Some(LONG), now), LONG);
-        assert_eq!(lifetime.begin_pass(None, now + LONG), LONG);
-    }
-
-    #[test]
-    fn test_retired_file_gc_keeps_enforced_lifetime_until_decrease_grace_ends() {
-        let (engine, _) = kvengine::test_engine::new_test_engine();
-        kvengine::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
-        let path = engine.opts.local_dirs[0].join(kvengine::new_sst_filename(9001));
-        fs::write(&path, b"file").unwrap();
-        fs::File::open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-            .unwrap();
-        let mut config = Config::default();
-        config.local_file_gc_timeout = ReadableDuration(LONG);
-        let config = Arc::new(tikv_util::config::VersionTrack::new(config));
-        let published = Arc::new(LocalFileGcLifetime::new(LONG));
-        let mut gc = GcRunner::new_with_tracker(
-            engine.engine.clone(),
-            None,
-            LONG,
-            published.clone(),
-            config.clone().tracker("gc-runner".into()),
-        );
-
-        // Retire the file with an age between the short and long lifetimes.
-        engine.remove_shard(1);
-        gc.run(GcTask::CollectRetiredFiles);
-        gc.retired_files.front_mut().unwrap().0 -= SHORT + Duration::from_secs(1);
-        config
-            .update(|c| -> Result<(), ()> {
-                c.local_file_gc_timeout = ReadableDuration(SHORT);
-                Ok(())
-            })
-            .unwrap();
-
-        // A collection between full passes neither observes nor enforces the
-        // decrease.
-        gc.run(GcTask::CollectRetiredFiles);
-        assert_eq!(gc.timeout, LONG);
-        assert_eq!(gc.retired_files.len(), 1);
-        assert_eq!(published.min_since(StdInstant::now()), LONG);
-
-        // The full pass publishes the decrease but keeps the retired ID and
-        // the file during the grace.
-        gc.run(GcTask::Gc);
-        assert_eq!(published.min_since(StdInstant::now()), SHORT);
-        assert_eq!(gc.timeout, LONG);
-        assert_eq!(gc.retired_files.len(), 1);
-        assert!(path.exists());
-        gc.run(GcTask::CollectRetiredFiles);
-        assert_eq!(gc.retired_files.len(), 1);
-
-        // Once the grace has passed, the next full pass enforces the decrease
-        // and the expired retirement no longer protects the file.
-        let (_, enforce_at) = gc.lifetime.pending_decrease.as_mut().unwrap();
-        *enforce_at = StdInstant::now();
-        gc.run(GcTask::Gc);
-        assert_eq!(gc.timeout, SHORT);
-        assert!(gc.retired_files.is_empty());
-        assert!(!path.exists());
-    }
-
     #[test]
     fn test_retired_file_gc_expires_batches_when_directory_scan_fails() {
         let (engine, _) = kvengine::test_engine::new_test_engine();
@@ -1093,6 +926,64 @@ mod tests {
         gc.run(GcTask::Gc);
         assert!(!path.exists());
         assert!(gc.retired_files.is_empty());
+    }
+
+    #[test]
+    fn test_gc_publishes_decrease_before_enforcing_it() {
+        const LONG: Duration = Duration::from_secs(1800);
+        const MIDDLE: Duration = Duration::from_secs(1200);
+        const SHORT: Duration = Duration::from_secs(600);
+        let (engine, _) = kvengine::test_engine::new_test_engine();
+        let mut config = Config::default();
+        config.local_file_gc_timeout = ReadableDuration(SHORT);
+        let config = Arc::new(tikv_util::config::VersionTrack::new(config));
+        let published = Arc::new(AtomicCell::new(SHORT));
+        let mut gc = GcRunner::new_with_tracker(
+            engine.engine.clone(),
+            None,
+            published.clone(),
+            config.clone().tracker("gc-runner".into()),
+        );
+        let set_timeout = |timeout| {
+            config
+                .update(|c| -> Result<(), ()> {
+                    c.local_file_gc_timeout = ReadableDuration(timeout);
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let mut run = |elapsed: Duration| {
+            if let Some(at) = gc.decrease_published_at.as_mut() {
+                *at -= elapsed;
+            }
+            gc.run(GcTask::CollectRetiredFiles);
+            (gc.timeout, published.load())
+        };
+
+        // An increase is not visible to readers before GC enforces it.
+        set_timeout(LONG);
+        assert_eq!(published.load(), SHORT);
+        assert_eq!(run(Duration::ZERO), (LONG, LONG));
+
+        // A decrease reaches new readers at once. GC keeps the old lifetime for
+        // running readers, and an unrelated config update does not extend it.
+        set_timeout(SHORT);
+        assert_eq!(run(Duration::ZERO), (LONG, SHORT));
+        set_timeout(SHORT);
+        assert_eq!(run(LONG / 2), (LONG, SHORT));
+
+        // Another decrease starts the wait again.
+        set_timeout(MIDDLE);
+        assert_eq!(run(LONG / 2), (LONG, MIDDLE));
+        assert_eq!(run(LONG / 2), (LONG, MIDDLE));
+        assert_eq!(run(LONG / 2), (MIDDLE, MIDDLE));
+
+        // An increase cancels a pending decrease.
+        set_timeout(SHORT);
+        assert_eq!(run(Duration::ZERO), (MIDDLE, SHORT));
+        set_timeout(LONG);
+        assert_eq!(run(Duration::ZERO), (LONG, LONG));
+        assert_eq!(run(LONG), (LONG, LONG));
     }
 
     #[test]

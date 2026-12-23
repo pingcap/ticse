@@ -33,10 +33,7 @@ use online_config::{ConfigChange, OnlineConfig};
 use pd_client::PdClient;
 use raftstore::coprocessor::{CmdBatch, ObserveId};
 use resolved_ts::{LeadershipResolver, resolve_by_raft};
-use rfstore::{
-    router::CdcHandle,
-    store::{LocalFileGcLifetime, StoreRegionMeta},
-};
+use rfstore::{router::CdcHandle, store::StoreRegionMeta};
 use security::SecurityManager;
 use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
@@ -564,9 +561,8 @@ pub struct Endpoint<T, S> {
     fetch_speed_limiter: Limiter,
     max_scan_batch_bytes: usize,
     max_scan_batch_size: usize,
-    /// The local file lifetime enforced by the GC worker, from which
-    /// incremental scans derive their timeouts.
-    local_file_gc_lifetime: Arc<LocalFileGcLifetime>,
+    /// The live local file GC timeout, which bounds incremental scans.
+    local_file_gc_timeout: Arc<AtomicCell<Duration>>,
     sink_memory_quota: Arc<MemoryQuota>,
 
     old_value_cache: OldValueCache,
@@ -594,7 +590,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
         sink_memory_quota: Arc<MemoryQuota>,
-        local_file_gc_lifetime: Arc<LocalFileGcLifetime>,
+        local_file_gc_timeout: Arc<AtomicCell<Duration>>,
     ) -> Endpoint<T, S> {
         let workers = Builder::new_multi_thread()
             .thread_name("cdcwkr")
@@ -671,7 +667,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter,
             max_scan_batch_bytes,
             max_scan_batch_size,
-            local_file_gc_lifetime,
+            local_file_gc_timeout,
             sink_memory_quota,
 
             old_value_cache,
@@ -1132,7 +1128,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
             fetch_speed_limiter: self.fetch_speed_limiter.clone(),
             max_scan_batch_bytes: self.max_scan_batch_bytes,
             max_scan_batch_size: self.max_scan_batch_size,
-            local_file_gc_lifetime: self.local_file_gc_lifetime.clone(),
+            local_file_gc_timeout: self.local_file_gc_timeout.clone(),
 
             ts_filter_ratio: self.config.incremental_scan_ts_filter_ratio,
             filter_loop,
@@ -1703,7 +1699,7 @@ pub mod tests {
             env,
             security_mgr,
             memory_quota,
-            Arc::new(LocalFileGcLifetime::new(
+            Arc::new(AtomicCell::new(
                 rfstore::store::Config::default().local_file_gc_timeout.0,
             )),
         );
