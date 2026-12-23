@@ -959,6 +959,7 @@ impl<E: Engine> Endpoint<E> {
         is_streaming: bool,
         dag_paging: DagPaging,
         max_resp_size: u64,
+        worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(
@@ -970,6 +971,7 @@ impl<E: Engine> Endpoint<E> {
                     is_streaming,
                     dag_paging,
                     max_resp_size,
+                    worker_addr,
                 )
             },
             Err(box_err!(
@@ -989,6 +991,7 @@ impl<E: Engine> Endpoint<E> {
         is_streaming: bool,
         dag_paging: DagPaging,
         max_resp_size: u64,
+        worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         // Filter before constructing ReqContext, checking memory locks, or
         // serializing the request for remote execution. Keep this request's
@@ -1004,17 +1007,14 @@ impl<E: Engine> Endpoint<E> {
         // settings when the corresponding read operation starts.
         let storage_runtime_config = self.storage_runtime_config.clone();
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
-        let cop_req = if self
-            .remote_ctx
-            .as_ref()
-            .and_then(RemoteContext::active_worker_addr)
-            .is_some()
-            && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
-        {
-            req.write_to_bytes().unwrap()
-        } else {
-            Vec::default()
-        };
+        let remote =
+            worker_addr.and_then(|url| self.remote_ctx.clone().map(|context| (context, url)));
+        let cop_req =
+            if remote.is_some() && matches!(req.get_tp(), REQ_TYPE_ANALYZE | REQ_TYPE_CHECKSUM) {
+                req.write_to_bytes().unwrap()
+            } else {
+                Vec::default()
+            };
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -1067,7 +1067,7 @@ impl<E: Engine> Endpoint<E> {
                 let lazy_remote_pattern = remote_ctx
                     .as_ref()
                     .filter(|ctx| {
-                        ctx.cop_worker_provider
+                        ctx.remote_worker_provider
                             .get(context.get_keyspace_id(), 0)
                             .is_some()
                     })
@@ -1323,11 +1323,12 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let (remote_ctx, worker_url) = remote.unzip();
                 let remote_req = RemoteRequest {
                     cop_req,
+                    worker_url: worker_url.unwrap_or_default(),
                     ..Default::default()
                 };
-                let remote_ctx = self.remote_ctx.clone();
                 let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new_with_quota(
@@ -1374,11 +1375,12 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let (remote_ctx, worker_url) = remote.unzip();
                 let remote_req = RemoteRequest {
                     cop_req,
+                    worker_url: worker_url.unwrap_or_default(),
                     ..Default::default()
                 };
-                let remote_ctx = self.remote_ctx.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     checksum::ChecksumContext::new(
                         checksum,
@@ -2063,7 +2065,14 @@ impl<E: Engine> Endpoint<E> {
         } else {
             DagPaging::Disabled
         };
-        let result_of_batch = self.process_batch_tasks(&mut req, &peer);
+        let worker_addr = if matches!(req.get_tp(), REQ_TYPE_ANALYZE | REQ_TYPE_CHECKSUM) {
+            self.remote_ctx
+                .as_ref()
+                .and_then(RemoteContext::active_worker_addr)
+        } else {
+            None
+        };
+        let result_of_batch = self.process_batch_tasks(&mut req, &peer, worker_addr.clone());
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
             tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2075,6 +2084,7 @@ impl<E: Engine> Endpoint<E> {
                 false,
                 dag_paging,
                 self.max_resp_size.load(Ordering::Relaxed),
+                worker_addr,
             )
             .map(|r| self.handle_unary_request(r));
         async move {
@@ -2121,6 +2131,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
+        worker_addr: Option<Arc<str>>,
     ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
@@ -2144,6 +2155,7 @@ impl<E: Engine> Endpoint<E> {
                 false,
                 DagPaging::Disabled,
                 self.max_resp_size.load(Ordering::Relaxed),
+                worker_addr.clone(),
             );
             let mut response = coppb::StoreBatchTaskResponse::new();
             response.set_task_id(task_id);
@@ -2398,6 +2410,7 @@ impl<E: Engine> Endpoint<E> {
                 true,
                 DagPaging::Enabled,
                 max_resp_size,
+                None,
             )
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
 
@@ -6157,7 +6170,14 @@ mod tests {
         req.mut_context().mut_resolved_locks().push(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, DagPaging::Enabled, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req,
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+                None,
+            )
             .unwrap();
         assert_eq!(
             parsed.req_ctx.bypass_locks,
@@ -6714,6 +6734,7 @@ mod tests {
                 false,
                 DagPaging::Enabled,
                 u64::MAX,
+                None,
             )
             .unwrap();
         assert!(
@@ -7517,6 +7538,7 @@ mod tests {
                 false,
                 DagPaging::Enabled,
                 u64::MAX,
+                None,
             )
             .unwrap();
         let large_builder = large_request.handler_builder;
@@ -7549,6 +7571,7 @@ mod tests {
                 false,
                 DagPaging::Enabled,
                 u64::MAX,
+                None,
             )
             .unwrap();
         let small_builder = small_request.handler_builder;
@@ -8357,6 +8380,7 @@ mod tests {
                 false,
                 DagPaging::Enabled,
                 u64::MAX,
+                None,
             )
             .unwrap();
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
@@ -8372,7 +8396,14 @@ mod tests {
         req.mut_context()
             .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, DagPaging::Enabled, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req,
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+                None,
+            )
             .unwrap();
         assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));

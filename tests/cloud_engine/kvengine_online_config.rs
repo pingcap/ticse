@@ -28,7 +28,7 @@ fn try_update_config(status_addr: String, key: &str, value: &str) -> HttpResult<
     })
 }
 
-fn update_config(status_addr: String, key: &str, value: &str) {
+pub(crate) fn update_config(status_addr: String, key: &str, value: &str) {
     try_update_config(status_addr, key, value).unwrap();
 }
 
