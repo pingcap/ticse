@@ -703,6 +703,7 @@ mod tests {
     }
 
     mod exact_tests;
+    mod phrase_tests;
     mod word_tests;
 
     #[test]
@@ -793,7 +794,7 @@ mod tests {
 
     #[test]
     fn test_japanese_match_ignores_separators_in_index_and_fallback() -> Result<()> {
-        use tipb::ScalarFuncSig::{FtsMatchPrefix, FtsMatchWord};
+        use tipb::ScalarFuncSig::{FtsMatchPhrase, FtsMatchPrefix, FtsMatchWord};
 
         // The phrase spans the batch boundary after a long sentence.
         let cross_batch = format!("{}。\n\t京都", "東京".repeat(100));
@@ -830,6 +831,9 @@ mod tests {
             (FtsMatchWord, "カフェ", &[13, 15]),
             (FtsMatchPrefix, "カフェ・オ・レ", &[12]),
             (FtsMatchWord, "スマホ", &[16]),
+            (FtsMatchPhrase, "東京 京都", &[0, 1, 14]),
+            (FtsMatchPhrase, "京都 東京", &[]),
+            (FtsMatchPhrase, "。", &[]),
             (FtsMatchPrefix, "東京 京都", &[0, 1, 14]),
             (FtsMatchPrefix, "العربية لغة", &[9, 10]),
             (FtsMatchPrefix, "العربية،لغة", &[9, 10]),
@@ -983,19 +987,28 @@ mod tests {
         Ok(())
     }
 
-    fn word_info(
+    fn match_info_with_options(
+        sig: tipb::ScalarFuncSig,
         text: &str,
         fields: Vec<serde_json::Value>,
         options: serde_json::Value,
     ) -> tipb::FtsQueryInfo {
         let mut info = PlainFtsQueryInfo::default().as_query_info();
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
-        let mut leaf = match_leaf(tipb::ScalarFuncSig::FtsMatchWord, "inherit", text, fields);
+        let mut leaf = match_leaf(sig, "inherit", text, fields);
         let mut metadata: serde_json::Value = serde_json::from_slice(leaf.get_val()).unwrap();
         metadata["match_options"] = options;
         leaf.set_val(serde_json::to_vec(&metadata).unwrap());
         info.mut_match_expr().push(leaf);
         info
+    }
+
+    fn word_info(
+        text: &str,
+        fields: Vec<serde_json::Value>,
+        options: serde_json::Value,
+    ) -> tipb::FtsQueryInfo {
+        match_info_with_options(tipb::ScalarFuncSig::FtsMatchWord, text, fields, options)
     }
 
     #[test]

@@ -1586,7 +1586,8 @@ Invariants:
 - `BruteScoredSearcher` prepares each document once with Tantivy's
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the
-  source text independently.
+  source text independently. Both read paths must apply the same positional
+  constraints for phrases regardless of posting order or score mode.
 - Conditional fallback can reuse bounded, process-local prepared documents
   through the optional cache in SnapCtx. Lookup occurs after MVCC and only for
   NULL-score rows. Keys include keyspace/shard incarnation, table/index,

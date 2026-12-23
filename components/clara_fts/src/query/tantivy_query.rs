@@ -8,7 +8,7 @@ use tantivy::{
     Term,
     query::{
         AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur,
-        PhrasePrefixQuery, Query as TantivyQuery, TermQuery,
+        PhrasePrefixQuery, PhraseQuery, Query as TantivyQuery, TermQuery,
     },
     schema::{Field, IndexRecordOption},
     tokenizer::{TextAnalyzer, TokenStream},
@@ -183,9 +183,8 @@ pub(crate) fn lower_match_expr_query(
     let mut bm25_terms = metadata.bm25_terms.into_iter().collect::<Vec<_>>();
     bm25_terms.sort_unstable();
 
-    // Only scored TermQuery leaves currently request BM25 statistics.
-    // lower_term records each such term, and Bm25Weight::for_terms reads
-    // the token total for that term's field.
+    // Scored terms and phrases request the token total for each field
+    // passed to Bm25Weight::for_terms.
     //
     // When adding a query type, collect all BM25 terms used by either
     // indexed search or single-document evaluation. If a field needs a
@@ -298,19 +297,40 @@ fn lower_field_match(
                 err,
             )
         })?;
-    let options = predicate.word_options;
-    if (options.distance > 0 || options.last_as_prefix)
-        && matches!(
-            analyzer_type,
-            FullTextAnalyzerType::FtsAnalyzerNgramV1
-                | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
-        )
-    {
+    if matches!(
+        predicate.match_type,
+        FtsMatchType::Word(options) if options.distance > 0 || options.last_as_prefix
+    ) && matches!(
+        analyzer_type,
+        FullTextAnalyzerType::FtsAnalyzerNgramV1 | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+    ) {
         bail!(
             "FtsMatchWord distance and last_as_prefix are not supported for {} on column {}",
             logical_index_field_name(&resolved.index_field)?,
             resolved.index_field.get_col_id()
         );
+    }
+    if matches!(predicate.match_type, FtsMatchType::Phrase { .. }) {
+        if !matches!(
+            analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerStandardV1
+                | FullTextAnalyzerType::FtsAnalyzerMultilingualV1
+                | FullTextAnalyzerType::FtsAnalyzerJapaneseV1
+        ) {
+            bail!(
+                "FtsMatchPhrase does not support {} on column {}",
+                logical_index_field_name(&resolved.index_field)?,
+                resolved.index_field.get_col_id()
+            );
+        }
+        // These analyzers only store positions on BM25-enabled fields.
+        // Even a filter-only phrase needs positions for matching.
+        if !resolved.field_layout.enable_bm25() {
+            bail!(
+                "FtsMatchPhrase requires indexed positions for column {}",
+                resolved.index_field.get_col_id()
+            );
+        }
     }
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
@@ -418,9 +438,9 @@ fn lower_exact_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    if predicate.match_type != FtsMatchType::Word {
+    let FtsMatchType::Word(options) = predicate.match_type else {
         bail!("exact fields only support exact word matching");
-    }
+    };
     let field = resolved.field_layout.field();
     if field_type == crate::PhysicalFieldType::Text {
         let text = predicate.query.as_str().ok_or_else(|| {
@@ -432,7 +452,7 @@ fn lower_exact_field_match(
         let term = Term::from_field_text(field, text);
         return lower_word_term(
             term,
-            predicate.word_options,
+            options,
             true,
             IndexRecordOption::Basic,
             score_contributes,
@@ -447,7 +467,7 @@ fn lower_exact_field_match(
             resolved.index_field.get_col_id()
         );
     }
-    if predicate.word_options != FtsWordOptions::default() {
+    if options != FtsWordOptions::default() {
         bail!(
             "FtsMatchWord on non-text EXACT column {} requires default match_options",
             resolved.index_field.get_col_id()
@@ -557,14 +577,38 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let options = predicate.word_options;
-    let analyzed_terms = analyzed_query_terms(index_field, query_text, options.last_as_prefix)?;
-    if analyzed_terms.is_empty() {
-        return Ok(LoweredQuery::Empty);
-    }
-
     match predicate.match_type {
-        FtsMatchType::Word => {
+        FtsMatchType::Phrase { slop } => {
+            let mut analyzer = query_text_analyzer(index_field)?;
+            let mut stream = analyzer.token_stream(query_text);
+            let mut terms = Vec::new();
+            // Keep repeated tokens and the gaps left by analyzer filters.
+            while stream.advance() {
+                let token = stream.token();
+                terms.push((token.position, Term::from_field_text(field, &token.text)));
+            }
+            if terms.is_empty() {
+                return Ok(LoweredQuery::Empty);
+            }
+            if terms.len() == 1 {
+                let (_, term) = terms.pop().unwrap();
+                return Ok(lower_term(term, record_option, score_contributes, metadata));
+            }
+            if score_contributes {
+                metadata
+                    .bm25_terms
+                    .extend(terms.iter().map(|(_, term)| term.clone()));
+            }
+            Ok(LoweredQuery::Query(Box::new(
+                PhraseQuery::new_with_offset_and_slop(terms, slop),
+            )))
+        }
+        FtsMatchType::Word(options) => {
+            let analyzed_terms =
+                analyzed_query_terms(index_field, query_text, options.last_as_prefix)?;
+            if analyzed_terms.is_empty() {
+                return Ok(LoweredQuery::Empty);
+            }
             let lowered_queries = analyzed_terms
                 .iter()
                 .enumerate()
@@ -591,6 +635,10 @@ fn lower_non_path_field_match(
             })
         }
         FtsMatchType::Prefix => {
+            let analyzed_terms = analyzed_query_terms(index_field, query_text, false)?;
+            if analyzed_terms.is_empty() {
+                return Ok(LoweredQuery::Empty);
+            }
             if score_contributes && analyzed_terms.len() > 1 {
                 bail!(
                     "scored multi-token FTS prefix query is not supported with global BM25 statistics"
