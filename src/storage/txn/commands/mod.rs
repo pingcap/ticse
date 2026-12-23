@@ -570,8 +570,8 @@ type LockWritesVals = (
 );
 
 #[maybe_async::both]
-pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
-    reader: &mut SnapshotReader<S>,
+pub(crate) async fn find_mvcc_infos_by_key(
+    reader: &mut SnapshotReader,
     key: &Key,
     ts: TimeStamp,
 ) -> Result<LockWritesVals> {
@@ -652,32 +652,32 @@ pub struct WriteContext<'a, L: LockManager> {
     pub txn_status_cache: &'a TxnStatusCache,
 }
 
-pub struct ReaderWithStats<'a, S: Snapshot> {
-    reader: SnapshotReader<S>,
+pub struct ReaderWithStats<'a> {
+    reader: SnapshotReader,
     statistics: &'a mut Statistics,
 }
 
-impl<'a, S: Snapshot> ReaderWithStats<'a, S> {
-    fn new(reader: SnapshotReader<S>, statistics: &'a mut Statistics) -> Self {
+impl<'a> ReaderWithStats<'a> {
+    fn new(reader: SnapshotReader, statistics: &'a mut Statistics) -> Self {
         Self { reader, statistics }
     }
 }
 
-impl<S: Snapshot> Deref for ReaderWithStats<'_, S> {
-    type Target = SnapshotReader<S>;
+impl Deref for ReaderWithStats<'_> {
+    type Target = SnapshotReader;
 
     fn deref(&self) -> &Self::Target {
         &self.reader
     }
 }
 
-impl<S: Snapshot> DerefMut for ReaderWithStats<'_, S> {
+impl DerefMut for ReaderWithStats<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.reader
     }
 }
 
-impl<S: Snapshot> Drop for ReaderWithStats<'_, S> {
+impl Drop for ReaderWithStats<'_> {
     fn drop(&mut self) {
         self.statistics.add(&self.reader.take_statistics())
     }
@@ -798,6 +798,25 @@ impl Command {
 
     pub fn need_flow_control(&self) -> bool {
         !self.readonly() && self.priority() != CommandPri::High
+    }
+
+    /// Identifies commands eligible to use the Store cleanup reserve if
+    /// preparing their write confirms that a transaction lock will be removed.
+    pub fn is_lock_cleanup(&self) -> bool {
+        let command = match self {
+            Self::TxnFile(command) => command.inner_cmd.as_deref().unwrap_or(self),
+            _ => self,
+        };
+        matches!(
+            command,
+            Self::Cleanup(_)
+                | Self::Rollback(_)
+                | Self::PessimisticRollback(_)
+                | Self::CheckTxnStatus(_)
+                | Self::CheckSecondaryLocks(_)
+                | Self::ResolveLock(_)
+                | Self::ResolveLockLite(_)
+        )
     }
 
     pub fn tag(&self) -> metrics::CommandKind {
@@ -957,6 +976,7 @@ mod fairness_tests {
             test_engine::{ApplyTask, new_test_engine},
         };
         use rfstore::store::RegionSnapshot;
+        use tikv_kv::Snapshot;
         use txn_types::Key;
 
         use super::{MvccByStartTs, ProcessResult};
@@ -1000,11 +1020,8 @@ mod fairness_tests {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         apply_tx.send(ApplyTask::new_wb(batch, tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        let snapshot = RegionSnapshot::from_snapshot(
-            engine.get_shard(1).unwrap().new_snap_access(),
-            None,
-            None,
-        );
+        let snapshot =
+            RegionSnapshot::from_snapshot(engine.get_shard(1).unwrap().new_snap_access(), None);
         assert!(snapshot.is_sync());
         for ts in [609, 9999] {
             let mut expected = None;

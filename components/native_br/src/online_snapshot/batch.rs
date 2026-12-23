@@ -37,7 +37,7 @@ use kvproto::{
     keyspacepb::KeyspaceMeta,
     metapb::{Peer, Region},
 };
-use pd_client::{PdClient, pd_control::PdControl};
+use pd_client::PdClient;
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
@@ -48,8 +48,8 @@ use super::{
     KeyspaceSafePointLease, ONLINE_SNAPSHOT_REQUEST_CONCURRENCY, OnlineSnapshotBarrier,
     PreparedOnlinePackSource, SOURCE_REGION_RETRY_INTERVAL, SourceRegionVersion,
     SourceRegionVersionRef, decode_captured_snapshot, decode_source_region_range, prepare_store,
-    scan_source_regions_after_operator_drain, validate_captured_source_versions,
-    validate_source_region_descendants, wait_while_schedule_guards_healthy,
+    spill::SpillCipher, validate_captured_source_versions, validate_source_region_descendants,
+    wait_while_schedule_guards_healthy,
 };
 use crate::{
     error::{Error, Result, SharedError},
@@ -73,14 +73,17 @@ pub(super) struct CaptureContext<'a> {
 
 const CAPTURE_RECEIVE_CONCURRENCY: usize = 2;
 
-/// Retains captures within a per-request memory budget and spills excess bytes
-/// to disk. At most two Regions are buffered and decoded at a time (each at
-/// most 512 MiB on the wire, plus its decoded representation), in addition to
-/// that budget. A slow Store must not own the only receive slot.
+/// Retains memtable payloads within a per-request memory budget and spills
+/// excess bytes to disk. At most two Regions are buffered and decoded at a time
+/// (each at most 512 MiB on the wire, plus its decoded representation), in
+/// addition to that budget. A slow Store must not own the only receive slot.
+/// Spill encryption holds plaintext and ciphertext under the same receive
+/// permit, releasing plaintext before disk IO.
 /// Acquire after receiving the first header so each admitted Store receives its
 /// HTTP request before client-side memory admission applies backpressure.
 pub(super) struct CaptureBuffer {
     path: PathBuf,
+    cipher: Arc<SpillCipher>,
     receive_permit: Arc<Semaphore>,
     memory_limit: u64,
     retained_bytes: AtomicU64,
@@ -91,6 +94,7 @@ impl CaptureBuffer {
         box_try!(std::fs::create_dir_all(&path));
         Ok(Self {
             path,
+            cipher: Arc::new(SpillCipher::new()?),
             receive_permit: Arc::new(Semaphore::new(CAPTURE_RECEIVE_CONCURRENCY)),
             memory_limit,
             retained_bytes: AtomicU64::new(0),
@@ -118,14 +122,13 @@ impl CaptureBuffer {
         }
         // A canceled write may finish on the blocking pool. Never reuse its
         // filename on retry, and keep memory admission until that write exits.
-        let path = tempfile::TempPath::from_path(
-            self.path
-                .join(format!("{shard_id}-{}", uuid::Uuid::new_v4())),
-        );
+        let path = self.path.clone();
+        let cipher = self.cipher.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            box_try!(std::fs::write(&path, &mem_table_data));
-            Ok(OnlinePackMemTableData::File(path))
+            cipher
+                .spill(&path, shard_id, mem_table_data)
+                .map(OnlinePackMemTableData::File)
         })
         .await
         .map_err(|err| -> Error { box_err!(err) })?
@@ -149,15 +152,32 @@ impl CaptureBuffer {
     }
 }
 
+#[derive(Clone)]
 struct PendingCapture {
     source: usize,
     region: Region,
     leader: Peer,
 }
 
-enum HoleDiscovery {
-    Ready(Vec<PendingCapture>),
-    Retry(Vec<PendingCapture>, Error),
+/// A batch guard or capture failure leaves later batches eligible to run.
+/// A Store barrier or preparation failure defers them all to leader discovery.
+#[derive(Debug)]
+enum CaptureBatchError {
+    Batch(Error),
+    Store(Error),
+}
+
+impl From<Error> for CaptureBatchError {
+    fn from(err: Error) -> Self {
+        Self::Batch(err)
+    }
+}
+
+#[derive(Default)]
+struct HoleDiscovery {
+    ready: Vec<PendingCapture>,
+    deferred: Vec<PendingCapture>,
+    retry_error: Option<Error>,
 }
 
 fn retryable_discovery_error(err: &Error) -> bool {
@@ -257,44 +277,17 @@ impl RetryScanPlan {
 /// Collect all keyspaces before dispatch so Regions on the same Store can
 /// share requests. Guards remain owned until the complete batch is validated.
 pub(super) async fn capture_online_pack_sources(
-    sources: Vec<PreparedOnlinePackSource>,
+    mut sources: Vec<PreparedOnlinePackSource>,
     leases: &[KeyspaceSafePointLease],
-    pd_control: &PdControl,
     config: &RestoreConfig,
     context: CaptureContext<'_>,
 ) -> Vec<(KeyspaceMeta, Result<Vec<OnlinePackSnapshotShard>>)> {
-    let scans = stream::iter(sources.into_iter().zip(leases))
-        .map(|(source, lease)| {
-            let context = &context;
-            async move {
-                let regions = async {
-                    lease.check_healthy()?;
-                    context
-                        .deadline
-                        .run(
-                            "online pack initial topology scan",
-                            scan_source_regions_after_operator_drain(
-                                context.pd_client.as_ref(),
-                                pd_control,
-                                source.keyspace.get_id(),
-                                &source.scheduling_guard.state(),
-                                context.deadline,
-                            ),
-                        )
-                        .await
-                }
-                .await;
-                (source, regions)
-            }
-        })
-        .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    let mut sources = Vec::with_capacity(scans.len());
-    let mut initial_errors = Vec::with_capacity(scans.len());
+    let mut initial_errors = Vec::with_capacity(sources.len());
     let mut pending = Vec::new();
-    for (index, (source, regions)) in scans.into_iter().enumerate() {
-        sources.push(source);
+    for (index, (source, lease)) in sources.iter_mut().zip(leases).enumerate() {
+        let regions = lease
+            .check_healthy()
+            .map(|()| std::mem::take(&mut source.regions));
         match regions {
             Ok(regions) => {
                 initial_errors.push(None);
@@ -307,8 +300,7 @@ pub(super) async fn capture_online_pack_sources(
             Err(err) => initial_errors.push(Some(err)),
         }
     }
-    // Failed discovery needs no Store barrier. In particular, retain the
-    // original per-source deadline errors without starting more requests.
+    // Sources whose GC leases expired need no Store barrier or capture.
     if pending.is_empty() {
         return sources
             .into_iter()
@@ -359,6 +351,11 @@ pub(super) async fn capture_online_pack_sources(
         )
         .await;
     fail::fail_point!("online_pack_before_store_barrier_validation");
+    // Capture retries share the attempt deadline with mandatory Store validation
+    // and publication. Exhausting it invalidates even completed captures here:
+    // accepting them without membership validation would be unsafe. The default
+    // six-hour budget and 30 attempts make immediate failures unlikely to reach
+    // this boundary, but short budgets or prolonged requests can still do so.
     let barrier_error = barrier
         .validate(context.pd_client.as_ref(), context.deadline)
         .await
@@ -444,10 +441,12 @@ impl CaptureContext<'_> {
                     .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY);
                 while let Some((source, result)) = scans.next().await {
                     match result {
-                        Ok(HoleDiscovery::Ready(regions)) => pending.extend(regions),
-                        Ok(HoleDiscovery::Retry(holes, err)) => {
-                            deferred.extend(holes);
-                            last_errors[source] = Some(err);
+                        Ok(discovery) => {
+                            pending.extend(discovery.ready);
+                            deferred.extend(discovery.deferred);
+                            if let Some(err) = discovery.retry_error {
+                                last_errors[source] = Some(err);
+                            }
                         }
                         Err(err) => {
                             failures[source] = Some(err);
@@ -474,6 +473,9 @@ impl CaptureContext<'_> {
                     snapshots[source].push(snapshot);
                 }
                 if let Some(error) = error {
+                    // TODO: Preserve per-Region/source errors through frame reception
+                    // and Store batching. Sharing the last Store error can report
+                    // another keyspace's Region failure for this source.
                     record_source_errors(&holes, error, &mut last_errors);
                 }
                 pending.extend(holes);
@@ -521,30 +523,40 @@ impl CaptureContext<'_> {
         info!("plan online snapshot retry scans"; "holes" => holes.len(),
             "scans" => scans.len(), "whole_keyspaces" => scans.iter().filter(|scan| scan.whole_keyspace).count());
         let mut scans = stream::iter(scans)
-            .map(|scan| self.rediscover_scan(scan, &holes, baseline, guard))
-            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY);
-        let mut discovered = Vec::with_capacity(holes.len());
-        let mut first_error = None;
-        // Drain every query before dropping source guards or GC leases.
-        while let Some(result) = scans.next().await {
-            match result {
-                Ok(regions) => discovered.extend(regions),
-                Err(err)
-                    if first_error.as_ref().is_none_or(|first| {
-                        retryable_discovery_error(first) && !retryable_discovery_error(&err)
-                    }) =>
-                {
-                    first_error = Some(err)
+            .map(|scan| {
+                let range = scan.holes.clone();
+                let holes = &holes;
+                async move {
+                    (
+                        range,
+                        self.rediscover_scan(scan, holes, baseline, guard).await,
+                    )
                 }
-                Err(_) => {}
+            })
+            .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY);
+        let mut discovered = HoleDiscovery::default();
+        let mut terminal_error = None;
+        // Drain every query before dropping source guards or GC leases.
+        while let Some((range, result)) = scans.next().await {
+            match result {
+                Ok(result) => {
+                    discovered.ready.extend(result.ready);
+                    discovered.deferred.extend(result.deferred);
+                    if let Some(err) = result.retry_error {
+                        discovered.retry_error.get_or_insert(err);
+                    }
+                }
+                Err(err) if retryable_discovery_error(&err) => {
+                    discovered.deferred.extend_from_slice(&holes[range]);
+                    discovered.retry_error.get_or_insert(err);
+                }
+                Err(err) => {
+                    terminal_error.get_or_insert(err);
+                }
             }
         }
         drop(scans);
-        match first_error {
-            None => Ok(HoleDiscovery::Ready(discovered)),
-            Some(err) if retryable_discovery_error(&err) => Ok(HoleDiscovery::Retry(holes, err)),
-            Some(err) => Err(err),
-        }
+        terminal_error.map_or(Ok(discovered), Err)
     }
 
     async fn rediscover_scan(
@@ -553,7 +565,7 @@ impl CaptureContext<'_> {
         holes: &[PendingCapture],
         baseline: &[SourceRegionVersion],
         guard: &RestoreScheduleGuardState,
-    ) -> Result<Vec<PendingCapture>> {
+    ) -> Result<HoleDiscovery> {
         let _permit = self
             .deadline
             .run("online snapshot discovery admission", async {
@@ -588,7 +600,7 @@ impl CaptureContext<'_> {
                 })?
         })
         .await?;
-        let mut discovered = Vec::with_capacity(holes.len());
+        let mut discovered = HoleDiscovery::default();
         let mut offset = 0;
         for hole in holes {
             while offset < regions.len()
@@ -612,16 +624,19 @@ impl CaptureContext<'_> {
             )?;
             for region in &mut regions[start..offset] {
                 let leader = region.take_leader();
-                if leader.get_store_id() == 0 {
-                    return Err(Error::RegionNotFoundOrNoLeader(
-                        region.get_region().get_id(),
-                    ));
-                }
-                discovered.push(PendingCapture {
+                let pending = PendingCapture {
                     source: hole.source,
                     region: region.take_region(),
                     leader,
-                });
+                };
+                if pending.leader.get_store_id() == 0 {
+                    discovered
+                        .retry_error
+                        .get_or_insert(Error::RegionNotFoundOrNoLeader(pending.region.get_id()));
+                    discovered.deferred.push(pending);
+                } else {
+                    discovered.ready.push(pending);
+                }
             }
         }
         Ok(discovered)
@@ -665,8 +680,14 @@ impl CaptureContext<'_> {
                 .await;
             captured.extend(completed);
             holes.extend(pending);
-            if error.is_some() {
-                last_error = error;
+            match error {
+                Some(CaptureBatchError::Store(err)) => {
+                    last_error = Some(err);
+                    holes.extend(regions);
+                    break;
+                }
+                Some(CaptureBatchError::Batch(err)) => last_error = Some(err),
+                None => {}
             }
         }
         (captured, holes, last_error)
@@ -681,7 +702,7 @@ impl CaptureContext<'_> {
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
-        Option<Error>,
+        Option<CaptureBatchError>,
     ) {
         let store_id = regions[0].leader.get_store_id();
         let mut holes = regions
@@ -691,10 +712,10 @@ impl CaptureContext<'_> {
         let mut captured = Vec::with_capacity(holes.len());
         let result = wait_while_schedule_guards_healthy(guards, async {
             if !barrier.prepared_store_ids.contains(&store_id) {
-                return Err(box_err!(
+                return Err(CaptureBatchError::Store(box_err!(
                     "Store {} is outside the online snapshot barrier; retry the entire attempt",
                     store_id
-                ));
+                )));
             }
             if *needs_prepare {
                 self.deadline
@@ -710,7 +731,8 @@ impl CaptureContext<'_> {
                         )
                         .await
                     })
-                    .await?;
+                    .await
+                    .map_err(CaptureBatchError::Store)?;
                 // Keep this across batches even if the subsequent capture fails.
                 *needs_prepare = false;
             }
@@ -774,6 +796,7 @@ impl CaptureContext<'_> {
                 self.deadline,
             )
             .await
+            .map_err(CaptureBatchError::Batch)
         })
         .await;
         if let Err(err) = &result {
@@ -964,6 +987,9 @@ async fn receive_snapshots(
                     )
                     .await?;
                 let hole = holes.remove(&id).unwrap();
+                // TODO: Budget or spill retained ChangeSet metadata too. File
+                // inventories, indexes and properties accumulate across all
+                // sources until materialization, even with a zero memtable budget.
                 captured.push((
                     hole.source,
                     OnlineSnapshotShard {
@@ -1029,20 +1055,23 @@ mod tests {
         let guard = RestoreScheduleGuardState::with_valid_until_for_test(
             Instant::now() + Duration::from_secs(60),
         );
-        let mut region = pending(1);
-        region.leader.set_store_id(2);
         // PD has no Store 2: reaching Store lookup would return a different error.
-        let (captured, holes, error) = context
-            .capture_store_batch(vec![region], &[guard], &store_barrier([1]), &mut true)
-            .await;
-        assert!(captured.is_empty());
-        assert_eq!(holes.len(), 1);
-        assert!(
-            error
-                .unwrap()
-                .to_string()
-                .contains("outside the online snapshot barrier")
-        );
+        for mut needs_prepare in [false, true] {
+            let mut region = pending(1);
+            region.leader.set_store_id(2);
+            let (captured, holes, error) = context
+                .capture_store_batch(
+                    vec![region],
+                    std::slice::from_ref(&guard),
+                    &store_barrier([1]),
+                    &mut needs_prepare,
+                )
+                .await;
+            assert!(captured.is_empty());
+            assert_eq!(holes.len(), 1);
+            assert!(matches!(error, Some(CaptureBatchError::Store(err))
+                if err.to_string().contains("outside the online snapshot barrier")));
+        }
     }
 
     #[tokio::test]
@@ -1332,6 +1361,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_failed_store_prepare_defers_later_batch_when_guard_expires() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingPreparePd {
+            guard: RestoreScheduleGuardState,
+            lookups: AtomicUsize,
+        }
+        impl GetSecurityManager for FailingPreparePd {}
+        impl PdClient for FailingPreparePd {
+            fn get_store_async(&self, _: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                // Expire the lease in the same poll that fails Store preparation.
+                self.guard.expire_for_test();
+                Box::pin(async { Err(pd_client::Error::ChannelDrop) })
+            }
+        }
+
+        let guards = [0, 1].map(|_| {
+            RestoreScheduleGuardState::with_valid_until_for_test(
+                Instant::now() + Duration::from_secs(60),
+            )
+        });
+        let pd = Arc::new(FailingPreparePd {
+            guard: guards[0].clone(),
+            lookups: AtomicUsize::new(0),
+        });
+        let security = pd.get_security_mgr();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let context = CaptureContext {
+            pd_client: pd.clone(),
+            security_manager: &security,
+            client: &client,
+            branch_ts: 100,
+            timeout: Duration::from_secs(5),
+            deadline: RestoreDeadline::after(Duration::from_secs(5)).unwrap(),
+            buffer: CaptureBuffer::new(dir.path().to_path_buf(), 0).unwrap(),
+            discovery_limit: Semaphore::new(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY),
+        };
+        // Only the first batch contains the source whose guard expires.
+        let last_id = ONLINE_SNAPSHOT_BATCH_MAX_REGIONS as u64 + 1;
+        let regions = (1..=last_id)
+            .map(|id| {
+                let mut region = pending(id);
+                region.source = usize::from(id != 1);
+                region.leader.set_store_id(1);
+                region
+            })
+            .collect();
+        let (captured, holes, error) = context
+            .capture_store(regions, &guards, &store_barrier([1]), true)
+            .await;
+        assert_eq!(pd.lookups.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            error,
+            Some(Error::PdError(pd_client::Error::ChannelDrop))
+        ));
+        assert!(captured.is_empty());
+        assert_eq!(holes.len(), last_id as usize);
+    }
+
+    #[tokio::test]
     async fn test_capture_reprepares_store_and_preserves_successes_across_discovery_failures() {
         use std::{convert::Infallible, sync::atomic::AtomicUsize};
 
@@ -1340,14 +1431,18 @@ mod tests {
             service::{make_service_fn, service_fn},
         };
         struct RecoveringPd {
-            store: kvproto::metapb::Store,
+            stores: [kvproto::metapb::Store; 2],
             regions: Vec<Region>,
             scans: AtomicUsize,
+            old_store_lookups: AtomicUsize,
         }
         impl GetSecurityManager for RecoveringPd {}
         impl PdClient for RecoveringPd {
-            fn get_store_async(&self, _: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
-                let store = self.store.clone();
+            fn get_store_async(&self, id: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
+                if id == 1 {
+                    self.old_store_lookups.fetch_add(1, Ordering::SeqCst);
+                }
+                let store = self.stores[(id - 1) as usize].clone();
                 Box::pin(async move { Ok(store) })
             }
             fn scan_regions(
@@ -1368,9 +1463,12 @@ mod tests {
                         let mut region = pdpb::Region::default();
                         region.set_region(source.clone());
                         if scan > 0 {
+                            // PD still reports the unavailable leader on the first
+                            // successful rescan, then reports the replacement.
+                            let store_id = if scan == 2 { 1 } else { 2 };
                             let mut leader = Peer::default();
-                            leader.set_id(1);
-                            leader.set_store_id(1);
+                            leader.set_id(store_id);
+                            leader.set_store_id(store_id);
                             region.set_leader(leader);
                         }
                         region
@@ -1387,16 +1485,24 @@ mod tests {
         }
         struct StoreState {
             prepared: bool,
-            prepares: usize,
+            prepares: [usize; 2],
             calls: HashMap<u64, usize>,
         }
         let state = Arc::new(Mutex::new(StoreState {
             prepared: true,
-            prepares: 0,
+            prepares: [0; 2],
             calls: HashMap::new(),
         }));
         let observed_state = state.clone();
-        let service = make_service_fn(move |_| {
+        let bind = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        };
+        let old_listener = bind();
+        let old_address = old_listener.local_addr().unwrap();
+        let service = make_service_fn(move |conn: &hyper::server::conn::AddrStream| {
+            let store_index = usize::from(conn.local_addr() != old_address);
             let state = state.clone();
             async move {
                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
@@ -1405,8 +1511,18 @@ mod tests {
                         if request.uri().path().ends_with("/prepare") {
                             assert!(request.uri().query().unwrap().contains("branch_ts=100"));
                             let mut state = state.lock().unwrap();
+                            state.prepares[store_index] += 1;
+                            // The old Store times out. The new Store recovers on its
+                            // third prepare request within the same PD routing round.
+                            if store_index == 0 || state.prepares[store_index] <= 2 {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Body::empty())
+                                        .unwrap(),
+                                );
+                            }
                             state.prepared = true;
-                            state.prepares += 1;
                             return Ok::<_, Infallible>(Response::new(Body::empty()));
                         }
                         let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
@@ -1430,7 +1546,7 @@ mod tests {
                                 if region.shard_id == 1 {
                                     // Simulate a restart after one completed capture:
                                     // the commit barrier survives, but the gate is lost.
-                                    assert_eq!(state.prepares, 0);
+                                    assert_eq!(state.prepares, [0, 0]);
                                     state.prepared = false;
                                 }
                             }
@@ -1446,19 +1562,26 @@ mod tests {
                 }))
             }
         });
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(Server::from_tcp(listener).unwrap().serve(service));
-        let mut store = kvproto::metapb::Store::default();
-        store.set_id(1);
-        store.set_status_address(address.to_string());
+        let new_listener = bind();
+        let new_address = new_listener.local_addr().unwrap();
+        let old_server = tokio::spawn(
+            Server::from_tcp(old_listener)
+                .unwrap()
+                .serve(service.clone()),
+        );
+        let new_server = tokio::spawn(Server::from_tcp(new_listener).unwrap().serve(service));
         // Pending Regions span multiple batches, which must share one prepare.
         let last_id = ONLINE_SNAPSHOT_BATCH_MAX_REGIONS as u64 + 2;
         let pd = Arc::new(RecoveringPd {
-            store,
+            stores: [(1, old_address), (2, new_address)].map(|(id, address)| {
+                let mut store = kvproto::metapb::Store::default();
+                store.set_id(id);
+                store.set_status_address(address.to_string());
+                store
+            }),
             regions: (1..=last_id).map(|id| pending(id).region).collect(),
             scans: AtomicUsize::new(0),
+            old_store_lookups: AtomicUsize::new(0),
         });
         let security = pd.get_security_mgr();
         let client = security.http_client(hyper::Client::builder()).unwrap();
@@ -1488,16 +1611,28 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
         );
         let result = context
-            .capture_regions(regions, &[&baseline], 1, 4, &[guard], &store_barrier([1]))
+            .capture_regions(
+                regions,
+                &[&baseline],
+                1,
+                5,
+                &[guard],
+                &store_barrier([1, 2]),
+            )
             .await;
-        server.abort();
+        old_server.abort();
+        new_server.abort();
         assert_eq!(
             result.into_iter().next().unwrap().unwrap().len(),
             last_id as usize
         );
-        assert_eq!(pd.scans.load(Ordering::SeqCst), 3);
+        assert_eq!(pd.scans.load(Ordering::SeqCst), 4);
+        // Two initial capture batches, then one failed preparation for both retry
+        // batches.
+        assert_eq!(pd.old_store_lookups.load(Ordering::SeqCst), 3);
         let state = observed_state.lock().unwrap();
-        assert_eq!(state.prepares, 1);
+        assert!(state.prepares[0] > 0);
+        assert_eq!(state.prepares[1], 3);
         assert_eq!(
             state.calls,
             (1..=last_id)
@@ -1508,16 +1643,39 @@ mod tests {
 
     #[test]
     fn test_initial_pack_scan_stops_at_attempt_deadline() {
+        check_pack_preparation_scan(true);
+    }
+
+    #[test]
+    fn test_pack_preparation_scans_once_without_operators() {
+        check_pack_preparation_scan(false);
+    }
+
+    fn check_pack_preparation_scan(stalled: bool) {
         use std::sync::atomic::AtomicUsize;
 
         use test_pd_client::{TestPdClient, TestPdControlServer};
-
-        use crate::restore_keyspace::RestoreScheduleGuard;
-        struct StalledPd {
+        struct PreparationPd {
             scans: AtomicUsize,
+            stalled: bool,
         }
-        impl GetSecurityManager for StalledPd {}
-        impl PdClient for StalledPd {
+        impl GetSecurityManager for PreparationPd {}
+        impl PdClient for PreparationPd {
+            fn load_keyspace(&self, name: String) -> pd_client::Result<KeyspaceMeta> {
+                let mut meta = KeyspaceMeta::default();
+                meta.set_id(1);
+                meta.set_name(name);
+                meta.set_state(kvproto::keyspacepb::KeyspaceState::Enabled);
+                Ok(meta)
+            }
+            fn get_region_async<'k>(
+                &'k self,
+                key: &'k [u8],
+            ) -> futures::future::BoxFuture<'k, pd_client::Result<Region>> {
+                let mut region = Region::default();
+                region.set_start_key(key.to_vec());
+                Box::pin(async { Ok(region) })
+            }
             fn scan_regions(
                 &self,
                 _: Vec<u8>,
@@ -1525,88 +1683,59 @@ mod tests {
                 _: usize,
             ) -> pd_client::PdFuture<Vec<pdpb::Region>> {
                 self.scans.fetch_add(1, Ordering::SeqCst);
-                Box::pin(futures::future::pending())
-            }
-            fn update_keyspace_service_safe_point(
-                &self,
-                _: u32,
-                _: String,
-                _: txn_types::TimeStamp,
-                _: Duration,
-            ) -> pd_client::PdFuture<u64> {
-                Box::pin(async { Ok(0) })
+                if self.stalled {
+                    return Box::pin(futures::future::pending());
+                }
+                let (start, end) = api_version::ApiV2::get_keyspace_range_by_id(1);
+                let mut region = Region::default();
+                region.set_id(7);
+                region.mut_region_epoch().set_version(3);
+                region.set_start_key(Key::from_raw(&start).into_encoded());
+                region.set_end_key(Key::from_raw(&end).into_encoded());
+                let mut scanned = pdpb::Region::default();
+                scanned.set_region(region);
+                scanned.mut_leader().set_id(8);
+                scanned.mut_leader().set_store_id(1);
+                Box::pin(async move { Ok(vec![scanned]) })
             }
         }
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let control =
             TestPdControlServer::start(&runtime, Arc::new(TestPdClient::new(1, false)), |_| None);
-        let pd = Arc::new(StalledPd {
+        let pd = Arc::new(PreparationPd {
             scans: AtomicUsize::new(0),
+            stalled,
         });
-        let pd_control = PdControl::new(
+        let pd_control = pd_client::pd_control::PdControl::new(
             pd_client::Config::new(vec![control.endpoint().to_owned()]),
             pd.get_security_mgr(),
         )
         .unwrap();
-        let scheduling_guard =
-            RestoreScheduleGuard::install(pd_control.clone(), &[(b"a", b"z")], true, &runtime)
-                .unwrap();
-        let mut keyspace = KeyspaceMeta::default();
-        keyspace.set_id(1);
-        let sources = vec![PreparedOnlinePackSource {
-            keyspace,
-            initial_versions: Vec::new(),
-            scheduling_guard,
-        }];
-        let leases = vec![
-            runtime
-                .block_on(KeyspaceSafePointLease::acquire(
-                    pd.clone(),
-                    1,
-                    "test".into(),
-                    100,
-                ))
-                .unwrap(),
-        ];
-        let security = pd.get_security_mgr();
-        let client = security.http_client(hyper::Client::builder()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let result = runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                capture_online_pack_sources(
-                    sources,
-                    &leases,
-                    &pd_control,
-                    &RestoreConfig::default_for_test(),
-                    CaptureContext {
-                        discovery_limit: Semaphore::new(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY),
-                        pd_client: pd.clone(),
-                        security_manager: &security,
-                        client: &client,
-                        branch_ts: 100,
-                        timeout: Duration::from_secs(5),
-                        deadline: RestoreDeadline::after(Duration::from_millis(100)).unwrap(),
-                        buffer: CaptureBuffer::new(dir.path().to_path_buf(), 0).unwrap(),
-                    },
-                ),
-            )
-            .await
-            .expect("attempt deadline must cancel the pending initial scan")
-        });
-        for lease in leases {
-            runtime.block_on(lease.close());
-        }
+        let result = super::super::prepare_online_pack_sources(
+            &["ks1".to_owned()],
+            pd.clone(),
+            pd_control,
+            runtime,
+            &RestoreConfig::default_for_test(),
+            RestoreDeadline::after(if stalled {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            })
+            .unwrap(),
+        );
         assert_eq!(pd.scans.load(Ordering::SeqCst), 1);
-        let error = result
-            .into_iter()
-            .next()
-            .unwrap()
-            .1
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.contains("attempt deadline"), "{error}");
+        let source = result.into_iter().next().unwrap();
+        if stalled {
+            let error = source.err().unwrap().to_string();
+            assert!(error.contains("attempt deadline"), "{error}");
+        } else {
+            let source = source.unwrap();
+            assert_eq!(source.regions.len(), 1);
+            assert_eq!(source.regions[0].0.get_id(), 7);
+            assert_eq!(source.initial_versions[0].id, 7);
+            assert_eq!(source.initial_versions[0].version, 3);
+        }
     }
 
     fn topology(count: usize) -> Vec<Region> {
@@ -1713,14 +1842,17 @@ mod tests {
         baseline: &[SourceRegionVersion],
         holes: Vec<PendingCapture>,
         observed: Vec<Region>,
-    ) -> (Result<Vec<PendingCapture>>, Arc<ScanPd>) {
+        leaderless: &[u64],
+    ) -> (Result<HoleDiscovery>, Arc<ScanPd>) {
         let pd = Arc::new(ScanPd {
             regions: observed
                 .into_iter()
                 .map(|region| {
                     let mut observed = pdpb::Region::default();
                     let mut leader = Peer::default();
-                    leader.set_store_id(1);
+                    if !leaderless.contains(&region.get_id()) {
+                        leader.set_store_id(1);
+                    }
                     leader.set_id(region.get_id());
                     observed.set_region(region);
                     observed.set_leader(leader);
@@ -1745,10 +1877,7 @@ mod tests {
         let guard = RestoreScheduleGuardState::with_valid_until_for_test(
             Instant::now() + Duration::from_secs(60),
         );
-        let result = match context.rediscover_holes(holes, baseline, &guard).await {
-            Ok(HoleDiscovery::Ready(regions)) => Ok(regions),
-            Ok(HoleDiscovery::Retry(_, err)) | Err(err) => Err(err),
-        };
+        let result = context.rediscover_holes(holes, baseline, &guard).await;
         (result, pd)
     }
 
@@ -1765,8 +1894,8 @@ mod tests {
             let plan = RetryScanPlan::new(holes, &baseline).unwrap();
             assert_eq!(plan.scans.len(), expected_calls);
             assert!(plan.scans.iter().all(|scan| !scan.whole_keyspace));
-            let (result, pd) = discover_for_test(&baseline, plan.holes, regions.clone()).await;
-            let found = result.unwrap();
+            let (result, pd) = discover_for_test(&baseline, plan.holes, regions.clone(), &[]).await;
+            let found = result.unwrap().ready;
             assert_eq!(found.len(), indexes.len());
             assert_eq!(pd.calls.lock().unwrap().len(), expected_calls);
             assert_eq!(
@@ -1776,6 +1905,56 @@ mod tests {
                     .collect::<HashSet<_>>(),
                 indexes.iter().map(|&index| index as u64 + 1).collect()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retry_discovery_preserves_routes_when_leaders_alternate() {
+        // Exercise both a coalesced scan and separate scans for sparse holes.
+        for (count, indexes, scan_count) in [(8, [1, 3], 1), (2048, [10, 1200], 2)] {
+            let regions = topology(count);
+            let baseline = topology_baseline(&regions);
+            let [a, b] = indexes.map(|index| regions[index].get_id());
+            let (first, pd) = discover_for_test(
+                &baseline,
+                topology_holes(&regions, &indexes),
+                regions.clone(),
+                &[a],
+            )
+            .await;
+            let first = first.unwrap();
+            assert_eq!(pd.calls.lock().unwrap().len(), scan_count);
+            assert_eq!(first.ready.len(), 1);
+            assert_eq!(first.ready[0].region.get_id(), b);
+            assert_eq!(first.deferred.len(), 1);
+            assert_eq!(first.deferred[0].region.get_id(), a);
+            assert!(
+                matches!(first.retry_error, Some(Error::RegionNotFoundOrNoLeader(id)) if id == a)
+            );
+
+            // B can be captured now. Only A is rediscovered when leaders change.
+            let (second, pd) =
+                discover_for_test(&baseline, first.deferred, regions.clone(), &[b]).await;
+            let second = second.unwrap();
+            assert_eq!(pd.calls.lock().unwrap().len(), 1);
+            assert_eq!(second.ready.len(), 1);
+            assert_eq!(second.ready[0].region.get_id(), a);
+            assert!(second.deferred.is_empty());
+            assert!(second.retry_error.is_none());
+
+            // A transient error must not hide a terminal topology violation,
+            // whether it is discovered in the same scan or a different scan.
+            let mut restored = regions.clone();
+            restored[indexes[1]].mut_region_epoch().set_version(4);
+            let (result, _) = discover_for_test(
+                &baseline,
+                topology_holes(&regions, &indexes),
+                restored,
+                &[a],
+            )
+            .await;
+            let error = result.err().unwrap().to_string();
+            assert!(error.contains("RestoreShard or a merge"), "{error}");
         }
     }
 
@@ -1793,8 +1972,8 @@ mod tests {
         for index in (1..600).step_by(2) {
             regions[index].mut_region_epoch().set_version(9);
         }
-        let (result, pd) = discover_for_test(&baseline, plan.holes, regions).await;
-        let found = result.unwrap();
+        let (result, pd) = discover_for_test(&baseline, plan.holes, regions, &[]).await;
+        let found = result.unwrap().ready;
         assert_eq!(found.len(), 300);
         assert!(found.iter().all(|hole| hole.region.get_id() % 2 == 1));
         let calls = pd.calls.lock().unwrap();
@@ -1821,11 +2000,12 @@ mod tests {
         let mut observed = vec![regions[0].clone(), left, right];
         observed.extend_from_slice(&regions[2..]);
         observed[3].mut_region_epoch().set_version(9);
-        let (result, pd) = discover_for_test(&baseline, holes, observed).await;
+        let (result, pd) = discover_for_test(&baseline, holes, observed, &[]).await;
         assert_eq!(pd.calls.lock().unwrap().len(), 1);
         assert_eq!(
             result
                 .unwrap()
+                .ready
                 .iter()
                 .map(|hole| hole.region.get_id())
                 .collect::<HashSet<_>>(),
@@ -1845,7 +2025,7 @@ mod tests {
         merged.remove(2);
         for observed in [restored, merged] {
             let holes = topology_holes(&regions, &[1, 3]);
-            let (result, _) = discover_for_test(&baseline, holes, observed).await;
+            let (result, _) = discover_for_test(&baseline, holes, observed, &[]).await;
             let error = result.err().unwrap().to_string();
             assert!(error.contains("RestoreShard or a merge"), "{error}");
         }
@@ -1943,7 +2123,7 @@ mod tests {
         let OnlinePackMemTableData::File(path) = second else {
             panic!("combined captures must not exceed the memory budget");
         };
-        assert_eq!(std::fs::read(path).unwrap(), vec![2; 12]);
+        assert_eq!(path.read().unwrap(), vec![2; 12]);
         assert_eq!(buffer.retained_bytes.load(Ordering::Relaxed), 12);
         assert_eq!(
             buffer.receive_permit.available_permits(),
@@ -1969,7 +2149,7 @@ mod tests {
             let OnlinePackMemTableData::File(path) = &mem_table_data else {
                 panic!("zero budget must spill the capture");
             };
-            paths.push(path.to_path_buf());
+            paths.push(path.path().to_path_buf());
             let capture = pending(id);
             snapshots.push(vec![OnlineSnapshotShard {
                 region: capture.region,
@@ -2031,7 +2211,7 @@ mod tests {
         let OnlinePackMemTableData::File(path) = &snapshots[0][1].mem_table_data else {
             panic!("the capture after filling memory must spill");
         };
-        let path = path.to_path_buf();
+        let path = path.path().to_path_buf();
         let guards = [
             RestoreScheduleGuardState::with_valid_until_for_test(
                 Instant::now() - Duration::from_secs(1),
@@ -2206,8 +2386,8 @@ mod tests {
         assert!(holes.is_empty());
         assert_eq!(captured.len(), 1);
         assert_eq!(
-            match &captured[0].1.mem_table_data {
-                OnlinePackMemTableData::File(path) => std::fs::read(path).unwrap(),
+            match captured.pop().unwrap().1.mem_table_data {
+                OnlinePackMemTableData::File(path) => path.read().unwrap(),
                 OnlinePackMemTableData::Memory(_) => panic!("zero budget must spill the capture"),
             },
             ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION.to_le_bytes()

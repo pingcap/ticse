@@ -41,7 +41,7 @@ If you want to learn more about `kvengine`, please refer to `../../doc/architect
 - **Multi-Level Storage**: Row (LSM), columnar (OLAP), and vector (similarity search) formats
 - **Remote Compaction**: Offload intensive compaction to separate services
 - **DFS Abstraction**: Pluggable storage backends via `dfs` module
-- **Iterator Architecture**: `ConcatIterator` and `MergeIterator` for efficient scanning
+- **Iterator Architecture**: `ConcatIterator` and heap merge for efficient scanning
 - **MVCC with Raft**: Transaction consistency through Raft consensus coordination
 
 ## Test Guidelines

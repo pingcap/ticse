@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{cell::RefCell, mem, num::NonZeroU64, sync::Arc};
 
 use collections::HashMap;
 use kvproto::pdpb::QueryKind;
@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, next_read_stats_source_id, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -252,6 +252,7 @@ lazy_static! {
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
+    source_id: NonZeroU64,
     read_stats_window_start: tikv_util::time::Instant,
 }
 
@@ -260,6 +261,18 @@ impl CopLocalMetrics {
     pub fn local_read_stats(&self) -> &ReadStats {
         &self.local_read_stats
     }
+
+    #[cfg(test)]
+    pub fn local_scan_details(&self) -> &HashMap<ReqTag, Statistics> {
+        &self.local_scan_details
+    }
+
+    #[cfg(test)]
+    pub fn clear_for_test(&mut self) {
+        self.local_scan_details.clear();
+        self.local_read_stats = ReadStats::default();
+        self.read_stats_window_start = tikv_util::time::Instant::now_coarse();
+    }
 }
 
 thread_local! {
@@ -267,6 +280,7 @@ thread_local! {
         CopLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
+            source_id: next_read_stats_source_id(),
             read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
@@ -327,6 +341,7 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
             let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.source_id = Some(m.source_id);
             read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
@@ -344,7 +359,7 @@ pub fn tls_collect_scan_details(cmd: ReqTag, stats: &Statistics) {
 }
 
 pub fn tls_collect_read_flow(
-    region_id: u64,
+    peer: RegionPeerId,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     statistics: &Statistics,
@@ -353,7 +368,7 @@ pub fn tls_collect_read_flow(
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats.add_flow(
-            region_id,
+            peer,
             buckets,
             start,
             end,
@@ -363,16 +378,28 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
+/// Records a coprocessor read query. When `load_based_split_enabled` is true,
+/// `[start_key, end_key)` (in ascending encoded key order, with empty bounds
+/// meaning unbounded) is sampled for load-based split; otherwise only the
+/// per-Region query counter is incremented.
+pub fn tls_collect_query(
+    peer: RegionPeerId,
+    start_key: &[u8],
+    end_key: &[u8],
+    load_based_split_enabled: bool,
+) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        if is_load_based_split_enabled() {
-            let key_range = build_key_range(start_key, end_key, reverse_scan);
-            m.local_read_stats
-                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+        if load_based_split_enabled {
+            m.local_read_stats.add_sampled_queries(
+                peer,
+                QueryKind::Coprocessor,
+                std::iter::once(()),
+                |_| build_key_range(start_key, end_key, false),
+            );
         } else {
             m.local_read_stats
-                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+                .add_query_count(peer, QueryKind::Coprocessor, 1);
         }
     });
 }

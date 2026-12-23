@@ -256,7 +256,7 @@ impl Tikv for CopService {
                 return Err(tikv::coprocessor::Error::Other(format!("{:?}", err)));
             }
             let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
-            let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None, None);
+            let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None);
 
             let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
                 req.get_context(),
@@ -446,6 +446,8 @@ mod tests {
             total_keys: 5,
             processed_bytes: 7,
             total_bytes: 11,
+            read_keys: 3,
+            read_bytes: 7,
         });
 
         assert_eq!(processed.get() - processed_before, 3);

@@ -373,6 +373,9 @@ pub struct PersistReady {
     pub(crate) peer_id: u64,
     pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
+    /// Committed entries in this Ready made the local merge source ready to
+    /// check.
+    pub(crate) check_merge_after_persist: bool,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
@@ -392,7 +395,16 @@ pub struct RaftCommand {
     pub trace_ctx: TraceContext,
     pub callback: Callback,
     request_size: usize,
-    inline_mvcc: bool,
+    pub(crate) kind: RaftCommandKind,
+}
+
+/// Local proposal metadata; it is not part of the replicated command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaftCommandKind {
+    Default,
+    InlineMvcc,
+    LoadSplit,
+    SizeSplit,
 }
 
 impl RaftCommand {
@@ -405,7 +417,7 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
-            inline_mvcc: false,
+            kind: RaftCommandKind::Default,
         }
     }
 
@@ -418,13 +430,9 @@ impl RaftCommand {
         callback: Callback,
     ) -> Self {
         Self {
-            inline_mvcc: true,
+            kind: RaftCommandKind::InlineMvcc,
             ..Self::new(request, trace_ctx, callback)
         }
-    }
-
-    pub(super) fn is_inline_mvcc(&self) -> bool {
-        self.inline_mvcc
     }
 }
 
@@ -724,7 +732,10 @@ pub enum SignificantMsg {
 /// [`CasualMessage::HalfSplitRegion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitSource {
-    Load,
+    /// Load-based split bound to the local peer that produced the sample.
+    Load {
+        peer_id: u64,
+    },
     Schema,
     /// PD-initiated split; carries a label identifying the specific code path
     /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
@@ -737,7 +748,7 @@ pub enum SplitSource {
 impl fmt::Display for SplitSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SplitSource::Load => f.write_str("load"),
+            SplitSource::Load { .. } => f.write_str("load"),
             SplitSource::Schema => f.write_str("schema"),
             SplitSource::Pd(label) => write!(f, "pd.{}", label),
             SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
@@ -767,6 +778,7 @@ pub enum CasualMessage {
     },
     /// Half split the target region within the given key range.
     HalfSplitKeyRange {
+        peer_id: u64,
         region_epoch: metapb::RegionEpoch,
         key_range: KeyRange,
     },

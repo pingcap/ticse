@@ -19,7 +19,7 @@ use cloud_encryption::MasterKey;
 use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
-    backup::{self, BackupType},
+    backup,
     packed_reader::{PackedBackupReader, PackedReaderConfig, http::PackedReaderHttpServer},
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
@@ -63,7 +63,6 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             skip_keyspace_meta: true,
             ..Default::default()
         },
-        BackupType::Lightweight,
         String::new(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -97,6 +96,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             work_path: work_dir.path().to_owned(),
             _temp_dir: None,
             restore_conf: Default::default(),
+            master_key: None,
             reporter: Arc::new(DummyStepReporter::default()),
         },
         backup_meta,

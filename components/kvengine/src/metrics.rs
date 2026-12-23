@@ -476,14 +476,17 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 20).unwrap() // 50us ~ 26s
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounter = register_int_counter!(
+    // `keyspace_id` is empty without IA keyspace isolation.
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_hit",
         "Counter of IA remote segment cache hit",
+        &["keyspace_id"]
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_miss",
         "Counter of IA remote segment cache miss",
+        &["keyspace_id"]
     )
     .unwrap();
     pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
@@ -714,6 +717,71 @@ lazy_static! {
         .unwrap();
 }
 
+#[derive(Default)]
+pub(crate) struct CompactionMetrics {
+    pub(crate) pending: usize,
+    pub(crate) oldest_pending: Option<Instant>,
+    pub(crate) running: usize,
+    pub(crate) assigned_remote: usize,
+}
+
+impl CompactionMetrics {
+    pub(crate) fn running_by_location(&self) -> (usize, usize) {
+        (self.running - self.assigned_remote, self.assigned_remote)
+    }
+}
+
+impl Engine {
+    /// Publishes this store's scheduler snapshot to the process-wide gauges.
+    pub fn gather_compaction_demand_metrics(&self) {
+        let (pending, oldest_pending, (local, remote)) = {
+            let sample = self.compaction_metrics.lock().unwrap();
+            (
+                sample.pending,
+                sample.oldest_pending,
+                sample.running_by_location(),
+            )
+        };
+        COMPACTION_PENDING_TASKS.set(pending as i64);
+        COMPACTION_OLDEST_PENDING_AGE
+            .set(oldest_pending.map_or(0.0, |since| since.elapsed().as_secs_f64()));
+        COMPACTION_RUNNING_TASKS
+            .with_label_values(&["local"])
+            .set(local as i64);
+        COMPACTION_RUNNING_TASKS
+            .with_label_values(&["remote"])
+            .set(remote as i64);
+    }
+}
+
+lazy_static! {
+    pub(crate) static ref COMPACTION_PENDING_TASKS: IntGauge = register_int_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks",
+            "Compactions in the scheduler pending queue"
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref COMPACTION_OLDEST_PENDING_AGE: Gauge = register_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks_oldest_age_seconds",
+            "Age of the oldest compaction in the scheduler pending queue",
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref COMPACTION_RUNNING_TASKS: IntGaugeVec = register_int_gauge_vec!(
+        Opts::new(
+            "tikv_server_running_tasks",
+            "Scheduled compaction tasks by assigned destination"
+        )
+        .const_label("workload_type", "compaction"),
+        &["location"]
+    )
+    .unwrap();
+}
+
 // Keep file-GC metrics in their own `lazy_static!` block. The macro is a
 // TT-muncher whose recursion depth grows with the item count, so folding these
 // back into the big block above pushes `opts!` past the default recursion
@@ -746,9 +814,26 @@ lazy_static! {
     ).unwrap();
     pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_file_gc_obsolete_overlap",
-        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        "WRITE_CF obsolete files meeting the reclaim threshold, bucketed by overlapping lower-level bytes per candidate byte. Above file_gc_compaction_max_overlap_ratio, L1 candidates can still qualify by entry count.",
         &["overlap_bucket"]
     ).unwrap();
+}
+
+// Keep IA keyspace queue metrics in their own `lazy_static!` block.
+// A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_capacity",
+        "Capacity of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_size",
+        "Size of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
 }
 
 // Keep columnar meta cache metrics in their own `lazy_static!` block.

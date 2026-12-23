@@ -23,7 +23,7 @@ use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
-use raftstore::coprocessor::CoprocessorHost;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::store::{
@@ -92,7 +92,8 @@ fn test_rfstore_online_config() {
         TxnFileLockResolveScheduler::new(txn_file_lock_resolve_scheduler);
     let txn_file_lock_resolve_limiter =
         TxnFileLockResolveLimiter::new(cfg.raft_store.txn_file_lock_active_resolve.concurrency);
-    let coprocessor_host = CoprocessorHost::default();
+    let mut coprocessor_host = CoprocessorHost::default();
+    let region_info = RegionInfoAccessor::new(&mut coprocessor_host);
     let cm = ConcurrencyManager::new(1.into());
     let importer = {
         let dir = dir.path().join("import-sst");
@@ -120,6 +121,8 @@ fn test_rfstore_online_config() {
             resource_controller,
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
+            Arc::default(),
+            region_info.clone(),
         )
         .unwrap();
 
@@ -179,6 +182,8 @@ fn test_rfstore_online_config() {
     }
     fail::remove("rfstore_raft_worker_update_cfg");
     fail::remove("rfstore_io_worker_update_cfg");
+    system.shutdown();
+    region_info.stop();
 }
 
 fn update_config(cfg_mgr: &mut RfstoreConfigManager, key: &str, val: ConfigValue) {

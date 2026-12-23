@@ -78,7 +78,11 @@ impl Debug for ChangeSet {
         if !self.lock_txn_files.is_empty() {
             de.field(
                 "lock_txn_files",
-                &self.lock_txn_files.iter().map(|x| x.id()),
+                &self
+                    .lock_txn_files
+                    .iter()
+                    .map(|x| x.id())
+                    .collect::<Vec<_>>(),
             );
         }
         if let Some(schema_file) = &self.schema_file {
@@ -562,7 +566,7 @@ impl EngineCore {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.fts_update.inc();
                 self.apply_fts_update(&shard, cs);
             }
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
@@ -656,7 +660,11 @@ impl EngineCore {
             // It's possible that the mem-table is not empty but doesn't have any data.
             // So we need to use has_data_in_range to check.
             let last = new_mem_tbls.last().unwrap();
-            if new_mem_tbls.len() > 1 && !last.has_data_in_bound(shard.data_bound()) {
+            if new_mem_tbls.len() > 1
+                && !last
+                    .has_data_in_bound(shard.data_bound())
+                    .expect("check empty flush during committed apply")
+            {
                 let last = new_mem_tbls.pop().unwrap();
                 let mut builder = ShardDataBuilder::new(old_data);
                 builder.set_mem_tbls(new_mem_tbls);
@@ -989,6 +997,10 @@ impl EngineCore {
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
+        let clear_keyspace = tc.clear_keyspace && done.covers_keyspace_shard(&shard.range);
+        if clear_keyspace {
+            builder.clear_files(&mut del_files);
+        }
         shard.set_data(builder.build());
         if cs.has_fts_update() {
             self.apply_fts_update(shard, cs);
@@ -997,6 +1009,15 @@ impl EngineCore {
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
         self.remove_dfs_files(shard, del_files);
+        if clear_keyspace {
+            shard.del_property(ENCRYPTION_KEY);
+            shard.del_property(ENCRYPTION_META_KEY);
+            shard.del_property(STORAGE_CLASS_KEY);
+            shard.del_property(TXN_FILE_REF);
+            shard.set_encryption_state(EncryptionState::Disabled);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard.id);
+        }
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
@@ -1608,6 +1629,28 @@ fn try_pack_sstable_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_changeset_debug_prints_lock_txn_file_ids() {
+        use crate::table::txn_file::{TxnCtx, TxnFileId};
+
+        let mut cs = ChangeSet::new(pb::ChangeSet::default());
+        for start_ts in [3, 4] {
+            let id = TxnFileId::new(1, 2, start_ts);
+            let ctx = TxnCtx::from_txn_file_ref(&pb::TxnFileRef {
+                inner_upper_bound: b"z".to_vec(),
+                ..Default::default()
+            });
+            cs.lock_txn_files
+                .push(TxnFile::new(id, vec![], ctx).unwrap());
+        }
+        let debug = format!("{:?}", cs);
+        assert!(debug.contains(
+            "lock_txn_files: [TxnFileId { shard_id: 1, shard_ver: 2, start_ts: 3 }, \
+             TxnFileId { shard_id: 1, shard_ver: 2, start_ts: 4 }]"
+        ));
+        assert!(!debug.contains("txn_ctx"));
+    }
 
     #[test]
     fn test_estimate_tables_size_from_snapshot() {

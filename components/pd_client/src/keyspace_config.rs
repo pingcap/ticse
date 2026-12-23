@@ -16,8 +16,8 @@
 //!
 //! PD's `WatchKeyspaces` stream first returns the metadata of every keyspace,
 //! then the metadata of each keyspace that changes. PD never deletes keyspace
-//! metadata (a dropped keyspace becomes `TOMBSTONE`), so every response is an
-//! upsert. A new stream after an error starts with the full list again.
+//! metadata (a dropped keyspace becomes `TOMBSTONE`). Each new stream replaces
+//! the view with its first response, then upserts the later batches.
 
 use std::{
     collections::HashMap,
@@ -32,6 +32,7 @@ use futures::{Stream, StreamExt, compat::Future01CompatExt};
 use kvproto::keyspacepb::KeyspaceMeta;
 use rand::Rng;
 use tikv_util::{info, timer::GLOBAL_TIMER_HANDLE, warn};
+use tokio::sync::watch;
 
 use crate::{Error, PdClient, Result};
 
@@ -49,11 +50,22 @@ const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 /// read the config through it.
 ///
 /// Only keyspaces with a non-empty config are stored.
-#[derive(Default)]
 pub struct KeyspaceConfigProvider {
     /// Config of each keyspace that has one.
     configs: RwLock<HashMap<u32, HashMap<String, String>>>,
     synced: AtomicBool,
+    changes: watch::Sender<()>,
+}
+
+impl Default for KeyspaceConfigProvider {
+    fn default() -> Self {
+        let (changes, _) = watch::channel(());
+        Self {
+            configs: RwLock::default(),
+            synced: AtomicBool::default(),
+            changes,
+        }
+    }
 }
 
 impl KeyspaceConfigProvider {
@@ -73,6 +85,17 @@ impl KeyspaceConfigProvider {
             .get(&keyspace_id)?
             .get(key)
             .cloned()
+    }
+
+    /// Clones the current keyspace config map.
+    pub fn get_map(&self) -> HashMap<u32, HashMap<String, String>> {
+        self.configs.read().unwrap().clone()
+    }
+
+    /// Signals each applied PD batch. Subscribers can read the latest config
+    /// after a notification since batches can coalesce.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Watch keyspace metadata from PD, reconnecting after a failed or ended
@@ -113,24 +136,33 @@ impl KeyspaceConfigProvider {
     where
         S: Stream<Item = Result<Vec<KeyspaceMeta>>> + Unpin,
     {
+        let mut initial = true;
         while let Some(metas) = stream.next().await {
-            self.apply(&metas?);
+            self.apply(&metas?, initial);
+            initial = false;
         }
         Ok(())
     }
 
-    fn apply(&self, metas: &[KeyspaceMeta]) {
+    fn apply(&self, metas: &[KeyspaceMeta], initial: bool) {
         let mut configs = self.configs.write().unwrap();
+        if initial {
+            configs.clear();
+        }
         for meta in metas {
-            if meta.get_config().is_empty() {
-                configs.remove(&meta.get_id());
+            let id = meta.get_id();
+            let config = meta.get_config();
+            if config.is_empty() {
+                configs.remove(&id);
             } else {
-                configs.insert(meta.get_id(), meta.get_config().clone());
+                configs.insert(id, config.clone());
             }
         }
         if !self.synced.swap(true, Ordering::AcqRel) {
             info!("keyspace config synced"; "keyspaces" => configs.len());
         }
+        drop(configs);
+        self.changes.send_replace(());
     }
 }
 
@@ -204,7 +236,7 @@ mod tests {
 
         // A change replaces the config of only the listed keyspaces.
         let change = vec![meta(1, &[("ratio", "0.1")]), meta(3, &[])];
-        block_on(provider.apply_stream(stream::iter(vec![Ok(change)]))).unwrap();
+        provider.apply(&change, false);
         assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.1"));
         assert_eq!(provider.get(1, "other"), None);
         assert_eq!(provider.get(3, "ratio"), None);
@@ -227,9 +259,15 @@ mod tests {
     #[test]
     fn test_keyspace_config_reconnects_and_reloads_full_list() {
         // The first watch fails after its full list. The reconnected watch
-        // lists keyspace 1 without the key, which was cleared in the gap.
+        // clears keyspace 1's config and omits keyspace 3 from the full list.
         let pd = MockPd(Mutex::new(vec![
-            vec![Ok(vec![meta(1, &[("ratio", "0.5")])]), Err(unavailable())],
+            vec![
+                Ok(vec![
+                    meta(1, &[("ratio", "0.5")]),
+                    meta(3, &[("ratio", "0.3")]),
+                ]),
+                Err(unavailable()),
+            ],
             vec![Ok(vec![meta(1, &[]), meta(2, &[("ratio", "0.2")])])],
         ]));
         let provider = Arc::new(KeyspaceConfigProvider::default());
@@ -239,6 +277,7 @@ mod tests {
         assert!(provider.is_synced());
         assert_eq!(provider.get(1, "ratio"), None);
         assert_eq!(provider.get(2, "ratio").as_deref(), Some("0.2"));
+        assert_eq!(provider.get(3, "ratio"), None);
     }
 
     #[test]
