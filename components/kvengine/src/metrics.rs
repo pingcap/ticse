@@ -717,6 +717,71 @@ lazy_static! {
         .unwrap();
 }
 
+#[derive(Default)]
+pub(crate) struct CompactionMetrics {
+    pub(crate) pending: usize,
+    pub(crate) oldest_pending: Option<Instant>,
+    pub(crate) running: usize,
+    pub(crate) assigned_remote: usize,
+}
+
+impl CompactionMetrics {
+    pub(crate) fn running_by_location(&self) -> (usize, usize) {
+        (self.running - self.assigned_remote, self.assigned_remote)
+    }
+}
+
+impl Engine {
+    /// Publishes this store's scheduler snapshot to the process-wide gauges.
+    pub fn gather_compaction_demand_metrics(&self) {
+        let (pending, oldest_pending, (local, remote)) = {
+            let sample = self.compaction_metrics.lock().unwrap();
+            (
+                sample.pending,
+                sample.oldest_pending,
+                sample.running_by_location(),
+            )
+        };
+        COMPACTION_PENDING_TASKS.set(pending as i64);
+        COMPACTION_OLDEST_PENDING_AGE
+            .set(oldest_pending.map_or(0.0, |since| since.elapsed().as_secs_f64()));
+        COMPACTION_RUNNING_TASKS
+            .with_label_values(&["local"])
+            .set(local as i64);
+        COMPACTION_RUNNING_TASKS
+            .with_label_values(&["remote"])
+            .set(remote as i64);
+    }
+}
+
+lazy_static! {
+    pub(crate) static ref COMPACTION_PENDING_TASKS: IntGauge = register_int_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks",
+            "Compactions in the scheduler pending queue"
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref COMPACTION_OLDEST_PENDING_AGE: Gauge = register_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks_oldest_age_seconds",
+            "Age of the oldest compaction in the scheduler pending queue",
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref COMPACTION_RUNNING_TASKS: IntGaugeVec = register_int_gauge_vec!(
+        Opts::new(
+            "tikv_server_running_tasks",
+            "Scheduled compaction tasks by assigned destination"
+        )
+        .const_label("workload_type", "compaction"),
+        &["location"]
+    )
+    .unwrap();
+}
+
 // Keep file-GC metrics in their own `lazy_static!` block. The macro is a
 // TT-muncher whose recursion depth grows with the item count, so folding these
 // back into the big block above pushes `opts!` past the default recursion

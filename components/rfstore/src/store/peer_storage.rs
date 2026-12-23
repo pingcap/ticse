@@ -1182,11 +1182,13 @@ pub fn write_engine_meta_diff(
         return;
     };
 
-    let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id);
+    let diffs = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY);
+    let snap_diff =
+        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_SNAP_DIFF_KEY);
+    let mut merged_diffs = decode_engine_meta_diffs(diffs.as_deref(), snap_diff.as_deref());
     merged_diffs.change_sets.push(cs.clone());
-    let shard_meta_bin =
-        get_states_from_wb_or_engine(raft, Some(raft_wb), peer_id, KV_ENGINE_META_KEY)
-            .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
+    let shard_meta_bin = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_KEY)
+        .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
     let need_rewrite =
         merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
@@ -1211,87 +1213,35 @@ pub fn write_engine_meta_diff(
 
 fn get_states_from_wb_or_engine(
     raft: &rfengine::RfEngine,
-    raft_wb: Option<&rfengine::WriteBatch>,
+    raft_wb: &rfengine::WriteBatch,
     peer_id: u64,
     key: &[u8],
 ) -> Option<Bytes> {
-    if let Some(raft_wb) = raft_wb {
-        match raft_wb.get_state(peer_id, key) {
-            Some(v) if !v.is_empty() => Some(Bytes::copy_from_slice(v)),
-            Some([]) => None,
-            None => raft.get_state(peer_id, key),
-            _ => unreachable!(),
-        }
-    } else {
-        match raft.get_state(peer_id, key) {
-            Some(v) if !v.is_empty() => Some(v),
-            Some(v) if v.is_empty() => None,
-            _ => None,
-        }
+    match raft_wb.get_state(peer_id, key) {
+        Some([]) => None,
+        Some(value) => Some(Bytes::copy_from_slice(value)),
+        None => raft.get_state(peer_id, key),
     }
 }
 
-fn get_engine_meta_diffs(
-    raft: &rfengine::RfEngine,
-    raft_wb: Option<&rfengine::WriteBatch>,
-    peer_id: u64,
+fn decode_engine_meta_diffs(
+    diffs: Option<&[u8]>,
+    snap_diff: Option<&[u8]>,
 ) -> kvenginepb::ChangeSets {
-    let mut last_seq = 0;
+    let mut merged_diffs = kvenginepb::ChangeSets::default();
+    if let Some(diffs) = diffs {
+        merged_diffs.merge_from_bytes(diffs).unwrap();
+    }
 
-    let mut merged_diffs = if let Some(diffs) =
-        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY)
-    {
-        let mut change_sets = kvenginepb::ChangeSets::default();
-        change_sets.merge_from_bytes(&diffs).unwrap();
-        if !change_sets.change_sets.is_empty() {
-            last_seq = change_sets.change_sets.last().unwrap().get_sequence();
-        }
-        change_sets
-    } else {
-        kvenginepb::ChangeSets::default()
-    };
-
-    if let Some(snap_diff) =
-        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_SNAP_DIFF_KEY)
-    {
+    if let Some(snap_diff) = snap_diff.filter(|bytes| !bytes.is_empty()) {
         let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&snap_diff).unwrap();
+        cs.merge_from_bytes(snap_diff).unwrap();
+        let last_seq = merged_diffs
+            .change_sets
+            .last()
+            .map_or(0, kvenginepb::ChangeSet::get_sequence);
         if cs.get_sequence() >= last_seq {
             merged_diffs.change_sets.push(cs);
-        }
-    }
-
-    merged_diffs
-}
-
-fn get_engine_meta_diffs_from_wb(
-    wb: &rfengine::WriteBatch,
-    peer_id: u64,
-) -> kvenginepb::ChangeSets {
-    let mut last_seq = 0;
-
-    let mut merged_diffs = if let Some(diffs) = wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
-        if diffs.is_empty() {
-            kvenginepb::ChangeSets::default()
-        } else {
-            let mut change_sets = kvenginepb::ChangeSets::default();
-            change_sets.merge_from_bytes(diffs).unwrap();
-            if !change_sets.change_sets.is_empty() {
-                last_seq = change_sets.change_sets.last().unwrap().get_sequence();
-            }
-            change_sets
-        }
-    } else {
-        kvenginepb::ChangeSets::default()
-    };
-
-    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY) {
-        if !snap_diff.is_empty() {
-            let mut cs = kvenginepb::ChangeSet::default();
-            cs.merge_from_bytes(snap_diff).unwrap();
-            if cs.get_sequence() >= last_seq {
-                merged_diffs.change_sets.push(cs);
-            }
         }
     }
 
@@ -1316,24 +1266,28 @@ pub(crate) fn write_raft_state(
     );
 }
 
-// load_engine_meta will get the meta and merge meta diffs.
+/// Loads shard metadata and its diffs from the same applied batch view.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
     store_id: u64,
     peer_id: u64,
 ) -> Option<ShardMeta> {
-    let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-    let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let meta_diffs = get_engine_meta_diffs(raft, None, peer_id);
-    if !meta_diffs.change_sets.is_empty() {
-        for cs in meta_diffs.change_sets.iter() {
-            shard_meta.apply_change_set(cs);
+    let (mut base, mut diffs, mut snap_diff) = (None, None, None);
+    raft.iterate_peer_states(peer_id, false, |key, value| {
+        match key.as_ref() {
+            KV_ENGINE_META_KEY => base = Some(value.clone()),
+            KV_ENGINE_META_DIFF_KEY => diffs = Some(value.clone()),
+            KV_ENGINE_META_SNAP_DIFF_KEY => snap_diff = Some(value.clone()),
+            _ => {}
         }
-        shard_meta.rebuild_txn_file_locks_from_properties();
-    }
-    Some(shard_meta)
+        true
+    });
+    Some(decode_engine_meta(
+        store_id,
+        &base.filter(|value| !value.is_empty())?,
+        diffs.as_deref(),
+        snap_diff.as_deref(),
+    ))
 }
 
 /// Decodes shard meta from a WAL write batch and applies persisted meta diffs.
@@ -1342,22 +1296,36 @@ pub fn load_engine_meta_from_wb(
     store_id: u64,
     peer_id: u64,
 ) -> Option<ShardMeta> {
-    let shard_meta_bin = wb.get_state(peer_id, KV_ENGINE_META_KEY)?;
-    if shard_meta_bin.is_empty() {
+    let base = wb.get_state(peer_id, KV_ENGINE_META_KEY)?;
+    if base.is_empty() {
         return None;
     }
+    Some(decode_engine_meta(
+        store_id,
+        base,
+        wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY),
+        wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY),
+    ))
+}
 
+/// Reconstructs shard metadata from its base and persisted diffs.
+pub(crate) fn decode_engine_meta(
+    store_id: u64,
+    base: &[u8],
+    diffs: Option<&[u8]>,
+    snap_diff: Option<&[u8]>,
+) -> ShardMeta {
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(shard_meta_bin).unwrap();
+    change_set.merge_from_bytes(base).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let meta_diffs = get_engine_meta_diffs_from_wb(wb, peer_id);
+    let meta_diffs = decode_engine_meta_diffs(diffs, snap_diff);
     if !meta_diffs.change_sets.is_empty() {
         for cs in meta_diffs.change_sets.iter() {
             shard_meta.apply_change_set(cs);
         }
         shard_meta.rebuild_txn_file_locks_from_properties();
     }
-    Some(shard_meta)
+    shard_meta
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
@@ -1371,13 +1339,17 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
     buf.freeze()
 }
 
-pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
-    offset += 4;
+/// Decodes the Region identity without loading the snapshot's file metadata.
+pub fn decode_snap_region(data: &[u8]) -> Result<metapb::Region> {
+    let size = LittleEndian::read_u32(data) as usize;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[4..4 + size])?;
+    Ok(region)
+}
+
+pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let region = decode_snap_region(data)?;
+    let mut offset = 4 + LittleEndian::read_u32(data) as usize;
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
     let mut change_set = kvenginepb::ChangeSet::default();
