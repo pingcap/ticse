@@ -1814,8 +1814,80 @@ Why:
   ratio, with a one-segment minimum so it always makes progress. Repeated
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
-- The ratio-derived main queue target is rounded down to a `1 GiB` boundary
-  before the existing segment-count floor and disk-cap ceiling are applied.
+- `keyspace-isolation` (restart-only, default off; takes effect only with
+  `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
+  gives each keyspace its own main queue; the small queue stays shared and is
+  sized from the keyspaces' IA data and the global ratio, so one keyspace's
+  ratio never resizes it. A keyspace with local IA data wants
+  `ia_size * ratio` with no floor, so its cache never exceeds what its ratio pays for, where `ia_size` counts IA-class row data
+  plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
+  PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
+  which keyspace isolation starts itself; TiKV panics if PD does not support
+  it) or the global ratio. An instance and its branches read the same files,
+  so cloud_server groups them by the cluster IDs in keyspace meta and they
+  share one main queue: its `ia_size` counts each shared file once, and it
+  uses the ratio of the queue keyspace (the instance while it exists), since
+  branches must not set their own. A group is keyed by the instance's cluster
+  ID, so when its queue keyspace leaves, the queue and its cap move to the
+  group's new queue; an admission applies group changes before it picks a
+  queue. Each round reads groups and ratios from one PD snapshot. A missing
+  shard or changed shard version invalidates that round's isolation sample,
+  since a partial count could transfer a share permanently.
+  The node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  `min(wanted, current cap)`; the rest of the node target goes to keyspaces
+  below their wanted capacity in proportion to their shortfall, so a ratio
+  raise, IA data growth or a new keyspace never shrinks another keyspace and
+  waits for the control plane to expand the disk instead. Only when the node
+  target drops below the kept total (non-cache data growth, a lower
+  disk-cap) do all keyspaces shrink in proportion. The FIFO thread moves each queue toward its
+  target: each round shrinking queues release what per-queue steps of
+  `cache-capacity-shrink-step` would, split by excess so they keep their
+  proportions and finish together, and growth only uses room under
+  `max(target total, current total)`,
+  so no keyspace grows past its target while another is still shrinking. The
+  live main cap is the sum of the keyspace caps. New queues start at the lesser
+  of 256 segments, their last target, and room under the node target; after
+  reconciliation, a keyspace without a target admits no disk-cache segments.
+  Each queue evicts only its own segments. A new segment competes with
+  resident segments before the cache schedules a disk write, even when
+  the node is full. Regular trimming counts toward the round's additional
+  eviction allowance.
+  A segment belongs to
+  the keyspace whose `IaFile` first admits it; later hits from other keyspaces
+  do not move it. Local filenames carry no keyspace, so startup only indexes
+  restored segments, and `Engine::open` attributes them from shard file lists
+  after `load_shards` (orphans are removed) before restore finishes.
+  When the first keyspace referencing an SST would exceed its saved cap,
+  a segment can instead go to another referencing keyspace with enough
+  room for the whole segment. This preserves FIFO order and does not
+  persist segment ownership. Saved branch groups cannot receive overflow
+  because their full usage is unknown until reconciliation.
+  Reconciliation waits for that restore and the first full keyspace list.
+  The IA manifest persists the keyspace caps and each group queue's cluster
+  ID, so a group whose queue keyspace left while the store was down still
+  takes its queue and cap. From manifest load until the first split after a
+  restart, a keyspace with a persisted cap admits up to it and others admit no
+  disk-cache segments. The first split resets each keyspace queue to its
+  remapped persisted cap. Missing entries start at zero and compete for spare
+  capacity by unmet demand. Only legacy manifests without isolation data use
+  restored bytes as the initial share. Neither the 256-segment startup floor
+  nor reads before the first split grant a share.
+- Keep the v1 IA manifest prefix stable. The 9-byte header (version and
+  main capacity) can stand alone. With isolation, it is followed by the small
+  capacity, queue count and exactly that many 20-byte records (queue ID,
+  capacity, group key). All integers are little-endian. Append optional
+  fields only after the complete list, including the count for an empty list.
+  Readers can ignore unknown trailing bytes and writers can drop them on
+  rewrite. Never rely on those bytes for correctness after a downgrade.
+- Restored bytes count against the disk budget and remain readable. Only an
+  isolated queue with restored bytes above its remapped cap needs protection.
+  A queue within that cap can replace entries during normal shrink.
+  Reconciliation drains restored bytes above both the cap and target
+  within the existing shrink allowance.
+  A stale manifest can delay a share increase, so the queue keeps bytes it
+  needs for its target while other shares shrink.
+- With isolation off, the ratio-derived main queue target is rounded down to a
+  `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.
@@ -1827,8 +1899,7 @@ Why:
 - With the small queue enabled, a larger new remote segment is rejected before
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
-  live cap. Existing and restart-restored main-store segments remain readable
-  and are governed by normal main-queue trimming.
+  live cap. Existing main-store segments remain readable until eviction.
 - [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
   Local writes and eviction can release memory without a DFS slot. Memory
   stores reserve first so quota waiters leave DFS available to admitted reads.
@@ -2045,8 +2116,8 @@ Temporary writers and independent IA eviction need separate protection. See
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
 - Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
-  Each snapshot binds its remote-read policy when constructing the `IaFile`
-  handle from the cached metadata.
+  Each snapshot binds its remote-read policy and keyspace when constructing
+  the `IaFile` handle from the cached metadata.
 
 Why:
 

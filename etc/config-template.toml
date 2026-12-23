@@ -564,9 +564,9 @@
 # report-store-size-with-keyspace-name = false
 
 ## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
-## The cost grows with the number of keyspaces in the cluster. When false,
-## components that read keyspace config use their defaults. TiKV panics if PD
-## does not support `WatchKeyspaces`. Startup-only.
+## The cost grows with the number of keyspaces in the cluster. IA keyspace
+## isolation (`kvengine.ia.keyspace-isolation`) starts the watch even when this
+## is false. TiKV panics if PD does not support `WatchKeyspaces`. Startup-only.
 # watch-keyspace-config = false
 
 [kvengine]

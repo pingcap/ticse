@@ -488,6 +488,14 @@ impl Config {
         if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
             return Err(err.to_string().into());
         }
+        // `force-ia` is meant for offline tools such as native BR restore and
+        // merged engine, and keyspace isolation does not count its SSTs.
+        if self.ia.force_ia && self.ia.keyspace_isolation {
+            return Err(
+                "kvengine.ia.force-ia and kvengine.ia.keyspace-isolation cannot both be enabled"
+                    .into(),
+            );
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -675,6 +683,18 @@ mod tests {
         assert!(err.contains("cache-capacity-shrink-step"));
 
         cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_force_ia_with_keyspace_isolation() {
+        let mut cfg = Config::default();
+        cfg.ia.force_ia = true;
+        cfg.ia.keyspace_isolation = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("force-ia"));
+
+        cfg.ia.keyspace_isolation = false;
         cfg.validate().unwrap();
     }
 

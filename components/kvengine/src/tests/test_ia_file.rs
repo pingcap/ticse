@@ -339,6 +339,7 @@ fn ia_history_fixture(ia_sst: bool) -> crate::test_engine::TestEngine {
         Arc::new(InMemFile::new(102, blob_meta)),
         manager.clone(),
         true,
+        0,
     )
     .unwrap();
     let blob_table = BlobTable::new(Arc::new(ia_blob)).unwrap();
@@ -967,7 +968,7 @@ pub(crate) fn open_ia_file_from_sst(t: &SsTable, mgr: IaManager) -> IaFile {
         )
         .unwrap();
     let meta_file = InMemFile::new(t.id(), meta_data);
-    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true).unwrap()
+    IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true, 0).unwrap()
 }
 
 pub(crate) fn convert_local_sst_to_ia(t: &SsTable, mgr: IaManager) -> SsTable {
@@ -1023,7 +1024,7 @@ fn test_open_for_sst_with_tiny_meta_matches() {
         .expect("segment offsets should be present");
     assert!(!segment_offsets.is_empty());
     let ia_with_tiny =
-        IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta), true).unwrap();
+        IaFile::open_for_sst(t.id(), meta_file, mgr, Some(&sst_tiny_meta), true, 0).unwrap();
 
     assert_eq!(ia_file.id, ia_with_tiny.id);
     assert_eq!(ia_file.size, ia_with_tiny.size);
@@ -1064,7 +1065,7 @@ fn test_open_for_sst_rejects_footer_outside_table() {
 
     let meta_file = Arc::new(InMemFile::new(file_id, meta_data.into()));
     assert!(matches!(
-        IaFile::open_for_sst(file_id, meta_file, manager, None, true),
+        IaFile::open_for_sst(file_id, meta_file, manager, None, true, 0),
         Err(crate::table::Error::InvalidFileSize)
     ));
 }
