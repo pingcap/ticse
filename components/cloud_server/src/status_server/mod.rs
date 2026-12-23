@@ -27,7 +27,7 @@ use api_version::{
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
-use concurrency_manager::{ConcurrencyManager, SnapshotTimestampError};
+use concurrency_manager::ConcurrencyManager;
 use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
@@ -237,13 +237,6 @@ enum DfsFileReadTaskResult {
         actual: u64,
     },
 }
-
-enum SnapshotMemoryCheck {
-    InvalidRange(Response<Body>),
-    Failed(CopError, Duration),
-    Passed(Bytes, Bytes, Duration),
-}
-
 const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 const SNAPSHOT_CACHE_VALIDATION_HIT: &str = "hit";
 const SNAPSHOT_CACHE_VALIDATION_LOCKED: &str = "locked";
@@ -1584,7 +1577,7 @@ impl StatusServer {
         Ok((start, end))
     }
 
-    async fn check_snapshot_memory_locks(
+    fn check_snapshot_memory_locks(
         manager: &ConcurrencyManager,
         read_ts: TimeStamp,
         start: &[u8],
@@ -1592,15 +1585,7 @@ impl StatusServer {
     ) -> std::result::Result<(), CopError> {
         // Publish R before scanning. A fast commit must either observe R when
         // choosing its minimum or be visible via its lock or the later snapshot.
-        manager
-            .update_max_ts_for_snapshot(read_ts)
-            .await
-            .map_err(|err| match err {
-                SnapshotTimestampError::Invalid(err) => CopError::from(err),
-                SnapshotTimestampError::Unavailable => {
-                    CopError::RemoteServiceUnavailable(err.to_string())
-                }
-            })?;
+        manager.update_max_ts(read_ts, "kvengine_snapshot")?;
         manager
             .read_range_check(
                 Some(&Key::from_raw(start)),
@@ -1701,7 +1686,6 @@ impl StatusServer {
                 observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_ERROR, elapsed);
                 let status = match error {
                     CopError::InvalidMaxTsUpdate(_) => StatusCode::BAD_REQUEST,
-                    CopError::RemoteServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 make_response(status, error.to_string())
@@ -1710,34 +1694,24 @@ impl StatusServer {
 
         // Check memory before the leader barrier, but let NotLeader and
         // EpochNotMatch take precedence over any provisional local result.
-        let mut checked = None;
-        if for_new_snapshot_cache {
-            if let Some(shard) = ctx
-                .kvengine
+        let checked = if for_new_snapshot_cache {
+            ctx.kvengine
                 .get_shard(shard_id)
                 .filter(|s| s.ver == shard_ver)
-            {
-                let check = match Self::snapshot_range(&query_pairs, &shard) {
-                    Ok((start, end)) => {
-                        let begin = Instant::now_coarse();
-                        let result = Self::check_snapshot_memory_locks(
-                            &ctx.concurrency_manager,
-                            start_ts.into(),
-                            &start,
-                            &end,
-                        )
-                        .await;
-                        let elapsed = begin.saturating_elapsed();
-                        match result {
-                            Ok(()) => SnapshotMemoryCheck::Passed(start, end, elapsed),
-                            Err(error) => SnapshotMemoryCheck::Failed(error, elapsed),
-                        }
-                    }
-                    Err(response) => SnapshotMemoryCheck::InvalidRange(response),
-                };
-                checked = Some((shard.range.clone(), check));
-            }
-        }
+                .and_then(|shard| {
+                    let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
+                    let begin = Instant::now_coarse();
+                    let result = Self::check_snapshot_memory_locks(
+                        &ctx.concurrency_manager,
+                        start_ts.into(),
+                        &start,
+                        &end,
+                    );
+                    Some((shard.range.clone(), result, begin.saturating_elapsed()))
+                })
+        } else {
+            None
+        };
         if let Err(response) =
             Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
         {
@@ -1770,26 +1744,27 @@ impl StatusServer {
                         }
                     }
                 }
-                let (outer_start, outer_end, memory_elapsed) = match checked {
-                    Some((range, check)) if range == shard.range => match check {
-                        SnapshotMemoryCheck::Passed(start, end, elapsed) => (start, end, elapsed),
-                        SnapshotMemoryCheck::Failed(error, elapsed) => {
-                            return Ok(lock_error(error, elapsed));
+                let (outer_start, outer_end) = match Self::snapshot_range(&query_pairs, &shard) {
+                    Ok(range) => range,
+                    Err(response) => return Ok(response),
+                };
+                let memory_elapsed = if for_new_snapshot_cache {
+                    match checked {
+                        Some((range, result, elapsed)) if range == shard.range => {
+                            if let Err(err) = result {
+                                return Ok(lock_error(err, elapsed));
+                            }
+                            elapsed
                         }
-                        SnapshotMemoryCheck::InvalidRange(response) => return Ok(response),
-                    },
-                    None if !for_new_snapshot_cache => {
-                        match Self::snapshot_range(&query_pairs, &shard) {
-                            Ok((start, end)) => (start, end, Duration::ZERO),
-                            Err(response) => return Ok(response),
+                        _ => {
+                            return Ok(make_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "shard changed during snapshot lock check",
+                            ));
                         }
                     }
-                    _ => {
-                        return Ok(make_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "shard changed during snapshot lock check",
-                        ));
-                    }
+                } else {
+                    Duration::ZERO
                 };
                 let start = Instant::now_coarse();
                 let snap_access = match shard.try_new_snap_access() {

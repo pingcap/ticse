@@ -465,7 +465,7 @@ fn snapshot_fixture() -> (ServerCluster, u16, ConcurrencyManager, Vec<u8>) {
 
 #[test]
 fn test_snapshot_rejects_failed_checks_before_cache_validation() {
-    let (cluster, node_id, manager, key) = snapshot_fixture();
+    let (cluster, node_id, _, key) = snapshot_fixture();
     let mut client = cluster.new_client();
     let engine = cluster.get_kvengine(node_id);
     let shard = engine.get_shard(client.get_region_id(&key)).unwrap();
@@ -481,11 +481,6 @@ fn test_snapshot_rejects_failed_checks_before_cache_validation() {
     let (status, supported, body) = request_snapshot(&cached_request(&legacy, version));
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(!supported && body.is_empty());
-
-    let invalid_ts = u64::MAX - 1;
-    let invalid = cached_request(&format!("{base}&start_ts={invalid_ts}"), version);
-    assert_eq!(request_snapshot(&invalid).0, StatusCode::BAD_REQUEST);
-    assert!(manager.max_ts().into_inner() < invalid_ts);
 
     let encoded_key = log_wrappers::hex_encode_upper(&key);
     let empty = format!("start_key={encoded_key}&end_key={encoded_key}");

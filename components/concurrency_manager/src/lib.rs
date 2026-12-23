@@ -267,74 +267,33 @@ impl ConcurrencyManager {
 
         // check that new_ts is less than or equal to the limit
         if !limit.limit.is_zero() && new_ts > limit.limit {
-            let (upper, approximate) = self.effective_limit(limit);
-            if new_ts > upper {
-                self.double_check(new_ts, upper, source.into_error_source(), approximate)?;
+            let last_update = limit.update_time;
+            let now = self.time_provider.now();
+            if now < last_update {
+                warn!("clock went backwards"; "now" => ?now, "last_update" => ?last_update);
             }
-        }
+            let duration_to_last_limit_update = now.saturating_duration_since(last_update);
 
-        self.publish_max_ts(new_ts, error_source);
-        Ok(())
-    }
+            if duration_to_last_limit_update < self.limit_valid_duration {
+                // limit is valid
+                let source = source.into_error_source();
+                self.double_check(new_ts, limit.limit, source, false)?;
+            } else {
+                // limit is stale
+                // use an approximate limit to avoid false alerts caused by failed limit updates
 
-    // Advance a stale limit by the elapsed time since the last TSO refresh.
-    fn effective_limit(&self, limit: MaxTsLimit) -> (TimeStamp, bool) {
-        let last_update = limit.update_time;
-        let now = self.time_provider.now();
-        if now < last_update {
-            warn!("clock went backwards"; "now" => ?now, "last_update" => ?last_update);
-        }
-        let age = now.saturating_duration_since(last_update);
-        if age < self.limit_valid_duration {
-            return (limit.limit, false);
-        }
-        let physical = limit.limit.physical() + age.as_millis() as u64;
-        (TimeStamp::compose(physical, limit.limit.logical()), true)
-    }
+                let approximate_limit = TimeStamp::compose(
+                    limit.limit.physical() + duration_to_last_limit_update.as_millis() as u64,
+                    limit.limit.logical(),
+                );
 
-    /// Check a client-supplied snapshot timestamp before publishing it. The
-    /// HTTP handler must await PD without nesting a runtime and return an error
-    /// even when internal invalid timestamps are configured to panic or log.
-    pub async fn update_max_ts_for_snapshot(
-        &self,
-        read_ts: TimeStamp,
-    ) -> Result<(), SnapshotTimestampError> {
-        if read_ts.is_max() || read_ts <= self.max_ts() {
-            return Ok(());
-        }
-        let cached = self.max_ts_limit.load();
-        let limit = if cached.limit.is_zero() {
-            // The periodic TSO limit may be unavailable on this store.
-            self.limit_with_drift(TimeStamp::now())
-        } else if read_ts > cached.limit {
-            self.effective_limit(cached).0
-        } else {
-            cached.limit
-        };
-        if read_ts > limit {
-            // Confirm against PD in case the local clock or cached limit lags.
-            let tso = self
-                .tso
-                .as_ref()
-                .ok_or(SnapshotTimestampError::Unavailable)?;
-            let ts = tokio::time::timeout(TSO_TIMEOUT, tso.get_tso())
-                .await
-                .map_err(|_| SnapshotTimestampError::Unavailable)?
-                .map_err(|_| SnapshotTimestampError::Unavailable)?;
-            let limit = self.limit_with_drift(ts);
-            if read_ts > limit {
-                return Err(InvalidMaxTsUpdate {
-                    attempted_ts: read_ts,
-                    limit,
+                if new_ts > approximate_limit {
+                    let source = source.into_error_source();
+                    self.double_check(new_ts, approximate_limit, source, true)?;
                 }
-                .into());
             }
         }
-        self.publish_max_ts(read_ts, "kvengine_snapshot");
-        Ok(())
-    }
 
-    fn publish_max_ts(&self, new_ts: TimeStamp, error_source: impl ValueDisplay) {
         let old_max_ts =
             TimeStamp::new(self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst));
         MAX_TS_GAUGE.set(old_max_ts.into_inner().max(new_ts.into_inner()) as i64);
@@ -349,6 +308,8 @@ impl ConcurrencyManager {
                 "source" => format!("{}", error_source)
             );
         }
+
+        Ok(())
     }
 
     // new_ts is greater than limit, or the approximate limit.
@@ -433,13 +394,6 @@ impl ConcurrencyManager {
         }
     }
 
-    fn limit_with_drift(&self, ts: TimeStamp) -> TimeStamp {
-        TimeStamp::compose(
-            ts.physical() + self.max_ts_drift_allowance_ms.load(Ordering::SeqCst),
-            ts.logical(),
-        )
-    }
-
     /// Set the maximum allowed value for max_ts updates.
     /// The actual limit is calculated by adding a drift allowance to the
     /// provided timestamp to accommodate lag in TSO syncing.
@@ -457,7 +411,10 @@ impl ConcurrencyManager {
             return;
         }
 
-        let limit = self.limit_with_drift(ts_from_tso);
+        let limit = TimeStamp::compose(
+            ts_from_tso.physical() + self.max_ts_drift_allowance_ms.load(Ordering::SeqCst),
+            ts_from_tso.logical(),
+        );
 
         loop {
             let current = self.max_ts_limit.load();
@@ -782,14 +739,6 @@ pub struct InvalidMaxTsUpdate {
     pub limit: TimeStamp,
 }
 
-#[derive(Debug, Error)]
-pub enum SnapshotTimestampError {
-    #[error(transparent)]
-    Invalid(#[from] InvalidMaxTsUpdate),
-    #[error("could not verify snapshot timestamp with PD")]
-    Unavailable,
-}
-
 pub trait ValueDisplay: slog::Value + Display {}
 impl ValueDisplay for String {}
 impl ValueDisplay for &str {}
@@ -1107,49 +1056,6 @@ mod tests {
 
     fn make_ts(secs: u64) -> TimeStamp {
         TimeStamp::compose(secs * 1000, 0)
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_timestamp_checks_pd_before_publication() {
-        let mut pd = MockTsoProvider::new();
-        pd.expect_get_tso()
-            .times(2)
-            .returning(|| ready(Ok(make_ts(200))).boxed());
-        let manager = ConcurrencyManager::new_with_config(
-            make_ts(100),
-            DEFAULT_LIMIT_VALID_DURATION,
-            ActionOnInvalidMaxTs::Panic,
-            Some(Arc::new(pd)),
-            Duration::from_secs(60),
-            false,
-        );
-        manager.set_max_ts_limit(make_ts(100));
-        manager
-            .update_max_ts_for_snapshot(make_ts(160))
-            .await
-            .unwrap();
-        manager
-            .update_max_ts_for_snapshot(make_ts(260))
-            .await
-            .unwrap();
-        let error = manager
-            .update_max_ts_for_snapshot(make_ts(261))
-            .await
-            .unwrap_err();
-        let SnapshotTimestampError::Invalid(error) = error else {
-            panic!("PD should confirm the timestamp limit");
-        };
-        assert_eq!(error.limit, make_ts(260));
-        assert_eq!(manager.max_ts(), make_ts(260));
-    }
-
-    #[tokio::test]
-    async fn test_snapshot_timestamp_requires_confirmation_above_limit() {
-        let manager = ConcurrencyManager::new(make_ts(100));
-        manager.set_max_ts_limit(make_ts(200));
-        let result = manager.update_max_ts_for_snapshot(make_ts(201)).await;
-        assert!(matches!(result, Err(SnapshotTimestampError::Unavailable)));
-        assert_eq!(manager.max_ts(), make_ts(100));
     }
 
     #[test]
