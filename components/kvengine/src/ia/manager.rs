@@ -834,25 +834,41 @@ impl IaManagerCore {
     }
 
     /// Put restored segments into the main queues of their keyspaces after all
-    /// local shards are loaded, then finish the restore. `file_keyspaces` maps
-    /// each file of a local shard to its keyspace; segments of other files are
-    /// removed. Does nothing without keyspace isolation.
-    pub fn restore_segment_keyspaces(&self, file_keyspaces: &HashMap<u64, u32>) -> Result<()> {
+    /// local shards are loaded. A file may be referenced by several keyspaces.
+    pub fn restore_segment_keyspaces(
+        &self,
+        files: impl IntoIterator<Item = (u64, u32)>,
+    ) -> Result<()> {
         if !self.keyspace_isolation_enabled() {
             return Ok(());
         }
         let restored = std::mem::take(&mut *self.restored_segments.lock().unwrap());
         let total = restored.len();
+        let mut owners: HashMap<_, Option<u32>> =
+            restored.iter().map(|id| (id.file_id, None)).collect();
+        let mut alternatives = HashMap::<u64, Vec<u32>>::new();
+        for (file, keyspace) in files {
+            let Some(owner) = owners.get_mut(&file) else {
+                continue;
+            };
+            if *owner.get_or_insert(keyspace) != keyspace {
+                // Split shards can reference the same file within one keyspace.
+                let others = alternatives.entry(file).or_default();
+                if !others.contains(&keyspace) {
+                    others.push(keyspace);
+                }
+            }
+        }
         let segments: Vec<_> = restored
             .into_iter()
-            .map(|ident| (ident, file_keyspaces.get(&ident.file_id).copied()))
+            .map(|ident| (ident, owners[&ident.file_id]))
             .collect();
         let orphans = segments
             .iter()
             .filter(|(_, keyspace_id)| keyspace_id.is_none())
             .count();
         info!("restore IA segment keyspaces"; "segments" => total, "orphans" => orphans);
-        self.fifo.restore_keyspaces(segments)?;
+        self.fifo.restore_keyspaces(segments, alternatives)?;
         self.fifo.finish_restore()
     }
 
@@ -5611,7 +5627,7 @@ pub mod tests {
     fn test_shared_ia_metadata_routes_reads_to_each_handle_keyspace() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         let fs = mgr.fs.clone();
         mgr.runtime_handle()
             .block_on(async move {
@@ -5668,7 +5684,7 @@ pub mod tests {
     fn test_keyspace_isolation_counts_cache_hit_and_miss_by_keyspace_id() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         let fs = mgr.fs.clone();
         mgr.runtime_handle()
             .block_on(async move {
@@ -5745,8 +5761,7 @@ pub mod tests {
 
         // After shards load, owned segments join keyspace queues and orphans
         // are removed.
-        mgr.restore_segment_keyspaces(&HashMap::from([(1, 301), (2, 302)]))
-            .unwrap();
+        mgr.restore_segment_keyspaces([(1, 301), (2, 302)]).unwrap();
         flush_fifo(&mgr);
         for ident in [first, second] {
             assert_eq!(get_queue_item(&mgr, ident).unwrap().pos, QueueItemPos::Main);
@@ -5768,8 +5783,7 @@ pub mod tests {
         let second = FileSegmentIdent::new(2, 0, 20);
         save_segments_from_previous_process(dir.path(), &[first, second]);
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::from([(1, 401), (2, 402)]))
-            .unwrap();
+        mgr.restore_segment_keyspaces([(1, 401), (2, 402)]).unwrap();
         flush_fifo(&mgr);
 
         // No reconciliation without a ratio source, or before it syncs.
@@ -5871,7 +5885,7 @@ pub mod tests {
     fn test_keyspace_isolation_resumes_shrink_after_repeated_incomplete_samples() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = isolated_disk_manager(dir.path(), 2 * GIB);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         let mut stats = StoreUsageStats::default();
         stats.ia_data_size_by_keyspace = HashMap::from([(851, GIB), (852, GIB)]);
@@ -5898,14 +5912,14 @@ pub mod tests {
         let mib = 1_u64 << 20;
         let sizes = HashMap::from([(801, 60 * mib), (802, 60 * mib), (803, 40 * mib)]);
         let expected = HashMap::from([(801, (60 * mib) as i64), (803, (40 * mib) as i64)]);
-        for owner in [801, 802] {
+        for (owner, shared) in [(801, true), (802, true), (802, false)] {
             let dir = tempfile::tempdir().unwrap();
             let files: Vec<_> = (10..15)
                 .map(|id| FileSegmentIdent::new(id, 0, 5 * mib))
                 .collect();
             {
                 let mgr = isolated_disk_manager(dir.path(), 100 * mib);
-                mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+                mgr.restore_segment_keyspaces([]).unwrap();
                 flush_fifo(&mgr);
                 reconcile_disk_caps(&mgr, &HashMap::from([(801, 60 * mib), (803, 40 * mib)]));
                 assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);
@@ -5925,24 +5939,31 @@ pub mod tests {
                 mgr.fifo.reconciled_keyspace_queues().unwrap().caps,
                 expected
             );
-            let owners = files.iter().map(|ident| (ident.file_id, owner)).collect();
-            mgr.restore_segment_keyspaces(&owners).unwrap();
+            let mut owners: Vec<_> = files.iter().map(|id| (id.file_id, owner)).collect();
+            if shared {
+                for id in &files {
+                    owners.extend([(id.file_id, 801), (id.file_id, 802)]);
+                }
+            }
+            mgr.restore_segment_keyspaces(owners).unwrap();
             flush_fifo(&mgr);
             assert!(files.iter().all(|&id| mgr.is_segment_cached(id)));
             mgr.update_cache_capacity_config(None, None, None, Some(ReadableSize(5 * mib)))
                 .unwrap();
-            let after = reconcile_disk_caps(&mgr, &sizes);
-            let cached = || {
-                files
-                    .iter()
-                    .filter(|&&id| mgr.is_segment_cached(id))
-                    .count()
-            };
-            assert_eq!(cached(), if owner == 801 { 5 } else { 4 });
-            assert_eq!(
-                after, expected,
-                "restart must preserve C and the zero share"
-            );
+            for _ in 0..5 {
+                assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);
+            }
+            if shared {
+                // The reopened manager has an empty remote store. Both readers
+                // must hit the local segments without repopulating them.
+                for &id in &files {
+                    assert!(mgr.is_segment_cached(id));
+                    fetch_disk_segment(&mgr, 802, id, false);
+                    fetch_disk_segment(&mgr, 801, id, false);
+                }
+            } else {
+                assert!(files.iter().all(|&id| !mgr.is_segment_cached(id)));
+            }
         }
     }
 
@@ -5963,7 +5984,7 @@ pub mod tests {
             let busy = occupied > 0;
             let dir = tempfile::tempdir().unwrap();
             let mgr = isolated_disk_manager(dir.path(), 10 * mib);
-            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            mgr.restore_segment_keyspaces([]).unwrap();
             flush_fifo(&mgr);
             let sizes = HashMap::from([(owner, 6 * mib), (neighbor, 4 * mib)]);
             let caps = reconcile_disk_caps(&mgr, &sizes);
@@ -6000,7 +6021,7 @@ pub mod tests {
         assert_eq!(full, restored);
         let dir = tempfile::tempdir().unwrap();
         let mgr = isolated_disk_manager(dir.path(), 2 * full);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         let before = reconcile_disk_caps(&mgr, &HashMap::from([(821, full), (822, full)]));
         assert_eq!(before[&821], full as i64);
@@ -6047,7 +6068,7 @@ pub mod tests {
         let sizes = HashMap::from([(501, 1000 * GIB), (502, 500 * GIB)]);
         {
             let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
-            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            mgr.restore_segment_keyspaces([]).unwrap();
             flush_fifo(&mgr);
             mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
             mgr.notify_keyspace_data_sizes(
@@ -6075,7 +6096,7 @@ pub mod tests {
                 .set(0);
         }
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         mgr.set_keyspace_cache_configs(ratios).unwrap();
         mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
@@ -6117,7 +6138,7 @@ pub mod tests {
         ratios.synced.store(true, Ordering::Relaxed);
         {
             let mgr = new_mgr(true);
-            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            mgr.restore_segment_keyspaces([]).unwrap();
             flush_fifo(&mgr);
             mgr.set_keyspace_cache_configs(ratios).unwrap();
             let sizes = HashMap::from([(501, 500 * GIB), (502, GIB)]);
@@ -6147,7 +6168,7 @@ pub mod tests {
     fn test_keyspace_isolation_first_persist_waits_for_keyspace_queues() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         let ratios = Arc::new(TestCacheConfigs::default());
         *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.2)]);
@@ -6218,7 +6239,7 @@ pub mod tests {
     fn test_keyspace_ratio_change_keeps_small_queue_cap() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         let ratios = Arc::new(TestCacheConfigs::default());
         *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
@@ -6244,7 +6265,7 @@ pub mod tests {
     fn test_keyspace_isolation_trims_small_queue_when_data_shrinks() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
-        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        mgr.restore_segment_keyspaces([]).unwrap();
         flush_fifo(&mgr);
         let ratios = Arc::new(TestCacheConfigs::default());
         ratios.synced.store(true, Ordering::Relaxed);

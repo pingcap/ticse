@@ -1370,7 +1370,8 @@ impl EngineCore {
     }
 
     /// Attribute restored IA segments to the keyspaces of the loaded shards.
-    /// A file shared by several keyspaces goes to the first one found.
+    /// Preserve all references so shared files can use spare capacity on
+    /// restart.
     fn restore_ia_segment_keyspaces(&self) -> Result<()> {
         let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
             return Ok(());
@@ -1378,16 +1379,18 @@ impl EngineCore {
         if !mgr.keyspace_isolation_enabled() {
             return Ok(());
         }
-        let mut file_keyspaces = HashMap::new();
-        for id_ver in self.get_all_shard_id_vers() {
-            let Some(shard) = self.get_shard(id_ver.id) else {
-                continue;
-            };
-            for file_id in shard.get_all_files() {
-                file_keyspaces.entry(file_id).or_insert(shard.keyspace_id);
-            }
-        }
-        mgr.restore_segment_keyspaces(&file_keyspaces)?;
+        let files = self
+            .get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id))
+            .flat_map(|shard| {
+                let keyspace_id = shard.keyspace_id;
+                shard
+                    .get_all_files()
+                    .into_iter()
+                    .map(move |id| (id, keyspace_id))
+            });
+        mgr.restore_segment_keyspaces(files)?;
         Ok(())
     }
 

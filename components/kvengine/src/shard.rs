@@ -1093,8 +1093,12 @@ impl Shard {
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
-        store_usage_stats.keyspace_ia_size = keyspace_ia_files.iter().map(|&(_, size)| size).sum();
-        store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        // Keep the default empty Arc without allocating a new slice per refresh.
+        if !keyspace_ia_files.is_empty() {
+            store_usage_stats.keyspace_ia_size =
+                keyspace_ia_files.iter().map(|&(_, size)| size).sum();
+            store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        }
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -5964,6 +5968,27 @@ mod tests {
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
+    }
+
+    #[test]
+    fn test_refresh_reuses_empty_keyspace_ia_files() {
+        let (sst, blob) = build_blob_layout(&[b'a'; 8192], LZ4_COMPRESSION, 100, 0..100, 0);
+        let shard = new_shard_with_blob_layout(
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            sst,
+            blob,
+            blob_gc_test_options(),
+        );
+        let files = shard
+            .store_usage_stats
+            .read()
+            .unwrap()
+            .keyspace_ia_files
+            .clone();
+        assert!(files.is_empty());
+        shard.refresh_states();
+        let stats = shard.store_usage_stats.read().unwrap();
+        assert!(Arc::ptr_eq(&files, &stats.keyspace_ia_files));
     }
 
     #[test]

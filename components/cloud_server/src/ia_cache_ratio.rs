@@ -343,7 +343,7 @@ mod tests {
                         .block_on(mgr.flush_tasks(Duration::from_secs(5)))
                         .unwrap()
                 };
-                mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+                mgr.restore_segment_keyspaces([]).unwrap();
                 flush();
                 let configs = Arc::new(IaKeyspaceCacheConfigs::new(Arc::default()));
                 // T1: Both keyspaces start with the same ratio.

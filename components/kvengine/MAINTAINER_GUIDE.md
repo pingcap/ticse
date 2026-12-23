@@ -1837,14 +1837,20 @@ Why:
   live main cap is the sum of the keyspace caps. New queues start at the lesser
   of 256 segments, their last target, and room under the node target; after
   reconciliation, a keyspace without a target admits no disk-cache segments.
-  Each queue evicts only its own segments. Replacement uses available disk
-  space first unless a shrinking queue would exceed its target. Regular
-  trimming counts toward the round's additional eviction allowance.
+  Each queue evicts only its own segments. A new segment competes with
+  resident segments before the cache schedules a disk write, even when
+  the node is full. Regular trimming counts toward the round's additional
+  eviction allowance.
   A segment belongs to
   the keyspace whose `IaFile` first admits it; later hits from other keyspaces
   do not move it. Local filenames carry no keyspace, so startup only indexes
   restored segments, and `Engine::open` attributes them from shard file lists
   after `load_shards` (orphans are removed) before restore finishes.
+  When the first keyspace referencing an SST would exceed its saved cap,
+  a segment can instead go to another referencing keyspace with enough
+  room for the whole segment. This preserves FIFO order and does not
+  persist segment ownership. Saved branch groups cannot receive overflow
+  because their full usage is unknown until reconciliation.
   Reconciliation waits for that restore and the first full keyspace list.
   The IA manifest persists the keyspace caps and each group queue's cluster
   ID, so a group whose queue keyspace left while the store was down still
