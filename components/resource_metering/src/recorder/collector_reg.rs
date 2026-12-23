@@ -41,6 +41,13 @@ impl CollectorRegHandle {
     ///   non-observed collector, the recorder will keep running.
     /// - When `as_observer` is true, whether the recorder to be on or off won't
     ///   depend on if the collector exists.
+    ///
+    /// Both the registration and the deregistration are queued even if the
+    /// recorder queue is full, because neither is retried. They are lost only
+    /// when the recorder is stopped. While the recorder is stalled, PubSub
+    /// clients that connect and disconnect can thus queue tasks past the
+    /// capacity: at most one pair each time the reporter gains its first data
+    /// sink and loses its last one.
     pub fn register(&self, collector: Box<dyn Collector>, as_observer: bool) -> CollectorGuard {
         static NEXT_COLLECTOR_ID: AtomicU64 = AtomicU64::new(1);
         let id = CollectorId(NEXT_COLLECTOR_ID.fetch_add(1, Ordering::SeqCst));
@@ -50,7 +57,7 @@ impl CollectorRegHandle {
             as_observer,
             id,
         });
-        match self.scheduler.schedule(reg_msg) {
+        match self.scheduler.schedule_force(reg_msg) {
             Ok(_) => CollectorGuard {
                 id,
                 tx: Some(self.scheduler.clone()),
@@ -92,7 +99,7 @@ impl Drop for CollectorGuard {
             .tx
             .as_ref()
             .unwrap()
-            .schedule(Task::CollectorReg(CollectorReg::Deregister { id: self.id }))
+            .schedule_force(Task::CollectorReg(CollectorReg::Deregister { id: self.id }))
         {
             warn!("failed to unregister collector"; "err" => ?err);
         }
