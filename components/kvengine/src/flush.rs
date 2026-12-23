@@ -24,8 +24,8 @@ use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
     table::{
-        BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
-        sstable, sstable::Builder,
+        BoundedDataSet, InnerKey, SnapVersion, memtable, memtable::CfTable, sstable,
+        sstable::Builder,
     },
     util::{TxnFileRefPropertyHelper, new_l0_create_pb},
     *,
@@ -481,7 +481,7 @@ impl Engine {
             let mut write_cf_builder = Builder::new(
                 fids.pop().unwrap(),
                 opts.block_size,
-                NO_COMPRESSION,
+                self.l0_flush_compression,
                 0,
                 checksum_type,
                 encryption_key.clone(),
@@ -520,10 +520,11 @@ impl Engine {
                 l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
         }
-        let mut l0_builder = sstable::L0Builder::new(
+        let mut l0_builder = sstable::L0Builder::new_with_compression(
             l0_fid,
-            self.opts.table_builder_options.block_size,
+            opts.block_size,
             m.get_snap_version(),
+            self.l0_flush_compression,
             checksum_type,
             encryption_key,
         );

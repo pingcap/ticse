@@ -195,6 +195,7 @@ impl Engine {
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
+            l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
             compact_tx,
             fs: fs.clone(),
@@ -593,6 +594,8 @@ pub struct EngineCore {
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
+    /// SST compression type for memtable flushes, independent of compaction.
+    pub(crate) l0_flush_compression: u8,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
     pub fs: Arc<dyn dfs::Dfs>,
