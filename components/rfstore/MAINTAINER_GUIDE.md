@@ -1633,7 +1633,8 @@ GC and file cleanup.
 - `local_file_gc_timeout` may be increased online and later decreased, but not
   below the value configured at process startup. Other readers of retired files
   have no deadline of their own and rely on this minimum.
-- CDC incremental scans read retired local files without pinning them. Each scan
+- CDC incremental scans read retired local files without pinning them, except
+  transaction chunk files, which GC keeps while a snapshot holds them. Each scan
   loads the published timeout once, when it starts. The GC worker handles a
   config change at its next task, so changes between two tasks merge into one.
   It enforces an increase and then publishes it. It publishes a decrease first,

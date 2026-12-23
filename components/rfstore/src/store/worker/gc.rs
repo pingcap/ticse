@@ -1010,6 +1010,8 @@ mod tests {
             assert_eq!(run(LONG / 2, GcTask::Gc), (LONG, MIDDLE));
             assert!(old_file.exists() && young_file.exists());
         }
+        // An unchanged target must not restart the second half of the wait.
+        set_timeout(MIDDLE);
         assert_eq!(run(LONG / 2, GcTask::Gc), (MIDDLE, MIDDLE));
         assert!(!old_file.exists());
         assert!(young_file.exists());

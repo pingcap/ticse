@@ -529,7 +529,7 @@ impl Initializer {
         Err(Error::Sink(SendError::Congested))
     }
 
-    /// Returns when a scan that starts now must stop reading its snapshot.
+    /// Returns the deadline checked before starting each stage or batch.
     ///
     /// A timeout change during the scan does not shorten the file lifetime
     /// loaded here. Stopping at two thirds of it leaves one third as an
