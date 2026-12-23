@@ -1305,8 +1305,11 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
-For real-timestamp `/kvengine/snapshot` cache validation, check locks before
-reading the captured memtable generation's live started version. Return 304
+For real-timestamp `/kvengine/snapshot` reads, publish the read timestamp
+before checking memory locks. Confirm leadership and revalidate the shard
+range before capture. Check `LOCK_CF` on that snapshot over the same clipped
+range before reading the captured memtable generation's live started version.
+Only a successful check permits a payload or a cache hit. Return 304
 only when it is no newer than the snapshot's captured `SnapVersion` and both
 client sequences match. Using the shard's current memtable is unsafe: a switch
 can replace the changed generation with a new one whose watermark is zero.

@@ -27,7 +27,7 @@ use api_version::{
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, SnapshotTimestampError};
 use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
@@ -54,7 +54,9 @@ use kvengine::{
 use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
-    errorpb, metapb,
+    errorpb,
+    kvrpcpb::IsolationLevel,
+    metapb,
     metapb::BucketStats,
     pdpb,
     pdpb::{Peers, SyncRegionResponse},
@@ -88,8 +90,9 @@ use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
+    coprocessor::Error as CopError,
     server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
-    storage::{CloudStore, config::StorageRuntimeConfig},
+    storage::{CloudStore, config::StorageRuntimeConfig, mvcc},
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
@@ -119,7 +122,7 @@ use tokio::{
     },
     task::JoinSet,
 };
-use txn_types::{TimeStamp, TsSet};
+use txn_types::{Key, Lock, TimeStamp, TsSet};
 
 use self::authorization::is_authorized;
 use crate::{
@@ -234,6 +237,13 @@ enum DfsFileReadTaskResult {
         actual: u64,
     },
 }
+
+enum SnapshotMemoryCheck {
+    InvalidRange(Response<Body>),
+    Failed(CopError, Duration),
+    Passed(Bytes, Bytes, Duration),
+}
+
 const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 const SNAPSHOT_CACHE_VALIDATION_HIT: &str = "hit";
 const SNAPSHOT_CACHE_VALIDATION_LOCKED: &str = "locked";
@@ -271,10 +281,10 @@ fn observe_snapshot_cache_validation(result: &'static str) {
         .inc();
 }
 
-fn observe_snapshot_lock_check(result: &'static str, lock_check_start: Instant) {
+fn observe_snapshot_lock_check(result: &'static str, elapsed: Duration) {
     SNAPSHOT_LOCK_CHECK_DURATION
         .with_label_values(&[result])
-        .observe(lock_check_start.saturating_elapsed().as_secs_f64());
+        .observe(elapsed.as_secs_f64());
 }
 
 fn observe_snapshot_build(build_start: Instant) {
@@ -1550,6 +1560,67 @@ impl StatusServer {
             .unwrap())
     }
 
+    fn snapshot_range(
+        query: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+        shard: &Shard,
+    ) -> std::result::Result<(Bytes, Bytes), Response<Body>> {
+        let bound = |name: &str, default: &Bytes| match query.get(name) {
+            Some(value) => hex::decode(value.as_bytes()).map(Bytes::from).map_err(|_| {
+                make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("{name} is not a valid hex string"),
+                )
+            }),
+            None => Ok(default.clone()),
+        };
+        let start = bound("start_key", &shard.outer_start)?.max(shard.outer_start.clone());
+        let end = bound("end_key", &shard.outer_end)?.min(shard.outer_end.clone());
+        if start >= end {
+            return Err(make_response(
+                StatusCode::BAD_REQUEST,
+                "empty snapshot range",
+            ));
+        }
+        Ok((start, end))
+    }
+
+    async fn check_snapshot_memory_locks(
+        manager: &ConcurrencyManager,
+        read_ts: TimeStamp,
+        start: &[u8],
+        end: &[u8],
+    ) -> std::result::Result<(), CopError> {
+        // Publish R before scanning. A fast commit must either observe R when
+        // choosing its minimum or be visible via its lock or the later snapshot.
+        manager
+            .update_max_ts_for_snapshot(read_ts)
+            .await
+            .map_err(|err| match err {
+                SnapshotTimestampError::Invalid(err) => CopError::from(err),
+                SnapshotTimestampError::Unavailable => {
+                    CopError::RemoteServiceUnavailable(err.to_string())
+                }
+            })?;
+        manager
+            .read_range_check(
+                Some(&Key::from_raw(start)),
+                Some(&Key::from_raw(end)),
+                |key, lock| {
+                    Lock::check_ts_conflict(
+                        Cow::Borrowed(lock),
+                        key,
+                        read_ts,
+                        &TsSet::Empty,
+                        &TsSet::Empty,
+                        IsolationLevel::Si,
+                    )
+                    .map(|_| ())
+                },
+            )
+            .map_err(mvcc::Error::from)?;
+        Ok(())
+    }
+
     // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx&shard_ver=xxx[&start_key=xxx&
     // end_key=xxx][&meta_seq=xxx&write_seq=xxx]
     //
@@ -1616,6 +1687,57 @@ impl StatusServer {
             }
             response
         };
+        let make_ok_response = |body: Vec<u8>| -> Response<Body> {
+            with_snapshot_cache_capability(Response::new(Body::from(body)))
+        };
+        let lock_error = |error: CopError, elapsed: Duration| {
+            if let CopError::Locked(info) = error {
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_LOCKED, elapsed);
+                observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
+                let mut response = DelegateResponse::default();
+                response.set_locked(info);
+                make_ok_response(response.write_to_bytes().unwrap())
+            } else {
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_ERROR, elapsed);
+                let status = match error {
+                    CopError::InvalidMaxTsUpdate(_) => StatusCode::BAD_REQUEST,
+                    CopError::RemoteServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                make_response(status, error.to_string())
+            }
+        };
+
+        // Check memory before the leader barrier, but let NotLeader and
+        // EpochNotMatch take precedence over any provisional local result.
+        let mut checked = None;
+        if for_new_snapshot_cache {
+            if let Some(shard) = ctx
+                .kvengine
+                .get_shard(shard_id)
+                .filter(|s| s.ver == shard_ver)
+            {
+                let check = match Self::snapshot_range(&query_pairs, &shard) {
+                    Ok((start, end)) => {
+                        let begin = Instant::now_coarse();
+                        let result = Self::check_snapshot_memory_locks(
+                            &ctx.concurrency_manager,
+                            start_ts.into(),
+                            &start,
+                            &end,
+                        )
+                        .await;
+                        let elapsed = begin.saturating_elapsed();
+                        match result {
+                            Ok(()) => SnapshotMemoryCheck::Passed(start, end, elapsed),
+                            Err(error) => SnapshotMemoryCheck::Failed(error, elapsed),
+                        }
+                    }
+                    Err(response) => SnapshotMemoryCheck::InvalidRange(response),
+                };
+                checked = Some((shard.range.clone(), check));
+            }
+        }
         if let Err(response) =
             Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
         {
@@ -1625,9 +1747,6 @@ impl StatusServer {
                 response
             });
         }
-        let make_ok_response = |body: Vec<u8>| -> Response<Body> {
-            with_snapshot_cache_capability(Response::new(Body::from(body)))
-        };
         let mut delegate_resp = DelegateResponse::default();
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
@@ -1651,6 +1770,27 @@ impl StatusServer {
                         }
                     }
                 }
+                let (outer_start, outer_end, memory_elapsed) = match checked {
+                    Some((range, check)) if range == shard.range => match check {
+                        SnapshotMemoryCheck::Passed(start, end, elapsed) => (start, end, elapsed),
+                        SnapshotMemoryCheck::Failed(error, elapsed) => {
+                            return Ok(lock_error(error, elapsed));
+                        }
+                        SnapshotMemoryCheck::InvalidRange(response) => return Ok(response),
+                    },
+                    None if !for_new_snapshot_cache => {
+                        match Self::snapshot_range(&query_pairs, &shard) {
+                            Ok((start, end)) => (start, end, Duration::ZERO),
+                            Err(response) => return Ok(response),
+                        }
+                    }
+                    _ => {
+                        return Ok(make_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "shard changed during snapshot lock check",
+                        ));
+                    }
+                };
                 let start = Instant::now_coarse();
                 let snap_access = match shard.try_new_snap_access() {
                     Ok(snap_access) => snap_access,
@@ -1660,32 +1800,6 @@ impl StatusServer {
                             err.to_string(),
                         ));
                     }
-                };
-                let outer_start = if query_pairs.contains_key("start_key") {
-                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "start_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_start.clone()
-                };
-                let outer_end = if query_pairs.contains_key("end_key") {
-                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "end_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_end.clone()
                 };
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
@@ -1702,19 +1816,12 @@ impl StatusServer {
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
                     .check_locks_in_range(&outer_start, &outer_end, false, false)
-                    .map_err(tikv::coprocessor::Error::from);
-                let lock_check_result = match &lock_check_res {
-                    Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
-                    Err(tikv::coprocessor::Error::Locked(_)) => SNAPSHOT_LOCK_CHECK_LOCKED,
-                    Err(_) => SNAPSHOT_LOCK_CHECK_ERROR,
-                };
-                observe_snapshot_lock_check(lock_check_result, lock_check_start);
-                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
-                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
-                    delegate_resp.set_locked(lock_info);
-                    let body = delegate_resp.write_to_bytes().unwrap();
-                    return Ok(make_ok_response(body));
+                    .map_err(CopError::from);
+                let elapsed = memory_elapsed + lock_check_start.saturating_elapsed();
+                if let Err(err) = lock_check_res {
+                    return Ok(lock_error(err, elapsed));
                 }
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_OK, elapsed);
                 if for_new_snapshot_cache {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
