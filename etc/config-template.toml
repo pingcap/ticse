@@ -564,9 +564,9 @@
 # report-store-size-with-keyspace-name = false
 
 ## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
-## The cost grows with the number of keyspaces in the cluster. When false,
-## components that read keyspace config use their defaults. TiKV panics if PD
-## does not support `WatchKeyspaces`. Startup-only.
+## The cost grows with the number of keyspaces in the cluster. IA keyspace
+## isolation (`kvengine.ia.keyspace-isolation`) starts the watch even when this
+## is false. TiKV panics if PD does not support `WatchKeyspaces`. Startup-only.
 # watch-keyspace-config = false
 
 [kvengine]
@@ -581,6 +581,10 @@
 ## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
 ## separate volume for each directory, including storage.data-dir.
 # extra-dirs = []
+
+## Compress data blocks with LZ4 when flushing memtables to L0, including split
+## L0 files. Applies to new flushes after restart.
+# enable-l0-lz4-compression = false
 
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.

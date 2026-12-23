@@ -1861,6 +1861,7 @@ mod tests {
                             .get_segment_handle(
                                 FileSegmentIdent::new(id, 0, 1),
                                 FileType::Sst,
+                                0,
                                 None,
                                 true,
                                 true,
@@ -1926,6 +1927,7 @@ mod tests {
                 .get_segment_handle(
                     FileSegmentIdent::new(1, 0, 1),
                     FileType::Sst,
+                    0,
                     None,
                     true,
                     true,
