@@ -108,6 +108,9 @@ pub fn extract_json<'a>(j: JsonRef<'a>, path_legs: &[PathLeg]) -> Result<Vec<Jso
                         }
                     }
                     ArraySelection::Range(start, end) => {
+                        if elem_count == 0 {
+                            return Ok(ret);
+                        }
                         if let (Some(start), Some(mut end)) =
                             (j.array_get_index(*start), j.array_get_index(*end))
                         {
@@ -202,7 +205,7 @@ mod tests {
     use super::{
         super::path_expr::{
             PATH_EXPRESSION_CONTAINS_ASTERISK, PATH_EXPRESSION_CONTAINS_DOUBLE_ASTERISK,
-            PathExpressionFlag,
+            PathExpressionFlag, parse_json_path_expr,
         },
         *,
     };
@@ -220,6 +223,13 @@ mod tests {
         let mut test_cases = vec![
             // no path expression
             ("null", vec![], None),
+            // A range on an empty array contributes no matches.
+            ("[]", vec![parse_json_path_expr("$[0 to 1]").unwrap()], None),
+            (
+                "[[], [1, 2]]",
+                vec![parse_json_path_expr("$[*][0 to 1]").unwrap()],
+                Some("[1, 2]"),
+            ),
             // Index
             (
                 "[true, 2017]",
