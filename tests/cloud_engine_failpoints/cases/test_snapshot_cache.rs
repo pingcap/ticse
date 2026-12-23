@@ -464,6 +464,66 @@ fn snapshot_fixture() -> (ServerCluster, u16, ConcurrencyManager, Vec<u8>) {
 }
 
 #[test]
+fn test_snapshot_checks_timestamp_before_publication_and_cache_hit() {
+    let (cluster, node_id, manager, key) = snapshot_fixture();
+    let shard_id = cluster.new_client().get_region_id(&key);
+    let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
+    let base = format!(
+        "http://{}/kvengine/snapshot/{shard_id}?shard_ver={}",
+        cluster.status_addr(node_id),
+        shard.ver,
+    );
+    // Keep background TSO updates below a known maximum while testing rejection.
+    let now = TimeStamp::physical_now();
+    let published = TimeStamp::compose(now + 40_000, 0);
+    let uri = format!("{base}&start_ts={published}");
+    let version = {
+        let _guard = FailpointGuard::new().cfg("test_raftstore_get_tso", "return(0)");
+        cache_version(&warm_cache(&uri))
+    };
+    assert_eq!(manager.max_ts(), published);
+    let invalid = format!("{base}&start_ts={}", u64::MAX - 1);
+    for request in [&invalid, &cached_request(&invalid, version)] {
+        assert_eq!(request_snapshot(request).0, StatusCode::BAD_REQUEST);
+        assert_eq!(manager.max_ts(), published);
+    }
+
+    // A tighter online drift setting applies only to advancing timestamps.
+    manager.set_max_ts_drift_allowance(Duration::from_secs(20));
+    let read_ts = TimeStamp::compose(now + 55_000, 0);
+    let future = format!("{base}&start_ts={read_ts}");
+    let cached = cached_request(&future, version);
+    {
+        let _guard = FailpointGuard::new().cfg("test_raftstore_get_tso", "return(0)");
+        assert_eq!(
+            dump_snapshot(&cached_request(&uri, version)).0,
+            StatusCode::NOT_MODIFIED
+        );
+        for request in [&future, &cached] {
+            assert_eq!(request_snapshot(request).0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(manager.max_ts(), published);
+        }
+    }
+    {
+        let _guard = FailpointGuard::new().cfg("test_raftstore_get_tso", "return(30000)");
+        let (status, _, body) = request_snapshot(&cached);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(std::str::from_utf8(&body).unwrap().contains("timed out"));
+        assert_eq!(manager.max_ts(), published);
+    }
+
+    // PD is ahead of both the local clock and a cached limit. It confirms R
+    // at the drift boundary without invoking the manager's blocking PD check.
+    manager.set_max_ts_limit(TimeStamp::now());
+    cluster
+        .get_pd_client()
+        .set_tso(TimeStamp::compose(now + 35_000, 0));
+    assert_eq!(dump_snapshot(&cached).0, StatusCode::NOT_MODIFIED);
+    assert_eq!(manager.max_ts(), read_ts);
+    assert_eq!(dump_snapshot(&future).0, StatusCode::OK);
+}
+
+#[test]
 fn test_snapshot_rejects_failed_checks_before_cache_validation() {
     let (cluster, node_id, _, key) = snapshot_fixture();
     let mut client = cluster.new_client();
@@ -588,12 +648,13 @@ fn test_snapshot_fast_commit(
         let (_, included) = dump_snapshot(&format!(
             "{base}&start_ts={read_ts}&start_key={encoded_key}"
         ));
-        // A follower must redirect both a pending lock and a bad range.
+        // A follower must redirect even when the local check fails.
         let routing_responses = {
             let _guard = FailpointGuard::new().cfg("check_leader_peer_is_leader", "return(false)");
             [
                 request_snapshot(&uri),
                 request_snapshot(&format!("{uri}&end_key=00")),
+                request_snapshot(&format!("{base}&start_ts={}", u64::MAX - 1)),
             ]
         };
         resume.send(()).unwrap();

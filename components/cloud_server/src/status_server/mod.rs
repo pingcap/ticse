@@ -248,6 +248,7 @@ const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
 const SNAPSHOT_CHECK_LEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_TSO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Current metadata-only file-reference response version.
 pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
 const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -1577,15 +1578,29 @@ impl StatusServer {
         Ok((start, end))
     }
 
-    fn check_snapshot_memory_locks(
-        manager: &ConcurrencyManager,
+    async fn check_snapshot_memory_locks(
+        ctx: &StatusContextInner,
         read_ts: TimeStamp,
         start: &[u8],
         end: &[u8],
     ) -> std::result::Result<(), CopError> {
         // Publish R before scanning. A fast commit must either observe R when
         // choosing its minimum or be visible via its lock or the later snapshot.
-        manager.update_max_ts(read_ts, "kvengine_snapshot")?;
+        let manager = &ctx.concurrency_manager;
+        let publish = |now| manager.update_max_ts_with_clock(read_ts, now, "kvengine_snapshot");
+        // Cloud stores can have no cached limit. Confirm outliers with PD in
+        // case the local clock lags behind the store's timestamp oracle.
+        if read_ts > manager.max_ts() && publish(TimeStamp::now()).is_err() {
+            let tso = tokio::time::timeout(SNAPSHOT_TSO_TIMEOUT, ctx.pd_client.get_tso())
+                .await
+                .map_err(|_| {
+                    CopError::RemoteServiceUnavailable("snapshot TSO check timed out".into())
+                })?
+                .map_err(|_| {
+                    CopError::RemoteServiceUnavailable("snapshot TSO unavailable".into())
+                })?;
+            publish(tso)?;
+        }
         manager
             .read_range_check(
                 Some(&Key::from_raw(start)),
@@ -1686,6 +1701,7 @@ impl StatusServer {
                 observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_ERROR, elapsed);
                 let status = match error {
                     CopError::InvalidMaxTsUpdate(_) => StatusCode::BAD_REQUEST,
+                    CopError::RemoteServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 make_response(status, error.to_string())
@@ -1694,24 +1710,22 @@ impl StatusServer {
 
         // Check memory before the leader barrier, but let NotLeader and
         // EpochNotMatch take precedence over any provisional local result.
-        let checked = if for_new_snapshot_cache {
-            ctx.kvengine
+        let inner = &ctx.inner;
+        let checked = async {
+            if !for_new_snapshot_cache {
+                return None;
+            }
+            let shard = inner
+                .kvengine
                 .get_shard(shard_id)
-                .filter(|s| s.ver == shard_ver)
-                .and_then(|shard| {
-                    let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
-                    let begin = Instant::now_coarse();
-                    let result = Self::check_snapshot_memory_locks(
-                        &ctx.concurrency_manager,
-                        start_ts.into(),
-                        &start,
-                        &end,
-                    );
-                    Some((shard.range.clone(), result, begin.saturating_elapsed()))
-                })
-        } else {
-            None
-        };
+                .filter(|s| s.ver == shard_ver)?;
+            let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
+            let begin = Instant::now_coarse();
+            let result =
+                Self::check_snapshot_memory_locks(inner, start_ts.into(), &start, &end).await;
+            Some((shard.range.clone(), result, begin.saturating_elapsed()))
+        }
+        .await;
         if let Err(response) =
             Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
         {
