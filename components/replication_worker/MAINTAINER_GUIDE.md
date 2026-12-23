@@ -224,9 +224,12 @@
     missing, the request is queued and resumed after on-demand shard loading.
 - If the delegate exists but the region version does not match, fail fast with
   `EpochNotMatch` to force TiCDC to retry.
-- Decide whether to scan locks and whether to run incremental scan.
-- Flush the apply observer for the region before scanning to avoid duplicates.
-- Spawn a lock scan if the delegate does not yet have a resolver.
+- Ignore duplicate subscriptions.
+- Flush the apply observer before taking the scan snapshot. A snapshot key
+  failure returns `ServerIsBusy` to a new request. A blocked request keeps its
+  `InitId` and retries on the next resolved-ts tick.
+- Start the initial lock scan when the queued registration creates a delegate.
+  Both happen in one worker turn, even if a previous resolver just failed.
 - Spawn an incremental scan handler if this request is not a duplicate.
 - The incremental scan runs on the async runtime and respects a global
   semaphore to cap concurrency.
@@ -281,10 +284,13 @@
   subsequent apply-driven events.
 
 ### Incremental scan handler details
-- Uses `new_delta_write_iterator_async(checkpoint_ts)` over the write CF.
+- Uses `new_delta_write_iterator(checkpoint_ts)` over the write CF.
 - Skips index keys and deletes, and ignores versions <= `checkpoint_ts`.
+- Resolves the selected version's blob reference before emitting its value.
+  An unreadable current blob fails registration.
 - Computes `old_value` by reading at `commit_ts - 1` to match TiCDC semantics.
-- Batches rows to avoid huge events and uses a barrier to enforce ordering.
+- Batches share a cancellation flag so the drain drops queued rows from a
+  failed initialization. A successful scan waits for the final barrier.
 - Emits a final `Initialized` event and then sends `RegisterResult`.
 
 ### Why the barrier is required
@@ -298,7 +304,7 @@
 ### Initial lock scan
 - The lock scan iterates the region lock CF and collects lock keys and start_ts.
 - It ignores index keys and non-Put/Delete locks to reduce noise.
-- It reports results back to the worker with the snapshot version used.
+- It tags results with a unique scan ID, including retries on the same snapshot.
 
 ### Pending resolver state
 - Before the scan completes, the resolver is in `Pending` mode.
@@ -307,11 +313,9 @@
 - This avoids losing lock updates that occur during the scan window.
 
 ### Resolver upgrade and safety
-- The scan result is applied only if the snapshot version matches the pending
-  resolver's expected version.
-- Stale scan results are discarded to avoid corrupting lock state.
-- On scan error, the resolver is removed and errors are broadcast to the
-  region's requests.
+- Only the current pending resolver accepts a result with its scan ID.
+- A matching scan error removes the delegate and cancels its subscriptions
+  before notifying clients, so a retry can reuse the same request ID.
 
 ## Resolved-ts computation and emission
 ### Preconditions for resolved-ts

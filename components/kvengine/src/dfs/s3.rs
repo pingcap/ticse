@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     io::Write,
     ops::{Deref, DerefMut},
@@ -48,7 +49,7 @@ use crate::dfs::{
     KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
     ReservableWriter, S3ErrorClass,
     config::{Config, ConnOptions},
-    fingerprint64, get_file_type_from_key, retry_sleep_duration,
+    get_file_type_from_key, retry_sleep_duration,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -580,72 +581,8 @@ impl S3FsCore {
         }
     }
 
-    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{:02x}/{:016x}.sst", idx, file_id)
-            }
-            FileType::Blob => {
-                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
-            }
-            FileType::Schema => {
-                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("col/{:02x}/{:016x}.col", idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("fts/{:02x}/{:016x}.ftspack", idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
-            }
-        }
-    }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!(
-                    "{}/encdict/{:02x}/{:016x}.encdict",
-                    self.prefix, idx, file_id
-                )
-            }
-        }
+        file_type.file_key(&self.prefix, file_id)
     }
 
     pub fn get_prefix(&self) -> String {
@@ -1353,6 +1290,21 @@ impl S3FsCore {
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
+        // Convert before narrowing to preserve the size allowance at 4 GiB and above.
+        let data_mb = u32::try_from(data_len / (1024 * 1024))
+            .map_err(|_| Error::Other(format!("S3 PUT size out of range: {data_len} bytes")))?;
+        // Extreme timeout settings can exceed Duration's range.
+        let timeout = self
+            .opts
+            .write_timeout_per_mb
+            .0
+            .checked_mul(data_mb)
+            .and_then(|allowance| self.opts.dispatch_timeout.0.checked_add(allowance))
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "S3 PUT timeout exceeds Duration range for {data_mb} MiB"
+                ))
+            })?;
         let file_type = get_file_type_from_key(&key);
         loop {
             let start_time = Instant::now();
@@ -1385,8 +1337,6 @@ impl S3FsCore {
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let data_mb = data_len as u32 / (1024 * 1024);
-            let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
             let result = self
                 .dispatch_with_timeout(req, timeout, PutObjectError::from_response)
                 .await;
@@ -1482,6 +1432,16 @@ impl S3FsCore {
                 return Ok(());
             }
             let err = result.unwrap_err();
+            // Rusoto leaves DELETE errors untyped. GCS reports both a missing
+            // key and a missing bucket as 404, with distinct XML error codes.
+            if let RusotoError::Unknown(response) = &err {
+                if response.status == StatusCode::NOT_FOUND
+                    && quick_xml::de::from_reader::<_, DeleteErrorBody>(response.body.as_ref())
+                        .is_ok_and(|body| body.code == "NoSuchKey")
+                {
+                    return Err(Error::NoSuchKey(key));
+                }
+            }
             if self.is_err_retryable(&err) {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER
@@ -2379,7 +2339,12 @@ impl Dfs for S3Fs {
     /// Marks the file unused so the store can reclaim it later: a
     /// `deleted=true` tag everywhere except GCS, which has no tags and takes
     /// the custom-time stamp instead. See `DfsGc`.
-    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+    async fn mark_removed(
+        &self,
+        file_id: u64,
+        file_len: Option<u64>,
+        opts: Options,
+    ) -> crate::dfs::Result<()> {
         // Only AWS / OSS / COS / TOS supports storage class.
         let target_storage_class = if self.is_on_aws()
             || self.is_on_aliyun()
@@ -2402,15 +2367,14 @@ impl Dfs for S3Fs {
             custom_time: custom_time.as_deref(),
             ..GcsCopyOpts::default()
         };
-        let _ = self
-            .copy_object(
-                &file_key,
-                &file_key,
-                Some(&target_tagging),
-                target_storage_class,
-                gcs,
-            )
-            .await;
+        self.copy_object(
+            &file_key,
+            &file_key,
+            Some(&target_tagging),
+            target_storage_class,
+            gcs,
+        )
+        .await
     }
 
     /// Permanently remove the file on S3.
@@ -2708,6 +2672,12 @@ impl Dfs for S3Fs {
     }
 }
 
+#[derive(Deserialize)]
+struct DeleteErrorBody {
+    #[serde(rename = "Code")]
+    code: String,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
@@ -2783,9 +2753,7 @@ struct TagSet {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct Tag {
-    #[serde(rename = "$unflatten=Key")]
     key: String,
-    #[serde(rename = "$unflatten=Value")]
     value: String,
 }
 
@@ -2839,14 +2807,10 @@ impl CompleteMultipartUpload {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct CompletedPart {
-    #[serde(rename = "$unflatten=PartNumber")]
     part_number: u64,
-    #[serde(rename = "$unflatten=ETag")]
+    #[serde(rename = "ETag")]
     e_tag: String,
-    #[serde(
-        rename = "$unflatten=ChecksumCRC32",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "ChecksumCRC32", skip_serializing_if = "Option::is_none")]
     checksum_crc32: Option<String>,
 }
 
@@ -3448,6 +3412,8 @@ mod tests {
             "<Tagging><TagSet><Tag><Key>deleted</Key><Value>true</Value></Tag></TagSet></Tagging>"
         );
         assert_eq!(tagging_deleted.to_url_encoded(), "deleted=true");
+        let decoded: Tagging = quick_xml::de::from_str(&tagging_deleted.to_xml()).unwrap();
+        assert_eq!(decoded.tag_set.tag, tagging_deleted.tag_set.tag);
         assert_eq!(
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
@@ -3473,8 +3439,10 @@ mod tests {
 
         assert_eq!(
             upload.to_xml(),
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag-&amp;-2&quot;</ETag></Part></CompleteMultipartUpload>"
+            r#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"etag-1"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>"etag-&amp;-2"</ETag></Part></CompleteMultipartUpload>"#
         );
+        let decoded: CompleteMultipartUpload = quick_xml::de::from_str(&upload.to_xml()).unwrap();
+        assert_eq!(decoded, upload);
 
         let upload = CompleteMultipartUpload {
             parts: vec![CompletedPart {
@@ -3486,8 +3454,10 @@ mod tests {
 
         assert_eq!(
             upload.to_xml(),
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag><ChecksumCRC32>AQIDBA==</ChecksumCRC32></Part></CompleteMultipartUpload>"
+            r#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"etag-1"</ETag><ChecksumCRC32>AQIDBA==</ChecksumCRC32></Part></CompleteMultipartUpload>"#
         );
+        let decoded: CompleteMultipartUpload = quick_xml::de::from_str(&upload.to_xml()).unwrap();
+        assert_eq!(decoded, upload);
     }
 
     fn make_unknown_error_with_body<T>(status: StatusCode, body: &str) -> RusotoError<T> {
@@ -4166,6 +4136,35 @@ mod tests {
             1,
             "retain should have issued exactly one copy"
         );
+    }
+
+    #[test]
+    fn test_delete_object_maps_only_missing_key_to_no_such_key() {
+        let key = "prefix/packed-backup-schedule/state.json";
+        for (status, code) in [
+            (404, "NoSuchKey"),
+            (404, "NoSuchBucket"),
+            (403, "AccessDenied"),
+        ] {
+            let body =
+                format!("<Error><Code>{code}</Code><Message>Delete failed</Message></Error>");
+            let dispatcher = MockRequestDispatcher::with_status(status).with_body(&body);
+            let client = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+            let dfs = S3Fs::new_for_test(client, "bucket".into(), "prefix".into());
+            let err = dfs
+                .get_runtime()
+                .block_on(dfs.delete_object(key.into(), key.into()))
+                .unwrap_err();
+            if code == "NoSuchKey" {
+                assert!(
+                    matches!(err, Error::NoSuchKey(ref missing) if missing == key),
+                    "{:?}",
+                    err
+                );
+            } else {
+                assert!(matches!(err, Error::S3(_)), "{:?}", err);
+            }
+        }
     }
 
     #[test]

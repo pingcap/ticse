@@ -24,8 +24,8 @@ use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
     table::{
-        BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
-        sstable, sstable::Builder,
+        BoundedDataSet, InnerKey, SnapVersion, memtable, memtable::CfTable, sstable,
+        sstable::Builder,
     },
     util::{TxnFileRefPropertyHelper, new_l0_create_pb},
     *,
@@ -266,7 +266,7 @@ impl Engine {
         let mut l0_ids = HashSet::new();
         for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
-                && !l0.has_data_in_bound(task.range.data_bound())
+                && !l0.has_data_in_bound(task.range.data_bound())?
             {
                 // only double overbound tables may not have any data in the shard range.
                 continue;
@@ -279,7 +279,7 @@ impl Engine {
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
-                        && !tbl.has_overlap_async(task.range.data_bound()).await
+                        && !tbl.has_overlap_async(task.range.data_bound()).await?
                     {
                         // only double overbound tables may not have any data in the shard range.
                         continue;
@@ -481,7 +481,7 @@ impl Engine {
             let mut write_cf_builder = Builder::new(
                 fids.pop().unwrap(),
                 opts.block_size,
-                NO_COMPRESSION,
+                self.l0_flush_compression,
                 0,
                 checksum_type,
                 encryption_key.clone(),
@@ -489,7 +489,7 @@ impl Engine {
             write_cf_builder.set_snap_version(m.get_snap_version());
             write_cf_builder.set_min_blob_size(min_blob_size);
             let mut it = m.get_cf(WRITE_CF).new_flush_iterator();
-            it.seek(start);
+            it.seek(start)?;
             let mut last_key = vec![];
             while it.valid() {
                 let key = it.key();
@@ -514,16 +514,17 @@ impl Engine {
                 }
                 let v = it.value();
                 write_cf_builder.add(key, &v, None)?;
-                it.next_all_version();
+                it.next_all_version()?;
             }
             if !write_cf_builder.is_empty() {
                 l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
         }
-        let mut l0_builder = sstable::L0Builder::new(
+        let mut l0_builder = sstable::L0Builder::new_with_compression(
             l0_fid,
-            self.opts.table_builder_options.block_size,
+            opts.block_size,
             m.get_snap_version(),
+            self.l0_flush_compression,
             checksum_type,
             encryption_key,
         );
@@ -537,7 +538,7 @@ impl Engine {
             // If CF is not managed, we only need to keep the latest version.
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();
-            it.seek(start);
+            it.seek(start)?;
             while it.valid() {
                 let key = it.key();
                 if key >= end {
@@ -554,7 +555,7 @@ impl Engine {
                         prev_key.extend_from_slice(key.deref());
                     }
                 }
-                it.next_all_version();
+                it.next_all_version()?;
             }
         }
         if !l0_builder.is_empty() {

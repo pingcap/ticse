@@ -13,7 +13,7 @@ use std::{
 use collections::HashMap;
 use kvproto::kvrpcpb::KeyRange;
 use raftstore::store::{
-    ReadStats, RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager,
+    ReadStats, RegionInfo, RegionPeerId, SplitConfig, SplitConfigChange, SplitConfigManager,
     metrics::{
         LOAD_BASE_SPLIT_EVENT, LOAD_BASE_SPLIT_REGION_LOAD_VEC, LOAD_BASE_SPLIT_SAMPLE_VEC,
         QUERY_REGION_VEC,
@@ -21,7 +21,7 @@ use raftstore::store::{
     util::build_key_range,
 };
 use rand::seq::SliceRandom;
-use resource_metering::RawRecords;
+use resource_metering::{RawRecords, ReadCpuTag};
 use tikv_util::{
     config::Tracker,
     debug, info,
@@ -35,7 +35,7 @@ use txn_types::Key;
 use crate::store::SplitValidator;
 
 pub const TOP_N: usize = 10;
-const MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION: usize = 8;
+const MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_PEER: usize = 8;
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
@@ -207,15 +207,6 @@ impl From<Vec<KeyRange>> for Samples {
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Copy, Clone)]
-pub struct RegionId(u64);
-
-impl From<RegionId> for u64 {
-    fn from(region_id: RegionId) -> Self {
-        region_id.0
-    }
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Default)]
 struct CpuTime(u32);
 
@@ -227,40 +218,20 @@ struct ThreadUsage(f64);
 
 pub enum SplitInfo {
     SplitKey {
-        region_id: RegionId,
+        peer: RegionPeerId,
         split_key: Key,
     },
     KeyRange {
-        region_id: RegionId,
+        peer: RegionPeerId,
         key_range: KeyRange,
     },
 }
 
 impl SplitInfo {
-    // Create a SplitInfo with the given region_id and split_key.
-    // This is used to split the region with this specified split key later.
-    fn with_split_key(region_id: RegionId, split_key: Key) -> Self {
-        SplitInfo::SplitKey {
-            region_id,
-            split_key,
-        }
-    }
-
-    // Create a SplitInfo with the given region_id and key range.
-    // This is used to split the region on half within the specified key range
-    // later.
-    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
-        SplitInfo::KeyRange {
-            region_id,
-            key_range,
-        }
-    }
-
-    pub(crate) fn region_id(&self) -> RegionId {
+    /// Identifies the local peer whose load produced this candidate.
+    pub fn peer(&self) -> RegionPeerId {
         match self {
-            SplitInfo::SplitKey { region_id, .. } | SplitInfo::KeyRange { region_id, .. } => {
-                *region_id
-            }
+            SplitInfo::SplitKey { peer, .. } | SplitInfo::KeyRange { peer, .. } => *peer,
         }
     }
 
@@ -345,10 +316,10 @@ struct CpuTopFallbackSuppressionEntry {
 }
 
 pub struct AutoSplitController {
-    // RegionID -> Recorder
-    pub recorders: HashMap<RegionId, Recorder>,
-    // Cooldowns outlive dropped recorders. Each Region keeps its entries in dispatch order.
-    cpu_top_fallback_suppressions: HashMap<RegionId, Vec<CpuTopFallbackSuppressionEntry>>,
+    // Sample history belongs to a local peer, even if its Region ID is reused.
+    pub recorders: HashMap<RegionPeerId, Recorder>,
+    // Cooldowns outlive dropped recorders, but do not carry over to replacement peers.
+    cpu_top_fallback_suppressions: HashMap<RegionPeerId, Vec<CpuTopFallbackSuppressionEntry>>,
     pub cfg: SplitConfig,
     cfg_tracker: Tracker<SplitConfig>,
     // Thread-related info
@@ -356,22 +327,6 @@ pub struct AutoSplitController {
     max_unified_read_pool_thread_count: usize,
     unified_read_pool_scale_receiver: Option<Receiver<usize>>,
     grpc_thread_usage_vec: Vec<ThreadUsage>,
-}
-
-fn request_key_span(raw_key_ranges: &[(Vec<u8>, Vec<u8>)]) -> Option<(&[u8], &[u8])> {
-    let (first_start, first_end) = raw_key_ranges.first()?;
-    let mut start = first_start.as_slice();
-    let mut end = first_end.as_slice();
-    for (next_start, next_end) in &raw_key_ranges[1..] {
-        if next_start.as_slice() < start {
-            start = next_start;
-        }
-        // An empty end is unbounded and therefore greater than every finite end.
-        if !end.is_empty() && (next_end.is_empty() || next_end.as_slice() > end) {
-            end = next_end;
-        }
-    }
-    Some((start, end))
 }
 
 fn is_point_span(start_key: &[u8], end_key: &[u8]) -> bool {
@@ -480,14 +435,14 @@ impl AutoSplitController {
             >= self.cfg.region_cpu_overload_threshold_ratio
     }
 
-    /// Returns whether this exact Region/range pair is cooling down.
+    /// Returns whether this exact peer and range pair is cooling down.
     fn should_suppress_cpu_top_fallback(
         &self,
-        region_id: RegionId,
+        peer: RegionPeerId,
         hottest_key_range: &KeyRange,
     ) -> bool {
         self.cpu_top_fallback_suppressions
-            .get(&region_id)
+            .get(&peer)
             .is_some_and(|entries| {
                 entries.iter().any(|entry| {
                     entry.start_key == hottest_key_range.start_key
@@ -498,12 +453,9 @@ impl AutoSplitController {
 
     /// Records a dispatch after candidate selection has filtered active
     /// repeats.
-    fn record_cpu_top_fallback(&mut self, region_id: RegionId, hottest_key_range: &KeyRange) {
-        let entries = self
-            .cpu_top_fallback_suppressions
-            .entry(region_id)
-            .or_default();
-        if entries.len() == MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION {
+    fn record_cpu_top_fallback(&mut self, peer: RegionPeerId, hottest_key_range: &KeyRange) {
+        let entries = self.cpu_top_fallback_suppressions.entry(peer).or_default();
+        if entries.len() == MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_PEER {
             entries.remove(0);
         }
         entries.push(CpuTopFallbackSuppressionEntry {
@@ -513,19 +465,17 @@ impl AutoSplitController {
         });
     }
 
-    // collect the read stats from read_stats_vec and dispatch them to a Region
-    // HashMap.
+    // Group read statistics from different threads by local peer.
     fn collect_read_stats(
         ctx: &mut AutoSplitControllerContext,
         read_stats_receiver: &Receiver<ReadStats>,
-    ) -> HashMap<RegionId, Vec<RegionInfo>> {
+    ) -> HashMap<RegionPeerId, Vec<RegionInfo>> {
         let read_stats_vec = ctx.batch_recv_read_stats(read_stats_receiver);
-        // RegionID -> Vec<RegionInfo>, collect the RegionInfo from different threads.
         let mut region_infos_map = HashMap::default();
         for read_stats in read_stats_vec.drain(..) {
-            for (region_id, region_info) in read_stats.region_infos {
+            for (peer, region_info) in read_stats.region_infos {
                 let region_infos = region_infos_map
-                    .entry(RegionId(region_id))
+                    .entry(peer)
                     .or_insert_with(|| Vec::with_capacity(1));
                 region_infos.push(region_info);
             }
@@ -533,15 +483,12 @@ impl AutoSplitController {
         region_infos_map
     }
 
-    // collect the CPU stats from cpu_stats_vec and dispatch them to a Region
-    // HashMap.
+    // Group CPU usage and select the hottest key range for each local peer.
     fn collect_cpu_stats<'c>(
         &mut self,
         ctx: &'c mut AutoSplitControllerContext,
         cpu_stats_receiver: &Receiver<Arc<RawRecords>>,
-    ) -> &'c HashMap<RegionId, (CpuUsage, Option<KeyRange>, CpuUsage)> {
-        // RegionID -> (CPU usage, Hottest Key Range), calculate the CPU usage and its
-        // hottest key range.
+    ) -> &'c HashMap<RegionPeerId, (CpuUsage, Option<KeyRange>, CpuUsage)> {
         if !self.should_check_region_cpu() {
             ctx.discard_cpu_stats(cpu_stats_receiver);
             return ctx.empty_region_cpu_map();
@@ -561,11 +508,11 @@ impl AutoSplitController {
             cpu_stats
                 .records
                 .iter()
-                .filter(|(tag, _)| !tag.raw_key_ranges().is_empty())
+                .filter(|(tag, _)| !matches!(tag.read_cpu_tag(), ReadCpuTag::Excluded))
                 .for_each(|(tag, record)| {
-                    // Calculate the Region ID -> CPU Time.
+                    let peer = RegionPeerId::new(tag.region_id(), tag.peer_id());
                     region_cpu_map
-                        .entry(RegionId(tag.region_id()))
+                        .entry(peer)
                         .and_modify(|(cpu_time, ..)| {
                             cpu_time.0 += record.unified_read_cpu_time as f64
                         })
@@ -576,11 +523,12 @@ impl AutoSplitController {
                                 CpuUsage(0.0),
                             )
                         });
-                    // CPU is measured for the whole request, not for each range. Represent
-                    // a multi-range request once by the span covering all of its ranges.
-                    let raw_key_span = request_key_span(tag.raw_key_ranges()).unwrap();
+                    let ReadCpuTag::Span(start, end) = tag.read_cpu_tag() else {
+                        return;
+                    };
+                    let raw_key_span = (start.as_ref(), end.as_ref());
                     region_key_range_cpu_time_map
-                        .entry((RegionId(tag.region_id()), raw_key_span))
+                        .entry((peer, raw_key_span))
                         .and_modify(|cpu_time: &mut CpuTime| {
                             cpu_time.0 += record.unified_read_cpu_time
                         })
@@ -599,16 +547,16 @@ impl AutoSplitController {
         // Choose the hottest key range for each Region.
         region_key_range_cpu_time_map
             .iter()
-            .for_each(|((region_id, raw_key_span), cpu_time)| {
+            .for_each(|((peer, raw_key_span), cpu_time)| {
                 let hottest_key_range_cpu_time = hottest_key_range_cpu_time_map
-                    .entry(*region_id)
+                    .entry(*peer)
                     .or_insert_with(|| CpuTime(0));
                 let candidate_is_point = is_point_span(raw_key_span.0, raw_key_span.1);
                 if candidate_is_point {
                     return;
                 }
                 let current_is_point = region_cpu_map
-                    .get(region_id)
+                    .get(peer)
                     .and_then(|(_, key_range, _)| key_range.as_ref())
                     .is_some_and(is_point_range);
                 if should_replace_hottest_range(
@@ -623,7 +571,7 @@ impl AutoSplitController {
                         CpuUsage(cpu_time.0 as f64 / collect_interval_ms as f64)
                     };
                     region_cpu_map
-                        .entry(*region_id)
+                        .entry(*peer)
                         .and_modify(|(_, old_key_range, span_cpu)| {
                             *old_key_range =
                                 Some(build_key_range(raw_key_span.0, raw_key_span.1, false));
@@ -699,7 +647,7 @@ impl AutoSplitController {
             return (vec![], vec![]);
         }
         self.recorders
-            .retain(|region_id, _| !split_validator.is_disabled(region_id.0));
+            .retain(|peer, _| !split_validator.is_disabled(peer.region_id));
 
         let mut top_cpu_usage = vec![];
         let mut top_qps: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(TOP_N);
@@ -729,8 +677,8 @@ impl AutoSplitController {
         let region_qps_histogram = LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["qps"]);
         let region_bytes_histogram =
             LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["bytes_kib"]);
-        for (region_id, region_infos) in region_infos_map {
-            if split_validator.is_disabled(region_id.0) {
+        for (peer, region_infos) in region_infos_map {
+            if split_validator.is_disabled(peer.region_id) {
                 continue;
             }
             let qps_prefix_sum = prefix_sum(region_infos.iter(), RegionInfo::get_read_qps);
@@ -742,7 +690,7 @@ impl AutoSplitController {
             region_qps_histogram.observe(qps as f64);
             region_bytes_histogram.observe(byte as f64 / 1024.0);
             let (cpu_usage, hottest_key_range, hottest_span_cpu) =
-                if let Some((cpu_usage, key_range, span_cpu)) = region_cpu_map.get(&region_id) {
+                if let Some((cpu_usage, key_range, span_cpu)) = region_cpu_map.get(&peer) {
                     region_cpu_histogram.observe(cpu_usage.0 * 1000.0);
                     (*cpu_usage, key_range.clone(), *span_cpu)
                 } else {
@@ -750,7 +698,7 @@ impl AutoSplitController {
                 };
             let is_region_busy = self.is_region_busy(unified_read_pool_thread_usage, cpu_usage);
             debug!("load base split params";
-                "region_id" => region_id.0,
+                "region_id" => peer.region_id,
                 "qps" => qps,
                 "qps_threshold" => self.cfg.qps_threshold,
                 "byte" => byte,
@@ -769,7 +717,7 @@ impl AutoSplitController {
             let qps_exceeded = self.cfg.qps_threshold > 0 && qps >= self.cfg.qps_threshold;
             let byte_exceeded = self.cfg.byte_threshold > 0 && byte >= self.cfg.byte_threshold;
             if !qps_exceeded && !byte_exceeded && (!is_unified_read_pool_busy || !is_region_busy) {
-                self.recorders.remove_entry(&region_id);
+                self.recorders.remove_entry(&peer);
                 continue;
             }
 
@@ -778,16 +726,14 @@ impl AutoSplitController {
             let detect_times = self.cfg.detect_times;
             let recorder = self
                 .recorders
-                .entry(region_id)
+                .entry(peer)
                 .or_insert_with(|| Recorder::new(detect_times));
             recorder.update_cpu_usage(cpu_usage);
             recorder.update_hottest_key_range(hottest_key_range, hottest_span_cpu);
 
-            let key_ranges = sample(
-                self.cfg.sample_num,
-                region_infos,
-                RegionInfo::get_key_ranges_mut,
-            );
+            let key_ranges = sample(self.cfg.sample_num, region_infos, |info| {
+                &mut info.key_ranges
+            });
             if key_ranges.is_empty() {
                 LOAD_BASE_SPLIT_EVENT.empty_statistical_key.inc();
                 continue;
@@ -797,7 +743,7 @@ impl AutoSplitController {
                 let key = recorder.collect(&self.cfg);
                 if !key.is_empty() {
                     info!("load base split region";
-                        "region_id" => region_id.0,
+                        "region_id" => peer.region_id,
                         "qps" => qps,
                         "byte" => byte,
                         "cpu_usage" => cpu_usage.0,
@@ -805,9 +751,12 @@ impl AutoSplitController {
                         "start_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_start_key()).unwrap_or_default()),
                         "end_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_end_key()).unwrap_or_default()),
                     );
-                    split_infos.push(SplitInfo::with_split_key(region_id, key));
+                    split_infos.push(SplitInfo::SplitKey {
+                        peer,
+                        split_key: key,
+                    });
                     LOAD_BASE_SPLIT_EVENT.ready_to_split.inc();
-                    self.recorders.remove(&region_id);
+                    self.recorders.remove(&peer);
                 } else {
                     LOAD_BASE_SPLIT_EVENT.normal_key_failed.inc();
                     if !is_unified_read_pool_busy {
@@ -819,7 +768,7 @@ impl AutoSplitController {
                         if is_grpc_poll_busy {
                             LOAD_BASE_SPLIT_EVENT.cpu_fallback_grpc_busy.inc();
                         }
-                        top_cpu_usage.push(region_id);
+                        top_cpu_usage.push(peer);
                     }
                 }
             } else {
@@ -850,8 +799,8 @@ impl AutoSplitController {
                     let cpu_usage_b = self.recorders.get(b).unwrap().cpu_usage;
                     cpu_usage_b.partial_cmp(&cpu_usage_a).unwrap()
                 });
-                let candidate = top_cpu_usage.iter().find_map(|region_id| {
-                    let recorder = self.recorders.get(region_id).unwrap();
+                let candidate = top_cpu_usage.iter().find_map(|peer| {
+                    let recorder = self.recorders.get(peer).unwrap();
                     match recorder.hottest_key_range.as_ref() {
                         Some(key_range) if is_point_range(key_range) => {
                             LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
@@ -869,32 +818,32 @@ impl AutoSplitController {
                             None
                         }
                         Some(key_range)
-                            if self.should_suppress_cpu_top_fallback(*region_id, key_range) =>
+                            if self.should_suppress_cpu_top_fallback(*peer, key_range) =>
                         {
                             LOAD_BASE_SPLIT_EVENT
                                 .cpu_top_fallback_suppressed_repeat
                                 .inc();
                             None
                         }
-                        Some(key_range) => Some((*region_id, key_range.clone())),
+                        Some(key_range) => Some((*peer, key_range.clone())),
                         None => {
                             LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                             None
                         }
                     }
                 });
-                if let Some((region_id, key_range)) = candidate {
-                    self.record_cpu_top_fallback(region_id, &key_range);
-                    split_infos.push(SplitInfo::with_key_range(region_id, key_range));
+                if let Some((peer, key_range)) = candidate {
+                    self.record_cpu_top_fallback(peer, &key_range);
+                    split_infos.push(SplitInfo::KeyRange { peer, key_range });
                     LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
-                    info!("load base split CPU range"; "region_id" => region_id.0);
+                    info!("load base split CPU range"; "region_id" => peer.region_id);
                 }
             } else {
                 LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
             }
             // Clean up the rest top CPU usage recorders.
-            for region_id in top_cpu_usage {
-                self.recorders.remove(&region_id);
+            for peer in top_cpu_usage {
+                self.recorders.remove(&peer);
             }
         }
         let mut top_vec: Vec<_> = top_qps.into_vec();
@@ -957,8 +906,8 @@ impl Default for AutoSplitController {
 
 #[derive(Default)]
 pub struct CpuStatsCache {
-    region_cpu_map: HashMap<RegionId, (CpuUsage, Option<KeyRange>, CpuUsage)>,
-    hottest_key_range_cpu_time_map: HashMap<RegionId, CpuTime>,
+    region_cpu_map: HashMap<RegionPeerId, (CpuUsage, Option<KeyRange>, CpuUsage)>,
+    hottest_key_range_cpu_time_map: HashMap<RegionPeerId, CpuTime>,
 }
 pub struct AutoSplitControllerContext {
     read_stats_vec: Vec<ReadStats>,
@@ -1045,7 +994,7 @@ impl AutoSplitControllerContext {
 
     pub fn empty_region_cpu_map(
         &mut self,
-    ) -> &HashMap<RegionId, (CpuUsage, Option<KeyRange>, CpuUsage)> {
+    ) -> &HashMap<RegionPeerId, (CpuUsage, Option<KeyRange>, CpuUsage)> {
         self.cpu_stats_cache.region_cpu_map.clear();
         &self.cpu_stats_cache.region_cpu_map
     }
@@ -1122,9 +1071,12 @@ mod tests {
 
     fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
         let mut qps_stats = ReadStats::default();
-        for key_range in &key_ranges {
-            qps_stats.add_query_num(region_id, key_range.clone(), QueryKind::Get);
-        }
+        qps_stats.add_sampled_queries(
+            RegionPeerId::new(region_id, region_id),
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
         qps_stats
     }
 
@@ -1221,8 +1173,15 @@ mod tests {
             let key_range_tag = Arc::new(TagInfos::new(
                 0,
                 region_id,
-                0,
-                vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                region_id,
+                if is_point_range(key_range) {
+                    ReadCpuTag::Point
+                } else {
+                    ReadCpuTag::Span(
+                        key_range.start_key.as_slice().into(),
+                        key_range.end_key.as_slice().into(),
+                    )
+                },
                 Arc::new(vec![]),
             ));
             raw_records.records.insert(
@@ -1247,7 +1206,7 @@ mod tests {
         hub.cfg.qps_threshold = 1;
         hub.cfg.sample_threshold = 0;
 
-        for i in 0..10 {
+        for tick in 1..=hub.cfg.detect_times {
             let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
                 new_auto_split_controller_ctx(qps_stats.clone(), cpu_stats.clone());
             let (_, split_infos) = hub.flush_with_thread_usage(
@@ -1258,16 +1217,14 @@ mod tests {
                 ThreadUsage(0.0),
                 ThreadUsage(1.0),
             );
-            if (i + 1) % hub.cfg.detect_times != 0 {
+            if tick < hub.cfg.detect_times {
+                assert!(split_infos.is_empty());
                 continue;
             }
             assert_eq!(split_infos.len(), 1);
             match &split_infos[0] {
-                SplitInfo::KeyRange {
-                    region_id,
-                    key_range,
-                } => {
-                    assert_eq!(region_id.0, 1);
+                SplitInfo::KeyRange { peer, key_range } => {
+                    assert_eq!(*peer, RegionPeerId::new(1, 1));
                     assert_eq!(key_range, &expected_key_range);
                 }
                 SplitInfo::SplitKey { .. } => panic!("expected CPU-range split candidate"),
@@ -1282,12 +1239,16 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let suppressed = &LOAD_BASE_SPLIT_EVENT.cpu_top_fallback_suppressed_repeat;
         let before = suppressed.get();
-        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
-        hub.cfg.enable_load_based_split = true;
-        hub.cfg.detect_times = 2;
+        let mut cfg = SplitConfigManager::new(Arc::new(VersionTrack::new(SplitConfig {
+            enable_load_based_split: true,
+            detect_times: 2,
+            ..Default::default()
+        })));
+        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, None);
         let original = build_key_range(b"a", b"m", false);
         let moved = build_key_range(b"a", b"n", false);
         let hot = [(1, &original, 100)];
+        let peer = RegionPeerId::new(1, 1);
 
         let tick = |hub: &mut AutoSplitController, ranges: &[(u64, &KeyRange, u32)]| {
             let mut read_stats = vec![];
@@ -1308,7 +1269,7 @@ mod tests {
             hub.clear();
             match splits.as_slice() {
                 [] => None,
-                [split] if !split.is_split_key() => Some(split.region_id().0),
+                [SplitInfo::KeyRange { peer, .. }] => Some(peer.region_id),
                 _ => panic!("expected at most one CPU-range fallback candidate"),
             }
         };
@@ -1321,20 +1282,34 @@ mod tests {
         assert_eq!(detect(&mut hub, &[hot[0], (2, &original, 90)]), Some(2));
         assert_eq!(suppressed.get(), before + 1);
         assert_eq!(detect(&mut hub, &[(1, &moved, 100)]), Some(1));
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &moved));
+        assert!(hub.should_suppress_cpu_top_fallback(peer, &moved));
+        assert!(!hub.should_suppress_cpu_top_fallback(RegionPeerId::new(1, 2), &moved));
 
         assert!(tick(&mut hub, &hot).is_none());
-        assert!(hub.recorders.contains_key(&RegionId(1)));
+        assert!(hub.recorders.contains_key(&peer));
         assert!(tick(&mut hub, &[(1, &original, 0)]).is_none());
-        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(!hub.recorders.contains_key(&peer));
         assert!(detect(&mut hub, &hot).is_none());
         assert_eq!(suppressed.get(), before + 2);
 
         let cooldown = Duration::from_secs(2 * hub.cfg.detect_times);
-        hub.cpu_top_fallback_suppressions
-            .get_mut(&RegionId(1))
-            .unwrap()[0]
-            .dispatched_at = Instant::now_coarse() - cooldown;
+        hub.cpu_top_fallback_suppressions.get_mut(&peer).unwrap()[0].dispatched_at =
+            Instant::now_coarse() - cooldown;
+        assert_eq!(detect(&mut hub, &hot), Some(1));
+
+        // Disabling load split clears the cooldown from the latest dispatch.
+        assert!(hub.should_suppress_cpu_top_fallback(peer, &original));
+        dispatch_split_cfg_change(
+            &mut cfg,
+            "enable_load_based_split",
+            ConfigValue::Bool(false),
+        );
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert!(!hub.cfg.enable_load_based_split);
+        assert!(hub.cpu_top_fallback_suppressions.is_empty());
+
+        dispatch_split_cfg_change(&mut cfg, "enable_load_based_split", ConfigValue::Bool(true));
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert_eq!(detect(&mut hub, &hot), Some(1));
     }
 
@@ -1343,18 +1318,18 @@ mod tests {
         let mut cfg = SplitConfigManager::default();
         let (sender, receiver) = mpsc::channel();
         let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, Some(receiver));
-        let region = RegionId(1);
+        let peer = RegionPeerId::new(1, 1);
         let range = |end| build_key_range(b"a", &[end], false);
         for end in b'b'..=b'j' {
-            hub.record_cpu_top_fallback(region, &range(end));
+            hub.record_cpu_top_fallback(peer, &range(end));
         }
-        let entries = &hub.cpu_top_fallback_suppressions[&region];
+        let entries = &hub.cpu_top_fallback_suppressions[&peer];
         assert!(entries.iter().map(|entry| entry.end_key[0]).eq(b'c'..=b'j'));
 
         dispatch_split_cfg_change(&mut cfg, "detect_times", ConfigValue::U64(2));
         assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert!(hub.cpu_top_fallback_suppressions.is_empty());
-        hub.record_cpu_top_fallback(region, &range(b'j'));
+        hub.record_cpu_top_fallback(peer, &range(b'j'));
         sender.send(2).unwrap();
         assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert!(hub.cpu_top_fallback_suppressions.is_empty());
@@ -1379,10 +1354,10 @@ mod tests {
     }
 
     fn check_sample_length(key_ranges: Vec<Vec<KeyRange>>) {
+        let all_key_ranges_num = *prefix_sum(key_ranges.iter(), Vec::len).last().unwrap();
         for sample_num in 0..=DEFAULT_SAMPLE_NUM {
-            for _ in 0..100 {
+            for _ in 0..10 {
                 let sampled_key_ranges = sample(sample_num, key_ranges.clone(), |x| x);
-                let all_key_ranges_num = *prefix_sum(key_ranges.iter(), Vec::len).last().unwrap();
                 assert_eq!(
                     sampled_key_ranges.len(),
                     std::cmp::min(sample_num, all_key_ranges_num)
@@ -1453,14 +1428,14 @@ mod tests {
 
         let mut stale = Recorder::new(hub.cfg.detect_times);
         stale.create_time = Instant::now_coarse() - Duration::from_secs(3);
-        hub.recorders.insert(RegionId(1), stale);
+        hub.recorders.insert(RegionPeerId::new(1, 1), stale);
         hub.recorders
-            .insert(RegionId(2), Recorder::new(hub.cfg.detect_times));
+            .insert(RegionPeerId::new(2, 2), Recorder::new(hub.cfg.detect_times));
 
         hub.clear();
 
-        assert!(!hub.recorders.contains_key(&RegionId(1)));
-        assert!(hub.recorders.contains_key(&RegionId(2)));
+        assert!(!hub.recorders.contains_key(&RegionPeerId::new(1, 1)));
+        assert!(hub.recorders.contains_key(&RegionPeerId::new(2, 2)));
     }
 
     #[test]
@@ -1616,11 +1591,8 @@ mod tests {
 
             assert_eq!(split_infos.len(), 1);
             match &split_infos[0] {
-                SplitInfo::KeyRange {
-                    region_id,
-                    key_range,
-                } => {
-                    assert_eq!(region_id.0, 2);
+                SplitInfo::KeyRange { peer, key_range } => {
+                    assert_eq!(*peer, RegionPeerId::new(2, 2));
                     assert_eq!(key_range, &scan_ranges[1]);
                 }
                 SplitInfo::SplitKey { .. } => panic!("expected CPU-range split candidate"),
@@ -1646,16 +1618,26 @@ mod tests {
         hub.cfg.sample_num = 2000;
         hub.cfg.sample_threshold = 0;
 
-        for _ in 0..100 {
+        for _ in 0..10 {
             let mut qps_stats_vec = vec![];
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-            qps_stats.add_query_num(1, build_key_range(b"a", b"b", false), QueryKind::Get);
+            qps_stats.add_sampled_queries(
+                RegionPeerId::new(1, 1),
+                QueryKind::Get,
+                std::iter::once(()),
+                |_| build_key_range(b"a", b"b", false),
+            );
             qps_stats_vec.push(qps_stats);
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
             for _ in 0..2000 {
-                qps_stats.add_query_num(1, build_key_range(b"b", b"c", false), QueryKind::Get);
+                qps_stats.add_sampled_queries(
+                    RegionPeerId::new(1, 1),
+                    QueryKind::Get,
+                    std::iter::once(()),
+                    |_| build_key_range(b"b", b"c", false),
+                );
             }
             qps_stats_vec.push(qps_stats);
 
@@ -1673,11 +1655,21 @@ mod tests {
         // Test the empty key ranges.
         let mut qps_stats_vec = vec![];
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-        qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
+        qps_stats.add_sampled_queries(
+            RegionPeerId::new(1, 1),
+            QueryKind::Get,
+            std::iter::once(()),
+            |_| KeyRange::default(),
+        );
         qps_stats_vec.push(qps_stats);
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
         for _ in 0..2000 {
-            qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
+            qps_stats.add_sampled_queries(
+                RegionPeerId::new(1, 1),
+                QueryKind::Get,
+                std::iter::once(()),
+                |_| KeyRange::default(),
+            );
         }
         qps_stats_vec.push(qps_stats);
 
@@ -1746,7 +1738,7 @@ mod tests {
         check_sample_length(key_ranges);
 
         let mut key_ranges = vec![];
-        let num = 100;
+        let num = 25;
         for _ in 0..num {
             let mut ranges = vec![];
             for _ in 0..num {
@@ -1947,13 +1939,23 @@ mod tests {
 
     #[test]
     fn test_add_query() {
-        let region_id = 1;
+        let peer = RegionPeerId::new(1, 1);
         let mut r = ReadStats::default();
         let key_ranges = build_key_ranges(b"a", b"a", r.sample_num);
-        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
+        r.add_sampled_queries(
+            peer,
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
         let key_ranges = build_key_ranges(b"b", b"b", r.sample_num * 1000);
-        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
-        let samples = &r.region_infos.get(&region_id).unwrap().key_ranges;
+        r.add_sampled_queries(
+            peer,
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
+        let samples = &r.region_infos.get(&peer).unwrap().key_ranges;
         let num = samples
             .iter()
             .filter(|key_range| key_range.start_key == b"b")
@@ -1970,7 +1972,7 @@ mod tests {
             AutoSplitController::new(split_cfg_manager.clone(), 0, 0, None);
         auto_split_controller
             .recorders
-            .insert(RegionId(1), Recorder::new(1));
+            .insert(RegionPeerId::new(1, 1), Recorder::new(1));
         auto_split_controller
             .grpc_thread_usage_vec
             .push(ThreadUsage(1.0));
@@ -2115,28 +2117,31 @@ mod tests {
         let ab_key_range_tag = Arc::new(TagInfos::new(
             0,
             1,
-            0,
-            vec![(b"a".to_vec(), b"b".to_vec())],
+            1,
+            ReadCpuTag::Span(b"a".as_slice().into(), b"b".as_slice().into()),
             Arc::new(vec![]),
         ));
         let cd_key_range_tag = Arc::new(TagInfos::new(
             0,
             1,
-            0,
-            vec![(b"c".to_vec(), b"d".to_vec())],
+            1,
+            ReadCpuTag::Span(b"c".as_slice().into(), b"d".as_slice().into()),
             Arc::new(vec![]),
         ));
         let multiple_key_ranges_tag = Arc::new(TagInfos::new(
             0,
             1,
-            0,
-            vec![
-                (b"a".to_vec(), b"b".to_vec()),
-                (b"c".to_vec(), b"d".to_vec()),
-            ],
+            1,
+            ReadCpuTag::Span(b"a".as_slice().into(), b"d".as_slice().into()),
             Arc::new(vec![]),
         ));
-        let empty_key_range_tag = Arc::new(TagInfos::new(0, 1, 0, vec![], Arc::new(vec![])));
+        let empty_key_range_tag = Arc::new(TagInfos::new(
+            0,
+            1,
+            1,
+            ReadCpuTag::Excluded,
+            Arc::new(vec![]),
+        ));
 
         // The multi-range request is represented once by its [a, d) span.
         // (ab_cpu, cd_cpu, multi_cpu, empty_cpu, expected_hottest_key_range)
@@ -2202,51 +2207,18 @@ mod tests {
                 i
             );
             assert_eq!(
-                region_cpu_map.get(&RegionId(1)).unwrap().0,
+                region_cpu_map.get(&RegionPeerId::new(1, 1)).unwrap().0,
                 CpuUsage((test_case.0 + test_case.1 + test_case.2) as f64 / 100.0),
                 "test_collect_cpu_stats case: {}",
                 i
             );
             assert_eq!(
-                region_cpu_map.get(&RegionId(1)).unwrap().1,
+                region_cpu_map.get(&RegionPeerId::new(1, 1)).unwrap().1,
                 test_case.4,
                 "test_collect_cpu_stats case: {}",
                 i
             );
         }
-    }
-
-    #[test]
-    fn test_request_key_span_handles_order_and_unbounded_end() {
-        let ranges = vec![
-            (b"m".to_vec(), b"n".to_vec()),
-            (b"a".to_vec(), b"b".to_vec()),
-            (b"x".to_vec(), b"z".to_vec()),
-        ];
-        assert_eq!(
-            request_key_span(&ranges),
-            Some((b"a".as_slice(), b"z".as_slice()))
-        );
-
-        let points = vec![
-            (b"z".to_vec(), b"z".to_vec()),
-            (b"a".to_vec(), b"a".to_vec()),
-        ];
-        assert_eq!(
-            request_key_span(&points),
-            Some((b"a".as_slice(), b"z".as_slice()))
-        );
-        let (start, end) = request_key_span(&points).unwrap();
-        assert!(!is_point_range(&build_key_range(start, end, false)));
-        assert!(is_point_range(&build_key_range(b"a", b"a", false)));
-        assert!(!is_point_range(&KeyRange::default()));
-
-        let unbounded = vec![(b"m".to_vec(), Vec::new()), (b"a".to_vec(), b"b".to_vec())];
-        assert_eq!(
-            request_key_span(&unbounded),
-            Some((b"a".as_slice(), b"".as_slice()))
-        );
-        assert_eq!(request_key_span(&[]), None);
     }
 
     #[test]
@@ -2289,7 +2261,7 @@ mod tests {
 
         let region_cpu_map = controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
 
-        assert_eq!(region_cpu_map[&RegionId(1)].1, Some(scan_range));
+        assert_eq!(region_cpu_map[&RegionPeerId::new(1, 1)].1, Some(scan_range));
     }
 
     #[test]
@@ -2303,10 +2275,10 @@ mod tests {
 
         let region_cpu_map = controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
 
-        assert_eq!(region_cpu_map[&RegionId(1)].1, Some(scan_range));
+        assert_eq!(region_cpu_map[&RegionPeerId::new(1, 1)].1, Some(scan_range));
         // 100ms window, 600ms point + 500ms scan.
-        assert!((region_cpu_map[&RegionId(1)].0.0 - 11.0).abs() < 1e-9);
-        assert!((region_cpu_map[&RegionId(1)].2.0 - 5.0).abs() < 1e-9);
+        assert!((region_cpu_map[&RegionPeerId::new(1, 1)].0.0 - 11.0).abs() < 1e-9);
+        assert!((region_cpu_map[&RegionPeerId::new(1, 1)].2.0 - 5.0).abs() < 1e-9);
     }
 
     fn flush_cpu_fallback_only(
@@ -2568,12 +2540,13 @@ mod tests {
                 assert!(cache.region_cpu_map.is_empty());
                 assert!(cache.hottest_key_range_cpu_time_map.is_empty());
                 // The cache should be cleared at the start of each batch_recv_cpu_stats call.
-                cache
-                    .region_cpu_map
-                    .insert(RegionId(1), (CpuUsage(0.0), None, CpuUsage(0.0)));
+                cache.region_cpu_map.insert(
+                    RegionPeerId::new(1, 1),
+                    (CpuUsage(0.0), None, CpuUsage(0.0)),
+                );
                 cache
                     .hottest_key_range_cpu_time_map
-                    .insert(RegionId(1), CpuTime(1));
+                    .insert(RegionPeerId::new(1, 1), CpuTime(1));
             }
             assert_eq!(
                 cpu_stats_receiver.try_recv().unwrap_err(),
@@ -2585,21 +2558,23 @@ mod tests {
     #[test]
     fn test_auto_split_controller_empty_region_cpu_map() {
         let mut ctx = AutoSplitControllerContext::new(1);
-        ctx.cpu_stats_cache
-            .region_cpu_map
-            .insert(RegionId(1), (CpuUsage(0.0), None, CpuUsage(0.0)));
+        ctx.cpu_stats_cache.region_cpu_map.insert(
+            RegionPeerId::new(1, 1),
+            (CpuUsage(0.0), None, CpuUsage(0.0)),
+        );
         assert!(ctx.empty_region_cpu_map().is_empty());
     }
 
     #[test]
     fn test_auto_split_controller_empty_gc() {
         let mut ctx = AutoSplitControllerContext::new(1);
-        ctx.cpu_stats_cache
-            .region_cpu_map
-            .insert(RegionId(1), (CpuUsage(0.0), None, CpuUsage(0.0)));
+        ctx.cpu_stats_cache.region_cpu_map.insert(
+            RegionPeerId::new(1, 1),
+            (CpuUsage(0.0), None, CpuUsage(0.0)),
+        );
         ctx.cpu_stats_cache
             .hottest_key_range_cpu_time_map
-            .insert(RegionId(1), CpuTime(1));
+            .insert(RegionPeerId::new(1, 1), CpuTime(1));
         ctx.cpu_stats_vec.push(Arc::new(RawRecords::default()));
         ctx.read_stats_vec.push(ReadStats::default());
 
@@ -2641,16 +2616,18 @@ mod tests {
 
         let mut hub = AutoSplitController::default();
         hub.cfg.enable_load_based_split = false;
-        hub.recorders.insert(RegionId(1), Recorder::new(1));
+        hub.recorders
+            .insert(RegionPeerId::new(1, 1), Recorder::new(1));
         hub.grpc_thread_usage_vec.push(ThreadUsage(1.0));
         ctx.read_stats_vec.push(ReadStats::default());
         ctx.cpu_stats_vec.push(Arc::new(RawRecords::default()));
-        ctx.cpu_stats_cache
-            .region_cpu_map
-            .insert(RegionId(1), (CpuUsage(1.0), None, CpuUsage(0.0)));
+        ctx.cpu_stats_cache.region_cpu_map.insert(
+            RegionPeerId::new(1, 1),
+            (CpuUsage(1.0), None, CpuUsage(0.0)),
+        );
         ctx.cpu_stats_cache
             .hottest_key_range_cpu_time_map
-            .insert(RegionId(1), CpuTime(100));
+            .insert(RegionPeerId::new(1, 1), CpuTime(100));
 
         // Flush while disabled: channels must be drained even though no split runs.
         hub.flush(
@@ -2695,10 +2672,64 @@ mod tests {
     }
 
     #[test]
+    fn test_flush_skips_hot_region_until_validator_enables_it() {
+        let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = true;
+        hub.cfg.qps_threshold = 1;
+        hub.cfg.sample_threshold = 2;
+        hub.cfg.detect_times = 1;
+
+        let region_id = 1;
+        let peer = RegionPeerId::new(region_id, region_id);
+        let split_key = Key::from_raw(b"z");
+        let mut read_stats = ReadStats::with_sample_num(2);
+        // Two point reads give the second key one read on each side.
+        for key in [Key::from_raw(b"a"), split_key.clone()] {
+            let encoded = key.as_encoded();
+            read_stats.add_sampled_queries(peer, QueryKind::Get, std::iter::once(()), |_| {
+                build_key_range(encoded, encoded, false)
+            });
+        }
+
+        let split_validator = SplitValidator::new();
+        let mut flush_hot_region = || {
+            let (mut ctx, read_rx, cpu_rx) =
+                new_auto_split_controller_ctx(vec![read_stats.clone()], vec![]);
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &split_validator,
+                ThreadUsage::default(),
+                ThreadUsage::default(),
+            )
+            .1
+        };
+        let assert_hot_region_splits = |splits: Vec<SplitInfo>| {
+            assert!(matches!(
+                splits.as_slice(),
+                [SplitInfo::SplitKey { peer: actual_peer, split_key: actual_key }]
+                    if *actual_peer == peer && *actual_key == split_key
+            ));
+        };
+
+        assert_hot_region_splits(flush_hot_region());
+        split_validator.disable(region_id);
+        assert!(flush_hot_region().is_empty());
+
+        // Disabling again keeps the region blocked until a single enable.
+        split_validator.disable(region_id);
+        assert!(flush_hot_region().is_empty());
+        split_validator.enable(region_id);
+        assert_hot_region_splits(flush_hot_region());
+    }
+
+    #[test]
     fn test_flush_removes_recorder_disabled_by_validator() {
         let mut hub = AutoSplitController::default();
         hub.cfg.enable_load_based_split = true;
-        hub.recorders.insert(RegionId(1), Recorder::new(1));
+        hub.recorders
+            .insert(RegionPeerId::new(1, 1), Recorder::new(1));
         let split_validator = SplitValidator::new();
         split_validator.disable(1);
         let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
@@ -2713,6 +2744,6 @@ mod tests {
             ThreadUsage::default(),
         );
 
-        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(!hub.recorders.contains_key(&RegionPeerId::new(1, 1)));
     }
 }

@@ -99,6 +99,7 @@ fn test_extra_snapshot_override() {
         },
     );
     let snapshot = snapshot.unwrap();
+    assert!(snapshot.snap.value_cache().is_some());
     let right_term = snapshot.ext().get_term().unwrap().get();
     check_snapshot(snapshot, &right.region);
 

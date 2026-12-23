@@ -15,7 +15,6 @@ use raftstore::store::{
     metrics::LOAD_BASE_SPLIT_EVENT,
     worker_metrics::{CHECK_SPLIT_COUNTER, CHECK_SPLIT_HISTOGRAM},
 };
-use slog_global::warn;
 use tikv_util::worker::{
     Runnable, ScheduleError, Scheduler as WorkerScheduler, Worker as TaskWorker,
 };
@@ -25,25 +24,19 @@ use crate::RaftRouter;
 
 /// A best-effort request to find an approximate split key from current SST
 /// metadata.
-pub enum Task {
-    ApproximateHalfSplit {
-        region_id: u64,
-        region_epoch: RegionEpoch,
-        start_key: Vec<u8>,
-        end_key: Vec<u8>,
-        /// Encoded Region bucket key used only if SST metadata has no in-span
-        /// candidate. Last-resort liveness split.
-        fallback_key: Option<Vec<u8>>,
-    },
+pub struct Task {
+    pub region_id: u64,
+    pub peer_id: u64,
+    pub region_epoch: RegionEpoch,
+    pub start_key: Vec<u8>,
+    pub end_key: Vec<u8>,
+    /// Encoded Region bucket key used after exhausting SST candidates.
+    pub fallback_key: Option<Vec<u8>>,
 }
 
 impl fmt::Display for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Task::ApproximateHalfSplit { region_id, .. } => {
-                write!(f, "approximate half split for region {}", region_id)
-            }
-        }
+        write!(f, "approximate half split for region {}", self.region_id)
     }
 }
 
@@ -128,87 +121,72 @@ impl Runnable for Runner {
         let _in_flight_guard = InFlightGuard {
             in_flight: self.in_flight.clone(),
         };
-        match task {
-            Task::ApproximateHalfSplit {
-                region_id,
-                region_epoch,
-                start_key,
-                end_key,
-                fallback_key,
-            } => {
-                let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
-                let Some(shard) = self.current_shard(region_id, &region_epoch) else {
-                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+        let Task {
+            region_id,
+            peer_id,
+            region_epoch,
+            start_key,
+            end_key,
+            fallback_key,
+        } = task;
+        let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
+        let Some(shard) = self.current_shard(region_id, &region_epoch) else {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            CHECK_SPLIT_COUNTER.ignore.inc();
+            return;
+        };
+        // With no usable bucket fallback, retain a Region-wide SST key
+        // from the same search instead of running a second index pass.
+        let (candidate, valid_start, valid_end) = if fallback_key.is_none() {
+            (
+                shard.approx_split_with_region_fallback(&start_key, &end_key),
+                shard.outer_start.as_ref(),
+                shard.outer_end.as_ref(),
+            )
+        } else {
+            (
+                shard.approx_split(&start_key, &end_key),
+                start_key.as_slice(),
+                end_key.as_slice(),
+            )
+        };
+        let split_key = match candidate {
+            Some(ApproxSplitKey::Sst(key))
+                if outer_key_strictly_inside(&key, valid_start, valid_end) =>
+            {
+                LOAD_BASE_SPLIT_EVENT.fallback_sst.inc();
+                key
+            }
+            Some(ApproxSplitKey::Block(key))
+                if outer_key_strictly_inside(&key, valid_start, valid_end) =>
+            {
+                LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
+                key
+            }
+            _ => match fallback_key {
+                Some(key) => {
+                    // Last-resort Region-wide bucket split so a still-hot
+                    // Region can keep shrinking when the hot span has no
+                    // usable in-span SST/block start.
+                    LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
+                    Key::from_encoded(key)
+                }
+                None => {
+                    LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
                     CHECK_SPLIT_COUNTER.ignore.inc();
                     return;
-                };
-                // With no usable bucket fallback, retain a Region-wide SST key
-                // from the same search instead of running a second index pass.
-                let (candidate, valid_start, valid_end) = if fallback_key.is_none() {
-                    (
-                        shard.approx_split_with_region_fallback(&start_key, &end_key),
-                        shard.outer_start.as_ref(),
-                        shard.outer_end.as_ref(),
-                    )
-                } else {
-                    (
-                        shard.approx_split(&start_key, &end_key),
-                        start_key.as_slice(),
-                        end_key.as_slice(),
-                    )
-                };
-                let split_key = match candidate {
-                    Ok(Some(ApproxSplitKey::Sst(key)))
-                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
-                    {
-                        LOAD_BASE_SPLIT_EVENT.fallback_sst.inc();
-                        key
-                    }
-                    Ok(Some(ApproxSplitKey::Block(key)))
-                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
-                    {
-                        LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
-                        key
-                    }
-                    Ok(Some(_)) | Ok(None) => match fallback_key {
-                        Some(key) => {
-                            // Last-resort Region-wide bucket split so a still-hot
-                            // Region can keep shrinking when the hot span has no
-                            // usable in-span SST/block start.
-                            LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
-                            Key::from_encoded(key)
-                        }
-                        None => {
-                            LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
-                            CHECK_SPLIT_COUNTER.ignore.inc();
-                            return;
-                        }
-                    },
-                    Err(err) => {
-                        // Index-load failures inside `approx_split` are counted by
-                        // `kv_engine_half_split_index_error` and no longer return
-                        // Err, so last-resort bucket fallback can still run.
-                        warn!(
-                            "failed to load SST index for half split";
-                            "region_id" => region_id,
-                            "err" => ?err,
-                        );
-                        LOAD_BASE_SPLIT_EVENT.fallback_index_error.inc();
-                        CHECK_SPLIT_COUNTER.fail.inc();
-                        return;
-                    }
-                };
-
-                if self
-                    .router
-                    .ask_load_split(region_id, region_epoch, split_key)
-                {
-                    CHECK_SPLIT_COUNTER.success.inc();
-                } else {
-                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                    CHECK_SPLIT_COUNTER.fail.inc();
                 }
-            }
+            },
+        };
+
+        if self
+            .router
+            .ask_load_split(region_id, peer_id, region_epoch, split_key)
+        {
+            CHECK_SPLIT_COUNTER.success.inc();
+        } else {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            CHECK_SPLIT_COUNTER.fail.inc();
         }
     }
 }
@@ -243,8 +221,9 @@ mod tests {
     use crate::{raft_router_peer_channel, store::tests::new_test_engines};
 
     fn new_task(region_id: u64) -> Task {
-        Task::ApproximateHalfSplit {
+        Task {
             region_id,
+            peer_id: 1,
             region_epoch: RegionEpoch::default(),
             start_key: Vec::new(),
             end_key: Vec::new(),

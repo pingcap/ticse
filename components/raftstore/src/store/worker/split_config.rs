@@ -60,8 +60,8 @@ lazy_static! {
 
 static LOAD_BASED_SPLIT_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Returns whether read producers should defer query accounting for load-based
-/// split.
+/// Returns whether read producers should enable load-based split telemetry,
+/// including deferred query accounting and per-request key-range tagging.
 #[inline]
 pub fn is_load_based_split_enabled() -> bool {
     LOAD_BASED_SPLIT_ENABLED.load(Ordering::Relaxed)
@@ -221,6 +221,11 @@ impl ConfigManager for SplitConfigManager {
             "change" => ?change,
         );
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The auto split controller tracks the shared config on every tick.
+        change.clone()
     }
 }
 

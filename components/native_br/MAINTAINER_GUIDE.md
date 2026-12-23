@@ -246,12 +246,25 @@ Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
-  - `backup_cluster` advances the shared native-BR service safepoint only after
-    a successful backup.
-  - A periodic `BackupWorker` attempts to pin that shared service at
-    initialization and advances it after successful batches. When periodic
-    backup is disabled, instant requests do not manage the shared service
-    safepoint.
+  - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
+    gRPC UNIMPLEMENTED or an incompatible version response selects the legacy
+    service safe point path. An older Nextgen PD can also select that path for
+    initialization by rejecting the automatic timestamp (`0`) as behind the
+    transaction safe point.
+  - `backup_cluster` and the periodic `BackupWorker` pin protection before
+    capture and require `backup_ts` to reach the pinned timestamp. The worker
+    refreshes the pin after half its TTL, including before delayed capture.
+    Protected captures check the conservative lease deadline before publishing
+    `.meta` (`ClusterBackupMeta.safe_ts` keeps its existing `get_gc_safe_point`
+    semantics).
+  - Explicit advancement follows the metadata write. An unsafe rejection fails
+    the backup, logs the `.meta` path, preserves the previous successful backup
+    state, and prompts the owner to re-pin. The `.meta` remains in DFS. Uncertain
+    renewal errors also keep `.meta` durable in case PD already advanced the
+    barrier. The owner retries the explicit timestamp even after the last
+    confirmed lease expires.
+  - With `periodic_backup_interval == 0`, instant worker requests skip shared
+    GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -310,15 +323,10 @@ The cache:
   an incremental scan with `min_mod_revision` from the local snapshot revision
   and then watches from the scan revision.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
-
-Why use several explicit PD paths?
-- Keyspace metadata spans several logical features (rules, labels, groups).
-- The code enumerates known prefixes to ensure completeness without
-  relying on external PD helpers.
+Incremental scans use a single etcd revision and merge changed keys into the
+last backup. They replace the contents of `affinity_groups/` and
+`region_label/affinity_group/` at that revision to drop deleted groups and label
+rules.
 
 ### Backup naming and conflict avoidance
 
@@ -360,8 +368,10 @@ In the worker:
 requested keyspace from `ClusterBackupMeta` without contacting live PD and
 accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
 `create_from_env` constructor relies on its caller to provide an offline client
-and a validated keyspace. New manifests retain the raw backed-up PD keyspace
-metadata while continuing to populate the legacy ID and name fields.
+and a validated keyspace. The worker supplies its startup-resolved legacy
+master key; the CLI resolves it from the packing security config. New manifests
+retain the raw backed-up PD keyspace metadata while continuing to populate the
+legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
@@ -381,20 +391,34 @@ conflicting references.
 
 `pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default
 keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
-Boundary preparation, pre-T Region scans, and scheduling-guard installation run
-concurrently across keyspaces before selecting the shared timestamp. GC
-safe-point leases then protect all sources until publication completes. Lease
-validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+Online pack and online snapshot restore require `GetMinTS` and select the minimum
+timestamp across TSO groups. Concurrent attempts can select the same timestamp.
+Boundary preparation, scheduling-guard installation, and operator drain run
+concurrently across keyspaces before selecting the shared timestamp. The final
+pre-T Region scan supplies both the version baseline and initial capture targets;
+only operator waits and uncovered-range retries require another scan. Each
+source registers the shared backup timestamp as its service GC safe point
+before capture and renews it through publication. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
 within that deadline; expiry or an unsafe safepoint is terminal even if a later
 renewal succeeds. Source scheduling guards fence capture. Keyspace and Store
 barrier preparation, initial GC-lease acquisition, topology scans, and retry
-scans use an internal request concurrency limit of 32.
+scans use an internal request concurrency limit of 32. Initial online-pack
+operator drain is bounded per source by the PD-control timeout and half the
+remaining attempt divided across scan waves. This leaves time for healthy
+sources' common Store barrier, capture, and publication after slow sources fail.
 `online-snapshot-capture-concurrency` bounds concurrent Store captures
 independently of preparation and metadata requests. The client buffers and
 decodes at most two Region payloads at a time. Completed memtable allocations
 stay in memory within the request's `online-pack-memtable-memory-limit` (default
 1 GiB); captures that do not fit own temporary spill files until materialization
-or discard. Zero spills every capture. The budget excludes receive/decode
+or discard. Spill files are atomically created with mode 0600 inside a 0700 job
+directory and AES-GCM encrypted with one memory-only key per capture buffer/job.
+Each file owns its nonce, authentication tag, and key reference in memory; readback
+authenticates ciphertext before reconstructing memtables. Restart discards spills.
+Worker startup removes abandoned `online-pack-*` directories under native BR's
+data directory. That directory belongs to one worker process; startup cleanup
+does not coordinate with other processes.
+Zero spills every capture. The budget excludes receive/decode/encryption
 buffers and engine memory. Receive admission applies backpressure to active
 Store response bodies, independently of the Store capture limit. Waiting for a
 receive slot is bounded by the attempt deadline without consuming a Store's
@@ -402,7 +426,9 @@ active receive timeout. Once admitted, the complete Region must arrive and be
 buffered within that timeout. Materialization loads and flushes one captured
 Region before loading the next, so payload memory does not grow with the number
 of Regions or keyspaces. Each keyspace's local engine cache is reclaimed after
-materialization, so completed keyspaces do not accumulate disk usage. Temporary
+materialization, using bounded removal retries even after the attempt deadline
+while retaining the completed manifest. Persistent cleanup failure stops later
+engines without invalidating published manifests. Temporary
 disk capacity must accommodate pending capture spills and the current keyspace's
 engine cache. Before opening the KVEngine snapshot, the Store sends
 `CheckLeader` to the Region peer. The peer must be leader, have applied an
@@ -415,21 +441,32 @@ Packing needs no post-capture source scan or file-reference dump: subsequent
 source changes do not invalidate captured immutable contents while DFS GC is
 excluded. Each keyspace resolves locks only after all its Regions are installed,
 since primary and secondary locks can span Regions. Resolution changes are
-flushed before publishing its independent manifest at
-`packed_backup/online/<keyspace_id>/<backup_ts:020>.packed.meta` under the DFS
+flushed before publication. The resolver enforces its deadline while joining
+shard tasks and aborts and drains them on failure before engine/cache teardown;
+an in-progress synchronous operation may extend that drain past the deadline.
+Each keyspace publishes its independent manifest at
+`packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
 prefix. The filename uses the full shared PD TSO, so keyspace-local listings
-sort by backup time. Its `safe_ts` equals `backup_ts`: it promises that point in
-time only. Timestamp truncation and schema preparation remain restore-time
-operations. The batch returns one outcome per input keyspace. Preparation, GC
+sort by backup time. The attempt UUID also owns the GC leases, isolating cleanup
+and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and
+promises that point in time only. Timestamp truncation and schema preparation
+remain restore-time operations. Before publication, the source must still exist with the same ID
+and name and be ENABLED; other configuration changes do not invalidate it. The
+manifest keeps the source metadata from initial discovery.
+The batch returns one outcome per input keyspace. Preparation, GC
 leases, capture validation, materialization, and publication failures belong to
 that source; later sources continue. Successful manifest publication is final
-even if a post-publication check fails. GC-lease cleanup stops and drains all
-renewers before bounded-concurrency removals under one shared deadline;
-unfinished removals fall back to TTL expiry without changing outcomes. Common
-setup failures may affect all sources. Each Store batch checks only its sources'
+even if a post-publication check fails. Published or failed sources stop GC-lease
+renewals before other sources materialize; abandoned safepoints can expire by
+TTL. Final cleanup drains all renewers before bounded-concurrency removals under
+one shared deadline; unfinished removals fall back to TTL expiry without changing
+outcomes. Common setup failures may affect all sources. Each Store batch checks
+only its sources'
 guards. Lost guards interrupt the batch; completed Regions survive, unfinished
 Regions retry, and healthy later batches run. Retry discovery isolates topology
-errors per source and bounds metadata concurrency.
+errors per source and bounds metadata concurrency. Transient discovery failures
+defer only affected ranges while usable routes proceed; terminal topology errors
+still reject the whole source.
 
 Capture groups Regions across source keyspaces by leader Store into bounded
 streaming requests. A Region is retained only after its explicit completion
@@ -439,18 +476,11 @@ nearby holes or scanning a whole keyspace when worthwhile. At equal page counts,
 a whole-keyspace scan may read at most twice the estimated local metadata.
 Broader responses are filtered to holes before split-only validation and
 recapture; changes to already captured ranges do not invalidate their snapshots.
-Before capture, every non-TiFlash, non-tombstone Store completes the backup-ts
-barrier, including follower-only Stores. Capture accepts only prepared Store IDs;
-a final membership check includes tombstones to detect Stores that joined and
-left during the attempt. Membership changes fail the entire capture attempt:
-late preparation cannot repair an earlier snapshot. `storage.check_backup_ts`
-must stay enabled. A restart seeds a newer backup-ts but loses the capture gate.
-Capture retries prepare original barrier members again at the same timestamp,
-sharing successful preparation across that Store's batches in the retry round.
+
 Transient missing leaders and retryable PD failures during rediscovery keep
 the original holes pending within the same retry budget. Topology violations
 remain terminal even if another concurrent scan fails transiently. Initial
-baseline and post-T scans are bounded by the remaining attempt deadline;
+baseline scans and retry discovery are bounded by the remaining attempt deadline;
 blocking scheduling-guard installation is still drained before cleanup.
 Each leader Store has one concurrent capture task that splits its Regions into
 batches and sends them serially, allowing at most one in-flight batch per Store.
@@ -460,8 +490,32 @@ Flush outputs use the online PD allocator and canonical cluster DFS paths,
 including SSTs produced by lock resolution. Every manifest enumerates typed
 file references for both existing and new files. Failed attempts leave new
 cluster files for normal DFS GC; they must not delete shared source objects.
-Callers must exclude concurrent DFS GC through manifest publication. Long-term
-retention requires DFS GC to honor published manifests' file references.
+Callers must exclude concurrent DFS GC through manifest publication. The shared
+`dfs_gc::run_gc` implementation always retains live Store files. Only scheduled
+GC also protects canonical file references from manifests under
+`packed_backup/online/`. Lightweight backups, offline packs, and unpacked
+backups rely on lifecycle retention. The CLI collects Store references only.
+Scheduled GC sweeps all eight shard data
+file types with a configurable age window (default one day). It excludes
+encryption dictionaries because Store inventories do not report them. The age
+cutoff is fixed before reference collection, and files at the cutoff are skipped.
+Store inventory HTTP requests share a
+30-second deadline covering headers and bodies, with the blocking wait bounded
+as well. A failed inventory or manifest collection aborts before removals start.
+Packed protection also rejects DFS prefixes with boundary slashes: manifest
+publication trims them but DFS listing and canonical file keys preserve them.
+Do not normalize an existing DFS namespace implicitly to resolve this mismatch.
+Removal errors drain submitted requests before returning, so callers can safely
+release exclusion.
+`dfs_gc::verify_gc` reuses these Store and canonical packed-reference collectors
+for read-only diagnostics. It lists existing canonical referenced objects and
+reads their deletion markers without the GC age filter. It reports both source
+sets and never repairs tags. Callers exclude packing and GC through the scan;
+failed inventory, manifest, listing or tag reads do not yield a success report.
+It does not establish existence or payload integrity of every reference.
+The worker uses shared read guards for concurrent online packs and an exclusive
+write guard for GC, held by blocking work through completion. External callers
+remain responsible for cross-process exclusion.
 
 Same-physical-cluster restore skips unpack only when cluster identity, content
 bucket, canonical file paths, complete snapshot file references, and copy-source
@@ -469,11 +523,43 @@ account identity match the destination. Azure external copy endpoints require
 unpack because matching container names do not establish account identity.
 Copied files or offline overlays still require unpacking. The eligibility check
 scans snapshot references directly and deduplicates shared files globally.
+`unconverted_l0s` must name that snapshot's row L0 creates, and
+`fts_pending_l0_ids` must name its columnar L0 creates. The declared file
+reference follows from those creates. Shared recoverability validation checks
+these worklists before direct restore or unpack file copying. Named restores of
+already-unpacked manifests validate each shard and parent snapshot too, because
+older unpackers could preserve cross-shard IDs and clear file references.
 Worker routing moves a validated manifest bound to its physical cluster and DFS
-instance into restore; raw-manifest entry points still validate their inputs.
+instance into `restore_keyspace` as `RestoreSource::DirectPacked`. Named packed
+manifests use `RestoreSource::PackedBackupName` and undergo validation when
+loaded. Both packed paths construct `RestorePackEnv` at this common entry point.
 This avoids repeating the full check or cloning the manifest. The shared packed
 restore pipeline performs timestamp truncation, cross-keyspace range rewriting,
 schema preparation, and encryption-config synchronization.
+
+### Store startup and the backup timestamp
+
+`storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
+during initialization. After PD acknowledges `put_store` and before starting
+Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
+reads the cross-group minimum `T = backup_ts` before scanning Store membership.
+A Store that registers after the scan therefore starts serving with a commit
+lower bound greater than T, including when it later becomes a Region leader.
+[TikvServer::new](../cloud_server/src/tikv_server.rs) ·
+[ConcurrencyManager::new_with_config](../concurrency_manager/src/lib.rs) ·
+[Node::start](../cloud_server/src/node.rs) ·
+[2PC primary commit](../../src/storage/txn/actions/commit.rs)
+
+Before capture, every non-TiFlash, non-tombstone Store in the initial PD list
+completes the backup-ts barrier, including followers. The final list includes
+tombstones that PD still retains. A newly observed Store ID or a missing
+prepared Store fails the attempt. Historical tombstones may disappear.
+Capture also requires the process-local `online_snapshot_prepared_ts` gate.
+During capture recovery, batches on the same Store share preparation at T.
+Transient failures retry on that Store every 200 ms within the preparation
+timeout. If preparation fails, its remaining batches return to PD leader
+discovery together, subject to the overall attempt deadline.
+[online_snapshot_prepared_ts](../cloud_server/src/status_server/mod.rs)
 
 ## Full restore: store and PD recovery
 
@@ -513,6 +599,12 @@ It uses etcd transactions to guarantee atomic bootstrap:
 
 After bootstrap, keyspace metadata is written in batches because etcd
 lacks a true bulk put API.
+
+PD backup and restore preserve `affinity_groups/` and
+`region_label/affinity_group/` metadata verbatim, including group ranges and
+`balance_policy`. If target store IDs change during a full TiKV restore, PD
+automatically expires unreachable targets and relearns them from the restored
+replica layout during Region patrol according to each group's `balance_policy`.
 
 Design rationale:
 - The check protects against accidental restore into a live PD cluster.
@@ -598,9 +690,8 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
-- The master key is resolved once for a restore path when `BackupCluster` is
-  built. If the caller already has a resolved key, `BackupCluster` reuses it;
-  otherwise it decrypts from `restore_conf.security`.
+- `BackupCluster` reuses a caller's resolved master key for restore or packing;
+  otherwise it decrypts from `restore_conf.security` once at construction.
 - After `BackupCluster` is built, the cached key is reused for WAL scanning
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
@@ -674,19 +765,21 @@ Lock resolution has these paths:
   native_br prioritizes restored user-visible data plus a clean LOCK CF.
 
 Transaction status checks are expensive and cached:
-- `TxnStatus` caches commit_ts per transaction using a DashMap.
-  The cache key stays at `start_ts`: it stores transaction outcome only,
-  not the final write shape of each scanned lock.
-- It reads primary lock and writes using `CloudReader` on snapshots.
-- For async commit, it inspects secondary locks to compute commit_ts.
+- Ordinary pessimistic locks that never reached prewrite are deleted without
+  looking up the primary or writing an MVCC record, as in online commit.
+  Ordinary and txn-file prewrites for one `start_ts` share a primary. A
+  `OnceCell` keyed by `start_ts` shares its lookup across shards and caches
+  the outcome on success. A failed lookup can be retried.
+- With a still-locked async primary, a secondary's recorded commit or rollback
+  determines the outcome. A 2PC prewrite or a missing secondary record leaves
+  the search open. Only a complete set of async prewrites allows restore to
+  infer the commit timestamp from the maximum `min_commit_ts`.
 
 Committed-lock materialization for ordinary `txn_types::Lock` values is a
 separate step from status lookup:
 - Once restore proves a lock is committed, it must still validate
   `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
 - Restore mirrors online commit semantics for the final write record.
-  In particular, a committed leftover pessimistic lock is restored as
-  `WriteType::Lock`, not rejected or silently dropped.
 - Restore also preserves the commit metadata that still matters offline:
   `last_change_ts`, `versions_to_last_change`, `txn_source`, and the
   overlapped-rollback marker when the lock already recorded that `commit_ts`.
@@ -708,7 +801,9 @@ Some shards require flush because:
 Flush logic:
 - Each shard is flushed via kvengine to persist memtables.
 - `MetaApplier` listens for change sets and applies them to shard meta.
-- After flush, shard metadata is taken back from the applier.
+- Before taking shard metadata back from the applier, require `all_persisted()`:
+  txn-file secondary rollback can leave persistent property changes without KV
+  bytes, so an empty memtable alone does not establish flush completion.
 
 Why a separate MetaApplier thread?
 - The kvengine emits change sets asynchronously during flush.
@@ -733,10 +828,9 @@ source-keyspace `schedule=deny` lease while it discovers the source topology,
 prepares the empty target, and captures every source Region from its leader.
 Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
-operators before its first Region scan, waits only for merge or peer-movement
-operators whose Region IDs occur in that scan, and then rescans the source
-keyspace. Unrelated-keyspace, leader-only, and split operators do not block
-capture. After that stable scan, the target's `schedule=deny` lease is installed
+operators before its first Region scan, waits for all active operators on
+the scanned Region IDs, and then rescans the source keyspace after a wait.
+After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
@@ -1242,7 +1336,6 @@ Paths are constructed by `S3Fs` and helpers in `backup.rs` and `archive.rs`.
 ## Appendix: error taxonomy (what to expect)
 
 A few error classes are particularly important:
-- **TopoChanged / MetaNotFound**: typically requires full backup.
 - **WalChunkIntegrityError**: often a DFS lag or partial upload.
 - **RegionVerNotMatch / RegionNotFoundOrNoLeader**: retriable,
   caused by region movement during restore.

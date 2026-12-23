@@ -163,10 +163,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         }
     };
 
-    // Set the first service safe point for backup before starting workloads.
-    let ts = block_on(pd_client.get_tso()).unwrap();
-    backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
-
     let dfs_conf = dfs_config.clone();
     let s3fs = new_dfs_from_config(dfs_conf);
 
@@ -255,6 +251,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     let mut async_handles = vec![];
     if !use_builtin_dfs {
+        backup::init_gc_barrier(pd_client.as_ref()).unwrap();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
             backup_delay: ReadableDuration::secs(1),
@@ -381,6 +378,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         use_builtin_dfs,
         switches.online_snapshot_restore_ratio,
     ));
+    if !use_builtin_dfs && switches.txn_check_backup_ts {
+        // GC and in-place restores have stopped, so source history remains
+        // available to verify both scheduled snapshots at their backup timestamps.
+        test_scheduled_online_pack::verify_scheduled_online_pack(&cluster, &runtime);
+    }
 
     // Stop cluster.
     info!("stopping cluster");
@@ -585,6 +587,7 @@ fn prepare_cluster(
         cluster.start_tikv_workers(
             worker_ids,
             TikvWorkerOptions {
+                packed_backup_schedule_enabled: switches.txn_check_backup_ts,
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
                 pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),

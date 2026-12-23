@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -24,6 +25,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
         DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
+        DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -57,6 +59,9 @@ pub struct Options {
 
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
+    /// Enables local-first background compaction with the requested local
+    /// limit.
+    pub num_local_compactors: Option<NonZeroUsize>,
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
@@ -118,8 +123,10 @@ pub struct Options {
     /// File-level reclaimable-entries ratio that triggers a file-level GC
     /// compaction. f64 bits in an atomic so online config can update it.
     file_gc_compaction_ratio: AtomicU64,
+    file_gc_l1_input_reclaim_ratio: AtomicU64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
-    /// multiple of its own size. f64 bits in an atomic so online config can
+    /// multiple of its own size, unless a reclaimable L1 input qualifies by
+    /// entry count. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,
     /// Monotonic-ns time of the last online change to a file-GC knob the
@@ -176,6 +183,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
+            num_local_compactors: None,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),
@@ -202,6 +210,9 @@ impl Default for Options {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: AtomicU64::new(DEFAULT_FILE_GC_COMPACTION_RATIO.to_bits()),
+            file_gc_l1_input_reclaim_ratio: AtomicU64::new(
+                DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO.to_bits(),
+            ),
             file_gc_compaction_max_overlap_ratio: AtomicU64::new(
                 DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
             ),
@@ -270,6 +281,15 @@ impl Options {
 
     pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
         self.file_gc_compaction_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_l1_input_reclaim_ratio(&self) -> f64 {
+        f64::from_bits(self.file_gc_l1_input_reclaim_ratio.load(Ordering::Relaxed))
+    }
+
+    pub fn set_file_gc_l1_input_reclaim_ratio(&self, ratio: f64) {
+        self.file_gc_l1_input_reclaim_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 

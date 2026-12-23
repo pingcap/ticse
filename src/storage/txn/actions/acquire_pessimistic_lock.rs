@@ -9,7 +9,6 @@ use txn_types::{
 };
 
 use crate::storage::{
-    Snapshot,
     mvcc::{
         ErrorInner, MvccTxn, Result as MvccResult, SharedLockMutation, SharedLocksShrinkReason,
         SnapshotReader,
@@ -43,9 +42,9 @@ use crate::storage::{
 /// The second return value will also contains the previous value of the key if
 /// `need_old_value` is set, or `OldValue::Unspecified` otherwise.
 #[maybe_async::both]
-pub async fn acquire_pessimistic_lock<S: Snapshot>(
+pub async fn acquire_pessimistic_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,
@@ -400,11 +399,11 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn load_old_value<S: Snapshot>(
+async fn load_old_value(
     need_old_value: bool,
     value_loaded: bool,
     val: Option<&Value>,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: &Key,
     for_update_ts: TimeStamp,
     prev_write_loaded: bool,
@@ -426,9 +425,9 @@ async fn load_old_value<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn handle_existing_exclusive_lock<S: Snapshot>(
+async fn handle_existing_exclusive_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,
@@ -520,9 +519,9 @@ async fn handle_existing_exclusive_lock<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn handle_existing_shared_lock<S: Snapshot>(
+async fn handle_existing_shared_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,

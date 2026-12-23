@@ -491,7 +491,7 @@ pub mod tests {
     use txn_types::Key;
 
     use super::*;
-    use crate::storage::kv::{Engine, SnapContext, Snapshot, WriteData};
+    use crate::storage::kv::{Engine, SnapContext, WriteData};
 
     pub fn write<E: Engine>(engine: &E, ctx: &Context, data: impl Into<WriteData>) {
         let data = data.into();
@@ -561,11 +561,7 @@ pub mod tests {
 
     /// Checks if there is a lock which blocks reading the key at the given ts.
     /// Returns the blocking lock as the `Err` variant.
-    fn check_lock(
-        reader: &mut SnapshotReader<impl Snapshot>,
-        key: &Key,
-        ts: TimeStamp,
-    ) -> Result<()> {
+    fn check_lock(reader: &mut SnapshotReader, key: &Key, ts: TimeStamp) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
             if let Err(e) = txn_types::check_lock_for_read(
                 lock.into(),

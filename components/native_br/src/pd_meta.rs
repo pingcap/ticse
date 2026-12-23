@@ -65,6 +65,8 @@ const PD_KEY_SPACE_META_PATH: [(&str, bool); 9] = [
     ("meta_service_groups/", true),
 ];
 
+const AFFINITY_META_PATHS: [&str; 2] = ["affinity_groups/", "region_label/affinity_group/"];
+
 const CACHE_STATES: [&str; 5] = ["initializing", "ready", "stale", "resyncing", "stopped"];
 
 /// A complete raw PD metadata image at one etcd revision.
@@ -513,7 +515,19 @@ async fn bootstrap_snapshot(
             snapshot,
         }),
         BootstrapPlan::IncrementalScan(snapshot) => {
-            incremental_snapshot(etcd_client, prefixes, snapshot).await
+            let mut snapshot = snapshot;
+            snapshot.revision = scan_snapshot_changes(
+                etcd_client,
+                cluster_id,
+                prefixes,
+                snapshot.revision,
+                &mut snapshot.kvs,
+            )
+            .await?;
+            Ok(BootstrapSnapshot {
+                source: "incremental_scan",
+                snapshot,
+            })
         }
     }
 }
@@ -558,22 +572,35 @@ async fn full_snapshot(
     })
 }
 
-async fn incremental_snapshot(
+async fn scan_snapshot_changes(
     etcd_client: &mut EtcdClient,
+    cluster_id: u64,
     prefixes: &[Vec<u8>],
-    seed: PdMetaSnapshot,
-) -> Result<BootstrapSnapshot> {
-    let old_revision = seed.revision;
+    old_revision: i64,
+    kvs: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<i64> {
     let revision = latest_etcd_revision(etcd_client, prefixes).await?;
-    let mut kvs = seed.kvs;
+    let affinity_prefixes = affinity_meta_prefixes(cluster_id);
     for prefix in prefixes {
-        read_prefix_changes_at_revision(etcd_client, prefix, old_revision, revision, &mut kvs)
-            .await?;
+        if affinity_prefixes.contains(prefix) {
+            refresh_prefix_at_revision(etcd_client, prefix, revision, kvs).await?;
+        } else {
+            read_prefix_changes_at_revision(etcd_client, prefix, old_revision, revision, kvs)
+                .await?;
+        }
     }
-    Ok(BootstrapSnapshot {
-        source: "incremental_scan",
-        snapshot: PdMetaSnapshot { revision, kvs },
-    })
+    Ok(revision)
+}
+
+async fn refresh_prefix_at_revision(
+    etcd_client: &mut EtcdClient,
+    prefix: &[u8],
+    revision: i64,
+    kvs: &mut HashMap<Vec<u8>, Vec<u8>>,
+) -> Result<()> {
+    // etcd incremental range scans cannot return deletions.
+    kvs.retain(|key, _| !key.starts_with(prefix));
+    read_prefix_at_revision(etcd_client, prefix, revision, kvs).await
 }
 
 async fn latest_etcd_revision(etcd_client: &mut EtcdClient, prefixes: &[Vec<u8>]) -> Result<i64> {
@@ -824,7 +851,7 @@ pub async fn backup_pd_keyspace_meta(
 
     if let Some(provider) = pd_meta_provider {
         match provider.snapshot(config.backup_pd_meta_watch_cache_progress_timeout.0) {
-            Ok(snapshot) => {
+            Ok(snapshot) if snapshot.revision >= cluster_backup_meta.meta_revision => {
                 let kv_count = snapshot.kvs.len();
                 let revision = snapshot.revision;
                 cluster_backup_meta.set_keyspace_meta(snapshot.kvs);
@@ -836,6 +863,14 @@ pub async fn backup_pd_keyspace_meta(
                     "kvs" => kv_count,
                     "revision" => revision);
                 return Ok(());
+            }
+            Ok(snapshot) => {
+                NATIVE_BR_PD_META_FALLBACK_TOTAL
+                    .with_label_values(&["stale_revision"])
+                    .inc();
+                warn!("pd meta watch cache is older than the backup seed, fallback to scan";
+                    "cache_revision" => snapshot.revision,
+                    "seed_revision" => cluster_backup_meta.meta_revision);
             }
             Err(err) => {
                 let reason = match &err {
@@ -870,44 +905,20 @@ async fn scan_pd_keyspace_meta(
     let mut etcd_client = connect_etcd_with_retry(config).await?;
 
     let old_revision = cluster_backup_meta.meta_revision;
-    let mut min_revision = i64::MAX;
-    let mut new_meta_cnt = 0;
-    for prefix in pd_keyspace_meta_prefixes(cluster_id) {
-        let get_option = GetOptions::new()
-            .with_range(get_prefix_range_end(&prefix))
-            .with_min_mod_revision(old_revision)
-            .with_limit(MAX_BATCH_GET_CNT);
-        let mut seek_key = prefix.clone();
-        loop {
-            let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
-            let mut more = resp.more();
-            for kv in resp.kvs() {
-                if !kv.key().starts_with(&prefix) {
-                    more = false;
-                    break;
-                }
-                new_meta_cnt += 1;
-                cluster_backup_meta
-                    .mut_keyspace_meta()
-                    .insert(kv.key().to_vec(), kv.value().to_vec());
-            }
-            min_revision = std::cmp::min(min_revision, response_revision(resp.header())?);
-            if !more {
-                break;
-            }
-            seek_key = resp.kvs().last().unwrap().key().to_owned();
-            seek_key.push(0);
-        }
-    }
-    if min_revision != i64::MAX {
-        cluster_backup_meta.set_meta_revision(min_revision);
-    }
-    info!(
-        "Backed up {} pd meta kvs, including {} new meta, revision: {} -> {}",
-        cluster_backup_meta.keyspace_meta.len(),
-        new_meta_cnt,
+    let revision = scan_snapshot_changes(
+        &mut etcd_client,
+        cluster_id,
+        &pd_keyspace_meta_prefixes(cluster_id),
         old_revision,
-        cluster_backup_meta.meta_revision
+        cluster_backup_meta.mut_keyspace_meta(),
+    )
+    .await?;
+    cluster_backup_meta.set_meta_revision(revision);
+    info!(
+        "Backed up {} pd meta kvs, revision: {} -> {}",
+        cluster_backup_meta.keyspace_meta.len(),
+        old_revision,
+        revision,
     );
     Ok(())
 }
@@ -940,7 +951,12 @@ pub(crate) fn pd_keyspace_meta_prefixes(cluster_id: u64) -> Vec<Vec<u8>> {
                 path.as_bytes().to_vec()
             }
         })
+        .chain(affinity_meta_prefixes(cluster_id))
         .collect()
+}
+
+fn affinity_meta_prefixes(cluster_id: u64) -> [Vec<u8>; 2] {
+    AFFINITY_META_PATHS.map(|path| format!("/pd/{cluster_id}/{path}").into_bytes())
 }
 
 /// Returns the PD metadata prefixes used by the watch cache for integration
@@ -1171,26 +1187,43 @@ mod tests {
 
     struct StaticProvider {
         calls: AtomicUsize,
+        snapshot: PdMetaSnapshot,
     }
 
     impl PdMetaProvider for StaticProvider {
         fn snapshot(&self, _: Duration) -> Result<PdMetaSnapshot> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(PdMetaSnapshot {
-                revision: 12,
-                kvs: HashMap::from([(b"k".to_vec(), b"v".to_vec())]),
-            })
+            Ok(self.snapshot.clone())
         }
     }
 
     #[test]
     fn test_backup_pd_keyspace_meta_uses_provider_snapshot() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let group = b"/pd/42/affinity_groups/_tidb_ks100_t_1";
+        let label = b"/pd/42/region_label/affinity_group/_tidb_ks100_t_1";
+        let unrelated_label = b"/pd/42/region_label/affinity_group_other/1";
+        let other_cluster_group = b"/pd/43/affinity_groups/_tidb_ks100_t_1";
+        let inner = CacheInner::new();
+        inner.apply_watch_response(
+            &pd_keyspace_meta_prefixes(42),
+            &watch_response(
+                12,
+                vec![
+                    put_event(group, b"group", 12),
+                    put_event(label, b"label", 12),
+                    put_event(unrelated_label, b"unrelated", 12),
+                    put_event(other_cluster_group, b"unrelated", 12),
+                ],
+            ),
+        );
         let provider = StaticProvider {
             calls: AtomicUsize::new(0),
+            snapshot: inner.local_seed().unwrap(),
         };
         let mut meta = ClusterBackupMeta::new();
         meta.set_cluster_id(42);
+        meta.set_meta_revision(12);
 
         runtime
             .block_on(backup_pd_keyspace_meta(
@@ -1203,9 +1236,44 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(meta.meta_revision, 12);
         assert_eq!(
-            meta.keyspace_meta.get(b"k".as_slice()),
-            Some(&b"v".to_vec())
+            meta.keyspace_meta,
+            HashMap::from([
+                (group.to_vec(), b"group".to_vec()),
+                (label.to_vec(), b"label".to_vec()),
+            ])
         );
+    }
+
+    #[tokio::test]
+    async fn test_backup_pd_keyspace_meta_preserves_seed_when_provider_is_behind() {
+        let mut config = BackupConfig::default();
+        config.pd.endpoints = vec!["http://127.0.0.1:0".to_owned()];
+        let mut meta = ClusterBackupMeta::new();
+        meta.set_cluster_id(42);
+        meta.set_meta_revision(101);
+        meta.mut_keyspace_meta()
+            .insert(b"/pd/42/keyspaces/100".to_vec(), b"keyspace".to_vec());
+        let seed = meta.clone();
+        let provider = StaticProvider {
+            calls: AtomicUsize::new(0),
+            snapshot: PdMetaSnapshot {
+                revision: 100,
+                kvs: HashMap::from([
+                    (b"/pd/42/affinity_groups/group".to_vec(), b"group".to_vec()),
+                    (
+                        b"/pd/42/region_label/affinity_group/group".to_vec(),
+                        b"rule".to_vec(),
+                    ),
+                ]),
+            },
+        };
+
+        // Without an etcd server, the scan fails and leaves the seed observable.
+        let result = backup_pd_keyspace_meta(&config, &mut meta, Some(&provider)).await;
+
+        assert!(matches!(result, Err(Error::EtcdError(_))), "{result:?}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(meta, seed);
     }
 
     fn watch_response(header_revision: i64, events: Vec<PbEvent>) -> WatchResponse {
