@@ -89,8 +89,13 @@ pub struct ServiceLimitFetcher {
     last_log_at: DashMap<u32, Instant>,
     apply_quota_log_at: DashMap<u32, Instant>,
     not_found_states: DashMap<u32, NotFoundState>,
+    /// Makes each generation check atomic with the mutation it allows, so that
+    /// no result of an older round is applied after `reconfigure` returns.
+    /// Taken before any manager lock and never held across a PD request.
+    apply_mutex: Mutex<()>,
     stopped: AtomicBool,
-    sleep_mutex: Mutex<()>,
+    /// Whether a wake-up was requested since the fetcher last slept.
+    sleep_mutex: Mutex<bool>,
     sleep_cond: Condvar,
     thread_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -127,8 +132,9 @@ impl ServiceLimitFetcher {
             last_log_at: DashMap::new(),
             apply_quota_log_at: DashMap::new(),
             not_found_states: DashMap::new(),
+            apply_mutex: Mutex::new(()),
             stopped: AtomicBool::new(false),
-            sleep_mutex: Mutex::new(()),
+            sleep_mutex: Mutex::new(false),
             sleep_cond: Condvar::new(),
             thread_handle: Mutex::new(None),
         });
@@ -183,8 +189,9 @@ impl ServiceLimitFetcher {
             last_log_at: DashMap::new(),
             apply_quota_log_at: DashMap::new(),
             not_found_states: DashMap::new(),
+            apply_mutex: Mutex::new(()),
             stopped: AtomicBool::new(false),
-            sleep_mutex: Mutex::new(()),
+            sleep_mutex: Mutex::new(false),
             sleep_cond: Condvar::new(),
             thread_handle: Mutex::new(None),
         });
@@ -213,8 +220,9 @@ impl ServiceLimitFetcher {
     /// later transition into PD service_limit mode does not require a restart.
     /// Callers must invoke this *before* enabling PD service_limit so the first
     /// fetch after the switch uses the new config rather than startup-time
-    /// values.
+    /// values, and call `wake` once the whole change is applied.
     pub fn reconfigure(&self, config: &CpuThrottleConfig) {
+        let _apply_guard = self.apply_mutex.lock().unwrap();
         self.fetch_interval_ms.store(
             config.pd_service_limit_fetch_interval_ms.max(1),
             Ordering::Release,
@@ -246,10 +254,6 @@ impl ServiceLimitFetcher {
         // Bump last so the new config is fully visible before any fetch that
         // observes the new generation runs its post-fetch apply check.
         self.config_generation.fetch_add(1, Ordering::AcqRel);
-        // Wake the fetcher so a cap -> PD service_limit transition starts its
-        // first fetch with the new config promptly, instead of sleeping out the
-        // (possibly stale/long) old fetch interval first.
-        self.sleep_cond.notify_all();
         info!(
             "[ServiceLimitFetcher] reconfigured";
             "fetch_interval_ms" => config.pd_service_limit_fetch_interval_ms,
@@ -278,9 +282,16 @@ impl ServiceLimitFetcher {
         self.config_keyspaces.read().unwrap().contains(&keyspace_id)
     }
 
+    /// Starts the next fetch without waiting for the rest of the interval. A
+    /// request made while a fetch is running takes effect right after it.
+    pub fn wake(&self) {
+        *self.sleep_mutex.lock().unwrap() = true;
+        self.sleep_cond.notify_all();
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.sleep_cond.notify_all();
+        self.wake();
     }
 
     pub fn stop_and_join(&self) {
@@ -325,10 +336,11 @@ impl ServiceLimitFetcher {
             }
 
             let guard = self.sleep_mutex.lock().unwrap();
-            let _ = self
+            let (mut wake_requested, _) = self
                 .sleep_cond
-                .wait_timeout(guard, self.fetch_interval())
+                .wait_timeout_while(guard, self.fetch_interval(), |requested| !*requested)
                 .unwrap();
+            *wake_requested = false;
         }
     }
 
@@ -580,6 +592,7 @@ impl ServiceLimitFetcher {
     }
 
     fn remove_keyspace(&self, keyspace_id: u32, fetch_generation: u64) {
+        let _apply_guard = self.apply_mutex.lock().unwrap();
         if !self.can_apply_fetch_result(fetch_generation) {
             info!(
                 "[ServiceLimitFetcher] skip stale keyspace removal (config changed during fetch)";
@@ -635,6 +648,7 @@ impl ServiceLimitFetcher {
         let global_refill_rate_us = self.cpu_throttle_manager.global_refill_rate();
 
         for (keyspace_id, limit) in service_limits {
+            let _apply_guard = self.apply_mutex.lock().unwrap();
             if !self.can_apply_fetch_result(fetch_generation) {
                 return;
             }
@@ -662,6 +676,7 @@ impl ServiceLimitFetcher {
 
         let apply_log_interval = Duration::from_secs(120);
         for (keyspace_id, limit) in limited_keyspaces {
+            let _apply_guard = self.apply_mutex.lock().unwrap();
             if !self.can_apply_fetch_result(fetch_generation) {
                 return;
             }
@@ -771,13 +786,13 @@ fn clamp_gauge_value(value: u64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::mpsc, thread};
 
     use pd_client::PdClient;
     use security::{GetSecurityManager, SecurityManager};
 
     use super::*;
-    use crate::CpuThrottleConfig;
+    use crate::{Config, CpuThrottleConfig, ReadLimiter, ReadSubscriber};
 
     // Minimal no-op PdClient: the generation-guard tests drive apply/remove
     // directly and never issue real PD requests, so all trait methods can use
@@ -791,6 +806,49 @@ mod tests {
     }
 
     impl PdClient for NoopPdClient {}
+
+    /// Reports the start of every fetch round and holds the round until the
+    /// test resumes it. Without endpoints the round then ends.
+    struct HeldRoundPdClient {
+        started: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl GetSecurityManager for HeldRoundPdClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            Arc::new(SecurityManager::default())
+        }
+    }
+
+    impl PdClient for HeldRoundPdClient {
+        fn get_leader_client_urls(&self) -> Vec<String> {
+            let _ = self.started.send(());
+            let _ = self.resume.lock().unwrap().recv();
+            Vec::new()
+        }
+    }
+
+    const ROUND_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Starts a fetcher thread that sleeps for an hour between rounds.
+    fn start_held_fetcher(
+        manager: Arc<CpuThrottleManager>,
+    ) -> (
+        Arc<ServiceLimitFetcher>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (started, round_started) = mpsc::channel();
+        let (resume_round, resume) = mpsc::channel();
+        let mut config = service_limit_config();
+        config.pd_service_limit_fetch_interval_ms = 3_600_000;
+        let client = Arc::new(HeldRoundPdClient {
+            started,
+            resume: Mutex::new(resume),
+        });
+        let fetcher = ServiceLimitFetcher::start(client, manager, config, Vec::new());
+        (fetcher, round_started, resume_round)
+    }
 
     fn service_limit_config() -> CpuThrottleConfig {
         let mut config = CpuThrottleConfig::default();
@@ -865,6 +923,145 @@ mod tests {
         manager.update_pd_service_limit_enabled(true);
         apply();
         assert_eq!(manager.keyspace_available(991007), Some(original));
+    }
+
+    #[test]
+    fn test_unchanged_pd_quota_is_reapplied_after_static_quota_update() {
+        const KEYSPACE: u32 = 991008;
+        let (manager, fetcher) = build_fetcher();
+        let apply =
+            || fetcher.apply_quotas([(KEYSPACE, 100.0)].into(), fetcher.config_generation());
+        apply();
+        let pd_quota = manager.keyspace_base_refill_rate(KEYSPACE);
+
+        manager.update_config_keyspace_quotas([(KEYSPACE, 42)].into());
+        assert_eq!(manager.keyspace_base_refill_rate(KEYSPACE), Some(42));
+        apply();
+        assert_eq!(manager.keyspace_base_refill_rate(KEYSPACE), pd_quota);
+    }
+
+    #[test]
+    fn test_stale_round_does_not_replace_new_static_quota() {
+        const KEYSPACE: u32 = 991010;
+        let (manager, fetcher) = build_fetcher();
+        let generation = fetcher.config_generation();
+        let service_limits = HashMap::from([(KEYSPACE, 100.0)]);
+        fetcher.apply_quotas(service_limits.clone(), generation);
+
+        // Hold a round that fetched the same limit again between its generation
+        // check and the comparison with the installed quota.
+        let cached_quota = fetcher.last_quota_us.get_mut(&KEYSPACE).unwrap();
+        let stale_round = {
+            let fetcher = fetcher.clone();
+            thread::spawn(move || fetcher.apply_quotas(service_limits, generation))
+        };
+        thread::sleep(Duration::from_millis(100));
+
+        // Protect the keyspace with a static quota, as the subscriber does.
+        let config_update = {
+            let (manager, fetcher) = (manager.clone(), fetcher.clone());
+            thread::spawn(move || {
+                let mut config = service_limit_config();
+                config.pd_override_config = false;
+                config.keyspace_cpu_quotas = format!("{KEYSPACE}:400");
+                fetcher.reconfigure(&config);
+                manager.update_config_keyspace_quotas([(KEYSPACE, 42)].into());
+            })
+        };
+        thread::sleep(Duration::from_millis(100));
+        drop(cached_quota);
+
+        stale_round.join().unwrap();
+        config_update.join().unwrap();
+        assert_eq!(manager.keyspace_base_refill_rate(KEYSPACE), Some(42));
+    }
+
+    #[test]
+    fn test_stale_removal_waits_for_reconfigure_and_keeps_quota() {
+        const KEYSPACE: u32 = 991011;
+        let removals: [fn(&ServiceLimitFetcher, u64); 2] = [
+            |fetcher, generation| fetcher.remove_keyspace(KEYSPACE, generation),
+            |fetcher, generation| fetcher.apply_quotas([(KEYSPACE, 0.0)].into(), generation),
+        ];
+        for remove in removals {
+            let (manager, fetcher) = build_fetcher();
+            manager.update_config_keyspace_quotas([(KEYSPACE, 42)].into());
+            let generation = fetcher.config_generation();
+
+            // Let the removal run into a reconfigure that is still in progress.
+            let reconfigure_guard = fetcher.apply_mutex.lock().unwrap();
+            let stale_removal = {
+                let fetcher = fetcher.clone();
+                thread::spawn(move || remove(&fetcher, generation))
+            };
+            thread::sleep(Duration::from_millis(100));
+            fetcher.config_generation.fetch_add(1, Ordering::AcqRel);
+            drop(reconfigure_guard);
+
+            stale_removal.join().unwrap();
+            assert_eq!(manager.keyspace_base_refill_rate(KEYSPACE), Some(42));
+        }
+    }
+
+    #[test]
+    fn test_wake_during_round_starts_next_round_at_once() {
+        let (manager, _) = build_fetcher();
+        let (fetcher, round_started, resume_round) = start_held_fetcher(manager);
+        round_started.recv_timeout(ROUND_TIMEOUT).unwrap();
+        fetcher.wake();
+        resume_round.send(()).unwrap();
+        round_started.recv_timeout(ROUND_TIMEOUT).unwrap();
+
+        // The request is used up, so the fetcher now sleeps for the interval.
+        resume_round.send(()).unwrap();
+        round_started
+            .recv_timeout(Duration::from_millis(300))
+            .unwrap_err();
+
+        drop(resume_round);
+        fetcher.stop_and_join();
+    }
+
+    #[test]
+    fn test_stop_during_round_does_not_wait_for_fetch_interval() {
+        let (manager, _) = build_fetcher();
+        let (fetcher, round_started, resume_round) = start_held_fetcher(manager);
+        round_started.recv_timeout(ROUND_TIMEOUT).unwrap();
+        fetcher.stop();
+        drop(resume_round);
+
+        // Join without `stop_and_join`, which would request another wake-up.
+        let handle = fetcher.thread_handle.lock().unwrap().take().unwrap();
+        let (joined, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            handle.join().unwrap();
+            joined.send(()).unwrap();
+        });
+        stopped.recv_timeout(ROUND_TIMEOUT).unwrap();
+    }
+
+    #[test]
+    fn test_enabling_pd_service_limits_wakes_sleeping_fetcher() {
+        let (manager, _) = build_fetcher();
+        manager.update_pd_service_limit_enabled(false);
+        let (fetcher, round_started, resume_round) = start_held_fetcher(manager.clone());
+        let mut config = Config::default();
+        config.cpu_throttle.enable_pd_service_limit = false;
+        let limiter = ReadLimiter::new(config.clone());
+        limiter.set_service_limit_fetcher(fetcher.clone());
+        let mut subscriber = ReadSubscriber::new(limiter, config.clone());
+        subscriber.set_cpu_throttle_manager(manager);
+
+        // The fetcher is dormant, so it sleeps without asking PD.
+        round_started
+            .recv_timeout(Duration::from_millis(300))
+            .unwrap_err();
+        config.cpu_throttle.enable_pd_service_limit = true;
+        subscriber.update_config(&config);
+        round_started.recv_timeout(ROUND_TIMEOUT).unwrap();
+
+        drop(resume_round);
+        fetcher.stop_and_join();
     }
 
     #[test]
