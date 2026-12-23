@@ -17,6 +17,7 @@ use grpcio::{
     ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, EnvBuilder, Environment, WriteFlags,
 };
 use hyper::Method;
+use kvengine::table::sstable::BlockCacheType;
 use kvproto::cdcpb::{
     ChangeDataClient, ChangeDataEvent, ChangeDataRequest, ChangeDataRequestRegister, EventLogType,
 };
@@ -416,8 +417,13 @@ fn test_cdc_incremental_scan_keeps_files_after_gc_timeout_decrease() {
 fn test_cdc_incremental_scan_times_out_after_slow_lock_scan() {
     // Gives scans a 2s deadline.
     let gc_timeout = ReadableDuration::secs(3);
+    let configure = configure_cdc_with_gc_timeout(gc_timeout);
     let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], configure_cdc_with_gc_timeout(gc_timeout));
+    let mut cluster = ServerCluster::new(vec![node_id], |id, cfg| {
+        configure(id, cfg);
+        // Every SST read goes to its file.
+        cfg.kvengine.block_cache_type = BlockCacheType::None;
+    });
     let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
     let region_id = put_compactable_l0_ssts(&cluster, node_id);
 
@@ -430,8 +436,9 @@ fn test_cdc_incremental_scan_times_out_after_slow_lock_scan() {
     );
     std::thread::sleep(gc_timeout.0);
 
-    // GC may have removed the files by now, and a failed SST read panics. So the
-    // scan must stop before the timestamp filter probes the SSTs.
+    // Inject the error that a cold SST read would meet if GC had removed the
+    // file. The scan must stop before the timestamp filter probes the SSTs, as a
+    // failed SST read panics.
     let read_guard = FailpointGuard::new().cfg("local_file_read_io_error", "return");
     assert_eq!(scan.resume(), ScanOutcome::Congested);
     drop(read_guard);
