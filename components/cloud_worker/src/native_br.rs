@@ -1430,8 +1430,10 @@ impl Default for NativeBrConfig {
 
 impl NativeBrConfig {
     /// Rejects values that fail every restore task that reads them: a zero
-    /// split factor divides by zero, and zero online snapshot concurrency or
-    /// attempt timeout fails each online snapshot. A non-finite concurrency per
+    /// split factor divides by zero, zero online snapshot concurrency or
+    /// attempt timeout fails each online snapshot, and a zero restore or store
+    /// request timeout makes no attempt, which fails the task or panics in the
+    /// retry helpers and exits the process. A non-finite concurrency per
     /// core sizes the restore concurrency limit to an unintended value, and
     /// config comparison cannot tell infinities apart.
     pub fn validate(&self) -> std::result::Result<(), String> {
@@ -1453,8 +1455,32 @@ impl NativeBrConfig {
                 return Err(format!("native-br.{name} must be positive"));
             }
         }
-        if self.online_snapshot_attempt_timeout.is_zero() {
-            return Err("native-br.online-snapshot-attempt-timeout must be positive".to_owned());
+        for (name, timeout) in [
+            (
+                "online-snapshot-attempt-timeout",
+                self.online_snapshot_attempt_timeout,
+            ),
+            (
+                "restore-timeout-restore-snapshot",
+                self.restore_timeout_restore_snapshot,
+            ),
+            ("restore-timeout-fetch-wal", self.restore_timeout_fetch_wal),
+            (
+                "restore-timeout-wait-flush",
+                self.restore_timeout_wait_flush,
+            ),
+            (
+                "restore-timeout-pd-control",
+                self.restore_timeout_pd_control,
+            ),
+            (
+                "restore-rate-limit.store-req-timeout",
+                self.restore_rate_limit.store_req_timeout,
+            ),
+        ] {
+            if timeout.is_zero() {
+                return Err(format!("native-br.{name} must be positive"));
+            }
         }
         if !self.restore_concurrency_per_core.is_finite() {
             return Err("native-br.restore-concurrency-per-core must be finite".to_owned());

@@ -19,7 +19,8 @@
 use std::path::{Path, PathBuf};
 
 use cloud_worker::{
-    CloudWorker, CommandLineOverrides, Config, StartupConfigSource, resolve_config,
+    CloudWorker, CommandLineOverrides, Config, StartupConfigSource, native_br::NativeBrConfig,
+    resolve_config,
 };
 use http::StatusCode;
 use hyper::{Body, Client, Request, client::HttpConnector};
@@ -475,6 +476,41 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
                 .black_list_rejects(&client, REQ_TYPE_ANALYZE, BLOCKED_KEYSPACE)
                 .await
         );
+
+        // A zero restore timeout would fail later restores or exit the worker.
+        // Neither the reread nor a reload applies it or the live rate limit
+        // published with it.
+        for zero_timeout in [
+            |config: &mut NativeBrConfig| {
+                config.restore_timeout_restore_snapshot = ReadableDuration::ZERO
+            },
+            |config: &mut NativeBrConfig| config.restore_timeout_fetch_wal = ReadableDuration::ZERO,
+            |config: &mut NativeBrConfig| {
+                config.restore_timeout_wait_flush = ReadableDuration::ZERO
+            },
+            |config: &mut NativeBrConfig| {
+                config.restore_timeout_pd_control = ReadableDuration::ZERO
+            },
+            |config: &mut NativeBrConfig| {
+                config.restore_rate_limit.store_req_timeout = ReadableDuration::ZERO
+            },
+        ] {
+            let mut invalid = config.clone();
+            invalid.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(70);
+            zero_timeout(&mut invalid.native_br);
+            let digest = fixture.publish(&invalid);
+            fixture.worker.reread_native_br_config();
+            assert_eq!(fixture.worker.native_br_global_speed_limit(), 60.0 * MIB);
+            let (status, body) = fixture.reload(&client, &digest).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+            assert_eq!(fixture.worker.native_br_global_speed_limit(), 60.0 * MIB);
+            // The applied settings, including the timeout, are still those of
+            // the previous file.
+            let digest = fixture.publish(&config);
+            let (_, body) = fixture.reload(&client, &digest).await;
+            assert_eq!(body["code"], "unchanged");
+        }
 
         // Files that the worker could not run are invalid, not restart
         // candidates, and nothing in them is applied: a split factor that

@@ -110,10 +110,13 @@ not an IP socket address (a host name is rejected; an empty `cop-addr` disables
 the gRPC server), a `dfs.zstd-compression-level` that is not an integer, `ia`
 options that the IA manager rejects when IA is enabled, a zero
 `native-br.restore-coarse-split-regions-factor`,
-`online-snapshot-*-concurrency` or `online-snapshot-attempt-timeout`, and a
-non-finite `thread-pool-size-factor`, `native-br.restore-concurrency-per-core`
-or `worker-scaler` CPU or memory size, so such a file is `invalid_config`
-rather than `restart_required`. WRU reporting is compared by its effective
+`online-snapshot-*-concurrency`, `online-snapshot-attempt-timeout`,
+`restore-timeout-restore-snapshot`, `restore-timeout-fetch-wal`,
+`restore-timeout-wait-flush`, `restore-timeout-pd-control` or
+`restore-rate-limit.store-req-timeout`, and a non-finite
+`thread-pool-size-factor`, `native-br.restore-concurrency-per-core` or
+`worker-scaler` CPU or memory size, so such a file is `invalid_config` rather
+than `restart_required`. WRU reporting is compared by its effective
 value, the deprecated top-level `report-wru` if set (by the file or
 `--report-wru`), otherwise `[load-data] report-wru`, and reported as
 `load-data.report-wru`; a masked edit, or moving the value between the two
