@@ -1630,13 +1630,18 @@ Log GC.
 
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
-- `local_file_gc_timeout` may be increased online and later decreased, but it
-  cannot be reduced below the value configured at process startup.
+- `local_file_gc_timeout` may be increased online and later decreased, but not
+  below the value configured at process startup. Other readers of retired files
+  have no deadline of their own and rely on this minimum.
 - CDC incremental scans read retired local files without pinning them. Each scan
-  loads the published timeout once, when it starts. The GC worker publishes an
-  increase when it starts enforcing it. It publishes a decrease at once but
-  keeps enforcing the old timeout for one more old timeout, so it never removes
-  a file that a running scan may still read.
+  loads the published timeout once, when it starts. The GC worker handles a
+  config change at its next task, so changes between two tasks merge into one.
+  It enforces an increase and then publishes it. It publishes a decrease first,
+  but keeps enforcing the old timeout for one more old timeout, so a change never
+  shortens the lifetime that a running scan relies on. Another value below the
+  enforced timeout restarts that wait; the enforced value or a higher one cancels
+  it. Only a full GC pass removes files.
+- A restart applies a lower configured timeout at once.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
