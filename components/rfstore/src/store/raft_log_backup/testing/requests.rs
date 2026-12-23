@@ -63,7 +63,7 @@ impl RequestHarness {
         let snap = SnapAccess::new(&shard).unwrap();
         command.callback.invoke_read(ReadResponse {
             response: Default::default(),
-            snapshot: Some(RegionSnapshot::from_snapshot(snap, None, None)),
+            snapshot: Some(RegionSnapshot::from_snapshot(snap, None)),
             txn_extra_op: Default::default(),
         });
     }
