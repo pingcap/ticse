@@ -10652,6 +10652,7 @@ dependencies = [
  "more-asserts",
  "native_br",
  "online_config",
+ "openssl",
  "panic_hook",
  "paste",
  "pd_client",

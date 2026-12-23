@@ -1437,6 +1437,7 @@ impl TikvServer {
                 self.config.server.status_thread_pool_size,
                 server_config,
                 self.cfg_controller.take().unwrap(),
+                self.reload_context.clone(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
                 self.raw_engines.kv.clone(),
@@ -1451,7 +1452,6 @@ impl TikvServer {
                     return;
                 }
             };
-            status_server.set_reload_context(self.reload_context.clone());
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");

@@ -331,6 +331,22 @@ comparison values. Override diagnostics match names literally rather than
 duplicating compatibility migrations, so legacy names may be missing or retain
 their old spelling; effective config resolution still applies compatibility.
 
+`PUT /config/reload` ([ReloadContext::reload](src/config_reload.rs)) takes
+`ConfigController::lock_updates`, the lock that `POST /config` takes, before it
+reads the startup file, and holds it until the reload is applied; otherwise a
+persisting POST could land between hashing and applying. It compares the digest
+of the exact bytes before parsing and resolves those bytes. `UpdateGuard::reload`
+compares the candidate with the live config, dispatches only changes accepted by
+the manager dry runs (in module name order), and rejects the whole file before
+applying anything if any other field changed. Reload never writes the file, so a
+later persisting `POST /config` makes the mounted file differ from its published
+digest. Once the controller can no longer prove what the managers run, no later
+reload reports `reloaded` or `unchanged` until restart: see
+`ReloadError::RuntimeStateUncertain`, which the restart-only engine switches of
+`/build_columnar` and `/build_fts_index` also set. The operator contract and
+rollout protocol are in
+[config-hot-reload.md](../../doc/features/config-hot-reload.md).
+
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Quota and overload config managers are registered only when read-pool
