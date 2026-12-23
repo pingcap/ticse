@@ -33,8 +33,9 @@ static JAPANESE_SEGMENTER: LazyLock<Segmenter> = LazyLock::new(|| {
 });
 
 /// Builds the Japanese analyzer with embedded IPADIC and compound
-/// decomposition. Tokens consisting only of Unicode whitespace or punctuation
-/// are skipped. Other symbols, such as ㈱, remain searchable.
+/// decomposition. It trims Unicode whitespace and punctuation at token
+/// boundaries and splits unknown words on those separators. Symbols such
+/// as ㈱ remain searchable.
 pub fn japanese_v1() -> TextAnalyzer {
     TextAnalyzer::builder(JapaneseTokenizer)
         .filter(LowerCaser)
@@ -52,6 +53,7 @@ impl Tokenizer for JapaneseTokenizer {
             .segment(Cow::Borrowed(text))
             .expect("embedded IPADIC should segment UTF-8 text");
         JapaneseTokenStream {
+            text,
             segments: segments.into_iter(),
             current: Token::default(),
         }
@@ -59,6 +61,7 @@ impl Tokenizer for JapaneseTokenizer {
 }
 
 struct JapaneseTokenStream<'a> {
+    text: &'a str,
     segments: IntoIter<LinderaToken<'a>>,
     current: Token,
 }
@@ -66,20 +69,43 @@ struct JapaneseTokenStream<'a> {
 impl TokenStream for JapaneseTokenStream<'_> {
     fn advance(&mut self) -> bool {
         let categories = CodePointMapData::<GeneralCategory>::new();
-        for segment in self.segments.by_ref() {
-            if segment.text.chars().all(|ch| {
-                ch.is_whitespace() || GeneralCategoryGroup::Punctuation.contains(categories.get(ch))
-            }) {
+        let is_separator = |ch: char| {
+            ch.is_whitespace() || GeneralCategoryGroup::Punctuation.contains(categories.get(ch))
+        };
+        while let Some(segment) = self.segments.as_mut_slice().first_mut() {
+            let rest =
+                self.text[segment.byte_start..segment.byte_end].trim_start_matches(is_separator);
+            let offset_from = segment.byte_end - rest.len();
+            let position_length = segment.position_length;
+
+            // IPADIC can group several unknown words and their separators into
+            // one segment. Keep internal punctuation in dictionary entries.
+            let split = if segment.word_id.is_unknown() {
+                rest.split_once(is_separator)
+            } else {
+                None
+            };
+            let word = match split {
+                Some((word, suffix)) => {
+                    // Resume in the original input without copying the suffix.
+                    segment.byte_start = segment.byte_end - suffix.len();
+                    word
+                }
+                None => {
+                    self.segments.next();
+                    rest.trim_end_matches(is_separator)
+                }
+            };
+            if word.is_empty() {
                 continue;
             }
+
+            word.clone_into(&mut self.current.text);
+            self.current.offset_from = offset_from;
+            self.current.offset_to = offset_from + word.len();
             // Phrase-prefix queries use consecutive positions for retained terms.
-            self.current = Token {
-                text: segment.text.into_owned(),
-                offset_from: segment.byte_start,
-                offset_to: segment.byte_end,
-                position: self.current.position.wrapping_add(1),
-                position_length: segment.position_length,
-            };
+            self.current.position = self.current.position.wrapping_add(1);
+            self.current.position_length = position_length;
             return true;
         }
         false
@@ -139,29 +165,42 @@ mod tests {
     }
 
     #[test]
+    fn japanese_v1_splits_only_unknown_words_at_internal_separators() {
+        let mut analyzer = japanese_v1();
+        // IPADIC recognizes this as one dictionary entry.
+        assert_eq!(analyzer.debug_tokenize("カフェ・オ・レ"), "カフェ・オ・レ");
+        assert_eq!(analyzer.debug_tokenize("عَرَبِيّ،لغة"), "عَرَبِيّ/لغة");
+        assert_eq!(analyzer.debug_tokenize("हिन्दी।"), "हिन्दी");
+        assert_eq!(
+            analyzer.debug_tokenize("アイ・オー・データ"),
+            "アイ/オー/データ"
+        );
+    }
+
+    #[test]
     fn japanese_v1_keeps_byte_offsets_and_compacts_positions() {
         let mut analyzer = japanese_v1();
-        let mut stream = analyzer.token_stream("東京\u{3000}、京都");
-        let mut tokens = Vec::new();
-        stream.process(&mut |token| tokens.push(token.clone()));
-        assert_eq!(
-            tokens,
-            [
-                Token {
-                    text: "東京".to_owned(),
-                    offset_from: 0,
-                    offset_to: 6,
-                    position: 0,
-                    position_length: 1,
-                },
-                Token {
-                    text: "京都".to_owned(),
-                    offset_from: 12,
-                    offset_to: 18,
-                    position: 1,
-                    position_length: 1,
-                },
-            ]
-        );
+        for (input, expected) in [
+            ("東京\u{3000}、京都", [("東京", 0, 6), ("京都", 12, 18)]),
+            ("（株）東京", [("株", 3, 6), ("東京", 9, 15)]),
+            ("،العربية،،لغة؟", [("العربية", 2, 16), ("لغة", 20, 26)]),
+        ] {
+            let mut stream = analyzer.token_stream(input);
+            for (position, (text, offset_from, offset_to)) in expected.into_iter().enumerate() {
+                assert!(stream.advance(), "{input}");
+                assert_eq!(
+                    stream.token(),
+                    &Token {
+                        text: text.to_owned(),
+                        offset_from,
+                        offset_to,
+                        position,
+                        position_length: 1,
+                    },
+                    "{input}"
+                );
+            }
+            assert!(!stream.advance(), "{input}");
+        }
     }
 }

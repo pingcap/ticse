@@ -801,7 +801,20 @@ mod tests {
         option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerJapaneseV1);
         option.set_enable_bm25(true);
         let index_fields = [index_field];
-        let docs = ["東京\u{3000}京都", "東京・京都", "大阪。", "서울", "㈱"];
+        let docs = [
+            "東京\u{3000}京都",
+            "東京・京都",
+            "大阪。",
+            "서울",
+            "㈱",
+            "㈱。",
+            "（株）東京",
+            "العربية",
+            "العربية،",
+            "العربية،لغة",
+            "العربية لغة",
+            "لغة العربية",
+        ];
         let mut writer =
             crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
         for text in docs {
@@ -810,11 +823,17 @@ mod tests {
         let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
         for (sig, text, expected) in [
-            (FtsMatchWord, "東京。", &[0, 1][..]),
+            (FtsMatchWord, "東京。", &[0, 1, 6][..]),
             (FtsMatchWord, "。", &[]),
             (FtsMatchWord, "서울", &[3]),
-            (FtsMatchWord, "㈱", &[4]),
+            (FtsMatchWord, "㈱", &[4, 5]),
+            (FtsMatchWord, "㈱。", &[4, 5]),
+            (FtsMatchWord, "（株）", &[6]),
+            (FtsMatchWord, "العربية", &[7, 8, 9, 10, 11]),
+            (FtsMatchWord, "العربية،", &[7, 8, 9, 10, 11]),
             (FtsMatchPrefix, "東京 京都", &[0, 1]),
+            (FtsMatchPrefix, "العربية لغة", &[9, 10]),
+            (FtsMatchPrefix, "العربية،لغة", &[9, 10]),
         ] {
             let mut info = PlainFtsQueryInfo::default().as_query_info();
             info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
