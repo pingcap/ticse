@@ -165,6 +165,8 @@ pub struct Shard {
     // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
+    // Stays set on the retired parent even for readers holding its Arc.
+    pub(crate) split_parent: AtomicBool,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -426,6 +428,7 @@ impl Shard {
             estimated_columnar_size: Default::default(),
             estimated_columnar_kv_size: Default::default(),
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
+            split_parent: AtomicBool::new(false),
             sst_max_ts: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),
@@ -566,6 +569,10 @@ impl Shard {
             mem_tbls.push(CfTable::new());
         }
         let mut shard_prepare_type = FilePrepareType::default();
+        let snap_keyspace_id = kvenginepb::get_any_snap_from_changeset(&cs)
+            .and_then(|snap| ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()));
+        // IA files cache segments in the main queue of the shard's keyspace.
+        let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             crate::table::blobtable::validate_blob_id_map(
@@ -581,7 +588,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                snap_keyspace_id,
             )
         } else {
             EncryptionState::Disabled
@@ -595,8 +602,11 @@ impl Shard {
             for (id, fm) in &ids {
                 let file = if fm.can_use_ia() {
                     ctx.meta_file_cache.get(id).map(|inner| {
-                        Arc::new(IaFile::from_inner(inner, charge_ia_remote_read))
-                            as Arc<dyn table::file::File>
+                        Arc::new(IaFile::from_inner(
+                            inner,
+                            charge_ia_remote_read,
+                            keyspace_id,
+                        )) as Arc<dyn table::file::File>
                     })
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
@@ -606,6 +616,7 @@ impl Shard {
                             .get_segment_handle(
                                 ident,
                                 fm.file_type,
+                                keyspace_id,
                                 Some(ctx.dfs.deref()),
                                 charge_ia_remote_read,
                                 false,
@@ -675,6 +686,7 @@ impl Shard {
                     strict_file_memory_quota,
                     strict_file_memory_quota_wait_timeout,
                     charge_ia_remote_read,
+                    keyspace_id,
                 )
                 .await
                 .map(|file| (id, fm, file))
@@ -825,6 +837,7 @@ impl Shard {
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
         charge_ia_remote_read: bool,
+        keyspace_id: u32,
     ) -> Result<Arc<dyn table::file::File>> {
         fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
             Err(Error::MemoryLimitExceeded(0))
@@ -875,11 +888,16 @@ impl Shard {
                                 table_meta,
                                 ia_mgr.clone(),
                                 charge_ia_remote_read,
+                                keyspace_id,
                             )?;
                             Ok::<_, Error>(file.inner().clone())
                         })
                         .await?;
-                    Ok(Arc::new(IaFile::from_inner(inner, charge_ia_remote_read)))
+                    Ok(Arc::new(IaFile::from_inner(
+                        inner,
+                        charge_ia_remote_read,
+                        keyspace_id,
+                    )))
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -887,6 +905,7 @@ impl Shard {
                         .get_segment_handle(
                             ident,
                             fm.file_type,
+                            keyspace_id,
                             Some(fs),
                             charge_ia_remote_read,
                             false,
@@ -941,6 +960,37 @@ impl Shard {
 
         let l0_stats = data.get_l0_stats();
         let mut lv_stats = l0_stats.clone();
+        let mut engine_metrics = EngineMetricsStats {
+            l0_tables_count: l0_stats.engine_metrics.num_tables,
+            l0_tables_size: l0_stats.data_size,
+            partial_l0_count: l0_stats.engine_metrics.partial_tables,
+            ..Default::default()
+        };
+        let shard_bound = data.data_bound();
+        let mut ia_blob_size = 0;
+        // Only per-keyspace queues read the keyspace IA files and sizes.
+        let keyspace_isolation = self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity;
+        let mut keyspace_ia_files = Vec::new();
+        // Collect blob metrics and IA usage in one pass over physical files.
+        // Preserve split-boundary estimates and the IA overlap check.
+        for (&blob_id, blob_table) in &data.blob_tbl_map.files {
+            engine_metrics.blob_tables_count += 1;
+            let size = if shard_bound.contains_bound(blob_table.data_bound()) {
+                blob_table.size()
+            } else {
+                engine_metrics.partial_blob_count += 1;
+                blob_table.size() / 2
+            };
+            engine_metrics.total_blob_size += size;
+            if blob_table.is_storage_class_ia()
+                && shard_bound.overlap_bound(blob_table.data_bound())
+            {
+                ia_blob_size += size;
+                if keyspace_isolation {
+                    keyspace_ia_files.push((blob_id, size));
+                }
+            }
+        }
         let mut store_usage_stats = ShardStoreUsageStats {
             l0_table_size: l0_stats.data_size,
             ..Default::default()
@@ -949,11 +999,26 @@ impl Shard {
             let level_stats = data.get_level_stats(cf, l, &sc_spec);
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
+            if cf == WRITE_CF && keyspace_isolation {
+                data.collect_level_ia_files(l, &sc_spec, &mut keyspace_ia_files);
+            }
             false
         });
 
+        // Columnar, vector index and FTS files are always opened as IA files, so
+        // they count in the keyspace IA size that sizes its IA cache queue.
         data.for_each_columnar_level(|cl| {
-            lv_stats.add(&data.get_columnar_level_stats(cl.level), WRITE_CF);
+            let level_stats = data.get_columnar_level_stats(cl.level);
+            store_usage_stats.engine_metrics.columnar_level_files[cl.level] = cl.files.len();
+            store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
+                level_stats.columnar_size;
+            lv_stats.add(&level_stats, WRITE_CF);
+            if keyspace_isolation {
+                for file in &cl.files {
+                    let size = data.size_within_shard_bound(file, file.size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
+            }
             false
         });
 
@@ -961,19 +1026,35 @@ impl Shard {
         for vi in data.vector_indexes.get_all() {
             for file in &vi.files {
                 vector_index_size += file.file_size();
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file_size());
+                    keyspace_ia_files.push((file.file_id(), size));
+                }
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
             fts_size += file.file().size();
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for file in data.fts_levels.l1() {
             fts_size += file.file().size();
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
                 fts_size += file.file().size();
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file().size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
             }
         }
 
@@ -1011,7 +1092,13 @@ impl Shard {
         store_usage_stats.columnar_size = lv_stats.columnar_size;
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
-        store_usage_stats.ia.data_size = lv_stats.ia_data_size + data.get_ia_blob_size();
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
+        // Keep the default empty Arc without allocating a new slice per refresh.
+        if !keyspace_ia_files.is_empty() {
+            store_usage_stats.keyspace_ia_size =
+                keyspace_ia_files.iter().map(|&(_, size)| size).sum();
+            store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        }
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
         self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
@@ -4456,6 +4543,40 @@ impl ShardDataCore {
         stats
     }
 
+    /// Collects the IA tables of a write-CF level with their sizes within this
+    /// shard, counted as `calc_storage_class_stats_for_level` counts them.
+    fn collect_level_ia_files(
+        &self,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+        files: &mut Vec<(u64, u64)>,
+    ) {
+        if !sc_spec.can_be_ia() {
+            return;
+        }
+        for (i, tbl) in level.tables.iter().enumerate() {
+            if !sc_spec.must_be_ia() && !tbl.is_storage_class_ia() {
+                continue;
+            }
+            let size = if self.is_over_bound_table(level, i, tbl) {
+                tbl.size() / 2
+            } else {
+                tbl.size()
+            };
+            files.push((tbl.id(), size));
+        }
+    }
+
+    /// `size` of a file, or half of it when the file crosses the shard bound
+    /// and split shares it with a sibling shard.
+    fn size_within_shard_bound(&self, file: &impl BoundedDataSet, size: u64) -> u64 {
+        if self.data_bound().contains_bound(file.data_bound()) {
+            size
+        } else {
+            size / 2
+        }
+    }
+
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
         let is_bound = i == 0 || i == level.tables.len() - 1;
         is_bound && !self.data_bound().contains_bound(tbl.data_bound())
@@ -5797,6 +5918,27 @@ mod tests {
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
+    }
+
+    #[test]
+    fn test_refresh_reuses_empty_keyspace_ia_files() {
+        let (sst, blob) = build_blob_layout(&[b'a'; 8192], LZ4_COMPRESSION, 100, 0..100, 0);
+        let shard = new_shard_with_blob_layout(
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            sst,
+            blob,
+            blob_gc_test_options(),
+        );
+        let files = shard
+            .store_usage_stats
+            .read()
+            .unwrap()
+            .keyspace_ia_files
+            .clone();
+        assert!(files.is_empty());
+        shard.refresh_states();
+        let stats = shard.store_usage_stats.read().unwrap();
+        assert!(Arc::ptr_eq(&files, &stats.keyspace_ia_files));
     }
 
     #[test]

@@ -474,6 +474,7 @@ mod tests {
                     .get_segment_handle(
                         FileSegmentIdent::new(1, 0, 65),
                         FileType::Sst,
+                        0,
                         None,
                         true,
                         true,
