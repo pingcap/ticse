@@ -2075,10 +2075,13 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 
         match msg {
             FreeMemMsg::FreeMem(tbl) => {
+                // Check the waiting tables on every message, as the timeout above may
+                // never be reached. A waiting table keeps its transaction chunk files
+                // on disk.
+                check_and_free_mem(&mut tables);
                 if Arc::strong_count(&tbl.core) == 1 {
                     free_table(&tbl);
                 } else {
-                    check_and_free_mem(&mut tables);
                     let ptr = Arc::as_ptr(&tbl.core);
                     tables.insert(ptr, tbl);
                 }
@@ -2541,6 +2544,23 @@ mod tests {
                 panic!("timeout: free counter: {}", free_cnt);
             }
             std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // A formerly shared table is released while unshared tables keep arriving, so
+        // the worker never waits long enough for its timeout.
+        let shared = CfTable::new();
+        let released = Arc::downgrade(&shared.core);
+        free_tx.send(FreeMemMsg::FreeMem(shared.clone())).unwrap();
+        free_tx.send(FreeMemMsg::FreeMem(CfTable::new())).unwrap();
+        drop(shared);
+        let start_time = Instant::now_coarse();
+        while released.strong_count() > 0 {
+            assert!(
+                start_time.saturating_elapsed() < Duration::from_secs(10),
+                "the formerly shared table was not released"
+            );
+            free_tx.send(FreeMemMsg::FreeMem(CfTable::new())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         free_tx.send(FreeMemMsg::Stop).unwrap();
