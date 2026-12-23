@@ -910,8 +910,8 @@ pub fn restore_keyspace(
     );
 
     reporter.report_step(RestoreStep::ExtractBackupShards);
-    if truncate_ts.is_some() {
-        check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
+    if let Some(truncate_ts) = truncate_ts {
+        check_backup_meta_ts(&cluster_backup, truncate_ts)?;
     }
     let truncate_ts = truncate_ts.unwrap_or(cluster_backup.backup_ts);
     let opt = BackupClusterOptions {

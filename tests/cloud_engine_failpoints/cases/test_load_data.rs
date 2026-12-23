@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, fs, sync::Arc, time::Duration};
+use std::{assert_matches, fs, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use futures::executor::block_on;

@@ -147,10 +147,10 @@ impl Drop for PdMetaWatchCache {
     fn drop(&mut self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
         let _ = self.command_tx.send(WatchCommand::Stop);
-        if let Some(join_handle) = self.join_handle.lock().unwrap().take()
-            && join_handle.thread().id() != thread::current().id()
-        {
-            let _ = join_handle.join();
+        if let Some(join_handle) = self.join_handle.lock().unwrap().take() {
+            if join_handle.thread().id() != thread::current().id() {
+                let _ = join_handle.join();
+            }
         }
     }
 }

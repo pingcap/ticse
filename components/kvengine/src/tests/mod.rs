@@ -3288,8 +3288,10 @@ async fn check_get(
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
-                if cf != 1 && check_version.is_some() {
-                    assert_eq!(item.version, check_version.unwrap());
+                if cf != 1 {
+                    if let Some(check_version) = check_version {
+                        assert_eq!(item.version, check_version);
+                    }
                 }
             } else if exist {
                 let shard_stats = shard.get_stats();

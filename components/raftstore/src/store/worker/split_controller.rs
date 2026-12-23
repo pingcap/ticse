@@ -195,6 +195,7 @@ impl WriteStats {
     }
 }
 
+#[allow(dead_code)]
 #[derive(PartialEq, Debug)]
 pub enum SplitConfigChange {
     _Noop,

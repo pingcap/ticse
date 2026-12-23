@@ -123,12 +123,9 @@ impl BlobConfig for Config {
     }
 
     fn url(&self) -> io::Result<url::Url> {
-        self.bucket.url("gcs").map_err(|s| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
-            )
-        })
+        self.bucket
+            .url("gcs")
+            .map_err(|s| io::Error::other(format!("error creating bucket url: {}", s)))
     }
 }
 
@@ -371,10 +368,7 @@ impl GcsStorage {
                 .and_then(|response| async {
                     if response.status().is_success() {
                         Ok(response.into_body().map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::Other,
-                                format!("download from GCS error: {}", e),
-                            )
+                            io::Error::other(format!("download from GCS error: {}", e))
                         }))
                     } else {
                         Err(status_code_error(

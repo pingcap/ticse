@@ -998,7 +998,7 @@ impl ObjectStorageWorker {
             self.request_snapshot();
             return;
         }
-        if epoch_id % EPOCH_SNAPSHOT_LEN == 0 {
+        if epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {
             if !matches!(self.snapshot_state, SnapshotState::Idle) {
                 warn!(
                     "{}: snapshot state is not idle, skip snap epoch {}",
@@ -1102,11 +1102,10 @@ impl ObjectStorageWorker {
         {
             return true;
         }
-        if let Some(max_dur) = self.config.flush_chunk_interval
-            && !self.buf.is_empty()
-            && self.last_chunk_upload_time.elapsed() > max_dur.0
-        {
-            return true;
+        if let Some(max_dur) = self.config.flush_chunk_interval {
+            if !self.buf.is_empty() && self.last_chunk_upload_time.elapsed() > max_dur.0 {
+                return true;
+            }
         }
         false
     }

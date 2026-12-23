@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    assert_matches::assert_matches,
+    assert_matches,
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
