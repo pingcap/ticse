@@ -1,11 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod batch;
+pub(crate) mod spill;
 
 use std::{
     collections::HashSet,
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +21,7 @@ use cloud_server::status_server::{
     ONLINE_SNAPSHOT_CAPABILITY_VERSION, OnlineSnapshotFileRefsResponse,
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use http::Request;
+use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs::{Dfs, FileType},
@@ -32,14 +33,11 @@ use kvproto::{
     keyspacepb::KeyspaceMeta,
     metapb::{Peer, Region, Store, StoreState},
 };
-use pd_client::{
-    PdClient,
-    pd_control::{OpKind, Operator, PdControl},
-    util::get_all_stores_except_tiflash_async,
-};
+use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
-use slog_global::{info, warn};
+use slog_global::{debug, info, warn};
+pub use spill::cleanup_online_pack_work_dirs;
 use tikv::storage::mvcc::Key;
 use tikv_util::{box_err, box_try, codec::bytes::decode_bytes};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle, time::Instant};
@@ -62,34 +60,53 @@ use crate::{
 };
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
-const SAFE_POINT_TTL: Duration = Duration::from_secs(60);
+// Leave headroom for transient PD latency while renewing every 20 seconds.
+// This does not bound renewal fan-out; larger batches may need shared admission
+// or staggered renewals. Abandoned leases also take longer to expire.
+const SAFE_POINT_TTL: Duration = Duration::from_secs(150);
 const SAFE_POINT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 // Bound preparation and metadata requests independently of payload capture.
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
 const SOURCE_OPERATOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SOURCE_REGION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+// Bound transport and unfinished-barrier retries inside the caller budget.
+const PREPARE_STORE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const SOURCE_FILE_REFS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SOURCE_FILE_REFS_PHASE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SCHEDULE_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-async fn wait_while_schedule_guards_healthy<F, T>(
+async fn wait_while_schedule_guards_healthy<F, T, E>(
     scheduling_guards: &[RestoreScheduleGuardState],
     future: F,
-) -> Result<T>
+) -> std::result::Result<T, E>
 where
-    F: Future<Output = Result<T>>,
+    F: Future<Output = std::result::Result<T, E>>,
+    E: From<Error>,
 {
     tokio::pin!(future);
     loop {
         check_schedule_guards(scheduling_guards)?;
         tokio::select! {
             result = &mut future => {
-                check_schedule_guards(scheduling_guards)?;
-                return result;
+                // Record an expired lease even on failure. Preserve the operation's
+                // error scope and require healthy guards for success.
+                let guard_status = check_schedule_guards(scheduling_guards);
+                let value = result?;
+                guard_status?;
+                return Ok(value);
             }
             _ = tokio::time::sleep(SCHEDULE_GUARD_CHECK_INTERVAL) => {}
         }
     }
+}
+
+/// Selects the minimum timestamp across TSO groups.
+async fn select_snapshot_ts(pd: &dyn PdClient, deadline: RestoreDeadline) -> Result<u64> {
+    deadline
+        .run("online snapshot timestamp selection", async {
+            Ok(pd.get_min_tso().await?.into_inner())
+        })
+        .await
 }
 
 struct KeyspaceSafePointLease {
@@ -233,15 +250,23 @@ impl KeyspaceSafePointLease {
         Self::close_all(vec![self]).await;
     }
 
+    /// Stops renewing a finished source without waiting for PD removal. Batch
+    /// cleanup joins the renewer and removes the safepoint; meanwhile its TTL
+    /// can expire independently of other sources' progress.
+    fn stop_renewing(&self) {
+        self.healthy.store(false, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        // A stop notification cannot interrupt the PD retry future currently
+        // awaited inside the renewal branch. Cancel it before joining.
+        self.renew_task.abort();
+    }
+
     /// Stops all renewers before best-effort removal. One shared budget bounds
     /// cleanup across the batch; unremoved safepoints expire through their TTL.
     async fn close_all(mut leases: Vec<Self>) {
         let deadline = tokio::time::Instant::now() + SAFE_POINT_CLEANUP_TIMEOUT;
         for lease in &leases {
-            let _ = lease.stop_tx.send(true);
-            // A stop notification cannot interrupt the PD retry future currently
-            // awaited inside the renewal branch. Cancel it before joining.
-            lease.renew_task.abort();
+            lease.stop_renewing();
         }
         for lease in &mut leases {
             let _ = (&mut lease.renew_task).await;
@@ -268,6 +293,33 @@ impl KeyspaceSafePointLease {
     }
 }
 
+fn prepare_store_error_is_retryable(err: &Error) -> bool {
+    match err {
+        // The Store may have prepared successfully before the connection failed.
+        // Retrying the same branch_ts is idempotent.
+        Error::HttpRequestError(_) => true,
+        // REQUEST_TIMEOUT means backup_ts was installed but the apply wait did
+        // not finish. Repeating the wait is idempotent. Gateway and throttling
+        // statuses are transient. A disabled backup-ts check and bad requests
+        // stay terminal.
+        Error::HttpError(status, _) => matches!(
+            *status,
+            StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ),
+        _ => false,
+    }
+}
+
+/// Installs the Store backup-ts barrier for `branch_ts`.
+///
+/// Transport failures and a barrier wait that has not finished are retried
+/// until `timeout`, which covers requests, response bodies, and retry delays.
+/// The Store publishes `prepared_ts` after installing the barrier; callers
+/// proceed only after receiving a successful response.
 async fn prepare_store(
     security_manager: &SecurityManager,
     client: &HttpClient,
@@ -285,19 +337,31 @@ async fn prepare_store(
         branch_ts,
         wait_timeout_secs,
     )));
-    let request = Request::post(uri).body(Body::empty()).unwrap();
-    tokio::time::timeout_at(
-        deadline,
-        send_request_to_store(request, store, client, timeout),
-    )
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let request = Request::post(uri.clone()).body(Body::empty()).unwrap();
+            match send_request_to_store(request, store, client, timeout).await {
+                Ok(_) => return Ok(()),
+                Err(err) if prepare_store_error_is_retryable(&err) => {
+                    debug!(
+                        "retry online snapshot Store preparation";
+                        "store_id" => store.get_id(),
+                        "branch_ts" => branch_ts,
+                        "err" => ?err,
+                    );
+                    tokio::time::sleep(PREPARE_STORE_RETRY_INTERVAL).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
     .await
     .map_err(|_| {
         HttpRequestError::Timeout(
             format!("prepare online snapshot on Store {}", store.get_id()),
             timeout,
         )
-    })??;
-    Ok(())
+    })?
 }
 
 /// Protects online packed captures with a cluster-wide commit barrier.
@@ -366,7 +430,10 @@ impl OnlineSnapshotBarrier {
             })
             .await?;
         let store_ids = stores.iter().map(Store::get_id).collect::<HashSet<_>>();
-        if self.store_ids != store_ids {
+        // Historical tombstones may be deleted by PD without changing the
+        // barrier. Require every prepared Store to remain present, and reject
+        // every new ID, including Stores that joined and became tombstones.
+        if !self.prepared_store_ids.is_subset(&store_ids) || !store_ids.is_subset(&self.store_ids) {
             return Err(box_err!(
                 "Store membership changed during online snapshot capture; retry the entire attempt"
             ));
@@ -583,36 +650,13 @@ fn validate_source_region_version_transition<K: AsRef<[u8]>>(
     Ok(())
 }
 
-fn changes_source_topology(operator: &Operator) -> bool {
-    let topology_kind_mask = OpKind::OpMerge as u32 | OpKind::OpRegion as u32;
-    operator.kind_mask & topology_kind_mask != 0
-}
-
-fn source_topology_operator_region_ids(
-    operators: &[Operator],
-    regions: &[(Region, Peer)],
-) -> HashSet<u64> {
-    let source_region_ids = regions
-        .iter()
-        .map(|(region, _)| region.get_id())
-        .collect::<HashSet<_>>();
-    operators
-        .iter()
-        .filter(|operator| changes_source_topology(operator))
-        .filter_map(|operator| {
-            source_region_ids
-                .contains(&operator.region_id)
-                .then_some(operator.region_id)
-        })
-        .collect()
-}
-
 async fn scan_source_regions_after_operator_drain(
     pd_client: &dyn PdClient,
     pd_control: &PdControl,
     keyspace_id: u32,
     scheduling_guard: &RestoreScheduleGuardState,
     deadline: RestoreDeadline,
+    operator_wait_timeout: Duration,
 ) -> Result<Vec<(Region, Peer)>> {
     deadline.remaining("source operator discovery")?;
     scheduling_guard.check_healthy()?;
@@ -622,37 +666,43 @@ async fn scan_source_regions_after_operator_drain(
     let operators = pd_control.get_operators().await?;
     scheduling_guard.check_healthy()?;
     let regions = scan_source_regions(pd_client, keyspace_id).await?;
-    let operator_region_ids = source_topology_operator_region_ids(&operators, &regions);
-    if operator_region_ids.is_empty() {
+    let source_region_ids: HashSet<_> = regions.iter().map(|(region, _)| region.get_id()).collect();
+    let active_count = operators
+        .iter()
+        .filter(|operator| source_region_ids.contains(&operator.region_id))
+        .count();
+    if active_count == 0 {
         return Ok(regions);
     }
 
     info!(
-        "waiting for existing source topology operators";
+        "waiting for active source Region operators";
         "source_keyspace_id" => keyspace_id,
-        "operators" => operator_region_ids.len(),
+        "operators" => active_count,
     );
-    loop {
-        deadline.remaining("source operator drain")?;
-        scheduling_guard.check_healthy()?;
-        let active_count = pd_control
-            .get_operators()
-            .await?
-            .iter()
-            .filter(|operator| operator_region_ids.contains(&operator.region_id))
-            .filter(|operator| changes_source_topology(operator))
-            .count();
-        if active_count == 0 {
-            break;
+    let drain = async {
+        loop {
+            deadline.remaining("source operator drain")?;
+            scheduling_guard.check_healthy()?;
+            let has_active_operator = pd_control
+                .get_operators()
+                .await?
+                .iter()
+                .any(|operator| source_region_ids.contains(&operator.region_id));
+            if !has_active_operator {
+                return Ok(());
+            }
+            tokio::time::sleep(SOURCE_OPERATOR_POLL_INTERVAL).await;
         }
-        tokio::time::sleep(SOURCE_OPERATOR_POLL_INTERVAL).await;
-    }
+    };
+    let drain_deadline = deadline.capped(operator_wait_timeout)?;
+    drain_deadline.run("source operator drain", drain).await?;
 
     deadline.remaining("source Region rescan after operator drain")?;
     scheduling_guard.check_healthy()?;
     let rescanned_regions = scan_source_regions(pd_client, keyspace_id).await?;
     info!(
-        "rescanned source Regions after existing topology operators finished";
+        "rescanned source Regions after active operators finished";
         "source_keyspace_id" => keyspace_id,
         "previous_regions" => regions.len(),
         "current_regions" => rescanned_regions.len(),
@@ -1219,8 +1269,30 @@ fn validate_online_snapshot_concurrency(phase: &str, concurrency: usize) -> Resu
 
 struct PreparedOnlinePackSource {
     keyspace: KeyspaceMeta,
+    regions: Vec<(Region, Peer)>,
     initial_versions: Vec<SourceRegionVersion>,
     scheduling_guard: RestoreScheduleGuard,
+}
+
+/// Reserve half the remaining attempt for later phases, even if every wave
+/// of concurrent sources uses its entire wait budget.
+fn per_source_wait_budget(remaining: Duration, sources: usize) -> Duration {
+    let waves = sources.div_ceil(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY).max(1);
+    remaining / 2 / u32::try_from(waves).unwrap_or(u32::MAX)
+}
+
+/// Admit the next source as soon as a request finishes. Each result keeps its
+/// input slot so later phases process keyspaces in the caller's order.
+async fn collect_online_pack_requests<F: Future>(
+    requests: impl ExactSizeIterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut results: Vec<_> = (0..requests.len()).map(|_| None).collect();
+    stream::iter(requests.zip(&mut results))
+        .map(|(request, slot)| async move { *slot = Some(request.await) })
+        .buffer_unordered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+        .collect::<()>()
+        .await;
+    results.into_iter().map(Option::unwrap).collect()
 }
 
 /// Discovers and validates all sources, then prepares independent ranges
@@ -1238,6 +1310,9 @@ fn prepare_online_pack_sources(
     for name in names {
         let source = (|| {
             deadline.remaining("online pack source discovery")?;
+            // This synchronous lookup uses PD's own RPC timeout and leader-change
+            // retries, so it can return after the attempt deadline. A PD timeout
+            // fails this source; the caller can retry the backup after recovery.
             let keyspace = pd_client.load_keyspace(name.clone())?;
             if keyspace.get_name() != name
                 || keyspace.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled
@@ -1252,69 +1327,76 @@ fn prepare_online_pack_sources(
         })();
         sources.push(source);
     }
+    let remaining = deadline
+        .remaining("online pack operator drain budget")
+        .unwrap_or_default();
+    let operator_wait_timeout =
+        per_source_wait_budget(remaining, sources.len()).min(config.timeout_pd_control.0);
     // Drain blocking guard installations before dropping successful guards on
     // failure. Dropping their JoinHandles would leave detached work.
-    runtime.block_on(async {
-        stream::iter(sources)
-            .map(|keyspace| {
-                let pd_client = pd_client.clone();
-                let mut pd_control = pd_control.clone();
-                let runtime = runtime.clone();
-                async move {
-                    let keyspace = keyspace?;
-                    deadline
-                        .run(
-                            "online pack source boundaries",
-                            ensure_source_region_boundaries(
-                                pd_client.as_ref(),
-                                keyspace.get_id(),
-                                deadline.cap_timeout(
-                                    config.timeout_split_regions.0,
-                                    "source boundaries",
-                                )?,
-                            ),
-                        )
-                        .await?;
-                    let regions = deadline
-                        .run(
-                            "online pack source baseline scan",
-                            scan_source_regions(pd_client.as_ref(), keyspace.get_id()),
-                        )
-                        .await?;
-                    let initial_versions = regions
-                        .into_iter()
-                        .map(|(region, _)| SourceRegionVersion::from(region))
-                        .collect();
-                    deadline.remaining("online pack scheduling guard installation")?;
-                    pd_control.set_timeout(deadline.cap_timeout(
-                        config.timeout_pd_control.0,
-                        "online pack scheduling guard installation",
-                    )?);
-                    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace.get_id());
-                    // The shared guard constructor blocks on its runtime; keep it
-                    // off the asynchronous source-preparation workers.
-                    let scheduling_guard = tokio::task::spawn_blocking(move || {
-                        RestoreScheduleGuard::install(
-                            pd_control,
-                            &[(start.as_slice(), end.as_slice())],
-                            true,
-                            &runtime,
-                        )
-                    })
-                    .await
-                    .map_err(|err| -> Error { box_err!(err) })??;
-                    deadline.remaining("online pack source preparation completion")?;
-                    Ok(PreparedOnlinePackSource {
-                        keyspace,
-                        initial_versions,
-                        scheduling_guard,
-                    })
-                }
+    let requests = sources.into_iter().map(|keyspace| {
+        let pd_client = pd_client.clone();
+        let mut pd_control = pd_control.clone();
+        let runtime = runtime.clone();
+        async move {
+            let keyspace = keyspace?;
+            deadline
+                .run(
+                    "online pack source boundaries",
+                    ensure_source_region_boundaries(
+                        pd_client.as_ref(),
+                        keyspace.get_id(),
+                        deadline
+                            .cap_timeout(config.timeout_split_regions.0, "source boundaries")?,
+                    ),
+                )
+                .await?;
+            deadline.remaining("online pack scheduling guard installation")?;
+            pd_control.set_timeout(deadline.cap_timeout(
+                config.timeout_pd_control.0,
+                "online pack scheduling guard installation",
+            )?);
+            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace.get_id());
+            // The shared guard constructor blocks on its runtime; keep it
+            // off the asynchronous source-preparation workers.
+            let guard_control = pd_control.clone();
+            let scheduling_guard = tokio::task::spawn_blocking(move || {
+                RestoreScheduleGuard::install(
+                    guard_control,
+                    &[(start.as_slice(), end.as_slice())],
+                    true,
+                    &runtime,
+                )
             })
-            .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-            .collect::<Vec<Result<_>>>()
             .await
-    })
+            .map_err(|err| -> Error { box_err!(err) })??;
+            // TODO: When batches contain many keyspaces, share an operator
+            // snapshot/index after installing all their guards. Each call
+            // currently fetches the global list; batches are small today.
+            let regions = deadline
+                .run(
+                    "online pack source baseline scan",
+                    scan_source_regions_after_operator_drain(
+                        pd_client.as_ref(),
+                        &pd_control,
+                        keyspace.get_id(),
+                        &scheduling_guard.state(),
+                        deadline,
+                        operator_wait_timeout,
+                    ),
+                )
+                .await?;
+            let initial_versions = source_region_versions(&regions);
+            deadline.remaining("online pack source preparation completion")?;
+            Ok(PreparedOnlinePackSource {
+                keyspace,
+                regions,
+                initial_versions,
+                scheduling_guard,
+            })
+        }
+    });
+    runtime.block_on(collect_online_pack_requests(requests))
 }
 
 fn validate_captured_source_versions<M>(
@@ -1331,11 +1413,59 @@ fn validate_captured_source_versions<M>(
     validate_source_region_version_transition(baseline, &captured)
 }
 
+/// Checks publication eligibility without requiring ordinary configuration or
+/// metadata timestamps to remain unchanged. The manifest keeps the metadata
+/// obtained during initial discovery.
+fn validate_online_pack_source_for_publication(
+    expected: &KeyspaceMeta,
+    current: &KeyspaceMeta,
+) -> Result<()> {
+    if current.get_id() != expected.get_id()
+        || current.get_name() != expected.get_name()
+        || current.get_state() != kvproto::keyspacepb::KeyspaceState::Enabled
+    {
+        return Err(box_err!(
+            "source keyspace identity or state changed during online pack"
+        ));
+    }
+    Ok(())
+}
+
 /// One source's outcome in an online pack batch. Errors do not invalidate
 /// successful manifests for other keyspaces in the same batch.
 pub struct OnlinePackResult<T> {
     pub keyspace_name: String,
     pub result: Result<T>,
+}
+
+/// Reclaims a finished engine's cache before publication or the next engine.
+/// Keep the completed manifest alive while retrying local filesystem errors.
+fn remove_online_pack_cache(path: &Path, max_retry: usize) -> Result<()> {
+    let mut attempts = max_retry.max(1);
+    loop {
+        let result = (|| {
+            fail::fail_point!("online_pack_remove_cache", |_| {
+                Err(std::io::Error::other("injected cache removal failure"))
+            });
+            std::fs::remove_dir_all(path)
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                attempts -= 1;
+                if attempts == 0 {
+                    return Err(box_err!(
+                        "failed to clean online pack cache {:?}: {}",
+                        path,
+                        err
+                    ));
+                }
+                warn!("retry online pack cache cleanup"; "path" => ?path, "err" => ?err);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Packs live keyspaces at one common timestamp without reconstructing WAL or
@@ -1367,12 +1497,7 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
     config.security = cfg.security;
     let runtime = Arc::new(Runtime::new().map_err(|err| -> Error { box_err!(err) })?);
     let dfs = kvengine::dfs::new_dfs_from_config(cfg.dfs);
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("online-pack-");
-    let work_dir = box_try!(match cfg.data_dir {
-        Some(parent) => builder.tempdir_in(parent),
-        None => builder.tempdir(),
-    });
+    let work_dir = spill::create_online_pack_work_dir(cfg.data_dir.as_deref())?;
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
     let deadline = RestoreDeadline::after(config.online_snapshot_attempt_timeout.0)?;
@@ -1395,34 +1520,33 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
         }
     }
     if !ready.is_empty() {
-        let backup_ts = runtime
-            .block_on(deadline.run("online pack timestamp selection", async {
-                Ok(pd_client.get_tso().await?)
-            }))?
-            .into_inner();
-        let lease_results = runtime.block_on(async {
-            stream::iter(ready)
-                .map(|(index, source)| {
-                    let pd_client = pd_client.clone();
-                    async move {
-                        let lease = deadline
-                            .run(
-                                "online pack GC lease acquisition",
-                                KeyspaceSafePointLease::acquire(
-                                    pd_client,
-                                    source.keyspace.get_id(),
-                                    format!("online-pack-{backup_ts}"),
-                                    backup_ts,
-                                ),
-                            )
-                            .await;
-                        (index, source, lease)
-                    }
-                })
-                .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await
+        let backup_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
+        // Give each attempt independent lease and manifest ownership.
+        let attempt_id = Uuid::new_v4();
+        let lease_wait_timeout = per_source_wait_budget(
+            deadline.remaining("online pack GC lease acquisition")?,
+            ready.len(),
+        );
+        let requests = ready.into_iter().map(|(index, source)| {
+            let pd_client = pd_client.clone();
+            let id = source.keyspace.get_id();
+            let acquire = async move {
+                deadline
+                    .capped(lease_wait_timeout)?
+                    .run(
+                        "online pack GC lease acquisition",
+                        KeyspaceSafePointLease::acquire(
+                            pd_client,
+                            id,
+                            format!("online-pack-{attempt_id}-{id}"),
+                            backup_ts,
+                        ),
+                    )
+                    .await
+            };
+            async move { (index, source, acquire.await) }
         });
+        let lease_results = runtime.block_on(collect_online_pack_requests(requests));
         let mut indices = Vec::new();
         let mut sources = Vec::new();
         let mut leases = Vec::new();
@@ -1437,13 +1561,15 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
             }
         }
         let result = (|| -> Result<()> {
+            if sources.is_empty() {
+                return Ok(());
+            }
             let security_manager = pd_client.get_security_mgr();
             let client = box_try!(security_manager.http_client(hyper::Client::builder()));
             reporter.report_step(PackBackupStep::CaptureOnlineSnapshot);
             let captures = runtime.block_on(batch::capture_online_pack_sources(
                 sources,
                 &leases,
-                &pd_control,
                 &config,
                 batch::CaptureContext {
                     pd_client: pd_client.clone(),
@@ -1461,18 +1587,23 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     ),
                 },
             ));
+            // Failed captures need no GC protection while other sources materialize.
+            for ((_, snapshots), lease) in captures.iter().zip(&leases) {
+                if snapshots.is_err() {
+                    lease.stop_renewing();
+                }
+            }
             for ((index, (keyspace, snapshots)), safe_point) in
                 indices.iter().copied().zip(captures).zip(&leases)
             {
                 let keyspace_work_path = work_dir.path().join(keyspace.get_id().to_string());
-                let result = (|| -> Result<()> {
-                    let snapshots = snapshots?;
+                let materialized = snapshots.and_then(|snapshots| {
                     deadline.remaining("online pack materialization")?;
                     safe_point.check_healthy()?;
                     fail::fail_point!("online_pack_before_keyspace_materialization", |_| {
                         Err(box_err!("injected keyspace materialization failure"))
                     });
-                    let packed = materialize_online_pack(
+                    materialize_online_pack(
                         snapshots,
                         &keyspace,
                         backup_ts,
@@ -1484,17 +1615,32 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                         &runtime,
                         reporter.as_ref(),
                         deadline,
-                    )?;
-                    box_try!(std::fs::remove_dir_all(&keyspace_work_path));
-                    safe_point.check_healthy()?;
-                    if pd_client.load_keyspace_by_id(keyspace.get_id())? != keyspace {
-                        return Err(box_err!(
-                            "source keyspace metadata changed during online pack"
-                        ));
+                    )
+                });
+                // Keep the result and lease through cleanup, including for a partial engine.
+                // Exhausting this budget stops the batch before another engine opens.
+                if let Err(cleanup_err) =
+                    remove_online_pack_cache(&keyspace_work_path, config.max_retry)
+                {
+                    if let Err(err) = materialized {
+                        outcomes[index] = Some(Err(err));
                     }
+                    return Err(cleanup_err);
+                }
+                let result = materialized.and_then(|packed| {
+                    safe_point.check_healthy()?;
+                    // Like initial discovery, this synchronous PD lookup can
+                    // outlive the attempt deadline under PD failures. Publication
+                    // checks the remaining budget again before writing metadata.
+                    let current = pd_client.load_keyspace_by_id(keyspace.get_id())?;
+                    validate_online_pack_source_for_publication(&keyspace, &current)?;
                     let path = crate::backup::packed_backup_prefixed(
                         &dfs.get_prefix(),
-                        &format!("online/{}/{backup_ts:020}.packed.meta", keyspace.get_id()),
+                        &format!(
+                            "online/{}{}/{backup_ts:020}-{attempt_id}.packed.meta",
+                            cfg.online_pack_trigger.directory_prefix(),
+                            keyspace.get_id()
+                        ),
                     );
                     let packed = PackedBackupMeta {
                         copyable_path: format!("{}/{path}", dfs.get_storage_name()),
@@ -1513,6 +1659,7 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                         .map_err(|err| -> Error { box_err!(err) })??;
                         Result::Ok(())
                     })?;
+                    safe_point.stop_renewing();
                     info!("online pack manifest published";
                         "path" => &packed.copyable_path, "keyspace" => &keyspace.name,
                         "backup_ts" => backup_ts);
@@ -1523,28 +1670,28 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                         Err(box_err!("injected online pack publication failure"))
                     });
                     Ok(())
-                })();
+                });
+                // Also stop failed sources before opening the next engine.
+                safe_point.stop_renewing();
                 if let Err(err) = result {
                     warn!("online pack keyspace failed"; "keyspace" => &keyspace.name, "err" => ?err);
                     if outcomes[index].is_none() {
                         outcomes[index] = Some(Err(err));
                     }
                 }
-                if keyspace_work_path.exists() {
-                    if let Err(err) = std::fs::remove_dir_all(&keyspace_work_path) {
-                        warn!("failed to clean online pack cache"; "path" => ?keyspace_work_path, "err" => ?err);
-                    }
-                }
             }
             Ok(())
         })();
         // Drain every acquired lease after capture and materialization finish,
-        // including common setup failures that precede per-source results.
+        // including setup failures or an early stop on cache cleanup failure.
         runtime.block_on(KeyspaceSafePointLease::close_all(leases));
         if let Err(err) = result {
-            // Common setup errors occur before the per-source loop.
+            // Setup or cache cleanup can stop the remaining sources. Preserve
+            // outcomes already recorded, especially published manifests.
             for index in indices {
-                outcomes[index] = Some(Err(box_err!("{}", err)));
+                if outcomes[index].is_none() {
+                    outcomes[index] = Some(Err(box_err!("{}", err)));
+                }
             }
         }
     }
@@ -1609,12 +1756,10 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         source_region_versions(&regions)
     };
     let owner = format!("online-snapshot-branch-{}", Uuid::new_v4());
-    let branch_ts = runtime.block_on(pd_client.get_tso())?.into_inner();
-    let safe_point = runtime.block_on(KeyspaceSafePointLease::acquire(
-        pd_client.clone(),
-        source.id,
-        owner,
-        branch_ts,
+    let branch_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
+    let safe_point = runtime.block_on(deadline.run(
+        "online snapshot GC lease acquisition",
+        KeyspaceSafePointLease::acquire(pd_client.clone(), source.id, owner, branch_ts),
     ))?;
     let result = (|| {
         deadline.remaining("online snapshot source guard installation")?;
@@ -1631,6 +1776,7 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             source.id,
             &source_schedule_guard_state,
             deadline,
+            deadline.remaining("source operator drain")?,
         ))?;
         let placement_plan = OnlineSnapshotPlacementPlan::new(&regions)?;
         let (target_start, target_end) = ApiV2::get_keyspace_range_by_id(target.id);
@@ -1747,10 +1893,97 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn test_online_pack_store_barrier_ignores_only_removed_historical_tombstones() {
+        struct StoreListPd(Vec<Store>);
+
+        impl GetSecurityManager for StoreListPd {}
+
+        impl PdClient for StoreListPd {
+            fn get_all_stores_async(
+                &self,
+                exclude_tombstone: bool,
+            ) -> pd_client::PdFuture<Vec<Store>> {
+                assert!(!exclude_tombstone);
+                let stores = self.0.clone();
+                Box::pin(async move { Ok(stores) })
+            }
+        }
+
+        let (store, waits, server) = start_prepare_store_server(Duration::ZERO);
+        let mut historical = Store::default();
+        historical.set_id(9);
+        historical.set_state(StoreState::Tombstone);
+        let mut other_historical = historical.clone();
+        other_historical.set_id(10);
+        let initial = vec![store.clone(), historical.clone(), other_historical];
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let deadline = RestoreDeadline::after(Duration::from_secs(10)).unwrap();
+        let barrier = OnlineSnapshotBarrier::prepare(
+            &StoreListPd(initial.clone()),
+            &security,
+            &client,
+            100,
+            Duration::from_secs(5),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert_eq!(waits.lock().unwrap().len(), 1);
+
+        // Removing some or all pre-existing tombstones preserves the barrier.
+        for stores in [
+            initial,
+            vec![store.clone(), historical.clone()],
+            vec![store.clone()],
+        ] {
+            barrier
+                .validate(&StoreListPd(stores), deadline)
+                .await
+                .unwrap();
+        }
+
+        // New IDs remain unsafe even when already tombstoned, or when their
+        // registration coincides with deletion of a historical tombstone.
+        for state in [StoreState::Up, StoreState::Tombstone] {
+            let mut joined = Store::default();
+            joined.set_id(11);
+            joined.set_state(state);
+            for stores in [
+                vec![store.clone(), historical.clone(), joined.clone()],
+                vec![store.clone(), joined.clone()],
+            ] {
+                let err = barrier
+                    .validate(&StoreListPd(stores), deadline)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("Store membership changed"));
+            }
+        }
+
+        // Disappearance of a prepared Store must still invalidate the attempt.
+        let err = barrier
+            .validate(&StoreListPd(vec![historical]), deadline)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Store membership changed"));
+        server.abort();
+    }
+
     fn start_prepare_store_server(
         phase_delay: Duration,
     ) -> (Store, Arc<Mutex<Vec<u64>>>, JoinHandle<()>) {
-        use std::convert::Infallible;
+        start_prepare_store_server_with_statuses(phase_delay, Vec::new())
+    }
+
+    /// `fail_statuses` are returned in order before the server succeeds. Each
+    /// observed entry is the server wait parameter from that attempt.
+    fn start_prepare_store_server_with_statuses(
+        phase_delay: Duration,
+        fail_statuses: Vec<StatusCode>,
+    ) -> (Store, Arc<Mutex<Vec<u64>>>, JoinHandle<()>) {
+        use std::{collections::VecDeque, convert::Infallible};
 
         use hyper::{
             Response, Server,
@@ -1759,14 +1992,17 @@ mod tests {
 
         let waits = Arc::new(Mutex::new(Vec::new()));
         let observed_waits = waits.clone();
+        let fail_statuses = Arc::new(Mutex::new(VecDeque::from(fail_statuses)));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let service = make_service_fn(move |_| {
             let waits = waits.clone();
+            let fail_statuses = fail_statuses.clone();
             async move {
                 Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
                     let waits = waits.clone();
+                    let fail_statuses = fail_statuses.clone();
                     async move {
                         assert_eq!(request.method(), http::Method::POST);
                         assert_eq!(request.uri().path(), "/kvengine/online-snapshot/prepare");
@@ -1781,6 +2017,12 @@ mod tests {
                             .unwrap();
                         assert!((1..=600).contains(&wait));
                         waits.lock().unwrap().push(wait);
+                        if let Some(status) = fail_statuses.lock().unwrap().pop_front() {
+                            return Ok(Response::builder()
+                                .status(status)
+                                .body(Body::from("prepare failed"))
+                                .unwrap());
+                        }
                         tokio::time::sleep(phase_delay).await;
                         // Send a chunk with the headers before delaying the rest
                         // of the body, exercising the complete request budget.
@@ -1849,6 +2091,76 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn test_prepare_store_retries_transient_failures_until_success() {
+        let (store, waits, server) = start_prepare_store_server_with_statuses(
+            Duration::ZERO,
+            vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::REQUEST_TIMEOUT],
+        );
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        prepare_store(&security, &client, &store, 100, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(*waits.lock().unwrap(), [2, 2, 2]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_store_does_not_retry_precondition_failure() {
+        let (store, waits, server) = start_prepare_store_server_with_statuses(
+            Duration::ZERO,
+            vec![StatusCode::PRECONDITION_FAILED],
+        );
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let error = prepare_store(&security, &client, &store, 100, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("412"));
+        assert_eq!(*waits.lock().unwrap(), [2]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_prepare_store_retries_connection_resets_until_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+        let security = SecurityManager::new(&Default::default()).unwrap();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let mut store = Store::default();
+        store.set_id(1);
+        store.set_status_address(address.to_string());
+        let timeout = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let error = prepare_store(&security, &client, &store, 100, timeout)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed + Duration::from_millis(150) >= timeout,
+            "prepare returned before its budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "prepare kept retrying past its budget: {elapsed:?}"
+        );
+        assert!(
+            matches!(error, Error::HttpRequestError(HttpRequestError::Timeout(_, actual)) if actual == timeout),
+            "{error}"
+        );
+        server.abort();
+    }
+
     #[derive(Default)]
     struct LeaseTestPd {
         initial_delay: Duration,
@@ -1856,6 +2168,8 @@ mod tests {
             std::collections::VecDeque<tokio::sync::oneshot::Receiver<pd_client::Result<u64>>>,
         >,
         acquired: std::sync::Mutex<HashSet<u32>>,
+        renewal_calls: std::sync::Mutex<std::collections::HashMap<u32, usize>>,
+        immediate_renewals: bool,
         active_renewals: Arc<std::sync::atomic::AtomicUsize>,
         renewal_started: tokio::sync::Notify,
         active_removals: Arc<std::sync::atomic::AtomicUsize>,
@@ -1874,7 +2188,7 @@ mod tests {
             _: txn_types::TimeStamp,
             ttl: Duration,
         ) -> pd_client::PdFuture<u64> {
-            assert!(!ttl.is_zero());
+            assert_eq!(ttl, SAFE_POINT_TTL);
             if self.acquired.lock().unwrap().insert(keyspace_id) {
                 let delay = self.initial_delay;
                 return Box::pin(async move {
@@ -1883,6 +2197,15 @@ mod tests {
                     }
                     Ok(0)
                 });
+            }
+            *self
+                .renewal_calls
+                .lock()
+                .unwrap()
+                .entry(keyspace_id)
+                .or_default() += 1;
+            if self.immediate_renewals {
+                return Box::pin(async { Ok(0) });
             }
             let reply = self.renewal_results.lock().unwrap().pop_front();
             let active = self.active_renewals.clone();
@@ -2028,7 +2351,7 @@ mod tests {
         let (lease, pd, _reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
         pd.renewal_started.notified().await;
         assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 1);
-        tokio::time::advance(Duration::from_secs(55)).await;
+        tokio::time::advance(SAFE_POINT_TTL).await;
         assert!(lease.check_healthy().is_err());
         lease.close().await;
     }
@@ -2054,7 +2377,7 @@ mod tests {
         reply.send(Ok(0)).unwrap();
         // Make both the reply and timeout ready before polling the renewer.
         // No health check has observed expiry before the late success arrives.
-        tokio::time::advance(Duration::from_secs(55)).await;
+        tokio::time::advance(SAFE_POINT_TTL).await;
         tokio::task::yield_now().await;
         assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
         assert_eq!(*lease.valid_until.lock().unwrap(), initial_deadline);
@@ -2109,6 +2432,57 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_finished_gc_leases_stop_while_unfinished_source_keeps_renewing() {
+        let pd = Arc::new(LeaseTestPd {
+            immediate_renewals: true,
+            removal_delay: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let mut leases = Vec::new();
+        for id in 1..=3 {
+            leases.push(
+                KeyspaceSafePointLease::acquire(pd.clone(), id, "batch".into(), 100)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Published and failed sources stop immediately; the remaining source
+        // still needs protection throughout its materialization.
+        leases[0].stop_renewing();
+        leases[1].stop_renewing();
+        let renewal_count =
+            (SAFE_POINT_TTL.as_secs() / LEASE_RENEW_INTERVAL.as_secs() + 1) as usize;
+        for _ in 0..renewal_count {
+            tokio::time::advance(LEASE_RENEW_INTERVAL).await;
+            tokio::task::yield_now().await;
+            leases[2].check_healthy().unwrap();
+        }
+        assert!(leases[0].renew_task.is_finished());
+        assert!(leases[1].renew_task.is_finished());
+        assert_eq!(
+            *pd.renewal_calls.lock().unwrap(),
+            std::collections::HashMap::from([(3, renewal_count)])
+        );
+        assert_eq!(pd.removal_calls.load(Ordering::SeqCst), 0);
+        KeyspaceSafePointLease::close_all(leases).await;
+        assert_eq!(pd.removal_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_finished_gc_lease_cancels_pending_renewal_before_batch_cleanup() {
+        let (lease, pd, _reply) = acquire_gc_lease_with_reply(Duration::ZERO).await;
+        pd.renewal_started.notified().await;
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 1);
+        lease.stop_renewing();
+        tokio::task::yield_now().await;
+        assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+        assert!(lease.renew_task.is_finished());
+        assert!(lease.check_healthy().is_err());
+        assert_eq!(pd.removal_calls.load(Ordering::SeqCst), 0);
+        lease.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_gc_lease_cleanup_stops_all_renewers_and_bounds_removal_concurrency() {
         let pd = Arc::new(LeaseTestPd {
             removal_delay: Some(Duration::from_secs(1)),
@@ -2144,6 +2518,31 @@ mod tests {
         assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
         tokio::time::sleep(SAFE_POINT_TTL).await;
         assert_eq!(pd.active_renewals.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_online_pack_admits_queued_source_while_first_source_waits() {
+        let release_first = tokio::sync::Notify::new();
+        let source_count = ONLINE_SNAPSHOT_REQUEST_CONCURRENCY + 1;
+        let requests = (0..source_count).map(|index| {
+            let release_first = &release_first;
+            async move {
+                if index == 0 {
+                    release_first.notified().await;
+                } else if index == ONLINE_SNAPSHOT_REQUEST_CONCURRENCY {
+                    release_first.notify_one();
+                }
+                index
+            }
+        });
+
+        let results = tokio::time::timeout(
+            Duration::from_secs(1),
+            collect_online_pack_requests(requests),
+        )
+        .await
+        .expect("the last source must be admitted before the first one finishes");
+        assert!(results.into_iter().eq(0..source_count));
     }
 
     #[test]
@@ -2237,6 +2636,9 @@ mod tests {
                     let installed = installed.clone();
                     let barrier = barrier.clone();
                     async move {
+                        if request.method() == http::Method::GET {
+                            return Ok::<_, Infallible>(Response::new(Body::from("[]")));
+                        }
                         let body = hyper::body::to_bytes(request.into_body()).await.unwrap();
                         let rule: pd_client::pd_control::LabelRule =
                             serde_json::from_slice(&body).unwrap();
@@ -2307,12 +2709,60 @@ mod tests {
         for (source, id) in sources.iter().zip((1..=SOURCE_COUNT).rev()) {
             assert_eq!(source.keyspace.get_id(), id);
             assert_eq!(source.initial_versions.len(), 1);
+            assert_eq!(source.regions.len(), 1);
+            assert_eq!(source.regions[0].0.get_id(), id as u64);
             assert_eq!(source.initial_versions[0].id, id as u64);
             assert_eq!(source.initial_versions[0].version, id as u64 + 5);
             source.scheduling_guard.check_healthy().unwrap();
         }
         drop(sources);
         server.abort();
+    }
+
+    #[test]
+    fn test_online_pack_publication_allows_source_config_updates() {
+        let mut expected = KeyspaceMeta::default();
+        expected.set_id(1);
+        expected.set_name("ks1".into());
+        expected.set_state(kvproto::keyspacepb::KeyspaceState::Enabled);
+        expected
+            .mut_config()
+            .insert("gc_life_time".into(), "600".into());
+        let mut current = expected.clone();
+        current
+            .mut_config()
+            .insert("gc_life_time".into(), "1200".into());
+        current.set_state_changed_at(expected.get_state_changed_at() + 1);
+        validate_online_pack_source_for_publication(&expected, &current).unwrap();
+        assert_ne!(expected, current);
+    }
+
+    #[test]
+    fn test_online_pack_publication_rejects_source_identity_or_state_changes() {
+        use kvproto::keyspacepb::KeyspaceState;
+
+        let mut expected = KeyspaceMeta::default();
+        expected.set_id(1);
+        expected.set_name("ks1".into());
+        expected.set_state(KeyspaceState::Enabled);
+        for (id, name, state) in [
+            (2, "ks1", KeyspaceState::Enabled),
+            (1, "other", KeyspaceState::Enabled),
+            (1, "ks1", KeyspaceState::Disabled),
+            (1, "ks1", KeyspaceState::Archived),
+            (1, "ks1", KeyspaceState::Tombstone),
+        ] {
+            let mut current = expected.clone();
+            current.set_id(id);
+            current.set_name(name.into());
+            current.set_state(state);
+            let error =
+                validate_online_pack_source_for_publication(&expected, &current).unwrap_err();
+            assert!(
+                error.to_string().contains("identity or state changed"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2357,6 +2807,20 @@ mod tests {
 
         assert!(err.to_string().contains("lease expired"), "{err:?}");
         assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_guarded_wait_rejects_success_when_guard_expires_at_completion() {
+        let guard = RestoreScheduleGuardState::with_valid_until_for_test(
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        let err = wait_while_schedule_guards_healthy(std::slice::from_ref(&guard), async {
+            guard.expire_for_test();
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
     }
 
     fn source_region(id: u64, start: &[u8], end: &[u8]) -> (Region, Peer) {
@@ -2421,31 +2885,97 @@ mod tests {
             .expect_err("incomplete captured coverage");
     }
 
-    #[test]
-    fn test_source_operator_filter_waits_only_for_overlapping_topology_changes() {
-        let operator = |region_id, kind| Operator {
-            region_id,
-            kind_mask: kind as u32,
-            ..Default::default()
-        };
-        let regions = vec![
-            source_region(1, b"a", b"f"),
-            source_region(2, b"f", b"m"),
-            source_region(3, b"m", b"t"),
-            source_region(4, b"t", b"z"),
-        ];
-        let operators = vec![
-            operator(1, OpKind::OpMerge),
-            operator(2, OpKind::OpRegion),
-            operator(3, OpKind::OpSplit),
-            operator(4, OpKind::OpLeader),
-            operator(99, OpKind::OpRegion),
-        ];
+    #[tokio::test]
+    async fn test_source_operator_drain_waits_for_all_kinds_on_source_regions() {
+        use std::{convert::Infallible, net::TcpListener, sync::atomic::AtomicUsize};
 
-        assert_eq!(
-            source_topology_operator_region_ids(&operators, &regions),
-            HashSet::from_iter([1, 2])
-        );
+        use hyper::{
+            Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let keyspace_id = 42;
+        let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let start = Key::from_raw(&start).into_encoded();
+        let end = Key::from_raw(&end).into_encoded();
+        let (region, leader) = source_region(1, &start, &end);
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+        pd_client.add_region(&region);
+        pd_client
+            .region_heartbeat(
+                1,
+                region,
+                leader,
+                pd_client::RegionStat::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Use the wire values for PD's merge, region, and affinity operators.
+        for kind in [4, 128, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let observed_requests = requests.clone();
+            let service = make_service_fn(move |_| {
+                let requests = observed_requests.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                        assert_eq!(request.method(), http::Method::GET);
+                        assert_eq!(request.uri().path(), "/pd/api/v1/operators");
+                        assert_eq!(request.uri().query(), Some("object=1"));
+                        let request_index = requests.fetch_add(1, Ordering::SeqCst);
+                        let operator = |region_id| {
+                            serde_json::json!({
+                                "desc": "operator", "brief": "pending", "region_id": region_id,
+                                "region_epoch": {"conf_ver": 1, "version": 1}, "kind": kind,
+                            })
+                        };
+                        let mut operators = vec![operator(99)];
+                        // The source operator is active during discovery and the first poll.
+                        if request_index < 2 {
+                            operators.push(operator(1));
+                        }
+                        std::future::ready(Ok::<_, Infallible>(Response::new(Body::from(
+                            serde_json::to_vec(&operators).unwrap(),
+                        ))))
+                    }))
+                }
+            });
+            let server = tokio::spawn(Server::from_tcp(listener).unwrap().serve(service));
+            let pd_control = PdControl::new(
+                pd_client::Config::new(vec![endpoint]),
+                Arc::new(SecurityManager::new(&Default::default()).unwrap()),
+            )
+            .unwrap();
+            let timeout = Duration::from_secs(10);
+            let guard = RestoreScheduleGuardState::with_valid_until_for_test(
+                std::time::Instant::now() + timeout,
+            );
+            let regions = scan_source_regions_after_operator_drain(
+                &pd_client,
+                &pd_control,
+                keyspace_id,
+                &guard,
+                RestoreDeadline::after(timeout).unwrap(),
+                timeout,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].0.get_id(), 1);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                3,
+                "PD operator kind {kind}"
+            );
+        }
     }
 
     #[test]

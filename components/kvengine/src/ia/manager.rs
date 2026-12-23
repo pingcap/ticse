@@ -138,8 +138,10 @@ impl<'a> ReadAt<'a> {
         self.offset
     }
 
-    pub(crate) fn end_off(&self) -> u64 {
-        self.offset + self.buf.len() as u64
+    pub(crate) fn end_off(&self) -> Result<u64> {
+        self.offset
+            .checked_add(self.buf.len() as u64)
+            .ok_or(Error::InvalidFileSize)
     }
 
     fn read_from_segment_bytes(
@@ -151,10 +153,6 @@ impl<'a> ReadAt<'a> {
         if let Some(reservation) = self.prefetch_reservation.take() {
             self.prefetched_segment = Some(reservation.finish(ident, seg_data));
         }
-        let (start_off, end_off) = (self.start_off(), self.end_off());
-        debug_assert!(
-            start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
-        );
         if self.need_segment_handle {
             let data = match memory_budget {
                 Some(budget) => budget.retain(ident, seg_data),
@@ -164,10 +162,11 @@ impl<'a> ReadAt<'a> {
             self.set_handle(handle);
         }
         if !self.buf.is_empty() {
-            let seg_slice = seg_data.slice(
-                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
-            );
-            self.buf.copy_from_slice(&seg_slice);
+            // read_segment validates the requested range and checks the full
+            // segment length before admitting downloaded bytes to the cache.
+            let offset = (self.offset - ident.start_off) as usize;
+            self.buf
+                .copy_from_slice(&seg_data[offset..offset + self.buf.len()]);
         }
     }
 
@@ -578,6 +577,25 @@ impl IaManager {
         )
     }
 
+    /// Checks a cache capacity update as `update_cache_capacity_config` would,
+    /// without applying it.
+    pub(crate) fn check_cache_capacity_config(
+        &self,
+        mem_cap: Option<AbsoluteOrPercentSize>,
+        disk_cap: Option<AbsoluteOrPercentSize>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
+    ) -> Result<()> {
+        self.core
+            .check_cache_capacity_config(
+                mem_cap,
+                disk_cap,
+                cache_cap_to_total_data_size_ratio,
+                shrink_step,
+            )
+            .map(|_| ())
+    }
+
     #[cfg(test)]
     pub(crate) fn cache_queue_capacities(&self) -> (i64, i64) {
         (
@@ -705,13 +723,8 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<()> {
-        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
-        if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
-            debug_assert!(
-                false,
-                "invalid range, segment {:?}, range: {}-{}",
-                ident, start_off, end_off
-            );
+        let (start_off, end_off) = (read_at.start_off(), read_at.end_off()?);
+        if start_off < ident.start_off || ident.end_off < end_off {
             return Err(Error::IaMgr(format!(
                 "invalid range, ident: {:?}, range: {}-{}",
                 ident, start_off, end_off
@@ -764,11 +777,11 @@ impl IaManagerCore {
                 }
                 result => result?,
             };
+            if data.len() as u64 != ident.size() {
+                return Err(Error::InvalidFileSize);
+            }
             let data = match reservation {
                 RemoteSegmentReservation::Memory(mut reservation) => {
-                    if data.len() as u64 != ident.size() {
-                        return Err(Error::InvalidFileSize);
-                    }
                     reservation.cached &= !self.memory_pressure();
                     let cached = reservation.cached;
                     let data = reservation.into_bytes(data);
@@ -899,8 +912,19 @@ impl IaManagerCore {
             None
         };
 
-        // Reserve before IO; memory backing retains the charge through reader
-        // release, while disk mode transfers its permit to the InMem segment.
+        let acquire_dfs = async || {
+            let permit = self.acquire_concurrency_permit(keyspace_id).await;
+            if deadline.is_some_and(|d| d.check().is_err()) {
+                return Err(Error::DeadlineExceeded(format!(
+                    "acquire concurrency permit timeout: {ident}"
+                )));
+            }
+            Ok(permit)
+        };
+
+        // Only disk reads can wait for memory with DFS held. Memory-store
+        // reads may depend on a reserved prefetch that still needs DFS.
+        let mut disk_permit = None;
         let mut reservation = if let Some(reserved) = reserved {
             RemoteSegmentReservation::Memory(reserved)
         } else if let Some(budget) = &self.memory_budget {
@@ -910,7 +934,9 @@ impl IaManagerCore {
                     .await?,
             )
         } else {
-            RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(ident).await?)
+            let permits = self.local_segment_memory_permits_for_bytes(ident.size())?;
+            disk_permit = Some(acquire_dfs().await?);
+            RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(permits).await?)
         };
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
@@ -920,12 +946,10 @@ impl IaManagerCore {
         if let RemoteSegmentReservation::Memory(reservation) = &mut reservation {
             self.memory_budget.as_ref().unwrap().track_read(reservation);
         }
-        let permit = self.acquire_concurrency_permit(keyspace_id).await;
-        if deadline.is_some_and(|d| d.check().is_err()) {
-            return Err(Error::DeadlineExceeded(format!(
-                "acquire concurrency permit timeout: {ident}"
-            )));
-        }
+        let permit = match disk_permit {
+            Some(permit) => permit,
+            None => acquire_dfs().await?,
+        };
         if prefetch && self.memory_pressure() {
             return Err(Error::MemoryLimitExceeded(ident.size()));
         }
@@ -957,13 +981,7 @@ impl IaManagerCore {
         }
     }
 
-    async fn acquire_remote_read_memory(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> Result<OwnedSemaphorePermit> {
-        let segment_bytes = ident.size();
-        let permits = self.local_segment_memory_permits_for_bytes(segment_bytes)?;
-
+    async fn acquire_remote_read_memory(&self, permits: u32) -> Result<OwnedSemaphorePermit> {
         let wait_start = Instant::now_coarse();
         let permit = self
             .local_segment_memory_limiter
@@ -1048,6 +1066,21 @@ impl IaManagerCore {
                 u32::MAX
             ))
         })
+    }
+
+    /// Reads a validated range from local IA storage without starting a
+    /// download.
+    pub(super) fn try_read_cached(
+        &self,
+        ident: FileSegmentIdent,
+        read_at: &mut ReadAt<'_>,
+    ) -> Result<bool> {
+        let stats = ReadSegmentStatsCollector::new(ident);
+        let hit = self.read_segment_from_cache(ident, read_at)?.is_some();
+        if hit {
+            stats.hit();
+        }
+        Ok(hit)
     }
 
     fn read_segment_from_cache(
@@ -1205,7 +1238,9 @@ impl IaManagerCore {
             charge_ia_remote_read,
         )
         .await?;
-        let handle = read_at.segment_handle.unwrap();
+        let handle = read_at
+            .segment_handle
+            .ok_or_else(|| Error::IaMgr(format!("no handle returned for segment {ident}")))?;
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
         Ok(handle)
     }
@@ -1326,13 +1361,15 @@ impl IaManagerCore {
         self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
     }
 
-    fn update_cache_capacity_config(
+    /// Checks a cache capacity update without applying it. Returns the new
+    /// small queue capacity, if `mem_cap` changes.
+    fn check_cache_capacity_config(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         if self.memory_budget.is_some() {
             return Err(Error::IaMgr(
                 "bounded memory store capacities require restart".into(),
@@ -1365,6 +1402,22 @@ impl IaManagerCore {
         if let Some(cap) = disk_cap {
             IaManagerOptions::validate_disk_cap_update(cap)?;
         }
+        Ok(small_queue_max_cap)
+    }
+
+    fn update_cache_capacity_config(
+        &self,
+        mem_cap: Option<AbsoluteOrPercentSize>,
+        disk_cap: Option<AbsoluteOrPercentSize>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
+    ) -> Result<()> {
+        let small_queue_max_cap = self.check_cache_capacity_config(
+            mem_cap,
+            disk_cap,
+            cache_cap_to_total_data_size_ratio,
+            shrink_step,
+        )?;
         if let Some(cap) = small_queue_max_cap {
             self.opts.mem_cap.store(cap);
         }
@@ -2771,26 +2824,32 @@ pub mod tests {
             let ident = FileSegmentIdent::new(1, 0, 64);
             let mut buf = [0; 64];
             let mut read_at = ReadAt::new(&mut buf, 0, false);
+            let memory = mgr.local_segment_memory_limiter.as_ref().unwrap();
+            let (keyspace, global) = mgr.acquire_concurrency_permit(Some(9)).await;
+            drop(global);
             let mut read = Box::pin(mgr.read_segment(
                 ident,
                 FileType::Sst,
-                None,
+                Some(9),
                 None,
                 &mut read_at,
                 None,
                 true,
             ));
+
+            // Wait on the keyspace alone, then on global DFS. Both waits
+            // must leave the segment budget available to other keyspaces.
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(memory.available_permits(), 128);
+            let global = mgr.dfs_concurrency.try_acquire().unwrap();
+            drop(keyspace);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(memory.available_permits(), 128);
+            drop(global);
             assert!(futures::poll!(read.as_mut()).is_pending());
             drop(read);
             assert_eq!(mgr.core.dfs_concurrency.available_permits(), 0);
-            assert_eq!(
-                mgr.core
-                    .local_segment_memory_limiter
-                    .as_ref()
-                    .unwrap()
-                    .available_permits(),
-                64
-            );
+            assert_eq!(memory.available_permits(), 64);
             assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
 
             drop(resume);
@@ -3335,8 +3394,7 @@ pub mod tests {
         let (pending_tx, pending_rx) = std::sync::mpsc::channel();
         let (permit_tx, permit_rx) = std::sync::mpsc::channel();
         let acquire_handle = mgr.runtime_handle().spawn(async move {
-            let ident = FileSegmentIdent::new(42, 0, 100);
-            let mut acquire = Box::pin(mgr_for_acquire.core.acquire_remote_read_memory(ident));
+            let mut acquire = Box::pin(mgr_for_acquire.core.acquire_remote_read_memory(100));
             assert!(acquire.as_mut().now_or_never().is_none());
             pending_tx.send(()).unwrap();
             let permit = acquire.await.unwrap();
@@ -4272,6 +4330,14 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), (0, 1000));
+
+        // Reject a segment larger than the two-byte buffer even when DFS is busy.
+        let busy = mgr.dfs_concurrency.try_acquire().unwrap();
+        let ident = FileSegmentIdent::new(1, 0, 3);
+        let read = mgr.get_segment_handle(ident, FileType::Sst, None, false, true);
+        assert!(matches!(read.now_or_never(), Some(Err(Error::IaMgr(_)))));
+        drop(busy);
+
         let before = capacity_options(&mgr);
         let err = mgr
             .update_cache_capacity_config(

@@ -9,13 +9,14 @@ use std::{
     },
 };
 
-use online_config::{ConfigChange, ConfigManager, OnlineConfig};
+use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig};
 use serde::de::{Deserialize, Deserializer, IntoDeserializer};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use super::{
     deadlock::Scheduler as DeadlockScheduler, waiter_manager::Scheduler as WaiterMgrScheduler,
 };
+use crate::storage::txn::AtomicInMemoryPessimisticLockSetting;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -28,11 +29,11 @@ pub struct Config {
     /// Whether to enable the pipelined pessimistic lock feature.
     pub pipelined: bool,
 
-    /// Whether to enable the in-memory pessimistic lock feature.
-    /// It will take effect only if the `pipelined` config is true because we
-    /// assume that the success rate of pessimistic transactions is important
-    /// to people who disable the pipelined pessimistic lock feature.
-    pub in_memory: bool,
+    /// Whether to enable in-memory pessimistic locking when `pipelined` is
+    /// true. None enables automatically at cluster version 26.3.11; explicit
+    /// true retains the historical 6.0.0 requirement. Explicit false stays
+    /// disabled.
+    pub in_memory: Option<bool>,
     /// Max in-memory pessimistic lock size per region.
     pub in_memory_peer_size_limit: ReadableSize,
     /// Max in-memory pessimistic lock size per TiKV instance.
@@ -67,7 +68,7 @@ impl Default for Config {
             wait_for_lock_timeout: ReadableDuration::millis(1000),
             wake_up_delay_duration: ReadableDuration::millis(20),
             pipelined: true,
-            in_memory: false,
+            in_memory: None,
             in_memory_peer_size_limit: ReadableSize::kb(512),
             in_memory_instance_size_limit: ReadableSize::mb(100),
         }
@@ -87,7 +88,7 @@ pub struct LockManagerConfigManager {
     pub waiter_mgr_scheduler: WaiterMgrScheduler,
     pub detector_scheduler: DeadlockScheduler,
     pub pipelined: Arc<AtomicBool>,
-    pub in_memory: Arc<AtomicBool>,
+    pub in_memory: Arc<AtomicInMemoryPessimisticLockSetting>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -98,7 +99,7 @@ impl LockManagerConfigManager {
         waiter_mgr_scheduler: WaiterMgrScheduler,
         detector_scheduler: DeadlockScheduler,
         pipelined: Arc<AtomicBool>,
-        in_memory: Arc<AtomicBool>,
+        in_memory: Arc<AtomicInMemoryPessimisticLockSetting>,
         wake_up_delay_duration_ms: Arc<AtomicU64>,
         in_memory_peer_size_limit: Arc<AtomicU64>,
         in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -135,8 +136,12 @@ impl ConfigManager for LockManagerConfigManager {
         if let Some(p) = change.remove("pipelined").map(Into::into) {
             self.pipelined.store(p, Ordering::Relaxed);
         }
-        if let Some(p) = change.remove("in_memory").map(Into::into) {
-            self.in_memory.store(p, Ordering::Relaxed);
+        if let Some(value) = change.remove("in_memory") {
+            let setting = match value {
+                ConfigValue::None => None,
+                value => Some(bool::from(value)),
+            };
+            self.in_memory.store(setting.into());
         }
         if let Some(p) = change
             .remove("in_memory_peer_size_limit")
@@ -153,11 +158,49 @@ impl ConfigManager for LockManagerConfigManager {
         }
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Atomics are read on every use. `wait_for_lock_timeout` goes to the
+        // waiter manager and deadlock detector, whose queues are unbounded and
+        // reject tasks only after they stop.
+        change.clone()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use online_config::OnlineConfig;
+
     use super::Config;
+
+    #[test]
+    fn test_in_memory_config_round_trip() {
+        #[derive(Default, Deserialize)]
+        #[serde(default, rename_all = "kebab-case")]
+        struct LegacyConfig {
+            in_memory: bool,
+        }
+
+        for setting in [None, Some(false), Some(true)] {
+            let input = setting.map_or_else(String::new, |v| format!("in-memory = {v}"));
+            let config: Config = toml::from_str(&input).unwrap();
+            assert_eq!(config.in_memory, setting);
+            let encoded = toml::to_string(&config).unwrap();
+            assert_eq!(toml::from_str::<Config>(&encoded).unwrap(), config);
+            assert_eq!(encoded.contains("in-memory ="), setting.is_some());
+            assert_eq!(
+                toml::from_str::<LegacyConfig>(&encoded).unwrap().in_memory,
+                setting.unwrap_or(false)
+            );
+            let expected = serde_json::to_value(setting).unwrap();
+            for json in [
+                serde_json::to_value(&config).unwrap(),
+                serde_json::to_value(config.get_encoder()).unwrap(),
+            ] {
+                assert_eq!(json.get("in-memory"), Some(&expected));
+            }
+        }
+    }
 
     #[test]
     fn test_config_deserialize() {
@@ -175,7 +218,7 @@ mod tests {
         assert_eq!(config.wait_for_lock_timeout.as_millis(), 10);
         assert_eq!(config.wake_up_delay_duration.as_millis(), 100);
         assert_eq!(config.pipelined, false);
-        assert_eq!(config.in_memory, false);
+        assert_eq!(config.in_memory, Some(false));
         assert_eq!(config.in_memory_peer_size_limit.0, 512 << 10);
         assert_eq!(config.in_memory_instance_size_limit.0, 100 << 20);
     }

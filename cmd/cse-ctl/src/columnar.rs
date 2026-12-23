@@ -72,7 +72,7 @@ pub struct ShowColumnarConfig {
     pub dfs: DFSConfig,
 }
 
-pub fn execute_show_columnar(args: ShowColumnarArgs) {
+pub fn execute_show_columnar(args: ShowColumnarArgs) -> kvengine::table::Result<()> {
     let mut config = ShowColumnarConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -86,13 +86,12 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
     };
     let file: Arc<dyn File> = Arc::new(InMemFile::new(args.id, data));
 
-    let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default())
-        .expect("failed to open columnar file");
+    let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default())?;
 
     print_columnar_summary(&columnar);
 
     if !args.dump_handles {
-        return;
+        return Ok(());
     }
 
     let runtime = Builder::new_current_thread()
@@ -109,30 +108,30 @@ pub fn execute_show_columnar(args: ShowColumnarArgs) {
 
     if table_ids.is_empty() {
         println!("No table found in this columnar file.");
-        return;
+        return Ok(());
     }
 
     for table_id in table_ids {
-        let schema = schema_file
+        let schema = match schema_file
             .as_ref()
             .and_then(|sf| sf.export_schemas().get(&table_id).cloned())
-            .unwrap_or_else(|| {
-                columnar
-                    .infer_table_schema(table_id)
-                    .expect("failed to infer table schema from columnar file")
-            });
+        {
+            Some(schema) => schema,
+            None => columnar.infer_table_schema(table_id)?,
+        };
 
         println!("[Table {}]", table_id);
         println!("  is_common_handle: {}", schema.is_common_handle());
-        if let Some(last) = columnar.get_table_last_handle(table_id) {
+        if let Some(last) = columnar.get_table_last_handle(table_id)? {
             println!(
                 "  last_handle_raw: {}",
                 log_wrappers::hex_encode_upper(last.as_slice())
             );
         }
         let head = args.head;
-        runtime.block_on(dump_table_handles(&columnar, schema, head));
+        runtime.block_on(dump_table_handles(&columnar, schema, head))?;
     }
+    Ok(())
 }
 
 fn load_schema_file_if_any(
@@ -201,20 +200,24 @@ fn print_columnar_summary(file: &ColumnarFile) {
     );
 }
 
-async fn dump_table_handles(columnar: &ColumnarFile, schema: Schema, head: Option<usize>) {
+async fn dump_table_handles(
+    columnar: &ColumnarFile,
+    schema: Schema,
+    head: Option<usize>,
+) -> kvengine::table::Result<()> {
     let mut reader =
         ColumnarConcatReader::new(std::slice::from_ref(columnar), schema.clone(), None, None);
     if schema.is_common_handle() {
-        reader.seek(&[]).await.expect("seek failed");
+        reader.seek(&[]).await?;
     } else {
-        reader.seek(&0i64.to_le_bytes()).await.expect("seek failed");
+        reader.seek(&0i64.to_le_bytes()).await?;
     }
 
     let mut block = Block::new(&schema);
     let mut printed = 0usize;
     loop {
         block.reset();
-        let read_rows = reader.read(&mut block, 8192).await.expect("read failed");
+        let read_rows = reader.read(&mut block, 8192).await?;
         if read_rows == 0 {
             break;
         }
@@ -223,7 +226,7 @@ async fn dump_table_handles(columnar: &ColumnarFile, schema: Schema, head: Optio
         for i in 0..block.length() {
             if let Some(limit) = head {
                 if printed >= limit {
-                    return;
+                    return Ok(());
                 }
             }
             let (handle_display, handle_raw) = if handles.get_fixed_size() > 0 {
@@ -250,4 +253,5 @@ async fn dump_table_handles(columnar: &ColumnarFile, schema: Schema, head: Optio
             printed += 1;
         }
     }
+    Ok(())
 }

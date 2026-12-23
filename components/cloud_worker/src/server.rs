@@ -63,7 +63,10 @@ use tikv::{
     coprocessor::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
-        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
+        remote_dispatcher::{
+            COP_READ_BYTES_HEADER, COP_READ_KEYS_HEADER, decode_remote_cop_request,
+            large_topn_paging_size,
+        },
     },
     server::status_server::StatusServer,
 };
@@ -1478,7 +1481,7 @@ async fn handle_remote_coprocessor_internal(
         }
         tikv_util::cooperative_checkpoint().await;
         fail::fail_point!("worker_cop_before_process");
-        let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+        let snap = RegionSnapshot::from_snapshot(snap_access, None);
         let process_start = Instant::now_coarse();
         let before_duration = process_start.saturating_duration_since(handle_start);
         // Calculate the remaining duration of the request timeout for cop processing
@@ -1615,9 +1618,19 @@ async fn handle_remote_coprocessor_internal(
         }
         fail::fail_point!("worker_cop_before_encode_response");
         match make_coprocessor_response(&response, &ctx.memory_limiter) {
-            Ok(response) => {
+            Ok(mut response) => {
                 if let Some(control) = &control {
                     control.check()?;
+                }
+                if req_type == REQ_TYPE_DAG {
+                    response.headers_mut().insert(
+                        COP_READ_KEYS_HEADER,
+                        HeaderValue::from(result.scan_stats.read_keys),
+                    );
+                    response.headers_mut().insert(
+                        COP_READ_BYTES_HEADER,
+                        HeaderValue::from(result.scan_stats.read_bytes),
+                    );
                 }
                 outcome.record_success();
                 Ok(response)

@@ -23,7 +23,7 @@ fn test_scheduler_keyspace_fairness_preserves_batch_transaction_results() {
             cfg.storage.scheduler_keyspace_fairness.max_time_slice_us = slice;
             cfg.storage.enable_async_apply_prewrite = true;
             cfg.pessimistic_txn.pipelined = true;
-            cfg.pessimistic_txn.in_memory = false;
+            cfg.pessimistic_txn.in_memory = Some(false);
         });
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();

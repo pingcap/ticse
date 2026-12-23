@@ -22,6 +22,16 @@ pub struct UserMeta {
 }
 
 impl UserMeta {
+    /// Decodes MVCC timestamps from untrusted storage or snapshot bytes.
+    pub fn try_from_slice(buf: &[u8]) -> crate::table::Result<Self> {
+        if buf.len() != USER_META_SIZE || buf[0] != USER_META_FORMAT_V1 {
+            return Err(crate::table::Error::Other(
+                "invalid MVCC user metadata".into(),
+            ));
+        }
+        Ok(Self::from_slice(buf))
+    }
+
     pub fn from_slice(buf: &[u8]) -> Self {
         assert_eq!(buf[0], USER_META_FORMAT_V1);
         Self {

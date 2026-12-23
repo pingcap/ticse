@@ -307,7 +307,7 @@ pub(crate) fn open_test_engine_with_seed(
         raft.write(wb).unwrap();
     }
     for &(parent_id, dependent_id) in dependents {
-        raft.add_dependent(parent_id, dependent_id);
+        raft.add_dependent(rfengine::SplitDependency::new(parent_id, dependent_id, 1));
     }
     drop(raft);
 

@@ -71,12 +71,12 @@ fn get_config_from_args(args: &CheckTableArgs) -> CheckTableConfig {
     config
 }
 
-pub(crate) fn execute_check_table(args: CheckTableArgs) {
+pub(crate) fn execute_check_table(args: CheckTableArgs) -> Result<(), String> {
     let config = get_config_from_args(&args);
     let params = CheckTableParams {
         starts_from_keyspace_id: args.starts_from_keyspace_id,
         starts_from_table_id: args.starts_from_table_id,
         ends_to_table_id: args.ends_to_table_id,
     };
-    check_table::execute_check_table(config, params);
+    check_table::execute_check_table(config, params)
 }

@@ -247,9 +247,9 @@ fn test_region_merge_with_del_prefixes() {
     destroy_range(&mut client, store_id, &generate_ks100_keys(1));
 
     let snap = cluster.get_snap(node_id, &generate_ks100_keys(0));
-    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)));
+    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)).unwrap());
     let snap = cluster.get_snap(node_id, &generate_ks100_keys(1));
-    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(1)));
+    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(1)).unwrap());
 
     let mut regions = pd_client.get_all_regions();
     regions.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
@@ -275,8 +275,8 @@ fn test_region_merge_with_del_prefixes() {
     cluster.wait_pd_region_count(3);
 
     let snap = cluster.get_snap(node_id, &generate_ks100_keys(0));
-    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)));
-    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(1)));
+    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)).unwrap());
+    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(1)).unwrap());
 
     cluster.stop_node(node_id);
     cluster.stop();
@@ -334,17 +334,17 @@ fn test_region_merge_keyspaces() {
     destroy_range(&mut client, store_id, &ks100);
     destroy_range(&mut client, store_id, &ks101);
     let snap = cluster.get_snap(node_id, &ks100);
-    assert!(!snap.has_data_in_prefix(&ks100));
+    assert!(!snap.has_data_in_prefix(&ks100).unwrap());
     let snap = cluster.get_snap(node_id, &ks101);
-    assert!(!snap.has_data_in_prefix(&ks101));
+    assert!(!snap.has_data_in_prefix(&ks101).unwrap());
 
     client.try_merge(&ks100, &ks101);
     // wait for region merge
     cluster.wait_pd_region_count(3);
     let snap = cluster.get_snap(node_id, &ks100);
-    assert!(!snap.has_data_in_prefix(&ks100));
+    assert!(!snap.has_data_in_prefix(&ks100).unwrap());
     let snap = cluster.get_snap(node_id, &ks101);
-    assert!(!snap.has_data_in_prefix(&ks101));
+    assert!(!snap.has_data_in_prefix(&ks101).unwrap());
 
     // merge APIv1 & keyspace region.
     client.try_merge(&[], &ks100);

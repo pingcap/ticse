@@ -47,7 +47,7 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::PACKED_META_NAME_FORMAT,
+    common::{PACKED_META_NAME_FORMAT, TableFile},
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     restore::RestoreConfig,
@@ -152,6 +152,27 @@ pub struct PackContext {
     _temp_dir: Option<TempDir>,
 }
 
+/// Trigger that determines the DFS directory for an online pack.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum OnlinePackTrigger {
+    #[default]
+    Manual,
+    Scheduled,
+}
+
+impl OnlinePackTrigger {
+    /// All trigger directories scanned by the online backup catalog.
+    pub const ALL: [Self; 2] = [Self::Manual, Self::Scheduled];
+
+    /// Directory prefix relative to the online manifest root.
+    pub fn directory_prefix(self) -> &'static str {
+        match self {
+            Self::Manual => "manual/",
+            Self::Scheduled => "scheduled/",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub dfs: DFSConfig,
@@ -161,6 +182,10 @@ pub struct PackConfig {
     pub backup_name: String,
 
     pub keyspace_name: String,
+
+    /// Set by the caller that starts the online pack.
+    #[serde(skip)]
+    pub online_pack_trigger: OnlinePackTrigger,
 }
 
 pub struct PackedBackupMeta {
@@ -184,6 +209,26 @@ pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
 }
 
 impl ReportPackBackupStepTrait for NoopReporter {}
+
+/// Collects unique manifest references and their estimated total size.
+/// File metadata covers SSTs that the online pack engine leaves unloaded.
+fn collect_online_pack_files(files: Vec<TableFile>, dfs: &dyn Dfs) -> (Vec<FileRef>, u64) {
+    let mut seen = HashSet::new();
+    let mut refs = Vec::new();
+    let mut size = 0;
+    for file in files {
+        if seen.insert((file.ftype, file.id)) {
+            size += file.size;
+            refs.push(FileRef {
+                file_type: file.ftype as u32,
+                file_id: file.id,
+                file_abs_path: dfs.file_key(file.id, file.ftype),
+                ..Default::default()
+            });
+        }
+    }
+    (refs, size)
+}
 
 /// Builds one packed manifest from captured leader state. The caller must
 /// protect source files until manifest publication. All files
@@ -232,26 +277,14 @@ pub(crate) fn materialize_online_pack(
     packed.set_keyspace_name(keyspace.name.clone());
     packed.set_keyspace_meta(box_try!(keyspace.write_to_bytes()));
     packed.set_engine_size(cluster.get_kvengine().size());
-    packed.set_keyspace_size(packed.engine_size);
     packed.set_content_bucket(dfs.get_storage_name());
     for shard in cluster.shards.values() {
         packed.mut_shards().push(shard.meta.to_change_set());
     }
-    let mut seen = HashSet::new();
-    packed.set_content_file_refs(
-        cluster
-            .get_all_shard_files(None, None)
-            .into_iter()
-            .filter(|file| seen.insert((file.ftype, file.id)))
-            .map(|file| FileRef {
-                file_type: file.ftype as u32,
-                file_id: file.id,
-                file_abs_path: dfs.file_key(file.id, file.ftype),
-                ..Default::default()
-            })
-            .collect::<Vec<_>>()
-            .into(),
-    );
+    let (files, keyspace_size) =
+        collect_online_pack_files(cluster.get_all_shard_files(None, None), dfs.as_ref());
+    packed.set_content_file_refs(files.into());
+    packed.set_keyspace_size(keyspace_size);
     Ok(packed)
 }
 
@@ -267,7 +300,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -286,6 +319,8 @@ pub struct PackEnv {
     pub _temp_dir: Option<TempDir>,
 
     pub restore_conf: RestoreConfig,
+    /// A resolved process master key, if the caller already has one.
+    pub master_key: Option<MasterKey>,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
@@ -316,7 +351,9 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    /// Creates an offline packing context, resolving the master key from config
+    /// only if the caller has no cached key.
+    pub fn create_from_config(config: &PackConfig, master_key: Option<MasterKey>) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -356,6 +393,7 @@ impl PackContext {
             work_path,
             _temp_dir,
             restore_conf,
+            master_key,
             reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
@@ -392,7 +430,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: true,
-            master_key: None,
+            master_key: env.master_key,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 
@@ -770,6 +808,48 @@ fn collect_snapshot_file_refs(
     true
 }
 
+/// Validates shard-local derived-index worklists before restoring or copying
+/// files.
+fn validate_derived_index_ids(changeset: &ChangeSet) -> Result<()> {
+    let snapshot = changeset.get_snapshot();
+    if !snapshot.get_unconverted_l0s().is_empty() {
+        let l0_ids: HashSet<u64> = snapshot
+            .get_l0_creates()
+            .iter()
+            .map(|file| file.id)
+            .collect();
+        if let Some(id) = snapshot
+            .get_unconverted_l0s()
+            .iter()
+            .find(|id| !l0_ids.contains(id))
+        {
+            return Err(Error::Incompatible(format!(
+                "shard {} unconverted L0 {} has no row L0 create",
+                changeset.shard_id, id
+            )));
+        }
+    }
+    if !snapshot.get_fts_pending_l0_ids().is_empty() {
+        let columnar_l0_ids: HashSet<u64> = snapshot
+            .get_columnar_creates()
+            .iter()
+            .filter(|file| file.level == 0)
+            .map(|file| file.id)
+            .collect();
+        if let Some(id) = snapshot
+            .get_fts_pending_l0_ids()
+            .iter()
+            .find(|id| !columnar_l0_ids.contains(id))
+        {
+            return Err(Error::Incompatible(format!(
+                "shard {} FTS pending L0 {} has no columnar L0 create",
+                changeset.shard_id, id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Selects direct restoration or unpacking while retaining ownership of all
 /// manifest metadata. Only `MigratePackEnv::prepare_restore` creates direct
 /// inputs.
@@ -801,6 +881,18 @@ pub struct RestorePackEnv<'a> {
 
 impl RestorePackEnv<'_> {
     pub fn execute(&mut self, packed: PackedBackup) -> Result<RestoredKeyspace> {
+        if packed.unpacked {
+            // Older unpackers could preserve IDs belonging to another shard.
+            // File references are cleared by unpacking, so validate worklists
+            // directly before constructing the restore engine.
+            for shard in packed.get_shards() {
+                let mut current = Some(shard);
+                while let Some(changeset) = current {
+                    validate_derived_index_ids(changeset)?;
+                    current = changeset.parent.as_ref();
+                }
+            }
+        }
         if !packed.unpacked
             && !can_restore_without_unpack(
                 &packed,
@@ -1213,6 +1305,7 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
 
+        validate_derived_index_ids(changeset)?;
         let snap = changeset.get_snapshot();
         kvengine::table::blobtable::validate_blob_id_map(
             &snap.blob_id_map,
@@ -1859,6 +1952,8 @@ mod tests {
             .mut_properties()
             .mut_values()
             .push(txn_refs.write_to_bytes().unwrap());
+        snapshot.mut_unconverted_l0s().push(1);
+        snapshot.mut_fts_pending_l0_ids().push(4);
 
         let files = [
             (FileType::Sst, 1),
@@ -1900,6 +1995,151 @@ mod tests {
         // A canonical reference with the wrong type must not cover the same ID.
         packed.mut_content_file_refs()[0].file_type = FileType::Blob as u32;
         packed.mut_content_file_refs()[0].file_abs_path = dfs.file_key(1, FileType::Blob);
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+    }
+
+    #[test]
+    fn test_unpack_rejects_invalid_worklists_before_copying() {
+        struct VerifyOnlyReporter;
+        impl ReportUnpackStepTrait for VerifyOnlyReporter {
+            fn report_step(&self, step: UnpackStep) {
+                assert!(matches!(step, UnpackStep::VerifyBackup { .. }));
+            }
+        }
+
+        let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+        for (unconverted, id) in [(true, 7), (true, 99), (false, 7), (false, 8), (false, 99)] {
+            let mut shard = ChangeSet::new();
+            shard.shard_id = 42;
+            let snap = shard.mut_snapshot();
+            snap.mut_l0_creates().push(kvenginepb::L0Create {
+                id: 7,
+                ..Default::default()
+            });
+            snap.mut_columnar_creates()
+                .push(kvenginepb::ColumnarCreate {
+                    id: 8,
+                    level: 1,
+                    ..Default::default()
+                });
+            if unconverted {
+                snap.mut_unconverted_l0s().push(id);
+                // ID 7 exists in this shard but belongs to a columnar file here.
+                if id == 7 {
+                    snap.clear_l0_creates();
+                    snap.mut_columnar_creates()[0].id = id;
+                }
+            } else {
+                snap.mut_fts_pending_l0_ids().push(id);
+            }
+            let mut packed = PackedBackup::new();
+            packed.mut_shards().push(shard);
+            let env = MigratePackEnv {
+                dfs: dfs.clone(),
+                packed,
+                exotic_path: String::new(),
+                limiter: None,
+                file_sizes: HashMap::new(),
+            };
+            let pd = Arc::new(
+                futures::executor::block_on(offline_pd::OfflinePd::new(1, HashMap::new())).unwrap(),
+            );
+            let mut run = UnpackRun::new(env, pd, Arc::new(VerifyOnlyReporter));
+            let err = futures::executor::block_on(run.execute())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("shard 42"), "{err}");
+            assert!(err.contains(&format!("L0 {id}")), "{err}");
+            assert!(run.id_remap.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_direct_restore_rejects_dangling_derived_index_ids() {
+        let dfs = kvengine::dfs::InMemFs::new();
+        let mut cs = ChangeSet::new();
+        cs.set_shard_id(1);
+        let snapshot = cs.mut_snapshot();
+        snapshot.mut_l0_creates().push(kvenginepb::L0Create {
+            id: 7,
+            ..Default::default()
+        });
+        snapshot
+            .mut_columnar_creates()
+            .push(kvenginepb::ColumnarCreate {
+                id: 8,
+                ..Default::default()
+            });
+        snapshot.mut_unconverted_l0s().push(7);
+        snapshot.mut_fts_pending_l0_ids().push(8);
+        let mut packed = PackedBackup::new();
+        packed.set_cluster_id(42);
+        packed.set_content_bucket(dfs.get_storage_name());
+        packed.mut_shards().push(cs);
+        for (file_type, file_id) in [(FileType::Sst, 7u64), (FileType::Columnar, 8)] {
+            packed.mut_content_file_refs().push(FileRef {
+                file_type: file_type as u32,
+                file_id,
+                file_abs_path: dfs.file_key(file_id, file_type),
+                ..Default::default()
+            });
+        }
+        assert!(can_restore_without_unpack(&packed, 42, &dfs));
+
+        // A listed create still needs its declared file reference.
+        for index in 0..packed.get_content_file_refs().len() {
+            let file = packed.mut_content_file_refs().remove(index);
+            assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+            packed.mut_content_file_refs().insert(index, file);
+        }
+
+        // A file reference does not cover an ID with no create in this shard.
+        packed.mut_shards()[0].mut_snapshot().clear_l0_creates();
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 7,
+                ..Default::default()
+            });
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .clear_columnar_creates();
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        // Columnar Ln is not a pending L0.
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .mut_columnar_creates()
+            .push(kvenginepb::ColumnarCreate {
+                id: 8,
+                level: 1,
+                ..Default::default()
+            });
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+
+        // Creates on another shard do not satisfy this shard's worklists.
+        let mut other = ChangeSet::new();
+        other.set_shard_id(2);
+        other
+            .mut_snapshot()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 7,
+                ..Default::default()
+            });
+        other
+            .mut_snapshot()
+            .mut_columnar_creates()
+            .push(kvenginepb::ColumnarCreate {
+                id: 8,
+                ..Default::default()
+            });
+        packed.mut_shards()[0].mut_snapshot().clear_l0_creates();
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .clear_columnar_creates();
+        packed.mut_shards().push(other);
         assert!(!can_restore_without_unpack(&packed, 42, &dfs));
     }
 
@@ -1946,15 +2186,116 @@ mod tests {
     }
 
     #[test]
+    fn test_named_unpacked_restore_validates_shard_worklists() {
+        struct Reporter;
+        impl ReportRestoreStepTrait for Reporter {
+            fn report_step(&self, _: crate::restore_keyspace::RestoreStep) {}
+        }
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(AccountDfs {
+            source_account: "origin",
+            objects: Mutex::new(HashMap::new()),
+            runtime: tokio::runtime::Runtime::new().unwrap(),
+        });
+        let pd = Arc::new(futures::executor::block_on(OfflinePd::new(42, HashMap::new())).unwrap());
+        let work = tempfile::tempdir().unwrap();
+        for in_parent in [false, true] {
+            for unconverted in [false, true] {
+                for valid in [false, true] {
+                    let mut shard = ChangeSet::new();
+                    shard.shard_id = 1;
+                    let mut other = ChangeSet::new();
+                    other.shard_id = 2;
+                    other
+                        .mut_snapshot()
+                        .mut_l0_creates()
+                        .push(kvenginepb::L0Create {
+                            id: 7,
+                            ..Default::default()
+                        });
+                    other
+                        .mut_snapshot()
+                        .mut_columnar_creates()
+                        .push(kvenginepb::ColumnarCreate {
+                            id: 8,
+                            ..Default::default()
+                        });
+                    let checked = if in_parent {
+                        shard.mut_parent().set_shard_id(3);
+                        shard.mut_parent()
+                    } else {
+                        &mut shard
+                    };
+                    if valid {
+                        checked.set_snapshot(other.get_snapshot().clone());
+                    }
+                    if unconverted {
+                        checked.mut_snapshot().mut_unconverted_l0s().push(7);
+                    } else {
+                        checked.mut_snapshot().mut_fts_pending_l0_ids().push(8);
+                    }
+                    let mut packed = PackedBackup::new();
+                    packed.set_unpacked(true);
+                    packed.set_keyspace_id(1);
+                    packed.set_backup_ts(10);
+                    packed.mut_shards().push(shard);
+                    packed.mut_shards().push(other);
+                    // Unpacked manifests have no content_file_refs, including
+                    // valid manifests created before this validation existed.
+                    let name = "legacy-unpacked.packed.meta";
+                    let path = crate::backup::packed_backup_prefixed(&dfs.get_prefix(), name);
+                    runtime
+                        .block_on(dfs.put_object(
+                            path.clone(),
+                            packed.write_to_bytes().unwrap().into(),
+                            path,
+                        ))
+                        .unwrap();
+                    let err = restore_keyspace::restore_keyspace(
+                        1,
+                        1,
+                        restore_keyspace::RestoreSource::PackedBackupName(name.to_owned()),
+                        Some(work.path().to_owned()),
+                        dfs.clone(),
+                        RestoreConfig::default(),
+                        pd.clone(),
+                        None,
+                        &runtime,
+                        Some(11),
+                        None,
+                        Arc::new(Reporter),
+                        None,
+                        None,
+                    )
+                    .unwrap_err();
+                    if valid {
+                        // Passing validation reaches the deliberately invalid
+                        // timestamp before any engine or file access.
+                        assert!(matches!(err, Error::PitrTsError(11, 0, 10)), "{err:?}");
+                    } else {
+                        let message = err.to_string();
+                        let shard_id = if in_parent { 3 } else { 1 };
+                        assert!(message.contains(&format!("shard {shard_id}")), "{message}");
+                        assert!(message.contains("has no"), "{message}");
+                        assert!(matches!(err, Error::Incompatible(_)), "{err:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_validated_direct_restore_rejects_other_cluster_or_dfs() {
         struct Reporter;
         impl ReportRestoreStepTrait for Reporter {
             fn report_step(&self, _: crate::restore_keyspace::RestoreStep) {}
         }
         let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         for (cluster_id, same_dfs) in [(43, true), (42, false)] {
             let mut packed = PackedBackup::new();
             packed.set_cluster_id(42);
+            packed.set_keyspace_id(1);
             packed.set_content_bucket(dfs.get_storage_name());
             packed.mut_shards().push(ChangeSet::new());
             packed.mut_shards()[0].mut_snapshot();
@@ -1986,7 +2327,23 @@ mod tests {
                 truncate_ts: None,
                 master_key: None,
             };
-            let err = env.execute_direct(backup).unwrap_err();
+            let err = restore_keyspace::restore_keyspace(
+                1,
+                1,
+                restore_keyspace::RestoreSource::DirectPacked(Box::new(backup)),
+                Some(env.data_dir.to_owned()),
+                env.dfs.clone(),
+                env.restore_config.clone(),
+                env.pd_client.clone(),
+                None,
+                &runtime,
+                None,
+                None,
+                env.reporter.clone(),
+                None,
+                None,
+            )
+            .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("different physical cluster or DFS"),
@@ -2088,5 +2445,28 @@ mod tests {
         assert_eq!(sizes[&10], (100.0 * TABLE_SIZE_MULTIPLIER) as u64);
         assert_eq!(sizes[&11], (200.0 * TABLE_SIZE_MULTIPLIER) as u64);
         assert_eq!(sizes[&12], (300.0 * TABLE_SIZE_MULTIPLIER) as u64);
+    }
+
+    #[test]
+    fn test_online_pack_counts_shared_sst_once() {
+        let dfs = kvengine::dfs::InMemFs::new();
+        let sst = TableFile {
+            id: 7,
+            ftype: FileType::Sst,
+            shard_id: 1,
+            size: 1_000_000,
+        };
+        let shared = TableFile { shard_id: 2, ..sst };
+        let blob = TableFile {
+            id: 8,
+            ftype: FileType::Blob,
+            shard_id: 2,
+            size: 50_000,
+        };
+        let (refs, size) = collect_online_pack_files(vec![sst, shared, blob], &dfs);
+        assert_eq!(size, 1_050_000);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].file_abs_path, dfs.file_key(7, FileType::Sst));
+        assert_eq!(refs[1].file_abs_path, dfs.file_key(8, FileType::Blob));
     }
 }

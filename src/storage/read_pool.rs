@@ -50,6 +50,7 @@ pub fn build_read_pool<E: Engine, R: FlowStatsReporter>(
                 .after_start(move || {
                     set_tls_engine(engine.lock().unwrap().clone());
                     set_io_type(IoType::ForegroundRead);
+                    metrics::set_tls_has_read_stats_ticker(true);
                 })
                 .before_stop(move || unsafe {
                     // Safety: we call `set_` and `destroy_` with the same engine type.
@@ -86,4 +87,23 @@ pub fn build_read_pool_for_test<E: Engine>(
                 .build_future_pool()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+
+    use super::*;
+    use crate::storage::{DummyReporter, TestEngineBuilder};
+
+    #[test]
+    fn test_future_read_pool_disables_inline_sync_read_stats_take() {
+        let config = StorageReadPoolConfig::default_for_test();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pools = build_read_pool(&config, DummyReporter, engine);
+        for pool in &pools {
+            let task = pool.spawn_handle(async { assert!(metrics::tls_has_read_stats_ticker()) });
+            block_on(task.unwrap()).unwrap();
+        }
+    }
 }

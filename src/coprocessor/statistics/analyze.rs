@@ -49,27 +49,27 @@ const ANALYZE_VERSION_V1: i32 = 1;
 const ANALYZE_VERSION_V2: i32 = 2;
 
 // `AnalyzeContext` is used to handle `AnalyzeReq`
-pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
+pub struct AnalyzeContext<F: KvFormat> {
     req: AnalyzeReq,
-    storage: Option<TikvStorage<CloudStore<S>>>,
+    storage: Option<TikvStorage<CloudStore>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
     _phantom: PhantomData<F>,
     reschedule: ScanRescheduleOptions,
 }
 
-impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
+impl<F: KvFormat> AnalyzeContext<F> {
     pub fn new(
         req: AnalyzeReq,
         ranges: Vec<KeyRange>,
         start_ts: u64,
-        snap: S,
+        snap: impl Snapshot,
         req_ctx: &ReqContext,
         storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
-            snap,
+            snap.get_kvengine_snap().unwrap().clone(),
             start_ts,
             req_ctx.bypass_locks.clone(),
             req_ctx.access_locks.clone(),
@@ -90,7 +90,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     // handle_column is used to process `AnalyzeColumnsReq`
     // it would build a histogram for the primary key(if needed) and
     // collectors for each column value.
-    async fn handle_column(builder: &mut SampleBuilder<S, F>) -> Result<Vec<u8>> {
+    async fn handle_column(builder: &mut SampleBuilder<F>) -> Result<Vec<u8>> {
         let (col_res, _) = builder.collect_columns_stats().await?;
 
         let res_data = {
@@ -100,7 +100,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(res_data)
     }
 
-    async fn handle_mixed(builder: &mut SampleBuilder<S, F>) -> Result<Vec<u8>> {
+    async fn handle_mixed(builder: &mut SampleBuilder<F>) -> Result<Vec<u8>> {
         let (col_res, idx_res) = builder.collect_columns_stats().await?;
 
         let res_data = {
@@ -120,7 +120,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     // it would build a histogram and count-min sketch of index values.
     async fn handle_index(
         req: AnalyzeIndexReq,
-        scanner: &mut RangesScanner<TikvStorage<CloudStore<S>>, F>,
+        scanner: &mut RangesScanner<TikvStorage<CloudStore>, F>,
         is_common_handle: bool,
     ) -> Result<Vec<u8>> {
         let mut hist = Histogram::new(req.get_bucket_size() as usize);
@@ -209,7 +209,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let col_req = self.req.take_col_req();
         let storage = self.storage.take().unwrap();
         let ranges = std::mem::take(&mut self.ranges);
-        let mut builder = RowSampleBuilder::<_, F>::new(col_req, storage, ranges, self.reschedule)?;
+        let mut builder = RowSampleBuilder::<F>::new(col_req, storage, ranges, self.reschedule)?;
 
         let result = builder.collect_column_stats().await;
         builder.data.collect_storage_stats(&mut self.storage_stats);
@@ -233,7 +233,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                     load_commit_ts: false,
                     reschedule: self.reschedule,
                 });
-                let res = AnalyzeContext::<_, F>::handle_index(
+                let res = Self::handle_index(
                     req,
                     &mut scanner,
                     self.req.get_tp() == AnalyzeType::TypeCommonHandle,
@@ -248,8 +248,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
                 let mut builder =
-                    SampleBuilder::new(col_req, None, storage, ranges, self.reschedule)?;
-                let res = AnalyzeContext::<_, F>::handle_column(&mut builder).await;
+                    SampleBuilder::<F>::new(col_req, None, storage, ranges, self.reschedule)?;
+                let res = Self::handle_column(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
             }
@@ -260,14 +260,14 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 let idx_req = self.req.take_idx_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = SampleBuilder::<_, F>::new(
+                let mut builder = SampleBuilder::<F>::new(
                     col_req,
                     Some(idx_req),
                     storage,
                     ranges,
                     self.reschedule,
                 )?;
-                let res = AnalyzeContext::handle_mixed(&mut builder).await;
+                let res = Self::handle_mixed(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
             }
@@ -285,7 +285,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 }
 
 #[async_trait]
-impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
+impl<F: KvFormat> RequestHandler for AnalyzeContext<F> {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
         let full_sampling = self.req.get_tp() == AnalyzeType::TypeFullSampling;
@@ -341,8 +341,8 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     }
 }
 
-struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TikvStorage<CloudStore<S>>, F>,
+struct RowSampleBuilder<F: KvFormat> {
+    data: BatchTableScanExecutor<TikvStorage<CloudStore>, F>,
 
     max_sample_size: usize,
     max_fm_sketch_size: usize,
@@ -352,10 +352,10 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
 }
 
-impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
+impl<F: KvFormat> RowSampleBuilder<F> {
     fn new(
         mut req: AnalyzeColumnsReq,
-        storage: TikvStorage<CloudStore<S>>,
+        storage: TikvStorage<CloudStore>,
         ranges: Vec<KeyRange>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -390,7 +390,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             reschedule,
         )?;
         if let Some(rate) = ndv_rate {
-            table_scanner.sample_rows(rate);
+            table_scanner.sample_rows(rate)?;
         }
         Ok(Self {
             data: table_scanner,
@@ -957,8 +957,8 @@ impl Drop for BaseRowSampleCollector {
     }
 }
 
-struct SampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TikvStorage<CloudStore<S>>, F>,
+struct SampleBuilder<F: KvFormat> {
+    data: BatchTableScanExecutor<TikvStorage<CloudStore>, F>,
 
     max_bucket_size: usize,
     max_sample_size: usize,
@@ -975,11 +975,11 @@ struct SampleBuilder<S: Snapshot, F: KvFormat> {
 /// `SampleBuilder` is used to analyze columns. It collects sample from
 /// the result set using Reservoir Sampling algorithm, estimates NDVs
 /// using FM Sketch during the collecting process, and builds count-min sketch.
-impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
+impl<F: KvFormat> SampleBuilder<F> {
     fn new(
         mut req: AnalyzeColumnsReq,
         common_handle_req: Option<tipb::AnalyzeIndexReq>,
-        storage: TikvStorage<CloudStore<S>>,
+        storage: TikvStorage<CloudStore>,
         ranges: Vec<KeyRange>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
