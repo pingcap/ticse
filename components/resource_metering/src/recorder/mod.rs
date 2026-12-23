@@ -598,4 +598,92 @@ mod tests {
             observer.records.lock().unwrap().take().unwrap()
         });
     }
+
+    /// Forwards tasks to a shared [Recorder] and signals each processed
+    /// [Task::ConfigChange] that carries a config.
+    struct SharedRecorder {
+        recorder: Arc<Mutex<Recorder>>,
+        registered: Arc<Mutex<Vec<CollectorId>>>,
+        config_processed: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Runnable for SharedRecorder {
+        type Task = Task;
+
+        fn run(&mut self, task: Task) {
+            if let Task::ConfigChange(pending) = &task {
+                if pending.lock().unwrap().is_some() {
+                    self.config_processed.send(()).unwrap();
+                }
+                return;
+            }
+            if let Task::CollectorReg(CollectorReg::Register { id, .. }) = &task {
+                self.registered.lock().unwrap().push(*id);
+            }
+            self.recorder.lock().unwrap().run(task);
+        }
+    }
+
+    /// Registers a collector, calls `update` with its guard while the recorder
+    /// queue is full, and then lets the recorder process its whole queue.
+    ///
+    /// Returns the collectors whose registration reached the recorder, in
+    /// order, and the live ones. The value of `update` stays alive until then.
+    fn run_update_with_full_recorder_queue<T>(
+        update: impl FnOnce(&CollectorRegHandle, CollectorGuard) -> T,
+    ) -> (Vec<CollectorId>, Vec<CollectorId>) {
+        let mut worker = LazyWorker::new_with_pending_capacity("test-recorder", 2);
+        let scheduler = worker.scheduler();
+        let reg_handle = CollectorRegHandle::new(scheduler.clone());
+        let guard = reg_handle.register(Box::new(MockCollector::default()), false);
+        while scheduler
+            .schedule(Task::ConfigChange(PendingConfig::default()))
+            .is_ok()
+        {}
+        let _updated = update(&reg_handle, guard);
+
+        // Process the queue, using a trailing config as a marker.
+        let marker = Arc::new(Mutex::new(Some(Config::default())));
+        scheduler
+            .schedule_force(Task::ConfigChange(marker))
+            .unwrap();
+        let recorder = Arc::new(Mutex::new(RecorderBuilder::default().build()));
+        let registered = Arc::new(Mutex::new(vec![]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.start(SharedRecorder {
+            recorder: recorder.clone(),
+            registered: registered.clone(),
+            config_processed: tx,
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let registered = registered.lock().unwrap().clone();
+        let live = recorder
+            .lock()
+            .unwrap()
+            .collectors
+            .keys()
+            .copied()
+            .collect();
+        worker.stop();
+        (registered, live)
+    }
+
+    #[test]
+    fn test_collector_deregister_survives_full_recorder_queue() {
+        let (registered, live) = run_update_with_full_recorder_queue(|_, guard| drop(guard));
+        assert_eq!(registered.len(), 1);
+        assert!(live.is_empty());
+    }
+
+    #[test]
+    fn test_replace_collector_with_full_recorder_queue_keeps_only_new_collector() {
+        // The reporter does this when its last data sink is removed and a new
+        // one is added.
+        let (registered, live) = run_update_with_full_recorder_queue(|reg_handle, guard| {
+            drop(guard);
+            reg_handle.register(Box::new(MockCollector::default()), false)
+        });
+        assert_eq!(registered.len(), 2);
+        assert_eq!(live, [registered[1]]);
+    }
 }
