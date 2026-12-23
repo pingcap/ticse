@@ -13,16 +13,16 @@
 // limitations under the License.
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
 use cdc::recv_timeout;
 use futures::{SinkExt, executor::block_on};
 use grpcio::{ChannelBuilder, EnvBuilder, WriteFlags};
-use kvengine::table::sstable::BlockCacheType;
+use kvengine::{table::sstable::BlockCacheType, txn_chunk_manager::parse_txn_chunk_id};
 use kvproto::cdcpb::{
     ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister, EventLogType,
 };
@@ -42,16 +42,13 @@ use crate::cases::{
     test_local_file_gc::{kvengine_txn_dirs, list_files_with_ext_in_dirs},
 };
 
-/// Local file GC must keep a transaction chunk file while the snapshot of an
-/// incremental scan can still read it, even if the chunk was flushed and is
+/// GC must keep a transaction chunk file while the snapshot of an incremental
+/// scan can still read it, even if the memtable was flushed and the chunk is
 /// older than the GC timeout.
 #[test]
 fn test_cdc_incremental_scan_reads_txn_file_after_flush_and_gc() {
     const KEYSPACE_ID: u32 = 10;
     const ENTRY_COUNT: usize = 100;
-    // The deadline of an incremental scan is two thirds of this timeout.
-    const GC_TIMEOUT: Duration = Duration::from_secs(6);
-    const GC_TICK: Duration = Duration::from_millis(100);
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
@@ -60,8 +57,10 @@ fn test_cdc_incremental_scan_reads_txn_file_after_flush_and_gc() {
         cfg.dfs = dfs_config.clone();
         cfg.cdc.enable = true;
         cfg.storage.check_backup_ts = false;
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration(GC_TIMEOUT);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration(GC_TICK);
+        // Gives the scan a deadline of 20s, far more than this test needs. The GC
+        // worker does not remove the chunks before; the test runs GC itself.
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::secs(30);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(30);
         // Read every block from its file.
         cfg.kvengine.block_cache_type = BlockCacheType::None;
     })
@@ -76,30 +75,30 @@ fn test_cdc_incremental_scan_reads_txn_file_after_flush_and_gc() {
     });
     client.split_keyspace(KEYSPACE_ID);
     let gen_key = i_to_keyspace_key(KEYSPACE_ID);
+    let gen_value = |i: usize| format!("value_{:03}", i).into_bytes().repeat(3);
     client
         .try_put_kv(
             0..ENTRY_COUNT,
             &gen_key,
-            |i: usize| format!("value_{:03}", i).into_bytes().repeat(3),
+            gen_value,
             MutateOptions {
                 write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
         .unwrap();
-    // GC measures the age of the chunks from a moment before this one.
-    let committed = Instant::now();
     let txn_dirs = kvengine_txn_dirs(cluster.get_node_config(node_id));
-    let list_chunk_files = || -> Vec<PathBuf> { list_files_with_ext_in_dirs(&txn_dirs, "txn") };
-    let chunk_files = list_chunk_files();
+    let chunk_files: Vec<(u64, PathBuf)> = list_files_with_ext_in_dirs(&txn_dirs, "txn")
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            (parse_txn_chunk_id(name).unwrap(), path)
+        })
+        .collect();
     assert!(chunk_files.len() > 1, "test setup created too few chunks");
 
-    // Let the chunks age in the memtable, so that they pass the GC timeout
-    // before the scan started below reaches its deadline.
-    thread::sleep(GC_TIMEOUT - Duration::from_secs(1));
-
-    // Hold an incremental scan that has the memtable in its snapshot, but has
-    // not read the transaction file yet.
+    // Hold an incremental scan that has the memtable in its snapshot. It has to
+    // read the transaction file again after the hold.
     let region = client.get_region_by_key(&gen_key(0));
     let region_id = region.id;
     let (scan_started, _scan_guard) = cfg_notify_once("cdc_incremental_scan_start");
@@ -120,19 +119,35 @@ fn test_cdc_incremental_scan_reads_txn_file_after_flush_and_gc() {
     let resume_scan = block_on_timeout(scan_started, Duration::from_secs(10))
         .expect("CDC scanner did not reach cdc_incremental_scan_start")
         .expect("CDC scanner failpoint callback was dropped");
-    assert_eq!(list_chunk_files().len(), chunk_files.len());
 
-    // Flush the memtable, so that the shard no longer refers to the chunks, and
-    // let GC run past their timeout.
+    // Flush the memtable, so that the shard no longer refers to the chunks.
+    let kv = cluster.get_kvengine(node_id);
+    let shard = kv.get_shard(region_id).unwrap();
+    assert_eq!(shard.get_txn_chunks().len(), chunk_files.len());
     cluster.flush_memtable(region_id).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(2)));
-    thread::sleep((GC_TIMEOUT + GC_TICK * 10).saturating_sub(committed.elapsed()));
-    let removed = chunk_files.iter().filter(|path| !path.exists()).count();
+    must_wait(
+        || shard.get_txn_chunks().is_empty(),
+        10,
+        || "the memtable was not flushed".to_owned(),
+    );
+
+    // Run GC as if the chunks had passed the timeout. Only the scan keeps them.
+    let gc_chunks = || {
+        let manager = kv.get_txn_chunk_manager();
+        for (id, _) in &chunk_files {
+            manager.gc_chunk_file(*id, Duration::ZERO, kv.get_engine_id());
+        }
+        chunk_files
+            .iter()
+            .filter(|(_, path)| !path.exists())
+            .count()
+    };
+    let removed = gc_chunks();
 
     // The scan reads the transaction file through its snapshot.
     resume_scan.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut committed_rows = 0;
+    let mut committed_rows = BTreeMap::new();
     let mut initialized = false;
     while !initialized {
         assert!(Instant::now() < deadline, "the scan did not finish");
@@ -148,21 +163,26 @@ fn test_cdc_incremental_scan_reads_txn_file_after_flush_and_gc() {
             );
             for row in event.get_entries().get_entries() {
                 match row.get_type() {
-                    EventLogType::Committed => committed_rows += 1,
+                    EventLogType::Committed => {
+                        committed_rows.insert(row.get_key().to_vec(), row.get_value().to_vec());
+                    }
                     EventLogType::Initialized => initialized = true,
                     ty => panic!("unexpected row type {:?}", ty),
                 }
             }
         }
     }
-    assert_eq!(committed_rows, ENTRY_COUNT);
+    let expected_rows: BTreeMap<_, _> = (0..ENTRY_COUNT)
+        .map(|i| (gen_key(i), gen_value(i)))
+        .collect();
+    assert_eq!(committed_rows, expected_rows);
     assert_eq!(removed, 0, "GC removed chunk files in use");
 
     // The files are garbage once the scan has dropped its snapshot.
     must_wait(
-        || chunk_files.iter().all(|path| !path.exists()),
-        10,
-        || format!("GC kept unused chunk files: {:?}", list_chunk_files()),
+        || gc_chunks() == chunk_files.len(),
+        20,
+        || "GC kept unused chunk files".to_owned(),
     );
     cluster.stop();
     oss.shutdown();
