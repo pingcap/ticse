@@ -28,8 +28,6 @@ pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
 mod ia_cache_ratio;
-mod io_capacity;
-pub use io_capacity::spawn as spawn_io_capacity_observer;
 mod memory;
 #[cfg(feature = "testexport")]
 pub mod mock_kv_engine;

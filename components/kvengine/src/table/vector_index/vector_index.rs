@@ -1543,6 +1543,65 @@ mod tests {
     const TEST_DIMENSION: usize = 3;
 
     #[test]
+    fn test_ia_vector_metadata_is_shared_without_sharing_keyspace() {
+        use bytes::Bytes;
+        use schema::schema::StorageClass;
+
+        use super::VectorIndexFileFooter;
+        use crate::{
+            FileMeta,
+            dfs::FileType,
+            ia::{
+                ia_file::{IaFile, IaFileInner},
+                util::IaManagerOptionsBuilder,
+            },
+            table::file::{File, InMemFile},
+            test_engine::new_test_engine_opt,
+        };
+
+        let (engine, _apply) = new_test_engine_opt(true, 256, "");
+        let manager = engine.new_ia_manager(IaManagerOptionsBuilder::default().build().unwrap());
+        let footer = VectorIndexFileFooter {
+            index_size: 4,
+            ..Default::default()
+        }
+        .marshal();
+        // Legacy snapshots supply the whole file. New snapshots supply only the tail.
+        for offset in [0, 4] {
+            let meta = FileMeta {
+                file_type: FileType::VectorIndex,
+                table_meta_off: offset,
+                ..Default::default()
+            };
+            let mut bytes = vec![0; (4 - offset) as usize];
+            bytes.extend_from_slice(&footer);
+            let file = Arc::new(InMemFile::new(7, Bytes::from(bytes)));
+            let a = IaFile::open(7, &meta, file, manager.clone(), true, 11).unwrap();
+            let b = IaFile::from_inner(a.inner().clone(), false, 22);
+            assert_eq!((a.keyspace_id, b.keyspace_id), (11, 22));
+            assert!(Arc::ptr_eq(a.inner(), b.inner()));
+            let inner: Arc<dyn File> = b.inner().clone();
+            assert_eq!(inner.id(), 7);
+            assert_eq!(inner.size(), 4 + footer.len() as u64);
+            assert_eq!(inner.storage_class(), StorageClass::Ia);
+            assert!(!inner.is_sync());
+            assert_eq!(inner.mem_size() + 1, File::mem_size(&a));
+            let mut buf = vec![0; footer.len()];
+            inner.read_at(&mut buf, 4).unwrap();
+            assert_eq!(buf, footer);
+            assert!(inner.read(3, 1).is_err());
+            assert!(inner.read(inner.size(), 1).is_err());
+            assert!(inner.mmap().is_err());
+            assert!(inner.mmap2().is_err());
+            assert!(block_on(inner.mmap_async()).is_err());
+            assert!(block_on(inner.mmap_range(0, 4)).is_err());
+            assert!(inner.get_segment_ident(0).is_err());
+            assert!(inner.get_remote_segments(&[(0, 4)]).is_err());
+            assert!(inner.as_any().is::<IaFileInner>());
+        }
+    }
+
+    #[test]
     fn test_update_snap_version_create_empty_index() {
         let mut indexes = super::VectorIndexes::default();
         indexes.update_snap_version(1, 2, 3, 42.into());

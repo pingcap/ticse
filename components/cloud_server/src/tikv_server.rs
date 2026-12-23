@@ -117,7 +117,6 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
-    config_reload,
     ia_cache_ratio::IaKeyspaceCacheConfigs,
     memory::MemoryTraceManager,
     node::*,
@@ -475,8 +474,7 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
-        // Raft log backup and IA share one PD watch. Isolated IA queues
-        // need the watch even when it is not explicitly enabled.
+        // Isolated IA queues need the watch even when it is not explicitly enabled.
         let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
         let ia_mgr_with_keyspace_isolation = match raw_engines.kv.ia_ctx() {
             kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {

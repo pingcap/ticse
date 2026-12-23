@@ -1788,9 +1788,6 @@ Why:
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing main-store segments remain readable until eviction.
-- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
-  Local writes and eviction can release memory without a DFS slot. Memory
-  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish

@@ -1253,28 +1253,6 @@ impl IaManagerCore {
         })
     }
 
-    /// Reads a validated range from local IA storage without starting a
-    /// download.
-    pub(super) fn try_read_cached(
-        &self,
-        ident: FileSegmentIdent,
-        cache_keyspace_id: u32,
-        read_at: &mut ReadAt<'_>,
-    ) -> Result<bool> {
-        let stats = ReadSegmentStatsCollector::new(
-            ident,
-            self.keyspace_isolation_enabled()
-                .then_some(cache_keyspace_id),
-        );
-        let hit = self
-            .read_segment_from_cache(ident, cache_keyspace_id, read_at)?
-            .is_some();
-        if hit {
-            stats.hit();
-        }
-        Ok(hit)
-    }
-
     fn read_segment_from_cache(
         &self,
         ident: FileSegmentIdent,
@@ -3299,7 +3277,7 @@ pub mod tests {
                 ident,
                 FileType::Sst,
                 0,
-                Some(9),
+                None,
                 None,
                 &mut read_at,
                 None,
@@ -4912,14 +4890,6 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), (0, 1000));
-
-        // Reject a segment larger than the two-byte buffer even when DFS is busy.
-        let busy = mgr.dfs_concurrency.try_acquire().unwrap();
-        let ident = FileSegmentIdent::new(1, 0, 3);
-        let read = mgr.get_segment_handle(ident, FileType::Sst, 0, None, false, true);
-        assert!(matches!(read.now_or_never(), Some(Err(Error::IaMgr(_)))));
-        drop(busy);
-
         let before = capacity_options(&mgr);
         let err = mgr
             .update_cache_capacity_config(

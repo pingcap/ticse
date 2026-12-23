@@ -850,26 +850,8 @@ impl File for IaFile {
             return Ok(());
         }
 
-        let segment = self.data_segment(offset, buf_len)?;
-        self.read_segment(segment, &mut ReadAt::new(buf, offset, false))
-            .await
-    }
-
-    fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> Result<bool> {
-        if offset >= self.table_meta_off {
-            buf.copy_from_slice(&self.read_table_meta(offset, buf.len())?);
-            return Ok(true);
-        }
-        let ident = self.data_segment(offset, buf.len())?;
-        self.mgr.try_read_cached(
-            ident,
-            self.keyspace_id,
-            &mut ReadAt::new(buf, offset, false),
-        )
-    }
-
-    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
-        self.inner.read_table_meta(off, length)
+        let read_at = ReadAt::new(buf, offset, false);
+        self.read_range(read_at).await
     }
 
     fn mmap(&self) -> Result<MmapData> {
@@ -1312,39 +1294,7 @@ mod tests {
     };
 
     #[test]
-    fn test_columnar_segments_end_at_each_tables_pack_boundary() {
-        use crate::table::columnar::{
-            ColumnarFile, ColumnarMetaCache,
-            tests::{build_mixed_table, new_schema},
-        };
-        let (engine, _) = crate::test_engine::new_test_engine();
-        let mgr = engine.new_ia_manager(
-            crate::ia::util::IaManagerOptionsBuilder::default()
-                .build()
-                .unwrap(),
-        );
-        let schemas = [new_schema(1, false), new_schema(2, true)];
-        let (file, _) = build_mixed_table(10, &schemas, 0, 32, 3);
-        let columnar =
-            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
-        let data_end = u64::from(columnar.get_meta_offset());
-        let (second_start, _) = columnar
-            .try_get_table(2)
-            .unwrap()
-            .handle_column
-            .pack_offsets
-            .get(0);
-        let meta = file
-            .read(data_end, (file.size() - data_end) as usize)
-            .unwrap();
-        let ia = IaFile::open_for_columnar(10, Arc::new(InMemFile::new(10, meta)), mgr, true, 0)
-            .unwrap();
-        assert!(ia.segment_offsets.contains(&u64::from(second_start)));
-        assert_eq!(ia.segment_offsets.last(), Some(&data_end));
-    }
-
-    #[test]
-    fn test_sst_segment_offsets_cover_both_sections() {
+    fn test_sst_segment_offsets_cover_both_regions() {
         let mut builder = new_table_builder_for_test(1);
         for i in 0..500 {
             let key = format!("{:08}", i);

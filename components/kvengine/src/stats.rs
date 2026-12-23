@@ -177,6 +177,8 @@ pub(crate) struct ShardStoreUsageStats {
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct StoreUsageStats {
+    #[cfg(test)]
+    pub num_shards: usize,
     pub mem_tables_size: u64,
     /// Estimated bytes charged to memtable memory limiters.
     pub mem_tables_memory_usage: u64,
@@ -409,6 +411,10 @@ impl super::Engine {
                 .map(|mem_tbl| mem_tbl.memory_usage())
                 .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
+            #[cfg(test)]
+            {
+                store_stats.num_shards += 1;
+            }
             store_stats.mem_tables_size += mem_table_size;
             store_stats.mem_tables_memory_usage += mem_table_memory_usage;
             store_stats.row_size += cached_stats.row_size;

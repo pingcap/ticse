@@ -960,28 +960,19 @@ impl Shard {
 
         let l0_stats = data.get_l0_stats();
         let mut lv_stats = l0_stats.clone();
-        let mut engine_metrics = EngineMetricsStats {
-            l0_tables_count: l0_stats.engine_metrics.num_tables,
-            l0_tables_size: l0_stats.data_size,
-            partial_l0_count: l0_stats.engine_metrics.partial_tables,
-            ..Default::default()
-        };
         let shard_bound = data.data_bound();
         let mut ia_blob_size = 0;
         // Only per-keyspace queues read the keyspace IA files and sizes.
         let keyspace_isolation = self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity;
         let mut keyspace_ia_files = Vec::new();
-        // Collect blob metrics and IA usage in one pass over physical files.
+        // Collect IA usage in one pass over physical files.
         // Preserve split-boundary estimates and the IA overlap check.
         for (&blob_id, blob_table) in &data.blob_tbl_map.files {
-            engine_metrics.blob_tables_count += 1;
             let size = if shard_bound.contains_bound(blob_table.data_bound()) {
                 blob_table.size()
             } else {
-                engine_metrics.partial_blob_count += 1;
                 blob_table.size() / 2
             };
-            engine_metrics.total_blob_size += size;
             if blob_table.is_storage_class_ia()
                 && shard_bound.overlap_bound(blob_table.data_bound())
             {
@@ -1009,9 +1000,6 @@ impl Shard {
         // they count in the keyspace IA size that sizes its IA cache queue.
         data.for_each_columnar_level(|cl| {
             let level_stats = data.get_columnar_level_stats(cl.level);
-            store_usage_stats.engine_metrics.columnar_level_files[cl.level] = cl.files.len();
-            store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
-                level_stats.columnar_size;
             lv_stats.add(&level_stats, WRITE_CF);
             if keyspace_isolation {
                 for file in &cl.files {
@@ -4388,24 +4376,6 @@ impl ShardDataCore {
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
-    }
-
-    /// Returns physical bytes of IA blob files in this shard's range, counting
-    /// half of a file crossing its boundary, like SST statistics do.
-    pub(crate) fn get_ia_blob_size(&self) -> u64 {
-        let bound = self.data_bound();
-        self.blob_tbl_map
-            .files
-            .values()
-            .filter(|table| table.is_storage_class_ia() && bound.overlap_bound(table.data_bound()))
-            .map(|table| {
-                if bound.contains_bound(table.data_bound()) {
-                    table.size()
-                } else {
-                    table.size() / 2
-                }
-            })
-            .sum()
     }
 
     pub(crate) fn lv2plus_gc_stats(&self) -> &LevelGcStats {
