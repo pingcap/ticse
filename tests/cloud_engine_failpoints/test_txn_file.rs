@@ -16,26 +16,17 @@ use security::SecurityConfig;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
     client::{
-<<<<<<< HEAD
-        ClusterClient, ClusterClientOptions, Error as ClientError, RequestOptions, TxnMutations,
-=======
-        ClusterClient, ClusterClientOptions, PrimaryFilter, RequestOptions, TxnMutations,
->>>>>>> 1b0bd3f663 (storage: fix optimistic txn-file prewrite ignoring in-memory pessimistic locks (#7488))
-        TxnWriteMethod,
+        ClusterClient, ClusterClientOptions, Error as ClientError, PrimaryFilter, RequestOptions,
+        TxnMutations, TxnWriteMethod,
     },
     oss::prepare_dfs,
     try_wait,
     util::{Mutation, scan_locks_from_storage},
 };
 use test_pd_client::PdWrapper;
-<<<<<<< HEAD
-use tikv_util::{future::block_on_timeout, time::Instant};
+use tikv_util::{defer, future::block_on_timeout, time::Instant};
 use tokio::sync::oneshot::error::TryRecvError;
-use txn_types::{Lock, LockType, TimeStamp};
-=======
-use tikv_util::{defer, time::Instant};
 use txn_types::{Key, Lock, LockType, TimeStamp};
->>>>>>> 1b0bd3f663 (storage: fix optimistic txn-file prewrite ignoring in-memory pessimistic locks (#7488))
 
 use crate::cases::{cfg_notify_after, cfg_notify_once};
 
@@ -331,7 +322,6 @@ fn test_txn_file_latch_blocks_conflicting_memory_lock_between_batches() {
                 ..Default::default()
             })
             .collect(),
-        vec![],
         TxnWriteMethod::FileBased,
         client.txn_file_helper(),
     ))
@@ -529,7 +519,6 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
                 ..Default::default()
             })
             .collect(),
-        vec![],
         TxnWriteMethod::FileBased,
         writer.txn_file_helper(),
     ))
@@ -612,16 +601,8 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
         assert_eq!(old_file.chunk_ids(), vec![chunk_a]);
-        assert!(
-            old_file
-                .contains_key(InnerKey::from_outer_key(&left))
-                .unwrap()
-        );
-        assert!(
-            !old_file
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(old_file.contains_key(InnerKey::from_outer_key(&left)));
+        assert!(!old_file.contains_key(InnerKey::from_outer_key(&exposed)));
         assert!(
             cluster
                 .get_snap(node_ids[0], &exposed)
@@ -681,11 +662,7 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
         assert_eq!(clipped.chunk_ids(), vec![chunk_a]);
-        assert!(
-            !clipped
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(!clipped.contains_key(InnerKey::from_outer_key(&exposed)));
 
         // Seed enough disjoint memory-only locks after the newly exposed key
         // to pause the widening prewrite after its scan has passed that key.
@@ -773,11 +750,7 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_snap(node_ids[0], &exposed)
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
-        assert!(
-            !clipped
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(!clipped.contains_key(InnerKey::from_outer_key(&exposed)));
         assert!(!file.is_finished());
 
         // The widened file must latch A's previously clipped key even when the

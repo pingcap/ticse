@@ -407,7 +407,6 @@ fn test_optimistic_txn_file_conflicts_with_pessimistic_lock(#[case] in_memory: b
                     ..Default::default()
                 })
                 .collect(),
-            vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck; keys.len()],
             TxnWriteMethod::FileBased,
             client.txn_file_helper(),
         ))
