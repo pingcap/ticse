@@ -157,7 +157,7 @@ impl SingleTargetDataSink {
             let data_sink = Box::new(DataSinkImpl {
                 scheduler: self.scheduler.clone(),
             });
-            self.data_sink = Some(self.data_sink_reg.register(data_sink));
+            self.data_sink = Some(self.data_sink_reg.register_forced(data_sink));
         }
     }
 
