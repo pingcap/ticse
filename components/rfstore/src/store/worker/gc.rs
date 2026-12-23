@@ -212,9 +212,9 @@ impl GcRunner {
     /// A reader takes the published lifetime once, when it starts, and must
     /// finish within it. GC therefore never enforces a lifetime shorter than
     /// one that a running reader may have taken:
-    /// - An increase is enforced and published at once. Tasks that used the
+    /// - An increase is enforced and then published. Tasks that used the
     ///   shorter lifetime have finished.
-    /// - A decrease is published at once, but enforced only after the old
+    /// - A decrease is published first, but enforced only after the old
     ///   lifetime has passed, when all readers that took a longer one are done.
     fn update_timeout(&mut self) {
         let new_timeout = self
@@ -224,9 +224,9 @@ impl GcRunner {
         if let Some(new_timeout) = new_timeout {
             if new_timeout >= self.timeout {
                 self.enforce_timeout(new_timeout);
-                self.published_timeout.store(new_timeout);
+                self.publish_timeout(new_timeout);
             } else if new_timeout != self.published_timeout.load() {
-                self.published_timeout.store(new_timeout);
+                self.publish_timeout(new_timeout);
                 self.decrease_published_at = Some(Instant::now());
             }
         }
@@ -238,7 +238,19 @@ impl GcRunner {
         }
     }
 
+    fn publish_timeout(&self, timeout: Duration) {
+        let old = self.published_timeout.swap(timeout);
+        if timeout != old {
+            info!("{} publish local file gc timeout", self.kv.get_engine_id();
+                "old" => ?old, "new" => ?timeout, "enforced" => ?self.timeout);
+        }
+    }
+
     fn enforce_timeout(&mut self, timeout: Duration) {
+        if timeout != self.timeout {
+            info!("{} enforce local file gc timeout", self.kv.get_engine_id();
+                "old" => ?self.timeout, "new" => ?timeout);
+        }
         self.timeout = timeout;
         self.decrease_published_at = None;
         if let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() {
@@ -952,38 +964,68 @@ mod tests {
                 })
                 .unwrap();
         };
-        let mut run = |elapsed: Duration| {
+        let mut run = |elapsed: Duration, task: GcTask| {
             if let Some(at) = gc.decrease_published_at.as_mut() {
                 *at -= elapsed;
             }
-            gc.run(GcTask::CollectRetiredFiles);
+            gc.run(task);
             (gc.timeout, published.load())
         };
 
         // An increase is not visible to readers before GC enforces it.
         set_timeout(LONG);
         assert_eq!(published.load(), SHORT);
-        assert_eq!(run(Duration::ZERO), (LONG, LONG));
+        assert_eq!(
+            run(Duration::ZERO, GcTask::CollectRetiredFiles),
+            (LONG, LONG)
+        );
 
         // A decrease reaches new readers at once. GC keeps the old lifetime for
         // running readers, and an unrelated config update does not extend it.
         set_timeout(SHORT);
-        assert_eq!(run(Duration::ZERO), (LONG, SHORT));
+        assert_eq!(
+            run(Duration::ZERO, GcTask::CollectRetiredFiles),
+            (LONG, SHORT)
+        );
         set_timeout(SHORT);
-        assert_eq!(run(LONG / 2), (LONG, SHORT));
+        assert_eq!(run(LONG / 2, GcTask::CollectRetiredFiles), (LONG, SHORT));
 
-        // Another decrease starts the wait again.
+        // Two unreferenced files, older and younger than MIDDLE.
+        let new_unreferenced_file = |id, age_secs| {
+            let path = engine.opts.local_dirs[0].join(kvengine::new_sst_filename(id));
+            let modified = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+            fs::File::create_new(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            path
+        };
+        let old_file = new_unreferenced_file(9002, 1500);
+        let young_file = new_unreferenced_file(9003, 900);
+
+        // Another value below the enforced one starts the wait again. GC removes
+        // files by the enforced lifetime, not by the published one.
         set_timeout(MIDDLE);
-        assert_eq!(run(LONG / 2), (LONG, MIDDLE));
-        assert_eq!(run(LONG / 2), (LONG, MIDDLE));
-        assert_eq!(run(LONG / 2), (MIDDLE, MIDDLE));
+        for _ in 0..2 {
+            assert_eq!(run(LONG / 2, GcTask::Gc), (LONG, MIDDLE));
+            assert!(old_file.exists() && young_file.exists());
+        }
+        assert_eq!(run(LONG / 2, GcTask::Gc), (MIDDLE, MIDDLE));
+        assert!(!old_file.exists());
+        assert!(young_file.exists());
 
         // An increase cancels a pending decrease.
         set_timeout(SHORT);
-        assert_eq!(run(Duration::ZERO), (MIDDLE, SHORT));
+        assert_eq!(
+            run(Duration::ZERO, GcTask::CollectRetiredFiles),
+            (MIDDLE, SHORT)
+        );
         set_timeout(LONG);
-        assert_eq!(run(Duration::ZERO), (LONG, LONG));
-        assert_eq!(run(LONG), (LONG, LONG));
+        assert_eq!(
+            run(Duration::ZERO, GcTask::CollectRetiredFiles),
+            (LONG, LONG)
+        );
+        assert_eq!(run(LONG, GcTask::CollectRetiredFiles), (LONG, LONG));
     }
 
     #[test]
