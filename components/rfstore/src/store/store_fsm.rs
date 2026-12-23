@@ -21,6 +21,7 @@ use std::{
 
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
+use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use health_controller::{
     HealthController,
@@ -84,7 +85,7 @@ use crate::{
         config_manager::RfstoreConfigManager,
         metrics::*,
         raft_log_backup::{exporting, policy::BackupPolicy},
-        worker::{DiskCheckRunner, DiskCheckTask, LocalFileGcLifetime, ReadRunner},
+        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
 
@@ -112,7 +113,7 @@ struct Workers {
 
 pub struct RaftBatchSystem {
     conf: Arc<VersionTrack<Config>>,
-    local_file_gc_lifetime: Arc<LocalFileGcLifetime>,
+    local_file_gc_timeout: Arc<AtomicCell<Duration>>,
     router: RaftRouter,
 
     // Change to some after spawn.
@@ -133,12 +134,10 @@ impl RaftBatchSystem {
         let (peer_sender, peer_receiver) = raft_router_peer_channel(conf.value().notify_capacity);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
-        let local_file_gc_lifetime = Arc::new(LocalFileGcLifetime::new(
-            conf.value().local_file_gc_timeout.0,
-        ));
+        let local_file_gc_timeout = Arc::new(AtomicCell::new(conf.value().local_file_gc_timeout.0));
         Self {
             conf,
-            local_file_gc_lifetime,
+            local_file_gc_timeout,
             router,
             workers: None,
             peer_receiver: Some(peer_receiver),
@@ -153,11 +152,12 @@ impl RaftBatchSystem {
         self.router.clone()
     }
 
-    /// Returns the local file lifetime that the GC worker enforces and
-    /// publishes. Readers that use retired local files without pinning them
-    /// must finish within it.
-    pub fn local_file_gc_lifetime(&self) -> Arc<LocalFileGcLifetime> {
-        self.local_file_gc_lifetime.clone()
+    /// Returns the live local file GC timeout, as published by the GC worker.
+    ///
+    /// A reader that uses retired local files without pinning them must load it
+    /// once, after recording its start time, and finish within it.
+    pub fn local_file_gc_timeout(&self) -> Arc<AtomicCell<Duration>> {
+        self.local_file_gc_timeout.clone()
     }
 
     /// Returns the Store's backup request handler while the export worker is
@@ -257,8 +257,7 @@ impl RaftBatchSystem {
         let gc_runner = GcRunner::new_with_tracker(
             engines.kv.clone(),
             Some(importer.clone()),
-            self.conf.value().local_file_gc_timeout.0,
-            self.local_file_gc_lifetime.clone(),
+            self.local_file_gc_timeout.clone(),
             self.conf.clone().tracker("gc-runner".into()),
         );
         gc_runner.attach_worker(&gc_worker);

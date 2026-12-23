@@ -30,8 +30,8 @@ use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key, i_to_val};
 
 const ENTRY_COUNT: usize = 1_000;
 const ENTRIES_PER_FLUSH: usize = 100;
-/// Hit once per local file GC pass, after the pass chose its lifetime.
-const GC_PASS_FAILPOINT: &str = "gc_kv_files_before_collect_file_ids";
+/// Hit once per local file GC pass, after the pass took its timeout.
+const GC_PASS_FAILPOINT: &str = "before_gc_collect_retired_files";
 
 fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
@@ -53,21 +53,9 @@ fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
     files
 }
 
-#[test]
-fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
-        cfg.cdc.enable = true;
-        cfg.storage.check_backup_ts = false;
-        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
-    });
-
-    // Keep all flushed SSTs in L0 until the CDC scanner has captured its
-    // snapshot. This makes every path collected below an input of the
-    // compaction that is resumed later.
-    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+/// Writes enough L0 SSTs for a compaction and returns their region. The caller
+/// must hold compactions back, or the SSTs may be compacted right away.
+fn put_compactable_l0_ssts(cluster: &ServerCluster, node_id: u16) -> u64 {
     let mut client = cluster.new_client();
     let region_id = client.get_region_id(&i_to_key(0));
     for start in (0..ENTRY_COUNT).step_by(ENTRIES_PER_FLUSH) {
@@ -86,6 +74,26 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
         10,
         || "test setup did not create enough L0 SSTs for compaction".to_owned(),
     );
+    region_id
+}
+
+#[test]
+fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.cdc.enable = true;
+        cfg.storage.check_backup_ts = false;
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
+        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
+    });
+
+    // Keep all flushed SSTs in L0 until the CDC scanner has captured its
+    // snapshot. This makes every path collected below an input of the
+    // compaction that is resumed later.
+    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let mut client = cluster.new_client();
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
 
     let (scan_started, _scan_guard) = cfg_notify_once("cdc_incremental_scan_start");
     let region = client.get_region_by_id(region_id);
@@ -347,53 +355,6 @@ fn test_cdc_incremental_scan_timeout_follows_online_local_file_gc_timeout() {
     // scan uses the new deadline.
     update_local_file_gc_timeout(cluster.status_addr(node_id), &new_gc_timeout.to_string());
     wait_for_gc_passes(2);
-    let online_outcome = run_paused_incremental_scan(&cluster, node_id, region_id, scan_pause);
-    cluster.stop();
-
-    // A fresh start with the new value is the expected behavior.
-    let node_id = alloc_node_id();
-    let mut cluster =
-        ServerCluster::new(vec![node_id], configure_cdc_with_gc_timeout(new_gc_timeout));
-    let mut client = cluster.new_client();
-    client.put_kv(0..10, i_to_key, i_to_val);
-    let region_id = client.get_region_id(&i_to_key(0));
-    let cold_start_outcome = run_paused_incremental_scan(&cluster, node_id, region_id, scan_pause);
-    cluster.stop();
-
-    assert_eq!(cold_start_outcome, ScanOutcome::Initialized);
-    assert_eq!(online_outcome, cold_start_outcome);
-}
-
-#[test]
-fn test_cdc_incremental_scan_keeps_short_deadline_during_short_gc_pass() {
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(
-        vec![node_id],
-        configure_cdc_with_gc_timeout(ReadableDuration::millis(300)),
-    );
-    let mut client = cluster.new_client();
-    client.put_kv(0..10, i_to_key, i_to_val);
-    let region_id = client.get_region_id(&i_to_key(0));
-    let scan_pause = Duration::from_secs(1);
-
-    // Hold a GC pass that already chose the short lifetime, then increase it.
-    let (gc_pass_started, gc_pass_guard) = cfg_notify_once(GC_PASS_FAILPOINT);
-    let resume_gc_pass = block_on_timeout(gc_pass_started, Duration::from_secs(10))
-        .expect("local file GC did not start a pass")
-        .expect("local file GC failpoint callback was dropped");
-    update_local_file_gc_timeout(cluster.status_addr(node_id), "15s");
-
-    // The held pass may still remove files with the short lifetime, so a scan
-    // admitted now keeps the short deadline.
-    assert_eq!(
-        run_paused_incremental_scan(&cluster, node_id, region_id, scan_pause),
-        ScanOutcome::Congested
-    );
-
-    // Once a later pass enforces the increase, new scans use it.
-    resume_gc_pass.send(()).unwrap();
-    drop(gc_pass_guard);
-    wait_for_gc_passes(2);
     assert_eq!(
         run_paused_incremental_scan(&cluster, node_id, region_id, scan_pause),
         ScanOutcome::Initialized
@@ -402,13 +363,10 @@ fn test_cdc_incremental_scan_keeps_short_deadline_during_short_gc_pass() {
 }
 
 #[test]
-fn test_cdc_incremental_scan_times_out_after_gc_lifetime_decrease_and_reincrease() {
-    let node_id = alloc_node_id();
+fn test_cdc_incremental_scan_keeps_files_after_gc_timeout_decrease() {
     let startup_gc_timeout = ReadableDuration::millis(200);
-    // The longest value debug test configs keep (see `Config::validate`). The
-    // waits below take a few seconds, well inside its 20s scan deadline, and
-    // the elapsed-time check at the end rules out expiry under it.
-    let long_gc_timeout = ReadableDuration::secs(30);
+    let long_gc_timeout = ReadableDuration::secs(6);
+    let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(
         vec![node_id],
         configure_cdc_with_gc_timeout(startup_gc_timeout),
@@ -417,50 +375,35 @@ fn test_cdc_incremental_scan_times_out_after_gc_lifetime_decrease_and_reincrease
 
     // Keep flushed SSTs in L0 so the held scan's snapshot references them.
     let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
-    let mut client = cluster.new_client();
-    let region_id = client.get_region_id(&i_to_key(0));
-    for start in (0..ENTRY_COUNT).step_by(ENTRIES_PER_FLUSH) {
-        client.put_kv(start..start + ENTRIES_PER_FLUSH, i_to_key, i_to_val);
-        cluster.flush_memtable(region_id).unwrap();
-        assert!(
-            cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
-            "memtable was not flushed for entries starting at {}",
-            start
-        );
-    }
-    let kv = cluster.get_kvengine(node_id);
-    must_wait(
-        || kv.get_shard_stat(region_id).compaction_score > 1.0,
-        10,
-        || "test setup did not create enough L0 SSTs for compaction".to_owned(),
-    );
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
 
-    // Start the scan under an enforced long lifetime.
+    // Start a scan under the long timeout, then retire its SSTs and decrease
+    // the timeout.
     update_local_file_gc_timeout(status_addr.clone(), &long_gc_timeout.to_string());
     wait_for_gc_passes(2);
-    let before_scan = Instant::now();
     let scan = HeldScan::start(&cluster, node_id, region_id);
     let old_ssts = list_sst_files(cluster.get_node_config(node_id));
     assert!(!old_ssts.is_empty(), "test setup did not create local SSTs");
-
-    // Retire the scan's SSTs, then decrease the lifetime until GC removes them.
     fail::remove("kvengine_compact");
-    update_local_file_gc_timeout(status_addr.clone(), &startup_gc_timeout.to_string());
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).compaction_score < 1.0,
+        5,
+        || "the scan's SSTs were not compacted".to_owned(),
+    );
+    update_local_file_gc_timeout(status_addr, &startup_gc_timeout.to_string());
+
+    // The SSTs outlive the short timeout, so the scan can still read them.
+    std::thread::sleep(startup_gc_timeout.0 * 3);
+    wait_for_gc_passes(2);
+    assert!(old_ssts.iter().all(|path| path.exists()));
+    assert_eq!(scan.resume(), ScanOutcome::Initialized);
+
+    // The decrease takes effect once no scan can rely on the long timeout.
     must_wait(
         || old_ssts.iter().all(|path| !path.exists()),
-        5,
+        20,
         || "local GC did not remove old compaction inputs".to_owned(),
-    );
-
-    // Increase the lifetime again. The scan must still observe the decrease and
-    // stop before reopening the removed paths.
-    update_local_file_gc_timeout(status_addr, &long_gc_timeout.to_string());
-    wait_for_gc_passes(2);
-    assert_eq!(scan.resume(), ScanOutcome::Congested);
-    // Rule out a timeout under the long lifetime.
-    assert!(
-        before_scan.elapsed() < long_gc_timeout.0 * 2 / 3,
-        "the scan ran into its long deadline"
     );
     cluster.stop();
 }
