@@ -48,7 +48,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{CompactionMetrics, ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -197,6 +197,7 @@ impl Engine {
             per_keyspace_configs,
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -595,6 +596,7 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -868,13 +870,28 @@ impl EngineCore {
     /// This try API returns encryption-key readiness failures to the caller
     /// instead of panicking.
     pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, Some(ver), None)
+    }
+
+    /// Captures a local read snapshot with the engine's value cache. CDC has
+    /// already checked the region epoch and passes no shard version.
+    pub fn try_get_read_snapshot(&self, id: u64, ver: Option<u64>) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, ver, self.value_cache.as_ref())
+    }
+
+    fn try_get_snap_access_inner(
+        &self,
+        id: u64,
+        ver: Option<u64>,
+        value_cache: Option<&ValueCache>,
+    ) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);
         };
-        if shard.ver != ver {
+        if ver.is_some_and(|ver| shard.ver != ver) {
             return Ok(None);
         }
-        Ok(Some(shard.try_new_snap_access()?))
+        SnapAccess::new_with_value_cache(&shard, value_cache.cloned()).map(Some)
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -1556,7 +1573,7 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
@@ -1571,7 +1588,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -1590,7 +1607,8 @@ impl EngineCore {
         self.try_trigger_compact(shard);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
+    /// Queue eligible work using the priority already published by the shard.
+    pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
@@ -1624,8 +1642,7 @@ impl EngineCore {
     /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
-        self.get_shard(shard_id)
-            .map(|shard| load_bool(&shard.compacting))
+        self.get_shard(shard_id).map(|shard| shard.is_compacting())
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
@@ -1756,10 +1773,6 @@ impl EngineCore {
 
     pub fn remove_schema_file(&self, file_id: u64) {
         self.schema_files.remove(&file_id);
-    }
-
-    pub fn get_value_cache(&self) -> Option<&ValueCache> {
-        self.value_cache.as_ref()
     }
 
     fn add_worker_handle(&self, handle: thread::JoinHandle<()>) {

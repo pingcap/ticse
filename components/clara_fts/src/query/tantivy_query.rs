@@ -126,10 +126,8 @@ pub(crate) struct LoweredMatchExprQuery {
 /// hash collections perform deduplication during traversal. Once lowering is
 /// complete, [`lower_match_expr_query`] converts these collections into the
 /// deterministic vectors exposed by [`LoweredMatchExprQuery`].
+#[derive(Default)]
 struct LoweringMetadata {
-    /// Whether to retain terms recorded while lowering this query.
-    /// No-score queries never require BM25 statistics.
-    collect_bm25_terms: bool,
     /// One logical source-column binding for each physical Tantivy field.
     document_fields: HashMap<Field, QueryDocumentField>,
     /// Terms whose document frequencies may be requested by BM25 scorers.
@@ -137,14 +135,6 @@ struct LoweringMetadata {
 }
 
 impl LoweringMetadata {
-    fn new(collect_bm25_terms: bool) -> Self {
-        Self {
-            collect_bm25_terms,
-            document_fields: HashMap::new(),
-            bm25_terms: HashSet::new(),
-        }
-    }
-
     fn record_document_field(&mut self, resolved: &ResolvedMatchField) {
         let field = resolved.field_layout.field();
         self.document_fields
@@ -154,12 +144,6 @@ impl LoweringMetadata {
                 field,
                 field_type: resolved.field_layout.field_type(),
             });
-    }
-
-    fn record_bm25_term(&mut self, term: Term) {
-        if self.collect_bm25_terms {
-            self.bm25_terms.insert(term);
-        }
     }
 }
 
@@ -184,32 +168,30 @@ pub(crate) fn lower_match_expr_query(
     validate_scored_match_expr(info, expr)?;
     let resolver = MatchFieldResolver::new(tracked_index_fields, index_layout)?;
     let scoring_enabled = info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore;
-    let mut metadata = LoweringMetadata::new(scoring_enabled);
-    let query =
-        lower_expr(expr, info.get_query_type(), &resolver, false, &mut metadata)?.into_query();
+    let mut metadata = LoweringMetadata::default();
+    let query = lower_expr(expr, scoring_enabled, &resolver, &mut metadata)?.into_query();
     let mut document_fields = metadata.document_fields.into_values().collect::<Vec<_>>();
     document_fields.sort_unstable_by_key(QueryDocumentField::field);
 
     let mut bm25_terms = metadata.bm25_terms.into_iter().collect::<Vec<_>>();
     bm25_terms.sort_unstable();
 
-    // Tantivy's ConstScoreQuery currently forwards its scoring-enabled context
-    // to the child weight. A filter-only child may therefore request
-    // total_num_tokens for any field referenced by the query, even though its
-    // score is replaced by a constant. Use the complete, already deduplicated
-    // and sorted document field set instead of deriving fields from collected
-    // BM25 terms.
+    // Only scored TermQuery leaves currently request BM25 statistics.
+    // lower_term records each such term, and Bm25Weight::for_terms reads
+    // the token total for that term's field.
     //
-    // TODO: Change Tantivy's ConstScoreQuery to construct its child weight with
-    // scoring disabled, then collect only fields that contribute BM25 scores.
-    let bm25_fields = if scoring_enabled {
-        document_fields
-            .iter()
-            .map(QueryDocumentField::field)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // When adding a query type, collect all BM25 terms used by either
+    // indexed search or single-document evaluation. If a field needs a
+    // token total without a corresponding term, track it separately and
+    // revisit the check in kvengine that skips BM25 preparation when
+    // bm25_terms is empty.
+    //
+    // Tantivy orders terms by field first. Group adjacent terms so a large
+    // n-gram query only allocates one entry per scored field.
+    let bm25_fields = bm25_terms
+        .chunk_by(|a, b| a.field() == b.field())
+        .map(|terms| terms[0].field())
+        .collect();
 
     Ok(LoweredMatchExprQuery {
         query,
@@ -231,17 +213,14 @@ fn contains_positive_match(expr: &FtsMatchExpr) -> bool {
 
 fn lower_expr(
     expr: &FtsMatchExpr,
-    query_type: tipb::FtsQueryType,
+    scoring_enabled: bool,
     resolver: &MatchFieldResolver,
-    inside_const_score: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let current_is_filter = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
-        && expr.score_mode == FtsScoreMode::Filter;
-    let child_inside_const_score = inside_const_score || current_is_filter;
-    let score_contributes = query_type == tipb::FtsQueryType::FtsQueryTypeWithScore
-        && !inside_const_score
-        && expr.score_mode != FtsScoreMode::Filter;
+    // Only the outermost filter needs a constant scorer. Its entire subtree
+    // still participates in matching, but no longer requests BM25 statistics.
+    let wrap_const_score = scoring_enabled && expr.score_mode == FtsScoreMode::Filter;
+    let score_contributes = scoring_enabled && !wrap_const_score;
 
     let lowered = match &expr.kind {
         FtsMatchExprKind::Match(predicate) => {
@@ -250,43 +229,23 @@ fn lower_expr(
         FtsMatchExprKind::And(children) => {
             let lowered_children = children
                 .iter()
-                .map(|child| {
-                    lower_expr(
-                        child,
-                        query_type,
-                        resolver,
-                        child_inside_const_score,
-                        metadata,
-                    )
-                })
+                .map(|child| lower_expr(child, score_contributes, resolver, metadata))
                 .collect::<Result<Vec<_>>>()?;
             lower_and(lowered_children)
         }
         FtsMatchExprKind::Or(children) => {
             let lowered_children = children
                 .iter()
-                .map(|child| {
-                    lower_expr(
-                        child,
-                        query_type,
-                        resolver,
-                        child_inside_const_score,
-                        metadata,
-                    )
-                })
+                .map(|child| lower_expr(child, score_contributes, resolver, metadata))
                 .collect::<Result<Vec<_>>>()?;
             lower_or(lowered_children)
         }
-        FtsMatchExprKind::Not(child) => lower_not(lower_expr(
-            child,
-            query_type,
-            resolver,
-            child_inside_const_score,
-            metadata,
-        )?),
+        FtsMatchExprKind::Not(child) => {
+            lower_not(lower_expr(child, score_contributes, resolver, metadata)?)
+        }
     };
 
-    if current_is_filter && !inside_const_score {
+    if wrap_const_score {
         Ok(lowered.wrap_const_score(0.0))
     } else {
         Ok(lowered)
@@ -373,11 +332,7 @@ fn lower_field_match(
                 PathHierarchyQueryTerm::Empty => Ok(LoweredQuery::Empty),
                 PathHierarchyQueryTerm::Term(term_text) => {
                     let term = Term::from_field_text(resolved.field_layout.field(), &term_text);
-                    metadata.record_bm25_term(term.clone());
-                    Ok(LoweredQuery::Query(Box::new(TermQuery::new(
-                        term,
-                        record_option,
-                    ))))
+                    Ok(lower_term(term, record_option, score_contributes, metadata))
                 }
             }
         }
@@ -392,6 +347,18 @@ fn lower_field_match(
             metadata,
         ),
     }
+}
+
+fn lower_term(
+    term: Term,
+    record_option: IndexRecordOption,
+    score_contributes: bool,
+    metadata: &mut LoweringMetadata,
+) -> LoweredQuery {
+    if score_contributes {
+        metadata.bm25_terms.insert(term.clone());
+    }
+    LoweredQuery::Query(Box::new(TermQuery::new(term, record_option)))
 }
 
 fn lower_exact_field_match(
@@ -419,13 +386,12 @@ fn lower_exact_field_match(
             )
         })?;
         let term = Term::from_field_text(field, text);
-        if score_contributes {
-            metadata.record_bm25_term(term.clone());
-        }
-        return Ok(LoweredQuery::Query(Box::new(TermQuery::new(
+        return Ok(lower_term(
             term,
             IndexRecordOption::Basic,
-        ))));
+            score_contributes,
+            metadata,
+        ));
     }
 
     let value = if field_type == crate::PhysicalFieldType::Bytes {
@@ -454,13 +420,12 @@ fn lower_exact_field_match(
         crate::exact_value::exact_value_from_query_number(field_type, number)?
     };
     let term = crate::exact_value::exact_term_from_value(field, value)?;
-    if score_contributes {
-        metadata.record_bm25_term(term.clone());
-    }
-    Ok(LoweredQuery::Query(Box::new(TermQuery::new(
+    Ok(lower_term(
         term,
         IndexRecordOption::Basic,
-    ))))
+        score_contributes,
+        metadata,
+    ))
 }
 
 fn lower_and(children: Vec<LoweredQuery>) -> LoweredQuery {
@@ -544,8 +509,7 @@ fn lower_non_path_field_match(
                 .iter()
                 .map(|term_text| {
                     let term = Term::from_field_text(field, term_text);
-                    metadata.record_bm25_term(term.clone());
-                    LoweredQuery::Query(Box::new(TermQuery::new(term, record_option)))
+                    lower_term(term, record_option, score_contributes, metadata)
                 })
                 .collect::<Vec<_>>();
             Ok(match analyzer_type {

@@ -250,8 +250,9 @@ impl ProposalQueue {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProposalSource {
     Other,
-    InlineMvcc,
     LoadSplit,
+    SizeSplit,
+    InlineMvcc,
     /// The typed ChangeSet was already known to require a Store barrier.
     IneligibleChangeSet,
 }
@@ -542,7 +543,6 @@ pub(crate) struct Peer {
     pub(crate) pending_reads: ReadIndexQueue,
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
-
     // =====================================================================
     // Configurations for "early-apply" feature.
     // =====================================================================
@@ -2280,30 +2280,26 @@ impl Peer {
                 create_time: buckets.create_time,
             }
         });
-        // If the number of columnar tables in the shard is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, set the approximate keys to (table_count *
-        // 100_000) to avoid pd scheduling merge region.
-        // NOTE: as a side effect, if the table count is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, the approximate keys is inaccurate.
-        let approximate_keys = self
-            .raft_group
-            .store()
-            .shard_meta
-            .as_ref()
-            .map(|shard_meta| {
-                if shard_meta.columnar_table_ids.len() > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
-                    estimated_entries_by_table_count(shard_meta.columnar_table_ids.len())
-                } else {
-                    self.peer_stat.approximate_keys
-                }
-            })
-            .unwrap_or(self.peer_stat.approximate_keys);
+        let (approximate_keys, can_be_ia) = if let Some(meta) = &self.get_store().shard_meta {
+            let table_count = meta.columnar_table_ids.len();
+            // Inflate the key estimate to discourage PD from merging shards with many
+            // columnar tables.
+            let approximate_keys = if table_count > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
+                estimated_entries_by_table_count(table_count)
+            } else {
+                self.peer_stat.approximate_keys
+            };
+            (approximate_keys, meta.get_storage_class_spec().can_be_ia())
+        } else {
+            (self.peer_stat.approximate_keys, false)
+        };
         let down_peers = if self.cold_state() != ColdPeerState::Regular {
             self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
         } else {
             self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
         };
         let task = PdTask::Heartbeat(HeartbeatTask {
+            can_be_ia,
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
@@ -2838,7 +2834,12 @@ impl PreprocessRef<'_> {
         if let Some(cmd) = cmd {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
-                if is_txn_file_ref(custom_req.get_data()) {
+                if rlog::is_raft_log_backup_region_state(custom_req.get_data()) {
+                    let update = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
+                        .get_raft_log_backup_state_update()
+                        .expect("valid export state command");
+                    self.update_raft_log_backup_region_state(ctx, update, entry.index);
+                } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
                     }
@@ -3784,7 +3785,8 @@ impl Peer {
             return;
         }
 
-        if self.get_store().truncated_index() < idx && idx <= applied_index {
+        let export_fence = self.export_fence(&ctx.global.backup_policy);
+        if self.get_store().truncated_index() < idx && idx <= applied_index.min(export_fence) {
             ctx.persist.require_barrier(BarrierReason::LogTruncate);
             self.mut_store()
                 .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
@@ -4920,6 +4922,7 @@ impl Peer {
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
+                || rlog::is_raft_log_backup_region_state(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.has_encryption_key() && !rlog::is_switch_mem_table(data) {
@@ -5809,13 +5812,9 @@ impl ReadExecutor for RaftContext {
             .global
             .engines
             .kv
-            .try_get_snap_access(region_id, region_ver)?
+            .try_get_read_snapshot(region_id, Some(region_ver))?
         {
-            return Ok(RegionSnapshot::from_snapshot(
-                snap,
-                self.global.engines.kv.get_value_cache(),
-                None,
-            ));
+            return Ok(RegionSnapshot::from_snapshot(snap, None));
         }
         Err(Error::StaleCommand)
     }
@@ -5865,12 +5864,17 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
     resp
 }
 
+/// Whether an entry can affect metadata or require sanitizing during
+/// preprocessing. Shared by archive classification and request decoding;
+/// ConfChanges also require preprocessing but use their own payload format.
+/// Ordinary payloads, including encrypted writes, remain opaque here.
+pub fn needs_preprocess(entry: &Entry) -> bool {
+    entry.entry_type != eraftpb::EntryType::EntryNormal
+        || ProposalContext::from_bytes(&entry.context).contains(ProposalContext::PRE_PROCESS)
+}
+
 pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
-    if entry.entry_type != eraftpb::EntryType::EntryNormal {
-        return None;
-    }
-    let pc = ProposalContext::from_bytes(&entry.context);
-    if !pc.contains(ProposalContext::PRE_PROCESS) {
+    if entry.entry_type != eraftpb::EntryType::EntryNormal || !needs_preprocess(entry) {
         return None;
     }
     let mut cmd = RaftCmdRequest::default();

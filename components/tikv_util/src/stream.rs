@@ -2,6 +2,8 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     future::Future,
     io, iter,
     marker::Unpin,
@@ -12,10 +14,55 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::stream::{self, Stream};
+use futures::{
+    TryStreamExt,
+    future::try_join_all,
+    stream::{self, Stream},
+};
 use futures_util::io::AsyncRead;
 use rand::{Rng, thread_rng};
 use tokio::{runtime::Builder, time::sleep};
+
+/// Merges streams sorted by `key` into ascending order, preserving duplicates.
+///
+/// Reads the first item of every input concurrently, then advances only the
+/// stream whose item was yielded. Buffers one item per input, in addition to
+/// any buffering inside the inputs. The first encountered error terminates the
+/// output. Every input must already be sorted by the same key.
+pub fn try_merge_sorted<S, T, E, K: Ord>(
+    streams: impl IntoIterator<Item = S>,
+    key: impl Fn(&T) -> K,
+) -> impl Stream<Item = Result<T, E>>
+where
+    S: Stream<Item = Result<T, E>>,
+{
+    let mut streams: Vec<_> = streams.into_iter().map(Box::pin).collect();
+    let initialize = async move {
+        let heads = try_join_all(streams.iter_mut().map(|stream| stream.try_next())).await?;
+        let heap: BinaryHeap<_> = heads
+            .iter()
+            .enumerate()
+            .filter_map(|(index, head)| head.as_ref().map(|item| Reverse((key(item), index))))
+            .collect();
+        Ok::<_, E>(stream::try_unfold(
+            (streams, heads, heap, None::<usize>, key),
+            |(mut streams, mut heads, mut heap, previous, key)| async move {
+                if let Some(index) = previous {
+                    if let Some(item) = streams[index].try_next().await? {
+                        heap.push(Reverse((key(&item), index)));
+                        heads[index] = Some(item);
+                    }
+                }
+                let Some(Reverse((_, index))) = heap.pop() else {
+                    return Ok(None);
+                };
+                let item = heads[index].take().unwrap();
+                Ok(Some((item, (streams, heads, heap, Some(index), key))))
+            },
+        ))
+    };
+    stream::once(initialize).try_flatten()
+}
 
 /// Wrapper of an `AsyncRead` instance, exposed as a `Sync` `Stream` of `Bytes`.
 pub struct AsyncReadAsSyncStreamOfBytes<R> {
@@ -195,9 +242,9 @@ where
 mod tests {
     use std::{cell::RefCell, pin::Pin};
 
-    use futures::{Future, FutureExt};
+    use futures::{Future, FutureExt, StreamExt, TryStreamExt, stream};
 
-    use super::RetryError;
+    use super::{RetryError, try_merge_sorted};
     use crate::stream::retry;
 
     #[derive(Debug)]
@@ -210,6 +257,83 @@ mod tests {
     }
 
     fn assert_send<T: Send>(_t: T) {}
+
+    #[tokio::test]
+    async fn test_try_merge_sorted_preserves_duplicates_and_skips_empty_streams() {
+        for inputs in [
+            vec![],
+            vec![vec![]],
+            vec![vec![], vec![(1, "a"), (3, "c")], vec![(1, "b"), (4, "d")]],
+        ] {
+            let mut expected: Vec<_> = inputs.iter().flatten().copied().collect();
+            expected.sort_by_key(|(key, _)| *key);
+            let inputs = inputs
+                .into_iter()
+                .map(|items| stream::iter(items.into_iter().map(Ok::<_, ()>)));
+            let actual: Vec<_> = try_merge_sorted(inputs, |(key, _)| *key)
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_try_merge_sorted_initializes_concurrently_and_advances_lazily() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let inputs = [
+            stream::once(async { Ok::<_, ()>(rx.await.unwrap()) }).boxed_local(),
+            stream::once(async {
+                tx.send(1).unwrap();
+                Ok(2)
+            })
+            .boxed_local(),
+        ];
+        let merged = try_merge_sorted(inputs, |item| *item).try_collect::<Vec<_>>();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), merged)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![1, 2]
+        );
+
+        let reads = Rc::new(Cell::new(0));
+        let inputs = vec![vec![1, 4], vec![2, 3]].into_iter().map(|items| {
+            let reads = reads.clone();
+            stream::iter(items.into_iter().map(Ok::<_, ()>))
+                .inspect(move |_| reads.set(reads.get() + 1))
+        });
+        let merged = try_merge_sorted(inputs, |item| *item);
+        futures::pin_mut!(merged);
+        assert_eq!(reads.get(), 0);
+        assert_eq!(merged.try_next().await.unwrap(), Some(1));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(merged.try_next().await.unwrap(), Some(2));
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_try_merge_sorted_terminates_on_initial_or_later_error() {
+        for (inputs, expected) in [
+            (
+                vec![vec![Ok(1)], vec![Err("initial")]],
+                vec![Err("initial")],
+            ),
+            (
+                vec![vec![Ok(1), Err("later")], vec![Ok(2)]],
+                vec![Ok(1), Err("later")],
+            ),
+        ] {
+            let actual: Vec<_> =
+                try_merge_sorted(inputs.into_iter().map(stream::iter), |item| *item)
+                    .collect()
+                    .await;
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn test_retry_is_send_even_return_type_not_sync() {

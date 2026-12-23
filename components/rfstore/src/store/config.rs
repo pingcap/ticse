@@ -778,6 +778,19 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    /// Compression algorithm for committed Raft log data files.
+    #[online_config(skip)]
+    pub raft_log_export_compression_type: rfengine::CompressionType,
+
+    /// Estimated unexported Raft log bytes above which the store publishes.
+    #[online_config(skip)]
+    pub raft_log_export_pending_size_limit: ReadableSize,
+
+    /// Soft limit on uncompressed Raft entry bytes per Region per publication.
+    /// The last entry may cross the limit.
+    #[online_config(skip)]
+    pub raft_log_export_region_size_limit: ReadableSize,
+
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
@@ -961,6 +974,13 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
+            raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
+            raft_log_export_pending_size_limit: ReadableSize(
+                ReadableSize::gb(1)
+                    .0
+                    .min(SysQuota::sysinfo_memory_limit_in_bytes() / 16),
+            ),
+            raft_log_export_region_size_limit: ReadableSize::mb(256),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1188,7 +1208,13 @@ impl Config {
         ) {
             return Err(box_err!(error));
         }
-
+        // Leave room below the LZ4 input limit for the final Raft entry and
+        // the extra per-entry fields in an archive block.
+        if !(1..=ReadableSize::mb(512).0).contains(&self.raft_log_export_region_size_limit.0) {
+            return Err(box_err!(
+                "raft-log-export-region-size-limit must be positive and at most 512MiB"
+            ));
+        }
         if self.txn_file_lock_active_resolve.concurrency == 0 {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
@@ -1592,6 +1618,14 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            default_cfg.raft_log_export_pending_size_limit
+        );
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::Lz4Compression
+        );
     }
 
     #[test]
@@ -1703,6 +1737,9 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        raft-log-export-compression-type = "none"
+        raft-log-export-pending-size-limit = "128MB"
+        raft-log-export-region-size-limit = "64MB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1737,6 +1774,15 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            ReadableSize::mb(128)
+        );
+        assert_eq!(cfg.raft_log_export_region_size_limit, ReadableSize::mb(64));
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::NoCompression
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);

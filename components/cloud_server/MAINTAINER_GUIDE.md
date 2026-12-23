@@ -249,6 +249,9 @@ It does config validation and initializes resource controllers.
 
 Key steps.
 - Validate config and persist it (`init_config`).
+- Share one [keyspace config provider](../pd_client/src/keyspace_config.rs) with
+  rfstore. `pd.watch-keyspace-config` opts TiKV into the PD subscription and
+  its full-keyspace metadata cost. Startup proceeds while the provider syncs.
 - Probe the effective advertised store and status endpoints before opening
   engines. Hostname resolution waits up to the shared network-inspection
   threshold per endpoint. A timeout is advisory and does not cancel the
@@ -331,6 +334,22 @@ Candidate validation remains separate; diagnostics expose field paths, never
 comparison values. Override diagnostics match names literally rather than
 duplicating compatibility migrations, so legacy names may be missing or retain
 their old spelling; effective config resolution still applies compatibility.
+
+`PUT /config/reload` ([ReloadContext::reload](src/config_reload.rs)) takes
+`ConfigController::lock_updates`, the lock that `POST /config` takes, before it
+reads the startup file, and holds it until the reload is applied; otherwise a
+persisting POST could land between hashing and applying. It compares the digest
+of the exact bytes before parsing and resolves those bytes. `UpdateGuard::reload`
+compares the candidate with the live config, dispatches only changes accepted by
+the manager dry runs (in module name order), and rejects the whole file before
+applying anything if any other field changed. Reload never writes the file, so a
+later persisting `POST /config` makes the mounted file differ from its published
+digest. Once the controller can no longer prove what the managers run, no later
+reload reports `reloaded` or `unchanged` until restart: see
+`ReloadError::RuntimeStateUncertain`, which the restart-only engine switches of
+`/build_columnar` and `/build_fts_index` also set. The operator contract and
+rollout protocol are in
+[config-hot-reload.md](../../doc/features/config-hot-reload.md).
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
@@ -496,13 +515,13 @@ IO metrics flusher.
   Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
-### Kubernetes disk capacity check
-On Kubernetes, startup checks disk capacity for the data dir.
-If capacity is too low, startup fails fast.
-
-Why this exists.
-- Prevents booting a pod before volumes are properly mounted.
-- Avoids silent data loss from running on ephemeral filesystem.
+### Kubernetes data volumes
+Before persisting the immutable directory layout, [startup](src/setup.rs)
+checks that extra directories use distinct disks, separate from the primary
+data directory, KV database and container root. The local device resolver
+groups partitions by parent disk when Linux sysfs exposes that mapping and
+otherwise uses the filesystem device number. The primary data directory
+retains its minimum capacity check before engine initialization.
 
 ### Panic regions and blacklist escalation
 cloud_server uses panic region files to build a blacklist.
@@ -1270,7 +1289,12 @@ Storage engine operations.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
-- Optional backup_ts waits are coordinated via ConcurrencyManager.
+- Both backup endpoints share the optional ConcurrencyManager timestamp barrier.
+  Its timeout and marker-expiry contract preserves lightweight backup behavior:
+  capture continues with a missing-commit warning in the returned metadata.
+- [Raft-log backup](../rfstore/src/store/raft_log_backup/mod.rs) is independent
+  of ordinary lightweight backup. Normal commit progress after the captured
+  target must not delay completion.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).

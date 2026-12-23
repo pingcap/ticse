@@ -22,7 +22,6 @@ pub(crate) struct ConcatIterator {
     level: LevelHandler,
     reversed: bool,
     fill_cache: bool,
-    is_tables_sync: bool,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -38,7 +37,6 @@ impl fmt::Debug for ConcatIterator {
 impl ConcatIterator {
     pub(crate) fn new(level: LevelHandler, reversed: bool, fill_cache: bool) -> Self {
         ConcatIterator {
-            is_tables_sync: level.tables.iter().all(|table| table.is_sync()),
             idx: -1,
             iter: None,
             level,
@@ -50,7 +48,6 @@ impl ConcatIterator {
     pub(crate) fn new_with_tables(tables: Vec<SsTable>, reversed: bool, fill_cache: bool) -> Self {
         let level = LevelHandler::new(1, tables);
         ConcatIterator {
-            is_tables_sync: level.tables.iter().all(|table| table.is_sync()),
             idx: -1,
             iter: None,
             level,
@@ -82,7 +79,6 @@ impl ConcatIterator {
     }
 }
 
-#[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
     fn next(&mut self) -> crate::table::Result<()> {
         let Some(iter) = &mut self.iter else {
@@ -152,38 +148,6 @@ impl Iterator for ConcatIterator {
         Ok(())
     }
 
-    async fn next_async(&mut self) -> crate::table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.next()).await
-    }
-
-    async fn next_version_async(&mut self) -> crate::table::Result<bool> {
-        crate::table::with_not_ready_retry(|| self.next_version()).await
-    }
-
-    async fn rewind_async(&mut self) -> crate::table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.rewind()).await
-    }
-
-    async fn seek_async(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.seek(key)).await
-    }
-
-    fn is_next_sync(&self) -> bool {
-        self.is_tables_sync
-            || self
-                .iter
-                .as_ref()
-                .is_none_or(|iter| iter.has_next_key_in_block())
-    }
-
-    fn is_next_version_sync(&self) -> bool {
-        self.is_tables_sync
-            || self
-                .iter
-                .as_ref()
-                .is_none_or(|iter| iter.is_next_version_sync())
-    }
-
     fn key(&self) -> InnerKey<'_> {
         self.iter.as_ref().unwrap().key()
     }
@@ -243,19 +207,6 @@ mod tests {
         },
         tests::ReadMode,
     };
-
-    #[tokio::test]
-    async fn test_async_concat_fills_cold_file_after_local_file() {
-        let (local, _) = create_sst_table("a", 1, ReadMode::Sync);
-        let (cold, _) = create_sst_table("b", 1, ReadMode::Async);
-        let mut iter = ConcatIterator::new_with_tables(vec![local, cold], false, false);
-        iter.rewind_async().await.unwrap();
-        assert_eq!(iter.key().deref(), b"a0000");
-        assert!(!iter.is_next_sync());
-
-        crate::next_async!(iter).unwrap();
-        assert_eq!(iter.key().deref(), b"b0000");
-    }
 
     #[test]
     fn test_concat_iterator_one_table() {

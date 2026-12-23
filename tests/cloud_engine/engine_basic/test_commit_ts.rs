@@ -10,7 +10,6 @@ use kvproto::{
     kvrpcpb::{ApiVersion, Op},
 };
 use protobuf::Message;
-use rfstore::store::RegionSnapshot;
 use test_cloud_server::{ServerCluster, client::TxnMutations, util::Mutation};
 use test_coprocessor::{DagChunkSpliter, DagSelect};
 use tidb_query_common::{
@@ -173,9 +172,8 @@ fn test_tikv_storage_reused_scanner_updates_load_commit_ts() {
     let region_id = client.get_region_id(&i_to_key(10));
     let engine = cluster.get_kvengine(node_id);
     let snap = engine.get_snap_access(region_id).unwrap();
-    let region_snapshot = RegionSnapshot::from_snapshot(snap, None, None);
     let store = CloudStore::new(
-        region_snapshot,
+        snap,
         read_ts,
         TsSet::Empty,
         TsSet::Empty,
@@ -300,6 +298,7 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         ScanRescheduleOptions::default(),
+        None,
     );
     let error = match result {
         Err(error) => error,

@@ -257,11 +257,6 @@ fn decide_bucket_split(
     bucket_meta: Option<&BucketMeta>,
     raw_range: &KeyRange,
 ) -> BucketSplitDecision {
-    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
-    {
-        return BucketSplitDecision::NoCandidate;
-    }
-
     // A range recorded before the PD refresh may no longer overlap this
     // Region. Reject it before selecting from current buckets or SSTs.
     let Some((start, end)) = intersect_raw_range(region, raw_range) else {
@@ -292,18 +287,14 @@ fn decide_bucket_split(
 
     // The first and last entries are Region bounds, not split candidates.
     let internal_keys = &keys[1..keys.len() - 1];
-    if end.is_empty() || start < end {
-        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
-        let last = if end.is_empty() {
-            internal_keys.len()
-        } else {
-            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
-        };
-        if first < last {
-            return BucketSplitDecision::SplitKey(
-                internal_keys[first + (last - first) / 2].clone(),
-            );
-        }
+    let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+    let last = if end.is_empty() {
+        internal_keys.len()
+    } else {
+        internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+    };
+    if first < last {
+        return BucketSplitDecision::SplitKey(internal_keys[first + (last - first) / 2].clone());
     }
 
     // No bucket key sits inside the hot span. Try SST metadata in that span
@@ -322,6 +313,9 @@ fn check_sst_for_encoded_range(
     else {
         return BucketSplitDecision::NoCandidate;
     };
+    if resource_metering::is_raw_point_range(&start_key, &end_key) {
+        return BucketSplitDecision::NoCandidate;
+    }
     BucketSplitDecision::CheckSst {
         start_key,
         end_key,
@@ -831,8 +825,9 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                     let source = match cmd.kind {
                         RaftCommandKind::Default => ProposalSource::Other,
-                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                         RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                        RaftCommandKind::SizeSplit => ProposalSource::SizeSplit,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                     };
                     self.propose_raft_command_impl(
                         cmd.request,
@@ -2400,11 +2395,19 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
-        // Import mode can change while PD allocates the split IDs.
-        if source == ProposalSource::LoadSplit
-            && self.ctx.global.importer.get_mode() == SwitchMode::Import
-        {
+        let global = &self.ctx.global;
+        if source == ProposalSource::LoadSplit && global.importer.get_mode() == SwitchMode::Import {
             cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+        if matches!(
+            source,
+            ProposalSource::LoadSplit | ProposalSource::SizeSplit
+        ) && global.split_validator.is_disabled(self.region_id())
+        {
+            cb.invoke_with_response(message_error(
+                "skip auto split because auto split is disabled",
+            ));
             return;
         }
 
@@ -2576,7 +2579,7 @@ impl<'a> PeerMsgHandler<'a> {
                 fallback_key,
             } => {
                 CHECK_SPLIT_COUNTER.all.inc();
-                let task = SplitCheckTask::ApproximateHalfSplit {
+                let task = SplitCheckTask {
                     region_id,
                     peer_id,
                     region_epoch,
@@ -2854,6 +2857,17 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.ctx.global.importer.get_mode() == SwitchMode::Import =>
             {
                 Err(box_err!("skip load-based split during import mode"))
+            }
+            SplitSource::Load { .. }
+                if self
+                    .ctx
+                    .global
+                    .split_validator
+                    .is_disabled(self.region_id()) =>
+            {
+                Err(box_err!(
+                    "skip load-based split because auto split is disabled"
+                ))
             }
             _ => self.validate_split_region(&region_epoch, &split_keys),
         };
@@ -3797,15 +3811,15 @@ impl<'a> PeerMsgHandler<'a> {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
-        let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
-            || engines.raft.has_dependents(region_id)
+            || self.ctx.global.engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
             return;
         }
 
+        let engines = &self.ctx.global.engines;
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
@@ -3838,6 +3852,12 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unapplied logs.
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
+
+        let truncated_idx = self.peer.get_store().truncated_index();
+        let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
+        // During an export outage, logs may be retained past the Raft log GC
+        // size limit because publication has not reached the truncate index.
+        to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
         let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
@@ -3894,15 +3914,15 @@ impl<'a> PeerMsgHandler<'a> {
         }
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
 
-        // Check if we need to handle pending_truncate.
+        // A split dependency can defer restore truncation past the last post-apply.
+        // Retry on the GC tick so an idle learner can catch up by snapshot.
         if let Some((_, idx)) = self.peer.pending_truncate {
-            if idx <= applied_idx {
+            if idx <= applied_idx.min(export_fence) {
                 to_truncate_idx = idx;
                 self.peer.pending_truncate = None;
             }
         }
 
-        let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
@@ -5181,7 +5201,7 @@ mod tests {
         let (region, buckets) = region_with_buckets(&keys);
 
         assert_eq!(
-            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
         assert_eq!(
@@ -5190,6 +5210,12 @@ mod tests {
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"z")),
+            BucketSplitDecision::NoCandidate
+        );
+        let keys = [b"e", b"m", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"a", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
     }

@@ -13,3 +13,4 @@ Finally, code reviewers should ensure to update these documents so the index rem
 ## Feature Notes
 
 - [Coprocessor Cache In Cloud Storage Engine](coprocessor_cache.md)
+- [Config Hot Reload](config-hot-reload.md)

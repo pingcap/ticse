@@ -20,7 +20,7 @@ use kvengine::dfs::{self, Dfs};
 use serde::{Deserialize, Serialize};
 use tikv_util::{HandyRwLock, box_err, info, warn};
 
-use super::{NativeBrManager, TimeStamp, v1x};
+use super::{NativeBrManager, v1x};
 use crate::{
     common::{make_json_response, make_response},
     error::{Error, Result},
@@ -179,11 +179,12 @@ impl ScheduleState {
             .collect()
     }
 
-    /// Advance successful schedules from their backup timestamps, retaining
-    /// cadence. Failed keyspaces remain due for the next tick.
+    /// Claim slots through batch start for successful keyspaces. Failed
+    /// keyspaces remain due for the next tick.
     fn finish_backups(
         &mut self,
         due: &[(String, ScheduleConfig)],
+        started_at: DateTime<Utc>,
         result: Result<Vec<v1x::PackKeyspaceResult>>,
     ) -> Result<()> {
         let results = match result {
@@ -207,15 +208,8 @@ impl ScheduleState {
                     info!("scheduled online pack keyspace succeeded";
                         "keyspace" => name, "path" => &backup.path, "backup_ts" => backup.backup_ts);
                     if let Some(job) = self.keyspaces.get_mut(name) {
-                        if job.config == *config {
-                            // The TSO's physical component is milliseconds since the epoch.
-                            let backup_time = DateTime::from_timestamp_millis(
-                                TimeStamp::new(backup.backup_ts).physical() as i64,
-                            )
-                            .expect("PD physical timestamp fits a UTC datetime");
-                            if job.claim(backup_time)?.is_some() {
-                                self.changed = true;
-                            }
+                        if job.config == *config && job.claim(started_at)?.is_some() {
+                            self.changed = true;
                         }
                     }
                 }
@@ -449,24 +443,28 @@ pub(crate) fn start_packed_backup_scheduler(br: Arc<NativeBrManager>, lifecycle:
     });
 }
 
-async fn tick(br: &Arc<NativeBrManager>, lifecycle: &WorkerLifecycle) -> Result<()> {
-    // Keep the worker runtimes alive through execution and progress persistence.
-    let Some(_work) = lifecycle.try_admit() else {
-        return Ok(());
-    };
-    let store = schedule_store(br).await?;
+/// Dispatch jobs due at tick start in sequential batches.
+async fn run_due_backups(
+    br: &Arc<NativeBrManager>,
+    store: &tokio::sync::Mutex<ScheduleStore>,
+    lifecycle: &WorkerLifecycle,
+) -> Result<()> {
     let tick_start = Utc::now();
     let mut after = None;
     while lifecycle.is_accepting() {
-        let due = {
+        let (started_at, due) = {
             let store = store.lock().await;
             let Some(state) = &store.state else { break };
-            state.due_backups(tick_start, after.as_deref())
+            let started_at = Utc::now();
+            // A clock rollback can put a previously due slot ahead of this batch.
+            (
+                started_at,
+                state.due_backups(tick_start.min(started_at), after.as_deref()),
+            )
         };
         let Some((last, _)) = due.last() else { break };
         // Advance past failures as well. They remain due for the following tick.
         after = Some(last.clone());
-        let started_at = Utc::now();
         let keyspace_count = due.len();
         let names = due.iter().map(|(name, _)| name.clone()).collect();
         info!("scheduled online pack started"; "started_at" => %started_at,
@@ -486,7 +484,7 @@ async fn tick(br: &Arc<NativeBrManager>, lifecycle: &WorkerLifecycle) -> Result<
                 .count()
         });
         if let Some(state) = store.lock().await.state.as_mut() {
-            state.finish_backups(&due, result)?;
+            state.finish_backups(&due, started_at, result)?;
         }
         info!("scheduled online pack completed"; "started_at" => %started_at,
             "keyspace_count" => keyspace_count, "succeeded" => successes,
@@ -500,6 +498,21 @@ async fn tick(br: &Arc<NativeBrManager>, lifecycle: &WorkerLifecycle) -> Result<
         if keyspace_count < SCHEDULED_PACK_BATCH_SIZE {
             break;
         }
+    }
+    Ok(())
+}
+
+async fn tick(br: &Arc<NativeBrManager>, lifecycle: &WorkerLifecycle) -> Result<()> {
+    // Keep the worker runtimes alive through execution and progress persistence.
+    let Some(_work) = lifecycle.try_admit() else {
+        return Ok(());
+    };
+    let store = schedule_store(br).await?;
+    if let Err(err) = run_due_backups(br, store, lifecycle).await {
+        warn!("scheduled online pack failed"; "err" => ?err);
+        NATIVE_BR_COUNTER_VEC
+            .with_label_values(&["scheduled_pack_fail"])
+            .inc();
     }
     // Keep progress in memory even when DFS is unavailable. The next tick
     // claims from this state and tries to persist its latest times again.
@@ -520,6 +533,7 @@ mod tests {
     use bytes::Bytes;
     use engine_traits::ListObjectContent;
     use kvengine::dfs::{InMemFs, Options};
+    use tikv::storage::mvcc::TimeStamp;
     use tikv_util::config::ReadableDuration;
 
     use super::*;
@@ -679,7 +693,7 @@ mod tests {
         struct UnavailablePd(AtomicUsize);
         impl security::GetSecurityManager for UnavailablePd {}
         impl pd_client::PdClient for UnavailablePd {
-            fn get_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Box::pin(std::future::ready(Err(pd_client::Error::Other(box_err!(
                     "PD unavailable"
@@ -712,9 +726,9 @@ mod tests {
                 assert_eq!(last.len(), 1);
                 assert_eq!(last[0].0, "ks-2000");
             }
-            // A common error leaves each batch due, including the first one.
-            // Each tick still reaches the last batch exactly once.
             let lifecycle = WorkerLifecycle::default();
+            // A failed pack registration leaves the slots due. Each tick still
+            // dispatches every batch once without a separate scheduling TSO read.
             for expected_attempts in [3, 6] {
                 tick(&br, &lifecycle).await.unwrap();
                 assert_eq!(pd.0.load(Ordering::Relaxed), expected_attempts);
@@ -734,6 +748,7 @@ mod tests {
             state
                 .finish_backups(
                     &due,
+                    now,
                     Ok(vec![
                         successful_pack("a", now),
                         v1x::PackKeyspaceResult::Failed {
@@ -755,7 +770,7 @@ mod tests {
                 vec!["b"]
             );
             state
-                .finish_backups(&due, Ok(vec![successful_pack("b", now)]))
+                .finish_backups(&due, now, Ok(vec![successful_pack("b", now)]))
                 .unwrap();
             assert!(state.due_backups(now, None).is_empty());
             store.flush().await.unwrap();
@@ -779,16 +794,21 @@ mod tests {
     }
 
     #[test]
-    fn test_online_pack_next_run_uses_backup_timestamp_when_completion_crosses_periods() {
+    fn test_online_pack_next_run_follows_batch_start_when_snapshot_lags() {
         let mut state = ScheduleState::default();
         state.replace_config(SchedulerConfig {
             keyspaces: BTreeMap::from([("tenant".into(), config("2026-11-13T18:30:00+08:00", 2))]),
         });
-        let backup_time = "2026-11-13T18:35:12.345+08:00".parse().unwrap();
+        let backup_time = "2026-11-13T18:29:59+08:00".parse().unwrap();
+        let started_at = "2026-11-13T18:35:12.345+08:00".parse().unwrap();
         let completed_at = "2026-11-13T23:45:00+08:00".parse().unwrap();
-        let due = state.due_backups(backup_time, None);
+        let due = state.due_backups(started_at, None);
         state
-            .finish_backups(&due, Ok(vec![successful_pack("tenant", backup_time)]))
+            .finish_backups(
+                &due,
+                started_at,
+                Ok(vec![successful_pack("tenant", backup_time)]),
+            )
             .unwrap();
         assert_eq!(
             state.keyspaces["tenant"].next_run,
@@ -796,7 +816,7 @@ mod tests {
                 .parse::<DateTime<Utc>>()
                 .unwrap()
         );
-        // Completion time does not skip periods after the captured snapshot.
+        // Slots that elapsed while the pack ran are due on the following tick.
         assert_eq!(state.due_backups(completed_at, None).len(), 1);
     }
 
@@ -815,7 +835,7 @@ mod tests {
                     .take(result_count)
                     .map(|name| successful_pack(name, now))
                     .collect();
-                state.finish_backups(&due, Ok(results)).unwrap_err();
+                state.finish_backups(&due, now, Ok(results)).unwrap_err();
                 assert_eq!(state.due_backups(now, None), due);
             }
         });
@@ -830,7 +850,11 @@ mod tests {
             let now = Utc::now();
             let due = state.due_backups(now, None);
             state
-                .finish_backups(&due, Err(Error::CheckError("timestamp unavailable".into())))
+                .finish_backups(
+                    &due,
+                    now,
+                    Err(Error::CheckError("timestamp unavailable".into())),
+                )
                 .unwrap();
             assert_eq!(state.due_backups(now, None), due);
         });
@@ -854,6 +878,7 @@ mod tests {
             state
                 .finish_backups(
                     &due,
+                    now,
                     Ok(vec![successful_pack("a", now), successful_pack("b", now)]),
                 )
                 .unwrap();
@@ -876,7 +901,7 @@ mod tests {
             let state = store.state.as_mut().unwrap();
             let due = state.due_backups(now, None);
             state
-                .finish_backups(&due, Ok(vec![successful_pack("tenant", now)]))
+                .finish_backups(&due, now, Ok(vec![successful_pack("tenant", now)]))
                 .unwrap();
             let next_run = state.keyspaces["tenant"].next_run;
             store.flush().await.unwrap();
@@ -917,14 +942,14 @@ mod tests {
             let state = restored.state.as_mut().unwrap();
             let due = state.due_backups(now, None);
             state
-                .finish_backups(&due, Err(Error::CheckError("unavailable".into())))
+                .finish_backups(&due, now, Err(Error::CheckError("unavailable".into())))
                 .unwrap();
             restored.flush().await.unwrap();
             assert_eq!(dfs.writes.load(Ordering::Relaxed), 1);
 
             let state = restored.state.as_mut().unwrap();
             state
-                .finish_backups(&due, Ok(vec![successful_pack("tenant", now)]))
+                .finish_backups(&due, now, Ok(vec![successful_pack("tenant", now)]))
                 .unwrap();
             restored
                 .update(|state| state.replace_config(scheduler_config()))
@@ -947,6 +972,7 @@ mod tests {
             state
                 .finish_backups(
                     &due,
+                    now,
                     Ok(vec![
                         successful_pack("a", now),
                         v1x::PackKeyspaceResult::Failed {

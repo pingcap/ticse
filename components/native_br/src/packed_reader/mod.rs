@@ -386,15 +386,7 @@ impl PackedBackupReader {
                 .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
             shard_observation.finish_snapshot();
 
-            let mut iter = snap
-                .new_iterator_async(
-                    WRITE_CF,
-                    false,
-                    false,
-                    Some(self.read_ts.into_inner()),
-                    false,
-                )
-                .await;
+            let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(self.read_ts.into_inner()), false);
             let mut batch = PackedScanBatch::default();
             let mut key_buffer = Vec::new();
             shard_observation.start_phase();
