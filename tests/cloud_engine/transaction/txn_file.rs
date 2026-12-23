@@ -346,7 +346,7 @@ fn test_optimistic_txn_file_conflicts_with_pessimistic_lock(#[case] in_memory: b
     let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.pessimistic_txn.pipelined = true;
-        conf.pessimistic_txn.in_memory = Some(in_memory);
+        conf.pessimistic_txn.in_memory = in_memory;
     })
     .pd(pd_wrapper)
     .build();

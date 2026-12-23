@@ -115,7 +115,7 @@ fn test_txn_file_latch_blocks_conflicting_memory_lock_between_batches() {
     let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.pessimistic_txn.pipelined = true;
-        conf.pessimistic_txn.in_memory = Some(true);
+        conf.pessimistic_txn.in_memory = true;
         conf.storage.scheduler_worker_pool_size = 4;
     })
     .pd(pd_wrapper)
@@ -363,7 +363,7 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
     let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.pessimistic_txn.pipelined = true;
-        conf.pessimistic_txn.in_memory = Some(true);
+        conf.pessimistic_txn.in_memory = true;
         conf.storage.scheduler_worker_pool_size = 4;
     })
     .pd(pd_wrapper)
