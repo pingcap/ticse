@@ -48,27 +48,28 @@ impl<S: Snapshot> ChecksumContext<S> {
         mut remote_req: RemoteRequest,
         read_reschedule_options: ReadRescheduleOptions,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx
-            .filter(|ctx| ctx.active_worker_addr().is_some())
-            .inspect(|_ctx| {
-                let mut kv_ranges = Vec::with_capacity(ranges.len());
-                for range in &ranges {
-                    let kv_range = (
-                        Bytes::copy_from_slice(&range.start),
-                        Bytes::copy_from_slice(&range.end),
-                    );
-                    kv_ranges.push(kv_range)
-                }
-                let (key, req_body, _) = encode_remote_request_body(
-                    &remote_req.cop_req,
-                    kv_ranges.as_slice(),
-                    start_ts,
-                    snap.get_kvengine_snap().unwrap(),
-                    true,
-                );
-                remote_req.key = format!("checksum:{}", key);
-                remote_req.req_body = Bytes::from(req_body);
-            });
+        let remote_ctx = remote_ctx.filter(|_| !remote_req.worker_url.is_empty());
+        if remote_ctx.is_some() {
+            let mut kv_ranges = Vec::with_capacity(ranges.len());
+            for range in &ranges {
+                kv_ranges.push((
+                    Bytes::copy_from_slice(&range.start),
+                    Bytes::copy_from_slice(&range.end),
+                ));
+            }
+            let snapshot = snap
+                .get_kvengine_snap()
+                .ok_or_else(|| Error::Other("remote CHECKSUM requires a cloud snapshot".into()))?;
+            let (key, req_body, _) = encode_remote_request_body(
+                &remote_req.cop_req,
+                &kv_ranges,
+                start_ts,
+                snapshot,
+                true,
+            );
+            remote_req.key = format!("checksum:{key}");
+            remote_req.req_body = Bytes::from(req_body);
+        }
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -140,17 +141,19 @@ impl<S: Snapshot> ChecksumContext<S> {
 impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         let start_time = Instant::now_coarse();
-        let active = self
+        let is_remote = self.remote_ctx.is_some();
+        let remote_tag = self
             .remote_ctx
             .as_ref()
-            .and_then(|ctx| ctx.active_worker_addr().map(|url| (ctx, url)));
-        let is_remote = active.is_some();
-        let remote_tag = active
-            .as_ref()
-            .map(|(_, url)| format!(" url [{}] [{}]", url, self.remote_req.key))
+            .map(|_| {
+                format!(
+                    " url [{}] [{}]",
+                    self.remote_req.worker_url, self.remote_req.key
+                )
+            })
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some((remote_ctx, _)) = active {
+        let ret = if let Some(remote_ctx) = &self.remote_ctx {
             remote_handle_request_with_retry("checksum", &tag, remote_ctx, &self.remote_req).await
             // Do not fallback to local if remote checksum failed. Or else it
             // may cause server overloaded.
