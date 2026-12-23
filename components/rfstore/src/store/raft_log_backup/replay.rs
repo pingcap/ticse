@@ -366,9 +366,7 @@ mod tests {
             .unwrap();
         engines.kv.get_dfs().get_runtime().block_on(async {
             for ts in [commit_ts - 1, commit_ts] {
-                let mut iter = snap
-                    .new_iterator_async(kvengine::WRITE_CF, false, false, Some(ts), false)
-                    .await;
+                let mut iter = snap.new_iterator(kvengine::WRITE_CF, false, false, Some(ts), false);
                 iter.rewind_async().await.unwrap();
                 if ts >= commit_ts {
                     assert!(iter.valid());
@@ -384,9 +382,8 @@ mod tests {
                 );
             }
 
-            let mut locks = snap
-                .new_iterator_async(kvengine::LOCK_CF, false, false, Some(u64::MAX), false)
-                .await;
+            let mut locks =
+                snap.new_iterator(kvengine::LOCK_CF, false, false, Some(u64::MAX), false);
             locks.rewind_async().await.unwrap();
             assert!(!locks.valid());
         });

@@ -879,7 +879,7 @@ mod tests {
                 level: kvengine::WRITE_CF_BOTTOM_LEVEL,
                 ..Default::default()
             });
-        let (_, entries) = History::new(&region, 11, 7)
+        let (_, entries) = History::new(exporter.dfs.clone(), &region, 11, 7)
             .put(b"key", b"value", 1..2)
             .empty(1)
             .change_set(&ingest)
@@ -970,7 +970,7 @@ mod tests {
         // ingest at 13 requires a fresh snapshot with a longer tail.
         let mut stale = kvengine::new_change_set(region.id, region.get_region_epoch().version - 1);
         stale.mut_ingest_files();
-        let (_, history) = History::new(&region, 11, 7)
+        let (_, history) = History::new(exporter.dfs.clone(), &region, 11, 7)
             .put(b"a", b"first", 1..2)
             .put(b"b", b"second", 3..4)
             .change_set(&stale)
@@ -997,7 +997,14 @@ mod tests {
                     .contains("export limit")
             );
             for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
-                assert!(exporter.dfs.enumerate(file_type).next().await.is_none());
+                assert!(
+                    exporter
+                        .dfs
+                        .enumerate(file_type, Default::default())
+                        .next()
+                        .await
+                        .is_none()
+                );
             }
         });
 
