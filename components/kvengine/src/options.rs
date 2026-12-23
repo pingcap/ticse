@@ -451,6 +451,11 @@ pub trait MetaIterator {
 
 pub trait MetaChangeListener: DynClone + Sync + Send {
     fn on_change_set(&self, cs: kvenginepb::ChangeSet);
+
+    /// Raft listeners keep the task ID local through proposal completion.
+    fn on_columnar_gc(&self, cs: kvenginepb::ChangeSet, _task_id: u64) {
+        self.on_change_set(cs);
+    }
 }
 
 dyn_clone::clone_trait_object!(MetaChangeListener);

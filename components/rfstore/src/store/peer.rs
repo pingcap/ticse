@@ -2989,7 +2989,9 @@ impl PreprocessRef<'_> {
             }
             rejected = Some(PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
-                report_err: None,
+                // Only the local proposal callback knows which GC to release.
+                report_err: kvengine::is_columnar_l2_gc(cs.get_columnar_compaction())
+                    .then(|| Error::Other(box_err!("duplicated columnar L2 GC"))),
             });
             warn!(
                 "shard meta is duplicated change set";

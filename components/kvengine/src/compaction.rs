@@ -1799,22 +1799,29 @@ impl Engine {
         self.compact_inner(shard).await.0
     }
 
-    async fn compact_inner(&self, shard: Arc<Shard>) -> (Option<Result<pb::ChangeSet>>, bool) {
+    async fn compact_inner(
+        &self,
+        shard: Arc<Shard>,
+    ) -> (Option<Result<pb::ChangeSet>>, Option<(i64, u64)>) {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag;
                 "active" => shard.is_active(),
                 "initial_flushed" => shard.get_initial_flushed(),
             );
-            return (None, false);
+            return (None, None);
         }
         fail_point!("before_kvengine_compact");
         shard.set_compacting(true);
         let priority = shard.get_compaction_priority();
-        let is_columnar_l2_gc = matches!(priority, Some(CompactionPriority::ColumnarL2Gc { .. }));
+        let gc_data = matches!(priority, Some(CompactionPriority::ColumnarL2Gc { .. }))
+            .then(|| shard.get_data());
+        let columnar_gc_schema = gc_data
+            .as_ref()
+            .and_then(|data| data.schema_file_id().map(|id| (data.schema_version, id)));
         fail_point!("kvengine_compact", |_| (
             Some(Err(FallbackLocalCompactorDisabled)),
-            is_columnar_l2_gc,
+            columnar_gc_schema,
         ));
         let result = match priority {
             Some(CompactionPriority::L0 {
@@ -1900,7 +1907,7 @@ impl Engine {
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L2_GC])
                     .inc();
                 let mut result = self
-                    .trigger_columnar_major_compaction_from_col(&shard, schema_version, true)
+                    .trigger_columnar_major_compaction_from_col(&shard, schema_version, gc_data)
                     .await;
                 if let Some(Ok(cs)) = &mut result {
                     // The level-2 worker marks every rewrite as manual. A GC result
@@ -1920,7 +1927,7 @@ impl Engine {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
-                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version, false)
+                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version, None)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1992,7 +1999,7 @@ impl Engine {
                 None
             }
         };
-        (result, is_columnar_l2_gc)
+        (result, columnar_gc_schema)
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
@@ -4253,10 +4260,11 @@ impl Engine {
         &self,
         shard: &Shard,
         schema_version: i64,
-        l2_only: bool,
+        gc_data: Option<ShardData>,
     ) -> Option<Result<pb::ChangeSet>> {
         let mut req = self.new_compact_request_with_shard(shard);
-        let data = shard.get_data();
+        let l2_only = gc_data.is_some();
+        let data = gc_data.unwrap_or_else(|| shard.get_data());
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
                 "{} trigger_columnar_major_compaction_from_col: disabled or no schema, skip",
@@ -4362,11 +4370,6 @@ impl Engine {
                 {
                     return None;
                 }
-                shard.set_pending_columnar_gc(Some((
-                    schema_version,
-                    schema_file_id,
-                    cs.get_columnar_compaction(),
-                )));
             }
         }
         Some(result)
@@ -9270,7 +9273,7 @@ pub(crate) enum CompactionOutcome {
     Completed {
         result: Option<Result<pb::ChangeSet>>,
         // The published priority may change while the worker is running.
-        is_columnar_l2_gc: bool,
+        columnar_gc_schema: Option<(i64, u64)>,
     },
     Aborted,
 }
@@ -9301,12 +9304,12 @@ async fn run_compaction_attempt(
     mut finish: FinishGuard,
 ) {
     tikv_util::set_current_region(shard.id);
-    let (result, is_columnar_l2_gc) = BACKGROUND_COMPACTION
+    let (result, columnar_gc_schema) = BACKGROUND_COMPACTION
         .scope(destination, engine.compact_inner(shard))
         .await;
     finish.outcome = CompactionOutcome::Completed {
         result,
-        is_columnar_l2_gc,
+        columnar_gc_schema,
     };
 }
 
@@ -9560,7 +9563,6 @@ impl CompactRunner {
             // Retry the published priority in case the reactivation request was lost.
             // Recomputing it here could overwrite a concurrent flush's decision.
             if let Some(shard) = shard {
-                shard.set_pending_columnar_gc(None);
                 shard.set_compacting(false);
                 self.engine.try_trigger_compact(&shard);
             }
@@ -9570,7 +9572,7 @@ impl CompactRunner {
 
         let CompactionOutcome::Completed {
             result,
-            is_columnar_l2_gc,
+            columnar_gc_schema,
         } = outcome
         else {
             ENGINE_COMPACTION_RESULT_COUNTER
@@ -9578,11 +9580,16 @@ impl CompactRunner {
                 .inc();
             warn!("shard {} compaction worker exited without a result", tag);
             if let Some(shard) = shard {
+                let mut priority = shard.compaction_priority.wl();
+                if matches!(*priority, Some(CompactionPriority::ColumnarL2Gc { .. })) {
+                    *priority = None;
+                }
                 shard.set_compacting(false);
             }
             self.schedule_pending_compaction();
             return;
         };
+        let is_columnar_l2_gc = columnar_gc_schema.is_some();
         let mut need_refresh = false;
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
@@ -9600,7 +9607,16 @@ impl CompactRunner {
                     }
                 }
                 self.notified.insert(id_ver);
-                self.engine.handle_compact_response(resp);
+                // A rejection can send Applied as soon as the peer sees the result.
+                if let Some((version, file_id)) = columnar_gc_schema {
+                    let shard = shard.as_ref().unwrap();
+                    shard.set_pending_columnar_gc(Some((task_id, version, file_id)));
+                    self.engine
+                        .meta_change_listener
+                        .on_columnar_gc(resp, task_id);
+                } else {
+                    self.engine.handle_compact_response(resp);
+                }
                 false
             }
             Some(Err(RemoteCompactorUnavailable)) => {
@@ -9846,7 +9862,7 @@ mod tests {
     fn completed(result: Option<Result<pb::ChangeSet>>) -> CompactionOutcome {
         CompactionOutcome::Completed {
             result,
-            is_columnar_l2_gc: false,
+            columnar_gc_schema: None,
         }
     }
 
@@ -10265,6 +10281,8 @@ mod tests {
         let task_id = 1;
 
         shard.set_compacting(true);
+        *shard.compaction_priority.wl() =
+            Some(CompactionPriority::ColumnarL2Gc { schema_version: 1 });
         runner.running.insert(
             id_ver,
             RunningCompaction {
@@ -10313,6 +10331,7 @@ mod tests {
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
         assert_eq!(engine.is_shard_compacting(id_ver.id), Some(false));
+        assert!(!shard.has_compaction_priority());
     }
 
     #[rstest]
@@ -10348,7 +10367,7 @@ mod tests {
             1,
             CompactionOutcome::Completed {
                 result: Some(Err(Error::ErrAllocId("allocation timed out".into()))),
-                is_columnar_l2_gc: true,
+                columnar_gc_schema: Some((1, 1)),
             },
         );
         assert!(!runner.is_compacting(id_ver));

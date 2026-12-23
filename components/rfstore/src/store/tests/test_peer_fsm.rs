@@ -5695,7 +5695,11 @@ impl ColumnarGcPeerEnv {
     }
 
     fn send_gc(&mut self, cs: kvenginepb::ChangeSet) {
-        self.send_msg(PeerMsg::GenerateEngineChangeSet(cs, Callback::None));
+        if kvengine::is_columnar_l2_gc(cs.get_columnar_compaction()) {
+            self.send_msg(PeerMsg::ColumnarGcFinished(cs, 1));
+        } else {
+            self.send_msg(PeerMsg::GenerateEngineChangeSet(cs, Callback::None));
+        }
     }
 
     fn send_cmd(&mut self, cmd: RaftCmdRequest) {
@@ -5741,10 +5745,11 @@ impl ColumnarGcPeerEnv {
         self.preprocess_and_apply(self.last_idx());
     }
 
-    fn run_gc(&self) -> (kvenginepb::ChangeSet, u64) {
-        assert!(self.shard.check_need_columnar_gc(200));
+    fn run_gc(&self) -> (kvenginepb::ChangeSet, u64, u64) {
+        let meta = self.fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        assert!(self.shard.check_need_columnar_gc(meta, 200));
         self.kv.trigger_compact(self.shard.id_ver());
-        let StoreMsg::GenerateEngineChangeSet(cs, _) =
+        let StoreMsg::ColumnarGcFinished(cs, task_id) =
             self.meta_rx.recv_timeout(Duration::from_secs(10)).unwrap()
         else {
             panic!("expected columnar L2 GC change set");
@@ -5754,7 +5759,7 @@ impl ColumnarGcPeerEnv {
             .get_columnar_change()
             .get_columnar_creates()[0]
             .id;
-        (cs, out_id)
+        (cs, out_id, task_id)
     }
 
     fn apply_schema_v11(&mut self) -> u64 {
@@ -5781,14 +5786,13 @@ impl ColumnarGcPeerEnv {
             .collect()
     }
 
-    fn set_pending_gc(&self, ver: i64, fid: u64, cs: &kvenginepb::ChangeSet) {
-        self.shard
-            .set_pending_columnar_gc(Some((ver, fid, cs.get_columnar_compaction())));
+    fn set_pending_gc(&self) {
+        self.shard.set_pending_columnar_gc(Some((1, 10, 1001)));
     }
 
     fn assert_fences_gc(&mut self, gcs: &kvenginepb::ChangeSet, propose: impl FnOnce(&mut Self)) {
         self.sync();
-        self.set_pending_gc(10, 1001, gcs);
+        self.set_pending_gc();
         let before = self.last_idx();
         propose(self);
         let idx = self.last_idx();
@@ -5860,7 +5864,7 @@ fn test_columnar_l2_gc_and_empty_manual_peer_ordering() {
     // on_generate_engine_change_set rejects L2 GC when shard_meta has advanced.
     env.apply_col_files(2, 20, &[(2001, 2, 20, 1, true)], vec![]);
     let gcs = env.gc_change_set(2001);
-    env.set_pending_gc(10, 1001, &gcs);
+    env.set_pending_gc();
     let promo = env.put_col((2005, 2, 30, 8, false));
     let meta = env.shard_meta_mut();
     meta.columnar_l2_snap_version = 30.into();
@@ -5878,7 +5882,7 @@ fn test_columnar_l2_gc_proposal_fence() {
 
     // applied_index_term != peer.term rejects L2 GC until the new leader applies
     // its term.
-    env.set_pending_gc(10, 1001, &gcs);
+    env.set_pending_gc();
     let saved_term = env.fsm.peer.raft_group.raft.term;
     env.fsm.peer.raft_group.raft.term = saved_term + 1;
     let before = env.last_idx();
@@ -5897,7 +5901,7 @@ fn test_columnar_l2_gc_proposal_fence() {
     let after_row_ops = env.last_idx();
     assert_eq!(after_row_ops, before + 3);
     assert_eq!(env.fsm.peer.last_columnar_meta_propose_index, 0);
-    env.set_pending_gc(10, 1001, &gcs);
+    env.set_pending_gc();
     env.send_gc(gcs.clone());
     let gc_idx = after_row_ops + 1;
     assert_eq!(env.last_idx(), gc_idx);
@@ -5943,7 +5947,7 @@ fn test_columnar_l2_gc_proposal_fence() {
 #[case::dropped_no_retry(true)]
 fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
     let mut env = ColumnarGcPeerEnv::new(true, &L2_GC_FILES);
-    let (gcs, _) = env.run_gc();
+    let (gcs, _, task_id) = env.run_gc();
     assert!(kvengine::is_columnar_l2_gc(gcs.get_columnar_compaction()));
 
     let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
@@ -5951,7 +5955,7 @@ fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
     let before = env.last_idx();
     if dropped {
         env.fsm.peer.raft_group.raft.lead_transferee = Some(2);
-        env.send_gc(gcs.clone());
+        env.send_msg(PeerMsg::ColumnarGcFinished(gcs.clone(), task_id));
         assert_eq!(env.last_idx(), before);
         env.fsm.peer.raft_group.raft.lead_transferee = None;
         // Dropped L2 GC proposals must not be re-enqueued for retry.
@@ -5964,7 +5968,7 @@ fn test_columnar_l2_gc_schema_recheck(#[case] dropped: bool) {
     let schema_idx = env.apply_schema_v11();
     assert_eq!(schema_idx, before + 1);
 
-    env.send_gc(gcs);
+    env.send_msg(PeerMsg::ColumnarGcFinished(gcs, task_id));
     assert_eq!(env.last_idx(), schema_idx);
     assert_eq!(env.l2_ids(), vec![2001, 2002]);
 }
@@ -5974,7 +5978,7 @@ fn test_columnar_l2_gc_delayed_stale_result_does_not_steal_new_job() {
     let mut env = ColumnarGcPeerEnv::new(true, &L2_GC_FILES);
 
     // Job 1 runs under schema 10. Hold its result while leadership changes.
-    let (gcs_v10, v10_out) = env.run_gc();
+    let (gcs_v10, v10_out, task_v10) = env.run_gc();
 
     // Step down, deactivate, re-elect in a higher term, apply schema 11, and
     // reactivate with the same L2 inputs.
@@ -5989,16 +5993,19 @@ fn test_columnar_l2_gc_delayed_stale_result_does_not_steal_new_job() {
     env.kv.set_shard_active(env.shard.id, true);
 
     // Job 2 finishes under schema 11 on the same L2 inputs.
-    let (gcs_v11, v11_out) = env.run_gc();
+    let (gcs_v11, v11_out, task_v11) = env.run_gc();
     assert_ne!(v10_out, v11_out);
+    assert_ne!(task_v10, task_v11);
 
     // Deliver the delayed v10 result first: it must be rejected without clearing
     // Job 2's slot.
-    env.send_gc(gcs_v10);
+    env.send_msg(PeerMsg::ColumnarGcFinished(gcs_v10, task_v10));
     assert_eq!(env.last_idx(), schema_idx);
+    assert!(env.shard.is_compacting());
 
     // Delivering Job 2's result must still succeed and install the v11 output.
-    env.propose_and_apply(gcs_v11);
+    env.send_msg(PeerMsg::ColumnarGcFinished(gcs_v11, task_v11));
+    env.preprocess_and_apply(env.last_idx());
     assert_eq!(env.last_idx(), schema_idx + 1);
     assert_eq!(env.l2_ids(), vec![v11_out]);
 }

@@ -1574,13 +1574,9 @@ impl EngineCore {
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
             if crate::meta::is_columnar_l2_gc(cs.get_columnar_compaction()) {
-                if shard.ver != cs.shard_ver
-                    || !shard.take_pending_columnar_gc(cs.get_columnar_compaction(), true)
-                {
-                    return Some(());
-                }
-            } else if cs.has_columnar_compaction() && shard.ver == cs.shard_ver {
-                shard.set_pending_columnar_gc(None);
+                // Replicated entries lack the task ID. The local proposal
+                // callback releases the matching GC on rejection.
+                return Some(());
             }
             shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
@@ -1590,21 +1586,20 @@ impl EngineCore {
         Some(())
     }
 
-    /// Release pending state for an unproposed L2 GC only if `cs` still owns
-    /// the shard's pending GC slot. Returns `true` if the slot was released and
-    /// callers should schedule an asynchronous state refresh.
-    pub fn reject_pending_columnar_gc(&self, cs: &kvenginepb::ChangeSet) -> bool {
-        let Some(shard) = self.get_shard(cs.shard_id) else {
+    /// Release only the matching attempt and proposal phase. Fence failures
+    /// schedule a refresh on the apply thread.
+    pub fn reject_pending_columnar_gc(&self, id_ver: IdVer, task_id: u64, proposed: bool) -> bool {
+        let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
             return false;
         };
-        if shard.ver != cs.shard_ver
-            || !shard.take_pending_columnar_gc(cs.get_columnar_compaction(), false)
-        {
-            return false;
+        let released = shard.take_pending_columnar_gc(task_id, proposed, || {
+            shard.set_compacting(false);
+            self.send_compact_msg(CompactMsg::Applied(id_ver));
+        });
+        if released && proposed {
+            self.refresh_shard_states(&shard);
         }
-        shard.set_compacting(false);
-        self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
-        true
+        released
     }
 
     pub fn set_shard_active(&self, shard_id: u64, active: bool) {

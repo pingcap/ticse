@@ -856,14 +856,20 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     b.set_columnar_levels(lvls);
     shard.set_data(b.build());
     let sp = if live == 0 { 100 } else { 200 };
-    assert!(!shard.check_need_columnar_gc(sp - 1));
+    assert!(!shard.check_need_columnar_gc(&meta, sp - 1));
     let gs = super::gc_state(KEYSPACE_ID, true, sp);
     engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(gs)]);
-    assert_eq!(shard.check_need_columnar_gc(sp), eligible);
+    assert_eq!(shard.check_need_columnar_gc(&meta, sp), eligible);
     if !eligible {
         return;
     }
     let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+    // This fixture runs the worker directly, before the runner accepts Finish.
+    assert!(shard.pending_ops.read().unwrap().columnar_gc.is_none());
+    let task_id = 1;
+    let id_ver = shard.id_ver();
+    let pending = Some((task_id, 10, meta.schema.file_id()));
+    shard.set_pending_columnar_gc(pending);
     let comp = cs.get_columnar_compaction().clone();
     assert!(crate::is_columnar_l2_gc(&comp) && !comp.is_manual_major_compaction);
 
@@ -887,34 +893,41 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     sw.set_columnar_levels(cl);
     shard.set_data(sw.build());
     assert!(!shard.needs_columnar_l2_gc(&shard.get_data(), sp));
-    let matches_gc = |m: &crate::ShardMeta, s: u64| shard.matches_columnar_gc(Some(m), &comp, s);
+    let matches_gc =
+        |m: &crate::ShardMeta, s: u64| shard.matches_columnar_gc(Some((m, task_id)), &comp, s);
     assert!(matches_gc(&meta, sp));
     if live > 0 {
-        let mut wrong_comp = comp.clone();
-        wrong_comp.mut_columnar_change().mut_columnar_creates()[0].id = u64::MAX;
         assert!(!matches_gc(&meta, sp - 1));
         engine.set_shard_active(shard.id, false);
         assert!(!matches_gc(&meta, sp));
         shard.set_active(true);
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &wrong_comp)));
+        shard.set_pending_columnar_gc(Some((task_id + 1, 10, meta.schema.file_id())));
         assert!(!matches_gc(&meta, sp));
         // Rejecting a non-owning GC result must not clear compacting or pending state.
         shard.set_compacting(true);
-        assert!(!engine.reject_pending_columnar_gc(&cs) && shard.is_compacting());
+        assert!(
+            !engine.reject_pending_columnar_gc(id_ver, task_id, false) && shard.is_compacting()
+        );
         assert!(shard.pending_ops.read().unwrap().columnar_gc.is_some());
 
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
+        shard.set_pending_columnar_gc(pending);
         assert!(matches_gc(&meta, sp));
         // Marking proposed blocks unproposed rejection from clobbering it, while
         // proposed rejection releases it.
-        assert!(shard.try_begin_columnar_gc_proposal(&meta, &comp, sp) && !matches_gc(&meta, sp));
-        assert!(!engine.reject_pending_columnar_gc(&cs) && shard.is_compacting());
+        assert!(
+            shard.try_begin_columnar_gc_proposal(&meta, task_id, &comp, sp)
+                && !matches_gc(&meta, sp)
+        );
+        assert!(
+            !engine.reject_pending_columnar_gc(id_ver, task_id, false) && shard.is_compacting()
+        );
         shard.set_active(false);
         engine.meta_committed(&cs, true);
+        assert!(shard.is_compacting() && engine.reject_pending_columnar_gc(id_ver, task_id, true));
         assert!(!shard.is_compacting() && shard.pending_ops.read().unwrap().columnar_gc.is_none());
         shard.set_active(true);
 
-        shard.set_pending_columnar_gc(Some((10, meta.schema.file_id(), &comp)));
+        shard.set_pending_columnar_gc(pending);
         let mut stale = meta.clone();
         stale.columnar_l2_snap_version = 30.into();
         put_l2_gc_col(&engine, &schema, &mut stale, (2, 30, 40..41, false, ch));
@@ -937,7 +950,7 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     engine.apply_change_set(&prep).unwrap();
     engine.apply_change_set(&prep).unwrap();
     assert!(shard.has_pending_manual_major_compaction());
-    assert!(!shard.matches_columnar_gc(Some(&meta), prep.get_columnar_compaction(), sp));
+    assert!(!shard.matches_columnar_gc(Some((&meta, task_id)), prep.get_columnar_compaction(), sp));
     let d = shard.get_data();
     assert_eq!(
         (
@@ -946,7 +959,7 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
         ),
         (20, &[30][..])
     );
-    assert!(d.schema_file.is_some() && !shard.check_need_columnar_gc(sp));
+    assert!(d.schema_file.is_some() && !shard.check_need_columnar_gc(&meta, sp));
     if live > 0 {
         let counts = (
             d.get_col_table_counts(0),

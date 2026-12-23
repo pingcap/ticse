@@ -700,19 +700,25 @@ impl ShardMeta {
             return false;
         }
         let deletes = comp.get_columnar_change().get_columnar_deletes();
-        let ids: HashSet<u64> = deletes
-            .iter()
-            .filter(|f| f.level == 2)
-            .map(|f| f.id)
-            .collect();
-        if ids.is_empty() || ids.len() != deletes.len() {
-            return false;
-        }
+        deletes.iter().all(|f| f.level == 2)
+            && self.matches_columnar_l2_files(deletes.iter().map(|f| f.id))
+    }
+
+    /// Match the entire preprocessed columnar L2, rejecting repeated inputs.
+    pub(crate) fn matches_columnar_l2_files(
+        &self,
+        mut ids: impl ExactSizeIterator<Item = u64>,
+    ) -> bool {
         let l2 = self
             .files
-            .iter()
-            .filter(|(_, fm)| fm.is_columnar_file() && fm.level == 2);
-        l2.clone().all(|(id, _)| ids.contains(id)) && l2.count() == ids.len()
+            .values()
+            .filter(|fm| fm.is_columnar_file() && fm.level == 2);
+        let count = l2.count();
+        if count == 0 || count != ids.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(count);
+        ids.all(|id| seen.insert(id) && self.has_file_at_level(id, 2, FileType::Columnar))
     }
 
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
