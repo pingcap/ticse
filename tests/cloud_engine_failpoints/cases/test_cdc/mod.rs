@@ -15,3 +15,4 @@
 mod apply_response_fence;
 mod ensure_pinned;
 mod incremental_scan;
+mod txn_chunk_gc;

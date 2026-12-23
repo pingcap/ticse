@@ -1638,6 +1638,9 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- Removes a local chunk file only when nobody holds the chunk. A snapshot can
+  still read a transaction file whose memtable was flushed, after the shard and
+  its pending files no longer refer to the chunks.
 - `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
   raft log sequence while rfstore is waiting for async preparation or apply.
 
