@@ -481,16 +481,8 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
         assert_eq!(old_file.chunk_ids(), vec![chunk_a]);
-        assert!(
-            old_file
-                .contains_key(InnerKey::from_outer_key(&left))
-                .unwrap()
-        );
-        assert!(
-            !old_file
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(old_file.contains_key(InnerKey::from_outer_key(&left)));
+        assert!(!old_file.contains_key(InnerKey::from_outer_key(&exposed)));
         assert!(
             cluster
                 .get_snap(node_ids[0], &exposed)
@@ -550,11 +542,7 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
         assert_eq!(clipped.chunk_ids(), vec![chunk_a]);
-        assert!(
-            !clipped
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(!clipped.contains_key(InnerKey::from_outer_key(&exposed)));
 
         // Seed enough disjoint memory-only locks after the newly exposed key
         // to pause the widening prewrite after its scan has passed that key.
@@ -642,11 +630,7 @@ fn test_txn_file_merge_retry_latches_newly_covered_key(#[case] merge_during_regr
             .get_snap(node_ids[0], &exposed)
             .get_lock_txn_file(file_ts.into_inner())
             .unwrap();
-        assert!(
-            !clipped
-                .contains_key(InnerKey::from_outer_key(&exposed))
-                .unwrap()
-        );
+        assert!(!clipped.contains_key(InnerKey::from_outer_key(&exposed)));
         assert!(!file.is_finished());
 
         // The widened file must latch A's previously clipped key even when the

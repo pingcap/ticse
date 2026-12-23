@@ -417,7 +417,7 @@ impl TxnFileCommand {
             let mut last_key = Vec::new();
             for (key, lock) in locks {
                 last_key = key.into_raw()?;
-                if txn_file.contains_key(InnerKey::from_outer_key(&last_key))? {
+                if txn_file.contains_key(InnerKey::from_outer_key(&last_key)) {
                     return Ok(Some((last_key, lock)));
                 }
             }
@@ -437,14 +437,6 @@ impl TxnFileCommand {
     async fn get_conflict_lock(
         &self,
         snap_access: &SnapAccess,
-<<<<<<< HEAD
-    ) -> Option<(Vec<u8>, txn_types::LockOrSharedLocks)> {
-        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(self.txn_file())
-        {
-            return Some((key, conflict_lock));
-        }
-        None
-=======
         in_memory_lock_ctx: Option<&InMemoryLockContext>,
     ) -> MvccResult<Option<(Vec<u8>, txn_types::LockOrSharedLocks)>> {
         if let Some(context) = in_memory_lock_ctx {
@@ -455,8 +447,7 @@ impl TxnFileCommand {
                 return Ok(Some((key, Either::Left(lock))));
             }
         }
-        Ok(snap_access.get_txn_file_conflict_lock(self.txn_file())?)
->>>>>>> 1b0bd3f663 (storage: fix optimistic txn-file prewrite ignoring in-memory pessimistic locks (#7488))
+        Ok(snap_access.get_txn_file_conflict_lock(self.txn_file()))
     }
 
     #[maybe_async::both]
@@ -491,13 +482,7 @@ impl TxnFileCommand {
         let Some((start_key, end_key)) = self.scan_range(snap_access) else {
             return Ok(());
         };
-<<<<<<< HEAD
-        let prefix_len = prefix.len();
-        let mut start_key = prefix.to_vec();
-        start_key.extend_from_slice(self.txn_file().smallest().deref());
-        let mut end_key = prefix.to_vec();
-        end_key.extend_from_slice(self.txn_file().biggest().deref());
-        end_key.push(0);
+        let mut txn_file_iter = TxnFileIterator::new(self.txn_file().clone(), false);
         let mut snap_iter = snap_access
             .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
             .await;
@@ -506,23 +491,9 @@ impl TxnFileCommand {
         let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
-            let snap_key = snap_iter.key();
-            let txn_op = txn_file_iter.get_op();
-            match &snap_key[prefix_len..].cmp(txn_key.deref()) {
-=======
-        let mut txn_file_iter = TxnFileIterator::new(self.txn_file().clone(), false);
-        let mut snap_iter =
-            snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
-        snap_iter
-            .set_range(start_key.into(), end_key.into())
-            .await?;
-        txn_file_iter.rewind()?;
-        let mut processed = 0;
-        while txn_file_iter.valid() && snap_iter.valid() {
-            let txn_key = txn_file_iter.key();
             let snap_key = InnerKey::from_outer_key(snap_iter.key());
+            let txn_op = txn_file_iter.get_op();
             match snap_key.cmp(&txn_key) {
->>>>>>> 1b0bd3f663 (storage: fix optimistic txn-file prewrite ignoring in-memory pessimistic locks (#7488))
                 Ordering::Less => {
                     snap_iter.next().await;
                 }
@@ -625,14 +596,10 @@ impl TxnFileCommand {
                     return Err(err.into());
                 }
             }
-<<<<<<< HEAD
-            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-=======
             if let Some((key, conflict_lock)) = self
                 .get_conflict_lock(snap_access, in_memory_lock_ctx)
                 .await?
             {
->>>>>>> 1b0bd3f663 (storage: fix optimistic txn-file prewrite ignoring in-memory pessimistic locks (#7488))
                 match conflict_lock {
                     Either::Left(conflict_lock) => {
                         if conflict_lock.ts != self.ts() {
