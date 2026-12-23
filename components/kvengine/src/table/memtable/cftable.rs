@@ -274,7 +274,7 @@ impl CfTableCore {
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            iter.seek(bound.lower_bound)?;
+            iter.seek(bound.lower_bound).expect("seek memtable range");
             if iter.valid() && !bound.less_than_key(iter.key()) {
                 return Ok(true);
             }
