@@ -162,6 +162,8 @@ mod tests {
         let mut analyzer = japanese_v1();
         assert_eq!(analyzer.debug_tokenize(" \t\u{3000}「」、。・！？…،؟"), "");
         assert_eq!(analyzer.debug_tokenize("東京・京都"), "東京/京都");
+        assert_eq!(analyzer.debug_tokenize("㈱。"), "㈱");
+        assert_eq!(analyzer.debug_tokenize("العربية،"), "العربية");
     }
 
     #[test]
@@ -169,6 +171,7 @@ mod tests {
         let mut analyzer = japanese_v1();
         // IPADIC recognizes this as one dictionary entry.
         assert_eq!(analyzer.debug_tokenize("カフェ・オ・レ"), "カフェ・オ・レ");
+        assert_eq!(analyzer.debug_tokenize("العربية،لغة"), "العربية/لغة");
         assert_eq!(analyzer.debug_tokenize("عَرَبِيّ،لغة"), "عَرَبِيّ/لغة");
         assert_eq!(analyzer.debug_tokenize("हिन्दी।"), "हिन्दी");
         assert_eq!(

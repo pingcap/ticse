@@ -814,6 +814,8 @@ mod tests {
             "العربية،لغة",
             "العربية لغة",
             "لغة العربية",
+            "カフェ・オ・レ",
+            "カフェ オ レ",
         ];
         let mut writer =
             crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
@@ -831,6 +833,9 @@ mod tests {
             (FtsMatchWord, "（株）", &[6]),
             (FtsMatchWord, "العربية", &[7, 8, 9, 10, 11]),
             (FtsMatchWord, "العربية،", &[7, 8, 9, 10, 11]),
+            // IPADIC keeps the middle dots in this dictionary entry.
+            (FtsMatchWord, "カフェ・オ・レ", &[12]),
+            (FtsMatchWord, "カフェ", &[13]),
             (FtsMatchPrefix, "東京 京都", &[0, 1]),
             (FtsMatchPrefix, "العربية لغة", &[9, 10]),
             (FtsMatchPrefix, "العربية،لغة", &[9, 10]),
