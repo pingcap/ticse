@@ -653,6 +653,11 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
 ## 9. Background IO, ChangeSets, and determinism
 
 Most performance-critical work happens in background IO.
