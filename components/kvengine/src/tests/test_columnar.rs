@@ -723,6 +723,107 @@ fn test_columnar_l1_rollover_keeps_handle_versions_together(#[case] common_handl
 #[rstest::rstest]
 #[case::integer(false)]
 #[case::common(true)]
+fn test_hybrid_read_byte_budget_after_l1_rollover(#[case] common_handle: bool) {
+    use crate::{
+        read::LateMaterializationSelection,
+        table::columnar::{COLUMNAR_READ_COLUMN_BYTES, MaterializationRef},
+    };
+
+    let mut rows: Vec<_> = (1..=8).rev().map(|v| (1, v * 100, false)).collect();
+    rows.push((2, 150, false));
+    let (engine, shard, schema) = setup_l1_rollover(common_handle, &[&rows[..3], &rows[3..]]);
+    let mut cs = block_on(engine.trigger_columnar_l1_compaction(&shard))
+        .unwrap()
+        .unwrap();
+    cs.set_sequence(shard.get_meta_sequence() + 1);
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    assert_eq!(shard.get_data().col_levels.levels[2].files.len(), 2);
+
+    let key = |handle| {
+        let row = if common_handle {
+            tidb_query_datatype::codec::table::encode_common_handle_row_key(
+                schema.table_id,
+                &i_to_common_handle(handle),
+            )
+        } else {
+            encode_row_key(schema.table_id, handle as i64)
+        };
+        [keyspace_prefix(KEYSPACE_ID), row].concat()
+    };
+    let mut range = tipb::KeyRange::default();
+    range.set_low(key(1));
+    range.set_high(key(3));
+    let early = [HANDLE_COL_ID as i64, VERSION_COL_ID as i64, 2];
+    // Two decoded values fit exactly at 16 bytes and exceed 15 by one.
+    // The visible version follows several refills and precedes two older puts.
+    for budget in [16, 15] {
+        let mut reader = CloudColumnarReader::new(
+            engine.fs.get_runtime().handle().clone(),
+            shard.new_snap_access(),
+            IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+            schema.table_id,
+            vec![range.clone()],
+            &schema.columns,
+            &TableScanCtx::new(tipb::Executor::default(), vec![]),
+            None,
+            None,
+            301,
+        )
+        .unwrap();
+        assert!(
+            reader
+                .ffi_is_late_materialization_supported(&early)
+                .unwrap()
+        );
+        let next = |reader: &mut CloudColumnarReader| {
+            COLUMNAR_READ_COLUMN_BYTES.sync_scope(budget, || {
+                reader.ffi_read_early_block(8192, &early).unwrap()
+            })
+        };
+        for (file_index, physical_row_idx, handle, version) in
+            [(0, 5, 1_i64, 300_u64), (1, 0, 2, 150)]
+        {
+            let (id, count, _) = next(&mut reader).unwrap();
+            assert_eq!(count, 1);
+            let batch = reader.pending_hybrid_batch_for_test().unwrap();
+            assert_eq!(
+                batch.refs,
+                [MaterializationRef::L2Deferred {
+                    l2_reader_id: 0,
+                    file_index,
+                    physical_row_idx,
+                }]
+            );
+            assert_eq!(
+                batch.early.handles.get_not_null_value(0),
+                rollover_handle(common_handle, handle)
+            );
+            assert_eq!(batch.early.versions.get_version(0), version);
+            assert_eq!(
+                reader.ffi_read_early_column(id, 2).unwrap(),
+                [&[0, 8][..], &version.to_le_bytes()].concat()
+            );
+            assert_eq!(
+                reader
+                    .ffi_materialize_selected(id, LateMaterializationSelection::All)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                reader.ffi_read_late_column(id, 1).unwrap(),
+                [&[0][..], &handle.to_le_bytes()].concat()
+            );
+            reader.ffi_finish_materialized_block(id).unwrap();
+        }
+        assert!(next(&mut reader).is_none());
+        assert_eq!(reader.runtime_stats().mvcc_input_rows, rows.len() as u64);
+    }
+}
+
+#[rstest::rstest]
+#[case::integer(false)]
+#[case::common(true)]
 fn test_columnar_l1_rollover_retries_oversized_handle_after_gc(#[case] common_handle: bool) {
     use crate::table::columnar::{
         COLUMNAR_FILE_SIZE_LIMIT, COLUMNAR_READ_COLUMN_BYTES, ColumnarTableReader,

@@ -5391,6 +5391,11 @@ impl CloudColumnarReader {
     }
 
     #[cfg(test)]
+    pub(crate) fn pending_hybrid_batch_for_test(&self) -> Option<&HybridBatch> {
+        self.pending_lm_batch.as_ref()?.hybrid.as_ref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn hybrid_early_column_ids_is_some_for_test(&self) -> bool {
         self.hybrid_early_column_ids.is_some()
     }

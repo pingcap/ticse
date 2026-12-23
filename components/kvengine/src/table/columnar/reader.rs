@@ -113,6 +113,24 @@ fn fitting_rows(
     Ok(fit)
 }
 
+// Even bounded source blocks can overflow when merged. Find the common
+// prefix before appending any column or advancing the heap cursor.
+fn fitting_merge_rows<'a>(
+    columns: impl Iterator<Item = (&'a ColumnBuffer, &'a ColumnBuffer)>,
+    start: usize,
+    mut rows: usize,
+) -> table::Result<usize> {
+    for (to, from) in columns {
+        if to.fixed_size == 0 {
+            rows = fitting_rows(to, rows, |n| from.variable_data_size(start, start + n))?;
+            if rows == 0 {
+                break;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -2610,24 +2628,15 @@ impl ColumnarReader for ColumnarMergeReader {
                 return Ok(read_row);
             }
             let first = &mut self.heap[0];
-            let mut remain = min(
+            let remain = min(
                 limit - read_row,
                 self.first_batch_end_row_idx - first.row_idx,
             );
-
-            // Even bounded source blocks can overflow when merged. Keep the
-            // unconsumed suffix at the heap head for the next read.
-            for (to, from) in std::iter::once((&block.handles, &first.block.handles))
-                .chain(block.columns.iter().zip(&first.block.columns))
-            {
-                if to.fixed_size == 0 {
-                    remain = fitting_rows(to, remain, |n| {
-                        from.variable_data_size(first.row_idx, first.row_idx + n)
-                    })?;
-                    if remain == 0 {
-                        return Ok(read_row);
-                    }
-                }
+            let columns = std::iter::once((&block.handles, &first.block.handles))
+                .chain(block.columns.iter().zip(&first.block.columns));
+            let remain = fitting_merge_rows(columns, first.row_idx, remain)?;
+            if remain == 0 {
+                return Ok(read_row);
             }
             block.append(&first.block, first.row_idx, first.row_idx + remain);
             first.row_idx += remain;
@@ -2968,6 +2977,20 @@ impl HybridMergeReader {
         while rows < limit && !self.heap.is_empty() {
             let first = &mut self.heap[0];
             let remain = min(limit - rows, self.first_batch_end_row_idx - first.row_idx);
+            // Deferred rows add only a physical reference alongside the
+            // early columns. Eager rows also consume space in each sidecar.
+            let late = if first.is_eager() {
+                first.eager_late.as_slice()
+            } else {
+                &[]
+            };
+            let columns = std::iter::once((&batch.early.handles, &first.early.handles))
+                .chain(batch.early.columns.iter().zip(&first.early.columns))
+                .chain(batch.eager_late.iter().zip(late));
+            let remain = fitting_merge_rows(columns, first.row_idx, remain)?;
+            if remain == 0 {
+                break;
+            }
             if first.is_eager() {
                 batch.append_eager(
                     &first.early,
@@ -7684,6 +7707,95 @@ pub mod tests {
         ];
         let mut rejected = ColumnBuffer::new_from_col_info(schema.find_column_by_id(2).unwrap());
         block_on(accessor.read_selected(&duplicate_slots, &mut rejected)).unwrap_err();
+    }
+
+    #[rstest]
+    #[case::exact_sidecar(false, 4, &[3, 2, 1])]
+    #[case::one_byte_over(false, 3, &[2, 1, 1, 1, 1])]
+    #[case::wide_value(false, 1, &[2, 1, 1, 1, 1])]
+    #[case::common_handle(true, 16, &[2, 2, 2])]
+    fn test_hybrid_read_byte_budget_mixed_sources(
+        #[case] common: bool,
+        #[case] budget: usize,
+        #[case] batches: &[usize],
+    ) {
+        let full = new_schema(1, common);
+        let early = Schema::new(
+            full.to_schema_buf()
+                .retain_columns(|c| c.get_column_id() != 2),
+        );
+        let late = full.find_column_by_id(2).unwrap().clone();
+        let file = |start, end, level| {
+            open_lookup_file(build_columnar_file_from_block(
+                1 + start as u64,
+                &full,
+                &build_clean_block(&full, start, end, 100),
+                2,
+                level,
+            ))
+        };
+        // Row 0 is deferred. The two eager files share a sidecar, so a
+        // prefix of the second file can fit after the first file's row.
+        let files = vec![file(0, 1, 2)];
+        let mut sources = vec![HybridSourceReader::L2 {
+            reader: ColumnarConcatReader::new(&files, early.clone(), None, None),
+            l2_reader_id: 0,
+        }];
+        for eager in [file(1, 2, 1), file(2, 6, 1)] {
+            sources.push(HybridSourceReader::Eager(Box::new(
+                ColumnarTableReader::new(&eager, full.clone(), None, None).unwrap(),
+            )));
+        }
+        let mut reader =
+            HybridMergeReader::new(early.clone(), full.clone(), vec![late.clone()], sources);
+        let mut batch = HybridBatch::new(
+            Block::new(&early),
+            vec![ColumnBuffer::new_from_col_info(&late)],
+        );
+        block_on(COLUMNAR_READ_COLUMN_BYTES.scope(budget, async {
+            reader.seek(&[]).await.unwrap();
+            let mut start = 0;
+            for &count in batches {
+                assert_eq!(reader.read(&mut batch, 64).await.unwrap(), count);
+                let plan = batch.build_materialization_plan(&vec![1; count]).unwrap();
+                let (values, _) = batch
+                    .materialize_selected_late_column(
+                        &plan,
+                        0,
+                        2,
+                        &full,
+                        std::slice::from_ref(&files),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let mut eager_row_idx = 0;
+                for i in 0..count {
+                    let row = start + i;
+                    let expected = if row == 0 {
+                        MaterializationRef::L2Deferred {
+                            l2_reader_id: 0,
+                            file_index: 0,
+                            physical_row_idx: 0,
+                        }
+                    } else {
+                        let reference = MaterializationRef::Eager { eager_row_idx };
+                        eager_row_idx += 1;
+                        reference
+                    };
+                    assert_eq!(batch.refs[i], expected);
+                    assert_eq!(
+                        batch.early.columns[0].get_not_null_value(i),
+                        (row as i64).to_le_bytes()
+                    );
+                    assert_eq!(values.get_not_null_value(i), format!("v{row}").as_bytes());
+                }
+                assert_eq!(batch.eager_late[0].length(), eager_row_idx as usize);
+                start += count;
+            }
+            assert_eq!(start, 6);
+            assert_eq!(reader.read(&mut batch, 64).await.unwrap(), 0);
+        }));
     }
 
     #[test]
