@@ -25,6 +25,7 @@ const QUEUE_FLOOR: i64 = SEGMENT_SIZE * 256;
 
 #[test]
 fn test_ia_keyspace_ratios_isolate_cache_and_survive_restart() {
+    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_ia_keyspace_ratios");
     let mut cluster = new_isolated_cluster(node_id, &dfs_config);
@@ -156,8 +157,8 @@ fn new_isolated_cluster(node_id: u16, dfs_config: &kvengine::dfs::DFSConfig) -> 
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
-        // Admit remote reads directly into the main queue and its disk store.
-        conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(0));
+        // 26.9 requires a nonzero small queue. Repeated reads warm the disk queue.
+        conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(16));
         conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(1024));
         conf.kvengine.ia.dynamic_capacity = true;
         conf.kvengine.ia.keyspace_isolation = true;

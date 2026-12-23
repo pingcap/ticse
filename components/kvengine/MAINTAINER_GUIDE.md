@@ -1702,6 +1702,8 @@ Why:
   ratio, with a one-segment minimum so it always makes progress. Repeated
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
+- On 26.9, IA startup requires both `mem-cap` and `disk-cap` to be nonzero.
+  Enabling keyspace isolation does not override this requirement.
 - `keyspace-isolation` (restart-only, default off; takes effect only with
   `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
   gives each keyspace its own main queue; the small queue stays shared and is

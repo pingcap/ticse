@@ -1851,16 +1851,20 @@ fn test_keyspace_ia_columnar_segment_survives_restart() {
                 manager
                     .notify_data_sizes(&engine.collect_store_usage_stats(), 0, 0)
                     .unwrap();
-                dfs.get_runtime()
-                    .block_on(manager.get_segment_handle(
-                        ident,
-                        FileType::Columnar,
-                        keyspace,
-                        None,
-                        false,
-                        true,
-                    ))
-                    .unwrap();
+                // Cycle two segments through the one-segment memory queue so a
+                // reread can promote the first segment to disk on 26.9.
+                for segment in [ident, FileSegmentIdent::new(ident.file_id, 64, 128)] {
+                    dfs.get_runtime()
+                        .block_on(manager.get_segment_handle(
+                            segment,
+                            FileType::Columnar,
+                            keyspace,
+                            None,
+                            false,
+                            true,
+                        ))
+                        .unwrap();
+                }
                 stored_segments(&cluster, node).get(&ident) == Some(&keyspace)
             },
             20,
@@ -1975,7 +1979,7 @@ fn prepare_columnar_cluster_with_ia(
     let mut cluster = ServerCluster::new(vec![node_id], move |_, conf| {
         conf.kvengine.ia.keyspace_isolation = keyspace_isolation;
         if keyspace_isolation {
-            conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(0));
+            conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize(64));
             conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(64));
         }
         conf.kvengine

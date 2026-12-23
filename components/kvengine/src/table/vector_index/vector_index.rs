@@ -1555,7 +1555,10 @@ mod tests {
                 ia_file::{IaFile, IaFileInner},
                 util::IaManagerOptionsBuilder,
             },
-            table::file::{File, InMemFile},
+            table::{
+                Error,
+                file::{File, InMemFile},
+            },
             test_engine::new_test_engine_opt,
         };
 
@@ -1589,14 +1592,20 @@ mod tests {
             let mut buf = vec![0; footer.len()];
             inner.read_at(&mut buf, 4).unwrap();
             assert_eq!(buf, footer);
-            assert!(inner.read(3, 1).is_err());
-            assert!(inner.read(inner.size(), 1).is_err());
-            assert!(inner.mmap().is_err());
-            assert!(inner.mmap2().is_err());
-            assert!(block_on(inner.mmap_async()).is_err());
-            assert!(block_on(inner.mmap_range(0, 4)).is_err());
-            assert!(inner.get_segment_ident(0).is_err());
-            assert!(inner.get_remote_segments(&[(0, 4)]).is_err());
+            assert!(matches!(inner.read(3, 1), Err(Error::IaMgr(_))));
+            assert!(matches!(inner.read(inner.size(), 1), Err(Error::IaMgr(_))));
+            assert!(matches!(inner.mmap(), Err(Error::IaMgr(_))));
+            assert!(matches!(inner.mmap2(), Err(Error::IaMgr(_))));
+            assert!(matches!(block_on(inner.mmap_async()), Err(Error::IaMgr(_))));
+            assert!(matches!(
+                block_on(inner.mmap_range(0, 4)),
+                Err(Error::IaMgr(_))
+            ));
+            assert!(matches!(inner.get_segment_ident(0), Err(Error::IaMgr(_))));
+            assert!(matches!(
+                inner.get_remote_segments(&[(0, 4)]),
+                Err(Error::IaMgr(_))
+            ));
             assert!(inner.as_any().is::<IaFileInner>());
         }
     }

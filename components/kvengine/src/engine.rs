@@ -2351,6 +2351,26 @@ mod tests {
     }
 
     #[test]
+    fn test_ia_keyspace_isolation_requires_memory_and_disk_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(dfs::InMemFs::new());
+        let capacity = 16_u64 << 20;
+        for (memory, disk) in [(0, capacity), (capacity, 0), (capacity, capacity)] {
+            let mut opts = Options::default();
+            opts.local_dirs = vec![dir.path().to_path_buf()];
+            opts.ia.dynamic_capacity = true;
+            opts.ia.keyspace_isolation = true;
+            opts.ia.mem_cap = memory.into();
+            opts.ia.disk_cap = disk.into();
+            let ctx = create_ia_ctx(Arc::new(opts), fs.clone(), FdCache::new(16));
+            assert_eq!(ctx.is_enabled(), memory > 0 && disk > 0);
+            if let IaCtx::Enabled(manager, _) = ctx {
+                assert!(manager.keyspace_isolation_enabled());
+            }
+        }
+    }
+
+    #[test]
     fn test_parse_file_id_from_path_supports_blob() {
         assert_eq!(
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
