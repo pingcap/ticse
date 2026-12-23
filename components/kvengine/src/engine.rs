@@ -2550,9 +2550,9 @@ mod tests {
         // the worker never waits long enough for its timeout.
         let shared = CfTable::new();
         let released = Arc::downgrade(&shared.core);
+        // The second handle keeps the table shared until the worker has stored it.
         free_tx.send(FreeMemMsg::FreeMem(shared.clone())).unwrap();
-        free_tx.send(FreeMemMsg::FreeMem(CfTable::new())).unwrap();
-        drop(shared);
+        free_tx.send(FreeMemMsg::FreeMem(shared)).unwrap();
         let start_time = Instant::now_coarse();
         while released.strong_count() > 0 {
             assert!(
