@@ -727,7 +727,7 @@ mod tests {
             Some(ResolutionError::CriticalConfig)
         );
         tikv::config::persist_config(&resolved.config).unwrap();
-        assert!(context.resolve(&text).is_ok());
+        context.resolve(&text).unwrap();
 
         // Numeric startup helpers reuse the fixed process resource readers.
         assert_eq!(
