@@ -595,7 +595,7 @@ fn rollover_handle(common_handle: bool, handle: i64) -> Vec<u8> {
 
 fn setup_l1_rollover(
     common_handle: bool,
-    rows: &[(i64, u64, bool)],
+    inputs: &[&[(i64, u64, bool)]],
 ) -> (TestEngine, Arc<crate::Shard>, Schema) {
     use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
 
@@ -622,23 +622,27 @@ fn setup_l1_rollover(
     let schema_file =
         SchemaFile::open(put_file(allocate_id(), schema_data, FileType::Schema)).unwrap();
 
-    let mut block = Block::new(&schema);
-    for &(handle, version, delete) in rows {
-        block
-            .handles
-            .push_value(&rollover_handle(common_handle, handle));
-        block.versions.push_version(version, delete);
-        block.columns[0].push_value(&handle.to_le_bytes());
-        block.columns[1].push_value(b"v");
-    }
-    let file_id = allocate_id();
-    let mut table = ColumnarTableBuilder::new(schema.clone(), Default::default(), None, file_id, 1);
-    assert_eq!(table.append_block(&block, 0).unwrap(), rows.len());
-    let mut file = ColumnarFileBuilder::new(file_id, Some(10.into()), None);
-    file.add_table(table).unwrap();
-    let l1 = put_file(file_id, file.build().unwrap().0, FileType::Columnar);
     let mut levels = ColumnarLevels::new();
-    levels.add_file(1, ColumnarFile::open(l1, None, Default::default()).unwrap());
+    for (index, &rows) in inputs.iter().enumerate() {
+        let mut block = Block::new(&schema);
+        for &(handle, version, delete) in rows {
+            block
+                .handles
+                .push_value(&rollover_handle(common_handle, handle));
+            block.versions.push_version(version, delete);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            block.columns[1].push_value(&version.to_le_bytes());
+        }
+        let file_id = allocate_id();
+        let mut table =
+            ColumnarTableBuilder::new(schema.clone(), Default::default(), None, file_id, 1);
+        assert_eq!(table.append_block(&block, 0).unwrap(), rows.len());
+        let snap_version = (inputs.len() - index) as u64;
+        let mut file = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
+        file.add_table(table).unwrap();
+        let l1 = put_file(file_id, file.build().unwrap().0, FileType::Columnar);
+        levels.add_file(1, ColumnarFile::open(l1, None, Default::default()).unwrap());
+    }
     let mut data = ShardDataBuilder::new(shard.get_data());
     data.set_schema(10, 0, Some(schema_file));
     data.set_columnar_table_ids(vec![table_id]);
@@ -674,7 +678,7 @@ fn test_columnar_l1_rollover_keeps_handle_versions_together(#[case] common_handl
         (4, 50, false),
         (5, 100, true),
     ];
-    let (engine, shard, schema) = setup_l1_rollover(common_handle, &rows);
+    let (engine, shard, schema) = setup_l1_rollover(common_handle, &[&rows]);
     let mut block = Block::new(&schema);
     let cs = block_on(engine.trigger_columnar_l1_compaction(&shard))
         .unwrap()
@@ -716,16 +720,23 @@ fn test_columnar_l1_rollover_keeps_handle_versions_together(#[case] common_handl
     }
 }
 
-#[test]
-fn test_columnar_l1_rollover_retries_oversized_handle_after_gc() {
-    use crate::table::columnar::{COLUMNAR_FILE_SIZE_LIMIT, ColumnarTableReader};
+#[rstest::rstest]
+#[case::integer(false)]
+#[case::common(true)]
+fn test_columnar_l1_rollover_retries_oversized_handle_after_gc(#[case] common_handle: bool) {
+    use crate::table::columnar::{
+        COLUMNAR_FILE_SIZE_LIMIT, COLUMNAR_READ_COLUMN_BYTES, ColumnarTableReader,
+    };
 
     let rows: Vec<_> = (1..=64).rev().map(|v| (1, v * 100, false)).collect();
-    let (engine, shard, schema) = setup_l1_rollover(false, &rows);
+    let (engine, shard, schema) = setup_l1_rollover(common_handle, &[&rows[..31], &rows[31..]]);
     let compact = |limit| {
-        block_on(
+        // Two decoded payloads exceed the budget by one byte, including
+        // when the next version comes from the second L1 file.
+        block_on(COLUMNAR_READ_COLUMN_BYTES.scope(
+            15,
             COLUMNAR_FILE_SIZE_LIMIT.scope(limit, engine.trigger_columnar_l1_compaction(&shard)),
-        )
+        ))
         .unwrap()
     };
     // Measure the output so exact fit is independent of LZ4. Use enough
@@ -739,6 +750,20 @@ fn test_columnar_l1_rollover_retries_oversized_handle_after_gc() {
     let packs = file.get_meta_offset() as usize;
     let offsets = &file.get_table(schema.table_id).columns[&2].pack_offsets;
     let var_bytes = (offsets.end_offset().0 - offsets.get(0).0) as usize;
+    let mut reader = ColumnarTableReader::new(file, schema.clone(), None, None).unwrap();
+    block_on(reader.seek(&[])).unwrap();
+    let mut block = Block::new(&schema);
+    assert_eq!(
+        block_on(reader.read(&mut block, usize::MAX)).unwrap(),
+        rows.len()
+    );
+    for (i, &(_, version, _)) in rows.iter().enumerate() {
+        assert_eq!(block.versions.get_version(i), version);
+        assert_eq!(
+            block.columns[1].get_not_null_value(i),
+            version.to_le_bytes()
+        );
+    }
     compact(size).unwrap();
 
     // Fail during variable pack accumulation, buffered column flush, and
@@ -773,8 +798,15 @@ fn test_columnar_l1_rollover_retries_oversized_handle_after_gc() {
     block_on(reader.seek(&[])).unwrap();
     let mut block = Block::new(&schema);
     assert_eq!(block_on(reader.read(&mut block, usize::MAX)).unwrap(), 1);
-    assert_eq!(block.handles.get_int_handle_value(0), 1);
+    assert_eq!(
+        block.handles.get_not_null_value(0),
+        rollover_handle(common_handle, 1)
+    );
     assert_eq!(block.versions.get_version(0), rows[0].1);
+    assert_eq!(
+        block.columns[1].get_not_null_value(0),
+        rows[0].1.to_le_bytes()
+    );
 }
 
 #[test]

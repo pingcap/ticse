@@ -81,6 +81,38 @@ use crate::{
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static COLUMNAR_READ_COLUMN_BYTES: usize;
+}
+
+// Offsets in a block refer to decoded bytes in one variable-width column.
+// Use the signed LZ4 decoded length as a soft budget. A single value may
+// exceed the budget, but must always fit the u32 offset in an empty block.
+fn fitting_rows(
+    to: &ColumnBuffer,
+    rows: usize,
+    prefix_bytes: impl Fn(usize) -> usize,
+) -> table::Result<usize> {
+    let budget = i32::MAX as usize;
+    #[cfg(test)]
+    let budget = COLUMNAR_READ_COLUMN_BYTES
+        .try_with(|&n| n)
+        .unwrap_or(budget);
+    let available = budget.saturating_sub(to.data_size());
+    if prefix_bytes(rows) <= available {
+        return Ok(rows);
+    }
+    let fit = search(rows, |i| prefix_bytes(i + 1) > available);
+    if fit == 0 && to.length() == 0 {
+        if prefix_bytes(1) > u32::MAX as usize {
+            return Err(table::Error::FormatLimitExceeded);
+        }
+        return Ok(1);
+    }
+    Ok(fit)
+}
+
 pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +376,11 @@ impl ColumnarTableReader {
             .saturating_sub(self.version_reader.row_idx_in_pack)
     }
 
+    fn has_remaining_rows(&self) -> bool {
+        self.version_reader.pack_row_start + self.version_reader.row_idx_in_pack
+            < self.table_meta.version_column.rows()
+    }
+
     /// Reads normal early columns and returns a physical row reference for each
     /// appended row. The references are derived from the version reader, whose
     /// pack boundaries define the row namespace shared by every column.
@@ -368,17 +405,39 @@ impl ColumnarTableReader {
         // including handle column if it is common handle.
         let mut total_read_row = 0;
         while total_read_row < limit {
-            if !self.version_reader.valid() {
+            if !self.version_reader.valid() || !self.has_remaining_rows() {
                 break;
             }
             let physical_row_start =
                 self.version_reader.pack_row_start + self.version_reader.row_idx_in_pack;
+            let mut batch = limit - total_read_row;
+            // Let the version reader skip a filtered pack without loading its
+            // values. Otherwise, plan a common prefix before advancing any row.
+            let skipping = self
+                .version_reader
+                .packs_filter
+                .as_ref()
+                .is_some_and(|filter| {
+                    self.remaining_rows_in_current_pack() == 0
+                        && filter.get(self.version_reader.pack_idx() + 1)
+                            == Some(&FilterOpResult::None)
+                });
+            if !skipping {
+                for (reader, to) in std::iter::once((&mut self.handle_reader, &block.handles))
+                    .chain(self.columns_readers.iter_mut().zip(&block.columns))
+                {
+                    if to.fixed_size == 0 {
+                        batch = reader.fitting_rows_in_pack(to, batch).await?;
+                        if batch == 0 {
+                            return Ok(total_read_row);
+                        }
+                    }
+                }
+            }
             // If the pack is skipped, the read will return ASAP, in this case we should
             // continue to read if total_read_row is less than limit.
-            let (read_row, is_skipped, row_idx) = self
-                .version_reader
-                .read(&mut block.versions, limit - total_read_row)
-                .await?;
+            let (read_row, is_skipped, row_idx) =
+                self.version_reader.read(&mut block.versions, batch).await?;
             if is_skipped {
                 let (handle_read_row, handle_is_skipped, ..) = self
                     .handle_reader
@@ -457,7 +516,9 @@ impl ColumnarTableReader {
                     Self::append_physical_rows(physical_rows, physical_row_start, read_row)?;
                 }
                 total_read_row += read_row;
-                return Ok(total_read_row);
+                if read_row < batch {
+                    break;
+                }
             }
         }
         Ok(total_read_row)
@@ -622,6 +683,29 @@ impl ColumnarColumnReader {
 
     pub(crate) fn tag(&self) -> &str {
         &self.tag
+    }
+
+    async fn fitting_rows_in_pack(
+        &mut self,
+        to: &ColumnBuffer,
+        rows: usize,
+    ) -> table::Result<usize> {
+        if self.is_default_val {
+            let width = self.default_val.as_ref().map_or(0, Vec::len);
+            return fitting_rows(to, rows, |n| n.saturating_mul(width));
+        }
+        if self.row_idx_in_pack == self.pack_buffer.length() {
+            self.load_pack(self.pack_idx + 1).await?;
+            self.row_idx_in_pack = 0;
+        }
+        let start = self.row_idx_in_pack;
+        let remaining = self.pack_buffer.length() - start;
+        if remaining == 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        fitting_rows(to, min(rows, remaining), |n| {
+            self.pack_buffer.variable_data_size(start, start + n)
+        })
     }
 
     pub(crate) async fn read(
@@ -2526,11 +2610,25 @@ impl ColumnarReader for ColumnarMergeReader {
                 return Ok(read_row);
             }
             let first = &mut self.heap[0];
-            let remain = min(
+            let mut remain = min(
                 limit - read_row,
                 self.first_batch_end_row_idx - first.row_idx,
             );
 
+            // Even bounded source blocks can overflow when merged. Keep the
+            // unconsumed suffix at the heap head for the next read.
+            for (to, from) in std::iter::once((&block.handles, &first.block.handles))
+                .chain(block.columns.iter().zip(&first.block.columns))
+            {
+                if to.fixed_size == 0 {
+                    remain = fitting_rows(to, remain, |n| {
+                        from.variable_data_size(first.row_idx, first.row_idx + n)
+                    })?;
+                    if remain == 0 {
+                        return Ok(read_row);
+                    }
+                }
+            }
             block.append(&first.block, first.row_idx, first.row_idx + remain);
             first.row_idx += remain;
             read_row += remain;
@@ -4074,9 +4172,13 @@ impl ColumnarConcatReader {
                 let reader = self.reader.as_mut().ok_or_else(|| {
                     table::Error::Other("L2 concat reader has no current file reader".to_string())
                 })?;
-                reader
+                let count = reader
                     .read_with_physical_rows(block, &mut physical_rows, limit - read_rows)
-                    .await?
+                    .await?;
+                if count == 0 && reader.has_remaining_rows() {
+                    break;
+                }
+                count
             };
             if cnt == 0 {
                 self.take_current_reader_runtime_stats();
@@ -4155,7 +4257,12 @@ impl ColumnarReader for ColumnarConcatReader {
         while self.idx < self.files.len() && read_rows < limit {
             let cnt = {
                 let reader = self.reader.as_mut().unwrap();
-                reader.read(block, limit - read_rows).await?
+                let count = reader.read(block, limit - read_rows).await?;
+                // The previous file may have used the remaining byte budget.
+                if count == 0 && reader.has_remaining_rows() {
+                    break;
+                }
+                count
             };
             if cnt == 0 {
                 self.take_current_reader_runtime_stats();
@@ -6486,6 +6593,81 @@ pub mod tests {
 
     fn open_lookup_file(file: Arc<dyn File>) -> ColumnarFile {
         ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap()
+    }
+
+    #[test]
+    fn test_columnar_read_byte_budget_for_wide_versions() {
+        // 8,192 decoded values would put the last offset at 2^32. Compute
+        // the prefix lengths without allocating the payload.
+        let column = ColumnBuffer::new(2, 0, true);
+        let width = 512 * 1024;
+        let rows = fitting_rows(&column, 8192, |n| n * width).unwrap();
+        assert_eq!(rows, 4095);
+        assert_eq!(fitting_rows(&column, 1, |_| u32::MAX as usize).unwrap(), 1);
+        assert!(matches!(
+            fitting_rows(&column, 1, |_| u32::MAX as usize + 1),
+            Err(table::Error::FormatLimitExceeded)
+        ));
+    }
+
+    #[rstest]
+    #[case::exact_payload(false, 4, 2)]
+    #[case::one_byte_over(false, 3, 1)]
+    #[case::wide_value(false, 1, 1)]
+    #[case::common_handle(true, 16, 2)]
+    fn test_columnar_read_byte_budget(
+        #[case] common: bool,
+        #[case] budget: usize,
+        #[case] batch: usize,
+    ) {
+        let schema = new_schema(1, common);
+        // Each file has three rows, so the second two-row read crosses files.
+        // Only the variable user column has a pack boundary at every row.
+        let files = [0, 3].map(|start| {
+            open_lookup_file(build_columnar_file_from_block_with_options(
+                start as u64 + 1,
+                &schema,
+                &build_clean_block(&schema, start, start + 3, 100),
+                ColumnarTableBuildOptions {
+                    pack_max_size: 1,
+                    ..Default::default()
+                },
+                1,
+            ))
+        });
+        block_on(COLUMNAR_READ_COLUMN_BYTES.scope(budget, async {
+            let readers = files
+                .iter()
+                .map(|file| {
+                    Box::new(ColumnarTableReader::new(file, schema.clone(), None, None).unwrap())
+                        as Box<dyn ColumnarReader>
+                })
+                .collect();
+            let mut merge = ColumnarMergeReader::new(schema.clone(), readers);
+            let mut concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+            for reader in [&mut merge as &mut dyn ColumnarReader, &mut concat] {
+                reader.seek(&[]).await.unwrap();
+                let mut block = Block::new(&schema);
+                for start in (0..6).step_by(batch) {
+                    block.reset();
+                    assert_eq!(reader.read(&mut block, 8).await.unwrap(), batch);
+                    assert_eq!(block.length(), batch);
+                    for i in 0..batch {
+                        let row = start + i;
+                        assert_eq!(
+                            block.columns[0].get_not_null_value(i),
+                            (row as i64).to_le_bytes()
+                        );
+                        assert_eq!(
+                            block.columns[1].get_not_null_value(i),
+                            format!("v{row}").as_bytes()
+                        );
+                    }
+                }
+                block.reset();
+                assert_eq!(reader.read(&mut block, 8).await.unwrap(), 0);
+            }
+        }));
     }
 
     #[test]
