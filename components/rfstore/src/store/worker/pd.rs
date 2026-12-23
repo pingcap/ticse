@@ -2354,6 +2354,11 @@ impl PdRunner {
                 );
 
             stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
+            if let Some(transfer) = &self.kv.cache_transfer {
+                transfer.update_reported_read_peers(
+                    stats.get_peer_stats().iter().map(|peer| peer.region_id),
+                );
+            }
         }
 
         let (capacity, used_size, available) = if store_info.is_some() {

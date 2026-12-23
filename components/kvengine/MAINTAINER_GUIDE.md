@@ -2037,6 +2037,12 @@ Temporary writers and independent IA eviction need separate protection. See
   detached on cache insertion so a block cannot pin an entire SST; cache-bypass
   reads retain the original backing. Current and old-version blocks use the
   same loading path with their respective section boundaries.
+- [Voluntary leader prefetch](src/cache_transfer.rs) samples Get and BatchGet
+  keys independently of Store heartbeats. At transfer time, the source sends
+  up to eight recent keys only for Regions on its latest read-hot list. The
+  list expires after two heartbeat intervals. The successor resolves the hints
+  against its own live WRITE_CF L1+ files. Speculative readers pin local backing
+  and fill a private buffer so foreground misses can proceed independently.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
@@ -2077,6 +2083,13 @@ Why:
 
 - Throttling prevents memory spikes and reduces tail latency;
 - Avoids compaction backlog explosions during heavy writes.
+
+Leader-transfer prefetch admits Regions against one Store budget before spawning
+workers. Workers recheck the cache after taking their turn and after each
+credit wait, reusing foreground fills before charging for I/O. Each local file
+read costs at least 64 KiB. Cache hits and memory-backed SSTs are free.
+Waiting for credit extends the work deadline. Shutdown wakes waiting workers.
+A single read may exceed a full bucket and subsequent reads repay its cost.
 
 ### 25.2 DFS Load Limiter
 

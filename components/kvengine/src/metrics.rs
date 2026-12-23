@@ -170,6 +170,32 @@ make_auto_flush_static_metric! {
 }
 
 lazy_static! {
+    pub static ref LEADER_CACHE_BUDGET_SKIPPED: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_leader_cache_budget_skipped_total",
+        "Region prefetches skipped at budget admission",
+        &["reason"]
+    )
+    .unwrap();
+    pub static ref LEADER_CACHE_READ_BYTES: IntCounter = register_int_counter!(
+        "kv_engine_leader_cache_read_bytes_total",
+        "Local SST file bytes requested by leader-transfer prefetch"
+    )
+    .unwrap();
+    pub static ref LEADER_CACHE_READ_ERRORS: IntCounter = register_int_counter!(
+        "kv_engine_leader_cache_read_errors_total",
+        "SST read or decode errors during leader-transfer prefetch"
+    )
+    .unwrap();
+    pub static ref LEADER_CACHE_PUBLISHED_SIZE: HistogramVec = register_histogram_vec!(
+        "kv_engine_leader_cache_published_bytes",
+        "Size of leader prefetch entries confirmed resident immediately after insertion",
+        &["kind"],
+        exponential_buckets(128.0, 4.0, 8).unwrap()
+    )
+    .unwrap();
+}
+
+lazy_static! {
     pub static ref ENGINE_APPLY_CHANGE_SET_VEC: IntCounterVec = register_int_counter_vec!(
         "kvengine_apply_change_set_total",
         "Total number of kvengine apply change set.",

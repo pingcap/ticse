@@ -290,6 +290,11 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
+    /// Store-wide bytes per second for local point prefetch on leader transfer.
+    /// Zero disables both sampling and prefetch. Takes effect on restart.
+    #[online_config(skip)]
+    pub leader_transfer_cache_read_bandwidth: ReadableSize,
+
     /// Additional data directories in file hash order, after the primary dir.
     #[online_config(skip)]
     pub extra_dirs: Vec<String>,
@@ -368,6 +373,7 @@ impl Default for Config {
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
+            leader_transfer_cache_read_bandwidth: ReadableSize(0),
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             meta_pack: MetaPackConfig::default(),
@@ -517,6 +523,20 @@ mod tests {
         assert_eq!(
             Config::default().remote_coprocessor_topn_max_pushdown_rows,
             DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
+        );
+    }
+
+    #[test]
+    fn test_handoff_bandwidth_defaults_to_disabled() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"leader-transfer-cache-read-bandwidth":"12MiB"}"#).unwrap();
+        assert_eq!(
+            Config::default().leader_transfer_cache_read_bandwidth,
+            ReadableSize(0)
+        );
+        assert_eq!(
+            cfg.leader_transfer_cache_read_bandwidth,
+            ReadableSize::mb(12)
         );
     }
 

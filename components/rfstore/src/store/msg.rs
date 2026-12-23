@@ -101,7 +101,7 @@ impl PeerMsg {
         match self {
             PeerMsg::RaftMessage(msg) => {
                 let entries = msg.get_message().get_entries();
-                let mut size = 0;
+                let mut size = msg.extra_ctx.len();
                 for entry in entries {
                     size += entry.data.len();
                 }

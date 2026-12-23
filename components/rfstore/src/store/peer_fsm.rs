@@ -493,6 +493,7 @@ impl PeerFsm {
 
     #[inline]
     pub fn stop(&mut self) {
+        self.peer.transfer_target = None;
         self.peer.clear_cold_state_for_removal();
         self.cold_leader_probe_task = None;
         self.stopped = true;
@@ -1430,22 +1431,25 @@ impl<'a> PeerMsgHandler<'a> {
         if self.fsm.stopped {}
     }
 
-    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
+    fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message, extra: Vec<u8>) {
+        let peer = &self.fsm.peer;
         // log_term is set by original leader, represents the term last log is written
         // in, which should be equal to the original leader's term.
-        if msg.get_log_term() != self.fsm.peer.term() {
+        if msg.get_log_term() != peer.term() {
             return;
         }
-        if self.fsm.peer.is_leader() {
-            let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
-                Some(p) => p,
-                None => return,
-            };
-            match self
-                .fsm
-                .peer
-                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
+        if peer.is_leader() {
+            if !peer
+                .transfer_target
+                .as_ref()
+                .is_some_and(|t| t.accepts(msg))
             {
+                return;
+            }
+            let Some(from) = peer.get_peer_from_cache(msg.get_from()) else {
+                return;
+            };
+            match peer.ready_to_transfer_leader(self.ctx, msg.get_index(), &from) {
                 Some(reason) => {
                     info!(
                         "reject to transfer leader";
@@ -1498,7 +1502,7 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+            self.fsm.peer.execute_transfer_leader(self.ctx, msg, extra);
         }
     }
 
@@ -1712,7 +1716,10 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg_type == MessageType::MsgTransferLeader {
-            self.on_transfer_leader_msg(msg.get_message());
+            if msg.get_region_epoch() == self.fsm.peer.region().get_region_epoch() {
+                let extra = msg.take_extra_ctx();
+                self.on_transfer_leader_msg(msg.get_message(), extra);
+            }
             Ok(())
         } else {
             // This can be a message that sent when it's still a follower. Nevertheless,

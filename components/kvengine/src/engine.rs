@@ -42,6 +42,7 @@ use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
+    cache_transfer::CacheTransfer,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
@@ -154,6 +155,12 @@ impl Engine {
             max_capacity as u64,
             opts.table_builder_options.block_size,
         );
+        let cache_transfer = match cache {
+            BlockCache::None => None,
+            BlockCache::Quick(_) => {
+                CacheTransfer::new(config.leader_transfer_cache_read_bandwidth.0)
+            }
+        };
         let fd_cache = FdCache::new(config.fd_cache_capacity);
         let meta_fd_cache = FdCache::new(config.fd_cache_capacity);
         let value_cache = if !config.value_cache_capacity.is_zero() {
@@ -200,6 +207,7 @@ impl Engine {
             compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
+            cache_transfer,
             fd_cache,
             value_cache,
             columnar_meta_cache: columnar_meta_cache.clone(),
@@ -457,6 +465,9 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
+        if let Some(transfer) = &self.cache_transfer {
+            transfer.stop();
+        }
         if !self.opts.for_restore {
             self.compact_tx.send(CompactMsg::Stop).unwrap();
         }
@@ -612,6 +623,8 @@ pub struct EngineCore {
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) retired_files: Mutex<RetiredShards>,
     pub(crate) shutting_down: AtomicBool,
+    /// Shared by the read path and both sides of a voluntary leader transfer.
+    pub cache_transfer: Option<Arc<CacheTransfer>>,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) cluster_gc_states: GcStatesCache,

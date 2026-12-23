@@ -524,6 +524,7 @@ impl DiskFullPeers {
 }
 
 pub(crate) struct Peer {
+    pub(super) transfer_target: Option<Box<super::cache_transfer::TransferTarget>>,
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
     pub(crate) keyspace_id: u32,
@@ -812,6 +813,7 @@ impl Peer {
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
+            transfer_target: None,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
             prepare_merge_fence: 0,
@@ -926,6 +928,7 @@ impl Peer {
             return false;
         }
         self.set_encryption_paused_index(None);
+        self.transfer_target = None;
         self.pending_remove = true;
         true
     }
@@ -1009,8 +1012,11 @@ impl Peer {
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
-        if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
-            self.mark_region_meta_heartbeat_pending();
+        if self.region().get_region_epoch() != region.get_region_epoch() {
+            self.transfer_target = None;
+            if self.is_leader() {
+                self.mark_region_meta_heartbeat_pending();
+            }
         }
         if self.region().get_region_epoch().get_version() < region.get_region_epoch().get_version()
         {
@@ -1576,14 +1582,18 @@ impl Peer {
     #[inline]
     pub fn build_raft_messages(
         &mut self,
-        _ctx: &RaftContext,
+        ctx: &RaftContext,
         msgs: Vec<eraftpb::Message>,
     ) -> Vec<RaftMessage> {
         let mut raft_msgs = Vec::with_capacity(msgs.len());
         for msg in msgs {
-            if let Some(m) = self.build_raft_message(msg) {
-                raft_msgs.push(m);
+            let Some(mut msg) = self.build_raft_message(msg) else {
+                continue;
+            };
+            if msg.get_message().get_msg_type() == MessageType::MsgTransferLeader {
+                self.attach_transfer_hints(ctx, &mut msg);
             }
+            raft_msgs.push(msg);
         }
         raft_msgs
     }
@@ -2053,6 +2063,9 @@ impl Peer {
                 self.clear_in_memory_pessimistic_locks();
             }
             self.last_ready_role = ss.raft_state;
+            if ss.raft_state != StateRole::Leader {
+                self.transfer_target = None;
+            }
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -4538,6 +4551,9 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
+        self.transfer_target
+            .get_or_insert_with(Default::default)
+            .select(msg.to, msg.log_term);
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -5196,8 +5212,9 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
+        extra: Vec<u8>,
     ) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
@@ -5212,6 +5229,15 @@ impl Peer {
             return;
         }
 
+        if !msg.context.is_empty() {
+            return;
+        }
+        if !extra.is_empty() {
+            ctx.global.engines.kv.prefetch_handoff_keys(
+                kvengine::IdVer::new(self.region_id, self.region().get_region_epoch().version),
+                extra,
+            );
+        }
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());

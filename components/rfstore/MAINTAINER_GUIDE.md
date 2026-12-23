@@ -981,7 +981,9 @@ Proposal pre checks.
 
 Request policy in peer.
 - Admin requests choose propose or read behavior via `RequestInspector`.
-- Transfer leader requests are handled separately and do not apply logs.
+- A voluntary transfer may attach [point-read hints](src/store/cache_transfer.rs)
+  to its readiness probe. The pending destination constrains ordinary and lock
+  fence replies independently of cache availability.
 - Conf change requests use special proposal paths.
 
 `pre_propose` flags.

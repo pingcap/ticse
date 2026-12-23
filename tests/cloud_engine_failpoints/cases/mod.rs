@@ -19,6 +19,7 @@ mod test_compaction;
 mod test_disk_usage;
 mod test_encryption_auto_rotate;
 mod test_file_gc;
+mod test_leader_cache_transfer;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;

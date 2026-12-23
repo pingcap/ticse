@@ -459,6 +459,51 @@ impl EncryptionState {
         }
     }
 
+    /// Look up the file's key without contacting KMS or waiting on a cache
+    /// fill. A matching legacy key takes precedence over zero's plaintext
+    /// meaning.
+    pub fn cached_key_for_header(&self, header: u32) -> Result<Option<EncryptionKey>> {
+        let missing =
+            || EncryptionKeyError::InvalidEncryptionState("SST data key is not cached".into());
+        let (manager, keyspace, expected_meta) = match self {
+            Self::Ready(key) if key.encryption_header() == header => return Ok(Some(key.clone())),
+            Self::Ready(key) => (
+                key.key_manager.as_ref().ok_or_else(missing)?,
+                key.keyspace_id.ok_or_else(missing)?,
+                None,
+            ),
+            Self::Pending {
+                key_manager,
+                keyspace_id,
+                encryption_meta,
+                ..
+            } => (key_manager, *keyspace_id, Some(encryption_meta)),
+            Self::Disabled if header == 0 => return Ok(None),
+            _ => return Err(missing()),
+        };
+        if header == 0 {
+            return Ok(None);
+        }
+        if header >> 24 != u32::from(ENCRYPTION_DATA_FORMAT) {
+            return Err(missing());
+        }
+        use dashmap::try_result::TryResult;
+        let TryResult::Present(entry) = manager.keyspace_to_encryption_entry.try_get(&keyspace)
+        else {
+            return Err(missing());
+        };
+        // Restore can replace key material under the same data key ID.
+        let meta = entry.meta.try_read().map_err(|_| missing())?;
+        if expected_meta.is_some_and(|expected| !Arc::ptr_eq(expected, &meta)) {
+            return Err(missing());
+        }
+        let TryResult::Present(key) = entry.data_key_cache.try_get(&(header & MAX_DATA_KEY_ID))
+        else {
+            return Err(missing());
+        };
+        Ok(Some(key.clone()))
+    }
+
     /// Returns a ready key matching `encryption_header`.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
         match self {
@@ -663,26 +708,44 @@ impl EncryptionKeyCore {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        self.try_decrypt(ciphertext, iv_high, iv_low, buf)
+            .expect("decrypt data");
+    }
+
+    /// Appends decrypted bytes to `buf`. Discard the buffer on failure.
+    /// Uses the same CTR data format for legacy and wrapped data keys.
+    pub fn try_decrypt(
+        &self,
+        ciphertext: &[u8],
+        iv_high: u64,
+        iv_low: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         if self.key_type == KEY_TYPE_UNENCRYPTED {
             buf.extend_from_slice(ciphertext);
-            return;
+            return Ok(());
         }
-        assert!(
-            !self.plain_text.is_empty(),
-            "encryption key is missing plaintext while decrypting"
-        );
+        let invalid = |message: String| EncryptionKeyError::InvalidEncryptionState(message);
+        if self.plain_text.is_empty() {
+            return Err(invalid("decryption key is missing plaintext".to_owned()));
+        }
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv))
+            .map_err(|e| invalid(e.to_string()))?;
         let origin_len = buf.len();
-        let additional_len = ciphertext.len() + cipher.block_size();
-        buf.resize(origin_len + additional_len, 0);
+        buf.resize(origin_len + ciphertext.len() + cipher.block_size(), 0);
         let dst = &mut buf[origin_len..];
-        let count = crypter.update(ciphertext, dst).unwrap();
-        let rest = crypter.finalize(&mut dst[count..]).unwrap();
+        let count = crypter
+            .update(ciphertext, dst)
+            .map_err(|e| invalid(e.to_string()))?;
+        let rest = crypter
+            .finalize(&mut dst[count..])
+            .map_err(|e| invalid(e.to_string()))?;
         buf.truncate(origin_len + count + rest);
+        Ok(())
     }
 
     pub fn export(&self) -> Vec<u8> {
@@ -3312,10 +3375,22 @@ mod tests {
             "replacing cached metadata must drop data keys from the old metadata"
         );
 
+        let header = restored_pending_key.encryption_header().unwrap();
+        restored_pending_key
+            .cached_key_for_header(header)
+            .unwrap_err();
         let restored_key = restored_pending_key
             .resolve_ready_key()
             .expect("failed to resolve current key from incoming restore meta")
             .expect("restore meta should contain an encryption key");
+        let cached = restored_pending_key
+            .cached_key_for_header(header)
+            .unwrap()
+            .unwrap();
+        assert!(cached.core.plain_text == restored_key.core.plain_text);
+        target_pending_key
+            .cached_key_for_header(header)
+            .unwrap_err();
         assert_eq!(
             mgr.keyspace_to_encryption_entry
                 .get(&target_keyspace_id)
