@@ -1432,24 +1432,24 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message, extra: Vec<u8>) {
+        let peer = &self.fsm.peer;
         // log_term is set by original leader, represents the term last log is written
         // in, which should be equal to the original leader's term.
-        if msg.get_log_term() != self.fsm.peer.term() {
+        if msg.get_log_term() != peer.term() {
             return;
         }
-        if self.fsm.peer.is_leader() {
-            let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
-                Some(p) => p,
-                None => return,
-            };
-            if !self.fsm.peer.accepts_transfer_reply(msg) {
+        if peer.is_leader() {
+            if !peer
+                .transfer_target
+                .as_ref()
+                .is_some_and(|t| t.accepts(msg))
+            {
                 return;
             }
-            match self
-                .fsm
-                .peer
-                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
-            {
+            let Some(from) = peer.get_peer_from_cache(msg.get_from()) else {
+                return;
+            };
+            match peer.ready_to_transfer_leader(self.ctx, msg.get_index(), &from) {
                 Some(reason) => {
                     info!(
                         "reject to transfer leader";

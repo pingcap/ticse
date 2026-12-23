@@ -1575,9 +1575,6 @@ impl Peer {
             send_msg.set_end_key(region.get_end_key().to_vec());
         }
 
-        if msg.get_msg_type() == eraftpb::MessageType::MsgTransferLeader {
-            send_msg.set_extra_ctx(self.take_transfer_hints(&msg));
-        }
         send_msg.set_message(msg);
 
         Some(send_msg)
@@ -1586,14 +1583,18 @@ impl Peer {
     #[inline]
     pub fn build_raft_messages(
         &mut self,
-        _ctx: &RaftContext,
+        ctx: &RaftContext,
         msgs: Vec<eraftpb::Message>,
     ) -> Vec<RaftMessage> {
         let mut raft_msgs = Vec::with_capacity(msgs.len());
         for msg in msgs {
-            if let Some(m) = self.build_raft_message(msg) {
-                raft_msgs.push(m);
+            let Some(mut msg) = self.build_raft_message(msg) else {
+                continue;
+            };
+            if msg.get_message().get_msg_type() == MessageType::MsgTransferLeader {
+                self.attach_transfer_hints(ctx, &mut msg);
             }
+            raft_msgs.push(msg);
         }
         raft_msgs
     }
@@ -4518,7 +4519,7 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, ctx: &RaftContext, peer: &metapb::Peer) -> bool {
+    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4539,13 +4540,15 @@ impl Peer {
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
         msg.set_to(peer.get_id());
-        self.select_transfer_target(ctx, peer.get_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
         // log term here represents the term of last log. For leader, the term of last
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
+        self.transfer_target
+            .get_or_insert_with(Default::default)
+            .select(msg.to, msg.log_term);
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -5265,7 +5268,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(ctx, peer);
+        let transferred = self.pre_transfer_leader(peer);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

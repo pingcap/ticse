@@ -2027,12 +2027,12 @@ Temporary writers and independent IA eviction need separate protection. See
   detached on cache insertion so a block cannot pin an entire SST; cache-bypass
   reads retain the original backing. Current and old-version blocks use the
   same loading path with their respective section boundaries.
-- [Voluntary leader prefetch](src/cache_transfer.rs) samples recent Get and
-  BatchGet keys. The source retains up to eight candidates and chooses how many
-  to send at transfer time, using the current Store heartbeat interval to check
-  the age of the read-hot list. The successor resolves the hints against its
-  own live WRITE_CF L1+ files. Speculative readers pin local backing and fill
-  a private buffer so foreground misses can proceed independently.
+- [Voluntary leader prefetch](src/cache_transfer.rs) samples Get and BatchGet
+  keys independently of Store heartbeats. At transfer time, the source sends
+  up to eight recent keys only for Regions on its latest read-hot list. The
+  list expires after two heartbeat intervals. The successor resolves the hints
+  against its own live WRITE_CF L1+ files. Speculative readers pin local backing
+  and fill a private buffer so foreground misses can proceed independently.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

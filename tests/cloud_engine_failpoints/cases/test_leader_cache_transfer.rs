@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kvproto::{
     kvrpcpb::{BatchGetRequest, GetRequest},
@@ -22,14 +22,13 @@ use pd_client::PdClient;
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use test_cloud_server::{
     MajorCompactionTarget, ServerCluster, ServerClusterBuilder, ServerClusterExt,
-    alloc_node_id_vec, must_wait,
+    alloc_node_id_vec, must_wait, try_wait_result,
 };
-use test_raftstore::{new_admin_request, new_transfer_leader_cmd};
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 use txn_types::Key;
 
-use super::{cfg_notify_once, i_to_keyspace_key};
+use super::{FailpointGuard, cfg_notify_once, i_to_keyspace_key};
 
 fn key(i: usize) -> Vec<u8> {
     i_to_keyspace_key(42)(i)
@@ -79,16 +78,20 @@ fn setup(configure: impl Fn(&mut TikvConfig)) -> (ServerClusterExt, Region) {
     (cluster, region)
 }
 
-// Return on proposal so each test controls when to wait for leadership.
-fn start_transfer(cluster: &ServerCluster, region: &Region, from: &Peer, to: &Peer) {
-    let mut cmd = new_admin_request(
-        region.id,
-        region.get_region_epoch(),
-        new_transfer_leader_cmd(to.clone()),
+fn transfer_hot_leader(cluster: &ServerCluster, region: &Region, from: &Peer, to: &Peer) {
+    // Let the next Store heartbeat report this Region even with a small fixture.
+    let _hot = FailpointGuard::new().cfg("mock_hotspot_threshold", "return");
+    let node = cluster.get_server_node_id(from.store_id).unwrap();
+    let cfg = &cluster.get_node_config(node).raft_store;
+    let interval = cfg.pd_store_heartbeat_tick_interval.0;
+    let kv = cluster.get_kvengine(node);
+    let transfer = kv.cache_transfer.as_ref().unwrap();
+    must_wait(
+        || !transfer.hints(region, interval).is_empty(),
+        3,
+        || format!("waiting for read-hot Region {}", region.id),
     );
-    cmd.mut_header().set_peer(from.clone());
-    let response = cluster.send_raft_command(cmd).unwrap();
-    assert!(!response.get_header().has_error(), "{:?}", response);
+    cluster.transfer_leader(region.id, to.clone());
 }
 
 fn read_until_sampled(
@@ -100,11 +103,11 @@ fn read_until_sampled(
     let encoded = Key::from_raw(&key(i));
     for _ in 0..2048 {
         read();
-        if engine.test_has_hint(region, &encoded) {
+        if engine.test_has_sample(region.id, &encoded) {
             return;
         }
     }
-    panic!("point {i} missing from Region {} transfer hints", region.id);
+    panic!("point {i} missing from Region {} samples", region.id);
 }
 
 #[test]
@@ -134,7 +137,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     for _ in 0..128 {
         read(&batch);
     }
-    assert!(!source_kv.test_has_hint(&region, &Key::from_raw(&key(17))));
+    assert!(!source_kv.test_has_sample(region.id, &Key::from_raw(&key(17))));
     batch.mut_context().set_not_fill_cache(false);
     read_until_sampled(&source_kv, &region, 17, || read(&batch));
     let point = source_kv.test_point_block_key(region.id, &key(17)).unwrap();
@@ -156,14 +159,13 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
 
     // The successor must serve reads and preserve the lock before prefetch resumes.
     let (entered, guard) = cfg_notify_once("leader_cache_before_prefetch");
-    start_transfer(&cluster, &region, &source, &target);
+    transfer_hot_leader(&cluster, &region, &source, &target);
     let resume = cluster.get_dfs().unwrap().get_runtime().block_on(async {
         tokio::time::timeout(Duration::from_secs(3), entered)
             .await
             .unwrap()
             .unwrap()
     });
-    assert!(cluster.wait_leader(region.id, target, Duration::from_secs(3)));
     // The first Get must be able to fill the sampled block on its own.
     assert!(!target_kv.test_block_resident(&point));
     assert_eq!(
@@ -226,38 +228,34 @@ fn test_leader_cache_transfer_preloads_sampled_points() {
         req.mut_context().set_peer(to.clone());
         req.set_key(key(i));
         assert!(kv.kv_get(&req).unwrap().has_region_error());
-        start_transfer(&cluster, &region, from, to);
+        transfer_hot_leader(&cluster, &region, from, to);
 
-        // Isolate the warm first Get on the first transfer. In subsequent
-        // rounds, race the successor's readiness against prefetch as usual.
-        let wait_for_prefetch = round == 0;
-        if wait_for_prefetch {
+        // Only the first round waits for prefetch before issuing the Get.
+        if round == 0 {
             must_wait(
                 || dst.test_block_resident(&point),
                 2,
                 || "waiting for the sampled block before the first Get".to_owned(),
             );
         }
-        let start = Instant::now();
-        let resp = loop {
-            let resp = kv.kv_get(&req).unwrap();
-            if !resp.has_region_error() {
-                break resp;
-            }
-            let err = resp.get_region_error();
-            assert!(
-                err.has_not_leader()
-                    || err.has_stale_command()
-                    || err.get_message() == "stale command",
-                "{:?}",
-                err
-            );
-            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", err);
-        };
+        // PD can see the new leader before it applies its first entry.
+        let resp = try_wait_result(
+            || {
+                let mut resp = kv.kv_get(&req).unwrap();
+                let err = resp.get_region_error();
+                if err.has_not_leader() || err.has_stale_command() {
+                    return Err(resp.take_region_error());
+                }
+                Ok(resp)
+            },
+            5,
+        )
+        .unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp.get_region_error());
         assert_eq!(resp.get_value(), value(i));
         let details = resp.get_exec_details_v2().get_ru_v2();
         assert_eq!(details.get_storage_processed_keys_get(), 1);
-        if wait_for_prefetch {
+        if round == 0 {
             assert_eq!(details.get_kv_engine_cache_miss(), 0);
         }
 

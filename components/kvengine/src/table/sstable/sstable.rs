@@ -692,21 +692,16 @@ impl SsTableCore {
         BlockCacheKey::new(self.id(), self.index_offset())
     }
 
-    /// Validate block extents before using a speculative index to issue local
-    /// reads.
+    /// All block offsets become visible to foreground readers once we cache
+    /// the index, even though this lookup only needs one block.
     fn decode_prefetch_index(&self, data: Bytes) -> Result<Index> {
         validate_checksum(self.id(), &data, &self.footer)?;
         let index = Index::new(data)?;
-        let mut end = self.footer.data_len() as u32;
         if index.num_blocks() == 0 {
             return Err(table::Error::InvalidFileSize);
         }
-        for pos in (0..index.num_blocks()).rev() {
-            let offset = index.get_block_addr(pos).curr_off;
-            if end.checked_sub(offset).is_none_or(|len| len < 4) {
-                return Err(table::Error::InvalidFileSize);
-            }
-            end = offset;
+        for pos in 0..index.num_blocks() {
+            self.data_block_addr_len(DataBlockSection::Current, &index, pos)?;
         }
         Ok(index)
     }
@@ -3016,7 +3011,10 @@ mod tests {
         let BlockCache::Quick(cache) = new_test_cache() else {
             unreachable!()
         };
-        let permit = CacheTransfer::new(50 << 20).try_receive(1).unwrap();
+        let permit = CacheTransfer::new(50 << 20)
+            .unwrap()
+            .try_receive(1)
+            .unwrap();
         // Isolate the histogram from other prefetch tests running in parallel.
         let kind = "test_residency";
         let published = LEADER_CACHE_PUBLISHED_SIZE.with_label_values(&[kind]);
@@ -3061,19 +3059,14 @@ mod tests {
             )
             .unwrap();
             file.expire_open_file(0);
-            // The admitted worker finishes the cold path and charges the Store.
-            let transfer = CacheTransfer::new(50 << 20);
-            table
-                .prefetch_point(key, 1, &mut transfer.try_receive(1).unwrap())
-                .unwrap();
-            assert!(transfer.spent_credit() > 0.0);
-
-            // Repeating the same lookup on the warm SST spends no file credit.
-            let warm = CacheTransfer::new(50 << 20);
-            table
-                .prefetch_point(key, 1, &mut warm.try_receive(1).unwrap())
-                .unwrap();
-            assert_eq!(warm.spent_credit(), 0.0);
+            // Only the cold lookup should consume read credit.
+            let transfer = CacheTransfer::new(50 << 20).unwrap();
+            let mut permit = transfer.try_receive(1).unwrap();
+            table.prefetch_point(key, 1, &mut permit).unwrap();
+            let spent = transfer.spent_credit();
+            assert!(spent > 0.0);
+            table.prefetch_point(key, 1, &mut permit).unwrap();
+            assert_eq!(transfer.spent_credit(), spent);
             assert!(
                 !file.is_open(),
                 "prefetch claimed the foreground file handle"

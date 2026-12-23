@@ -17,6 +17,7 @@
 
 use std::time::{Duration, Instant};
 
+use kvproto::raft_serverpb::RaftMessage;
 use raft_proto::eraftpb::Message;
 
 use super::{Peer, RaftContext, peer::TRANSFER_LEADER_COMMAND_REPLY_CTX};
@@ -28,62 +29,55 @@ pub(super) struct TransferTarget {
     peer: u64,
     term: u64,
     last_hints: Option<Instant>,
-    hints: Vec<u8>,
 }
 
 impl TransferTarget {
-    fn select(&mut self, target: u64, term: u64) {
+    pub(super) fn select(&mut self, target: u64, term: u64) {
         if self.peer != target || self.term != term {
             *self = Self {
                 peer: target,
                 term,
-                ..Default::default()
+                last_hints: None,
             };
         }
     }
 
-    fn accepts(&self, msg: &Message, term: u64) -> bool {
+    // The receiver already checked the reply's log term against its current term.
+    pub(super) fn accepts(&self, msg: &Message) -> bool {
         self.peer == msg.from
-            && self.term == term
+            && self.term == msg.log_term
             && (msg.context.is_empty() || msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX)
     }
 }
 
 impl Peer {
-    pub(super) fn select_transfer_target(&mut self, ctx: &RaftContext, target: u64) {
-        let term = self.term();
-        let transfer = self.transfer_target.get_or_insert_with(Default::default);
-        transfer.select(target, term);
-        if transfer
-            .last_hints
-            .is_some_and(|t| t.elapsed() < HINT_RESEND_INTERVAL)
+    /// A batch can contain probes for different destinations. Only the
+    /// current target gets hints, and only a nonempty send starts the cooldown.
+    pub(super) fn attach_transfer_hints(&mut self, ctx: &RaftContext, msg: &mut RaftMessage) {
+        let (Some(target), Some(transfer)) = (
+            &mut self.transfer_target,
+            &ctx.global.engines.kv.cache_transfer,
+        ) else {
+            return;
+        };
+        let probe = msg.get_message();
+        if probe.to != target.peer
+            || probe.log_term != target.term
+            || !probe.context.is_empty()
+            || target
+                .last_hints
+                .is_some_and(|t| t.elapsed() < HINT_RESEND_INTERVAL)
         {
             return;
         }
-        if let Some(samples) = &ctx.global.engines.kv.cache_transfer.samples {
-            transfer.hints = samples.hints(
-                self.raft_group.store().region(),
-                ctx.cfg.pd_store_heartbeat_tick_interval.0,
-            );
-            transfer.last_hints = Some(Instant::now());
+        let hints = transfer.hints(
+            self.raft_group.store().region(),
+            ctx.cfg.pd_store_heartbeat_tick_interval.0,
+        );
+        if !hints.is_empty() {
+            msg.set_extra_ctx(hints);
+            target.last_hints = Some(Instant::now());
         }
-    }
-
-    pub(super) fn take_transfer_hints(&mut self, msg: &Message) -> Vec<u8> {
-        if let Some(target) = self
-            .transfer_target
-            .as_mut()
-            .filter(|t| t.peer == msg.to && t.term == msg.log_term && msg.context.is_empty())
-        {
-            return std::mem::take(&mut target.hints);
-        }
-        Vec::new()
-    }
-
-    pub(super) fn accepts_transfer_reply(&self, msg: &Message) -> bool {
-        self.transfer_target
-            .as_ref()
-            .is_some_and(|t| t.accepts(msg, self.term()))
     }
 }
 
@@ -99,11 +93,13 @@ mod tests {
         let mut reply = Message::default();
         for context in [&[][..], TRANSFER_LEADER_COMMAND_REPLY_CTX] {
             reply.set_context(context.to_vec().into());
+            reply.log_term = 10;
             reply.from = 2;
-            assert!(!intent.accepts(&reply, 10));
+            assert!(!intent.accepts(&reply));
             reply.from = 3;
-            assert!(intent.accepts(&reply, 10));
-            assert!(!intent.accepts(&reply, 11));
+            assert!(intent.accepts(&reply));
+            reply.log_term = 11;
+            assert!(!intent.accepts(&reply));
         }
     }
 }

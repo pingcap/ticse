@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Recent point-read keys accompany a voluntary leader transfer. The successor
-//! resolves them against its own live SSTs and privately fills missing blocks.
+//! On a voluntary transfer, the leader sends recent point-read keys only for
+//! read-hot Regions. The successor prefetches missing blocks from its own SSTs.
 
 use std::{
     cell::Cell,
@@ -37,11 +37,10 @@ use crate::{
 };
 
 const MAGIC: &[u8] = b"CKH1";
-const KEYS_PER_REGION: usize = 4;
-const HOT_KEYS_PER_REGION: usize = 2 * KEYS_PER_REGION;
+const MAX_HINT_KEYS: usize = 8;
 const MAX_KEY_BYTES: usize = 256;
-// Extra hints for hot Regions must fit the same message budget.
-const MAX_HINT_BYTES: usize = MAGIC.len() + KEYS_PER_REGION * (MAX_KEY_BYTES + 2);
+// The message fits four maximum-sized keys with their length prefixes.
+const MAX_HINT_BYTES: usize = MAGIC.len() + 4 * (MAX_KEY_BYTES + 2);
 const SAMPLE_AGE: Duration = Duration::from_secs(10);
 // Time spent waiting for credit does not count against this limit.
 const PREFETCH_WORK_LIMIT: Duration = Duration::from_millis(500);
@@ -58,20 +57,20 @@ struct RecentKeys {
 
 impl RecentKeys {
     fn record(&mut self, key: &[u8], now: Instant) {
-        let owned = if let Some(i) = self.keys.iter().rposition(|(_, k)| k == key) {
-            if i + 1 == self.keys.len() {
+        let owned = match self.keys.iter().rposition(|(_, k)| k == key) {
+            Some(i) if i + 1 == self.keys.len() => {
                 self.previous_pair = None;
                 self.latest_pair = Some(self.keys[i].0);
                 self.keys[i].0 = now;
                 return;
             }
-            self.keys.remove(i).1
-        } else {
-            // The next heartbeat may promote this Region before another Get.
-            if self.keys.len() == HOT_KEYS_PER_REGION {
-                self.keys.remove(0);
+            Some(i) => self.keys.remove(i).1,
+            None if self.keys.len() == MAX_HINT_KEYS => {
+                let mut oldest = self.keys.remove(0).1;
+                key.clone_into(&mut oldest);
+                oldest
             }
-            key.to_vec()
+            None => key.to_vec(),
         };
         self.previous_pair = self.latest_pair.take();
         self.keys.push((now, owned));
@@ -90,34 +89,45 @@ impl RecentKeys {
     }
 }
 
-/// Store-local, bounded samples of successful point reads. Encoded keys are
-/// copied only on a sample and decoded off the foreground path.
-pub struct PointSamples(Mutex<PointSampleState>);
-
-struct PointSampleState {
+struct PointSamples {
     regions: LruCache<u64, RecentKeys>,
     hot_regions: HashSet<u64>,
     last_hot_report: Instant,
 }
 
-impl PointSampleState {
-    fn key_limit(&self, region: u64, now: Instant, heartbeat_interval: Duration) -> usize {
-        if now.duration_since(self.last_hot_report) < heartbeat_interval.saturating_mul(2)
-            && self.hot_regions.contains(&region)
-        {
-            HOT_KEYS_PER_REGION
-        } else {
-            KEYS_PER_REGION
-        }
-    }
+/// Store-local point samples and the shared budget for incoming transfers.
+/// Read sampling never takes the budget lock.
+pub struct CacheTransfer {
+    samples: Mutex<PointSamples>,
+    budget: Mutex<HandoffBudget>,
+    // Serialize credit waits so small reads cannot starve a large one.
+    // Released before file I/O. Raft never acquires this lock.
+    read_turn: FairMutex<()>,
+    shutdown: Condvar,
 }
 
-impl PointSamples {
+impl CacheTransfer {
+    pub(crate) fn new(bytes_per_second: u64) -> Option<Arc<Self>> {
+        if bytes_per_second == 0 {
+            return None;
+        }
+        Some(Arc::new(Self {
+            samples: Mutex::new(PointSamples {
+                regions: LruCache::with_capacity(1024),
+                hot_regions: HashSet::new(),
+                last_hot_report: Instant::now(),
+            }),
+            budget: Mutex::new(HandoffBudget::new(bytes_per_second)),
+            read_turn: FairMutex::new(()),
+            shutdown: Condvar::new(),
+        }))
+    }
+
     /// Replace the read-hot set on each real Store heartbeat, including an
     /// empty report.
     pub fn update_reported_read_peers(&self, regions: impl Iterator<Item = u64>) {
         let hot_regions = regions.collect();
-        let mut state = self.0.lock();
+        let mut state = self.samples.lock();
         state.last_hot_report = Instant::now();
         state.hot_regions = hot_regions;
     }
@@ -140,11 +150,11 @@ impl PointSamples {
 
     /// Record a selected, successful point read without waiting on other
     /// readers.
-    pub fn record(&self, region: u64, key: &Key) {
+    pub fn record_point(&self, region: u64, key: &Key) {
         if key.len() > MAX_KEY_BYTES {
             return;
         }
-        let Some(mut state) = self.0.try_lock() else {
+        let Some(mut state) = self.samples.try_lock() else {
             return;
         };
         let now = Instant::now();
@@ -157,23 +167,26 @@ impl PointSamples {
         }
     }
 
-    /// Encode fresh, in-range samples in prefetch order. Use the current
-    /// heartbeat interval so online changes also apply to the most recent
-    /// report.
+    /// Check the latest Store heartbeat at transfer time so a newly hot
+    /// Region can use point reads sampled before the report.
     pub fn hints(&self, region: &Region, heartbeat_interval: Duration) -> Vec<u8> {
-        let Some(state) = self.0.try_lock() else {
-            return Vec::new();
-        };
-        let Some(keys) = state.regions.get_no_promote(&region.id) else {
+        let Some(state) = self.samples.try_lock() else {
             return Vec::new();
         };
         let now = Instant::now();
+        if now.duration_since(state.last_hot_report) >= heartbeat_interval.saturating_mul(2)
+            || !state.hot_regions.contains(&region.id)
+        {
+            return Vec::new();
+        }
+        let Some(keys) = state.regions.get_no_promote(&region.id) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for (_, key) in keys
             .ranked(now)
             .take_while(|(t, _)| now.duration_since(*t) < SAMPLE_AGE)
             .filter(|(_, key)| check_key_in_region(key, region))
-            .take(state.key_limit(region.id, now, heartbeat_interval))
         {
             if out.is_empty() {
                 out.extend_from_slice(MAGIC);
@@ -197,15 +210,7 @@ fn hint_keys(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
         rest = next;
         (len <= MAX_KEY_BYTES).then_some(key)
     })
-    .take(HOT_KEYS_PER_REGION)
-}
-
-/// Store-wide admission for voluntary leader handoffs.
-pub struct CacheTransfer {
-    /// Shared by the foreground read path and the peer sending a transfer
-    /// probe.
-    pub samples: Option<Arc<PointSamples>>,
-    budget: Arc<StoreBudget>,
+    .take(MAX_HINT_KEYS)
 }
 
 // Keep enough room for one typical cold point per active Region. The worker
@@ -214,14 +219,6 @@ const REGION_RESERVATION: usize = 256 << 10;
 const MIN_READ_CHARGE: usize = 64 << 10;
 // Background reads share the DFS blocking pool with other storage work.
 const MAX_HANDOFF_WORKERS: usize = 64;
-
-struct StoreBudget {
-    state: Mutex<HandoffBudget>,
-    // Serialize credit waits so a stream of small reads cannot starve a large
-    // one. Released before file I/O. Raft never acquires this lock.
-    read_turn: FairMutex<()>,
-    shutdown: Condvar,
-}
 
 struct HandoffBudget {
     bytes_per_second: u64,
@@ -293,7 +290,7 @@ impl HandoffBudget {
 
 /// Owns a Region's admission until its prefetch worker exits.
 pub(crate) struct HandoffPermit {
-    budget: Arc<StoreBudget>,
+    transfer: Arc<CacheTransfer>,
     region: u64,
     unused: usize,
     // Only time spent waiting for shared read credit extends this deadline.
@@ -314,13 +311,13 @@ impl HandoffPermit {
         mut missing: impl FnMut() -> bool,
     ) -> bool {
         let start = Instant::now();
-        let _turn = self.budget.read_turn.lock();
+        let _turn = self.transfer.read_turn.lock();
         loop {
             if !missing() {
                 self.deadline += start.elapsed();
                 return false;
             }
-            let mut state = self.budget.state.lock();
+            let mut state = self.transfer.budget.lock();
             if state.stopped || tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
                 return false;
             }
@@ -336,7 +333,7 @@ impl HandoffPermit {
                 }
                 Err(wait) => {
                     // Also notice memory pressure on very slow configurations.
-                    self.budget
+                    self.transfer
                         .shutdown
                         .wait_for(&mut state, wait.min(MEMORY_CHECK_INTERVAL));
                 }
@@ -347,47 +344,30 @@ impl HandoffPermit {
 
 impl Drop for HandoffPermit {
     fn drop(&mut self) {
-        let mut state = self.budget.state.lock();
+        let mut state = self.transfer.budget.lock();
         state.active.remove(&self.region);
         state.reserved -= self.unused;
     }
 }
 
 impl CacheTransfer {
-    pub(crate) fn new(bytes_per_second: u64) -> Self {
-        Self {
-            samples: (bytes_per_second != 0).then(|| {
-                Arc::new(PointSamples(Mutex::new(PointSampleState {
-                    regions: LruCache::with_capacity(1024),
-                    hot_regions: HashSet::new(),
-                    last_hot_report: Instant::now(),
-                })))
-            }),
-            budget: Arc::new(StoreBudget {
-                state: Mutex::new(HandoffBudget::new(bytes_per_second)),
-                read_turn: FairMutex::new(()),
-                shutdown: Condvar::new(),
-            }),
-        }
-    }
-
     pub(crate) fn stop(&self) {
-        self.budget.state.lock().stopped = true;
-        self.budget.shutdown.notify_one();
+        self.budget.lock().stopped = true;
+        self.shutdown.notify_one();
     }
 
     #[cfg(test)]
     pub(crate) fn spent_credit(&self) -> f64 {
-        self.budget.state.lock().spent
+        self.budget.lock().spent
     }
 
     /// Reserve before spawning. A duplicate or unfunded hint never queues on
     /// Raft.
-    pub(crate) fn try_receive(&self, region: u64) -> Option<HandoffPermit> {
-        if self.samples.is_none() || tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
+    pub(crate) fn try_receive(self: &Arc<Self>, region: u64) -> Option<HandoffPermit> {
+        if tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
             return None;
         }
-        let Some(mut budget) = self.budget.state.try_lock() else {
+        let Some(mut budget) = self.budget.try_lock() else {
             crate::metrics::LEADER_CACHE_BUDGET_SKIPPED
                 .with_label_values(&["contended"])
                 .inc();
@@ -395,7 +375,7 @@ impl CacheTransfer {
         };
         let now = Instant::now();
         budget.reserve(region, now).then(|| HandoffPermit {
-            budget: Arc::clone(&self.budget),
+            transfer: Arc::clone(self),
             region,
             unused: budget.reservation,
             deadline: now + PREFETCH_WORK_LIMIT,
@@ -421,7 +401,10 @@ impl Engine {
         if !hints.starts_with(MAGIC) || hints.len() > MAX_HINT_BYTES {
             return;
         }
-        let Some(mut permit) = self.cache_transfer.try_receive(region.id) else {
+        let Some(transfer) = &self.cache_transfer else {
+            return;
+        };
+        let Some(mut permit) = transfer.try_receive(region.id) else {
             return;
         };
         let engine = self.clone();
@@ -459,16 +442,17 @@ impl Engine {
 impl Engine {
     /// Keep the Region busy until the returned guard is dropped.
     pub fn test_hold_handoff(&self, region: u64) -> impl Drop {
-        self.cache_transfer.try_receive(region).unwrap()
+        let transfer = self.cache_transfer.as_ref().unwrap();
+        transfer.try_receive(region).unwrap()
     }
 
-    /// Check the ordinary Region hint set without reading the point.
-    pub fn test_has_hint(&self, region: &Region, key: &Key) -> bool {
-        let samples = self.cache_transfer.samples.as_ref().unwrap();
-        let hints = samples.hints(region, Duration::ZERO);
-        hints
-            .strip_prefix(MAGIC)
-            .is_some_and(|payload| hint_keys(payload).any(|k| k == key.as_encoded()))
+    /// Check point sampling independently of the Store heartbeat.
+    pub fn test_has_sample(&self, region: u64, key: &Key) -> bool {
+        let state = self.cache_transfer.as_ref().unwrap().samples.lock();
+        state
+            .regions
+            .get_no_promote(&region)
+            .is_some_and(|recent| recent.keys.iter().any(|(_, k)| k == key.as_encoded()))
     }
 
     /// Resolve the physical data block for a point in a compacted test Region.
@@ -545,74 +529,74 @@ mod tests {
     }
 
     #[test]
-    fn test_handoff_hints_expand_only_for_current_read_hot_peers() {
-        let transfer = CacheTransfer::new(1);
-        let samples = transfer.samples.as_ref().unwrap();
+    fn test_handoff_hints_require_a_fresh_read_hot_report() {
+        let transfer = CacheTransfer::new(1).unwrap();
         let mut region = Region::default();
         region.set_id(42);
-        let populate = |width| {
-            for i in 0..10 {
-                samples.record(region.id, &Key::from_raw(&vec![i; width]));
-            }
-        };
-        let check = |width, count, interval| {
-            let mut expected = MAGIC.to_vec();
-            for i in (0..10).rev().take(count) {
-                let key = Key::from_raw(&vec![i; width]);
-                expected.put_u16_le(key.len() as u16);
-                expected.extend_from_slice(key.as_encoded());
-            }
-            assert!(expected.len() <= MAX_HINT_BYTES);
-            assert_eq!(samples.hints(&region, interval), expected);
-        };
-        let interval = Duration::from_secs(2);
-        samples.update_reported_read_peers(std::iter::once(region.id + 1));
-        populate(1);
-        check(1, 4, interval);
-        samples.update_reported_read_peers(std::iter::once(region.id));
-        check(1, 8, interval);
-        // The same report is five seconds old, and only the live interval changes.
-        samples.0.lock().last_hot_report -= Duration::from_secs(5);
-        check(1, 4, interval);
-        check(1, 8, Duration::from_secs(12));
-        samples.update_reported_read_peers(std::iter::empty());
-        check(1, 4, Duration::from_secs(12));
+        let hints = |secs| transfer.hints(&region, Duration::from_secs(secs));
 
-        // Four long encoded keys fit even when the Region qualifies for eight hints.
-        samples.update_reported_read_peers(std::iter::once(region.id));
-        populate(216);
-        check(216, 4, interval);
-        samples.record(region.id, &Key::from_raw(&[9; 216]));
-        samples.record(region.id, &Key::from_raw(&[8; 216]));
-        check(216, 4, interval);
+        transfer.record_point(region.id, &Key::from_raw(b"k"));
+        assert!(hints(2).is_empty());
+        transfer.update_reported_read_peers(std::iter::once(region.id + 1));
+        assert!(hints(2).is_empty());
+        transfer.update_reported_read_peers(std::iter::once(region.id));
+        let hot = hints(2);
+        assert!(!hot.is_empty());
+
+        // Changing the heartbeat interval also changes the lifetime of this report.
+        transfer.samples.lock().last_hot_report -= Duration::from_secs(4);
+        assert!(hints(2).is_empty());
+        assert_eq!(hints(4), hot);
+        transfer.update_reported_read_peers(std::iter::empty());
+        assert!(hints(4).is_empty());
+    }
+
+    #[test]
+    fn test_handoff_hints_bound_key_count_and_message_size() {
+        let transfer = CacheTransfer::new(1).unwrap();
+        let region = Region::default();
+        let interval = Duration::from_secs(10);
+        transfer.update_reported_read_peers(std::iter::once(region.id));
+        assert!(transfer.hints(&region, interval).is_empty());
+        for (width, count) in [(1, 8), (216, 4)] {
+            let keys: Vec<_> = (0..10).map(|i| Key::from_raw(&vec![i; width])).collect();
+            for key in &keys {
+                transfer.record_point(region.id, key);
+            }
+            let hints = transfer.hints(&region, interval);
+            assert!(hints.len() <= MAX_HINT_BYTES);
+            let payload = hints.strip_prefix(MAGIC).unwrap();
+            assert_eq!(payload.len(), count * (2 + keys[0].len()));
+            assert!(hint_keys(payload).eq(keys.iter().rev().take(count).map(Key::as_encoded)));
+        }
     }
 
     #[test]
     fn test_handoff_hints_skip_keys_outside_the_region_after_split() {
-        let transfer = CacheTransfer::new(1);
-        let samples = transfer.samples.as_ref().unwrap();
+        let transfer = CacheTransfer::new(1).unwrap();
         let mut region = Region::default();
         region.set_id(42);
+        transfer.update_reported_read_peers(std::iter::once(region.id));
         let retained = Key::from_raw(b"m");
-        samples.record(region.id, &retained);
+        transfer.record_point(region.id, &retained);
         let interval = Duration::from_secs(10);
-        let retained_hint = samples.hints(&region, interval);
+        let retained_hint = transfer.hints(&region, interval);
         assert!(!retained_hint.is_empty());
         for raw in [b"a", b"a", b"z"] {
-            samples.record(region.id, &Key::from_raw(raw));
+            transfer.record_point(region.id, &Key::from_raw(raw));
         }
 
         region.set_start_key(retained.into_encoded());
         region.set_end_key(Key::from_raw(b"z").into_encoded());
-        assert_eq!(samples.hints(&region, interval), retained_hint);
+        assert_eq!(transfer.hints(&region, interval), retained_hint);
         region.set_start_key(Key::from_raw(b"n").into_encoded());
-        assert!(samples.hints(&region, interval).is_empty());
+        assert!(transfer.hints(&region, interval).is_empty());
     }
 
     #[test]
     fn test_region_admission_shares_credit_and_caps_blocking_workers() {
         for (rate, workers) in [(50 << 20, 20), (2 << 30, MAX_HANDOFF_WORKERS)] {
-            let transfer = CacheTransfer::new(rate);
+            let transfer = CacheTransfer::new(rate).unwrap();
             // Reject duplicates while there is capacity, then reclaim the full budget.
             let first = transfer.try_receive(0).unwrap();
             assert!(transfer.try_receive(0).is_none());
@@ -624,7 +608,7 @@ mod tests {
             drop(permits.pop());
             assert!(transfer.try_receive(1000).is_some());
         }
-        assert!(CacheTransfer::new(0).try_receive(1).is_none());
+        assert!(CacheTransfer::new(0).is_none());
     }
 
     #[test]
@@ -663,12 +647,12 @@ mod tests {
 
     #[test]
     fn test_cache_hit_after_queueing_spends_no_credit() {
-        let transfer = CacheTransfer::new(50 << 20);
+        let transfer = CacheTransfer::new(50 << 20).unwrap();
         let mut permit = transfer.try_receive(1).unwrap();
         let reserved = permit.unused;
         assert!(!permit.charge_read_if(4096, || {
-            assert!(transfer.budget.read_turn.is_locked());
-            assert!(transfer.budget.state.try_lock().is_some());
+            assert!(transfer.read_turn.is_locked());
+            assert!(transfer.budget.try_lock().is_some());
             false
         }));
         assert_eq!(permit.unused, reserved);
@@ -704,11 +688,11 @@ mod tests {
             if fill_data {
                 table.try_load_index(true).unwrap();
             }
-            let transfer = CacheTransfer::new(50 << 20);
+            let transfer = CacheTransfer::new(50 << 20).unwrap();
             let mut permit = transfer.try_receive(1).unwrap();
             let reserved = permit.unused;
             // Hold the first file read until the foreground has populated the cache.
-            let mut state = transfer.budget.state.lock();
+            let mut state = transfer.budget.lock();
             state.spent = state.bytes_per_second as f64 * 10.0;
             let initial = state.updated;
             drop(state);
@@ -718,7 +702,7 @@ mod tests {
                     .unwrap();
                 permit
             });
-            while transfer.budget.state.lock().updated == initial {
+            while transfer.budget.lock().updated == initial {
                 assert!(initial.elapsed() < Duration::from_secs(5));
                 std::thread::yield_now();
             }
@@ -731,8 +715,8 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(cache.contains_block(&block), fill_data);
-            transfer.budget.state.lock().spent = 0.0;
-            transfer.budget.shutdown.notify_one();
+            transfer.budget.lock().spent = 0.0;
+            transfer.shutdown.notify_one();
             let permit = worker.join().unwrap();
             assert!(cache.contains_block(&block));
             assert_eq!(
@@ -744,7 +728,7 @@ mod tests {
 
     #[test]
     fn test_pacing_keeps_an_admitted_region_live_until_its_reads_finish() {
-        let transfer = CacheTransfer::new(128 << 10);
+        let transfer = CacheTransfer::new(128 << 10).unwrap();
         let mut permit = transfer.try_receive(1).unwrap();
         let start = Instant::now();
         // Each small file read costs half a second of credit at this rate.
@@ -758,10 +742,10 @@ mod tests {
 
     #[test]
     fn test_oversized_read_spends_the_full_cost() {
-        let transfer = CacheTransfer::new(1);
+        let transfer = CacheTransfer::new(1).unwrap();
         let mut permit = transfer.try_receive(1).unwrap();
         assert!(permit.charge_read_if(MAX_ITEM_BYTES, || true));
-        let mut state = transfer.budget.state.lock();
+        let mut state = transfer.budget.lock();
         let now = state.updated;
         assert_eq!(
             state.charge_or_wait(1, now),
@@ -772,15 +756,15 @@ mod tests {
 
     #[test]
     fn test_shutdown_wakes_credit_waiters_and_stops_admission() {
-        let transfer = CacheTransfer::new(50 << 20);
+        let transfer = CacheTransfer::new(50 << 20).unwrap();
         let mut permit = transfer.try_receive(1).unwrap();
-        let budget = transfer.budget.clone();
+        let waiter = transfer.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         let worker = std::thread::spawn(move || {
             // stop() can acquire the lock only once the waiter releases it.
-            let mut state = budget.state.lock();
+            let mut state = waiter.budget.lock();
             tx.send(()).unwrap();
-            let wait = budget.shutdown.wait_for(&mut state, Duration::from_secs(5));
+            let wait = waiter.shutdown.wait_for(&mut state, Duration::from_secs(5));
             assert!(!wait.timed_out());
             assert!(state.stopped);
         });
@@ -793,10 +777,10 @@ mod tests {
 
     #[test]
     fn test_contended_admission_is_counted_without_waiting_for_the_budget() {
-        let transfer = CacheTransfer::new(50 << 20);
+        let transfer = CacheTransfer::new(50 << 20).unwrap();
         let skipped = crate::metrics::LEADER_CACHE_BUDGET_SKIPPED.with_label_values(&["contended"]);
         let before = skipped.get();
-        let _held = transfer.budget.state.lock();
+        let _held = transfer.budget.lock();
         assert!(transfer.try_receive(1).is_none());
         assert!(skipped.get() > before);
     }
