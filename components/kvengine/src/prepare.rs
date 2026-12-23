@@ -169,6 +169,7 @@ impl EngineCore {
             keyspace_shards: DashMap::new(),
             opts,
             per_keyspace_configs: Arc::new(HashMap::new()),
+            l0_flush_compression: table::NO_COMPRESSION,
             flush_tx,
             compact_tx,
             fs,

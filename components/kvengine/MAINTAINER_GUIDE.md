@@ -964,6 +964,10 @@ Why:
 
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
+- `kvengine.enable-l0-lz4-compression` defaults to false and requires restart.
+  It enables LZ4 for all CFs in newly flushed L0s, including split WRITE_CF
+  files and initial flushes. Each SST footer records its compression type.
+  Compaction keeps its own compression policy.
 - Flush emits a ChangeSet with L0Create entries and properties.
 - For CMEK/keyspace-aware shards, builders may run only after the task resolves
   to a Ready key or Disabled state. Pending state must not be treated as
