@@ -382,7 +382,8 @@ impl EventBuilder {
             let old_item = self
                 .snap_access
                 .get_async(WRITE_CF, &keyspace_key, row.commit_ts - 1)
-                .await;
+                .await
+                .expect("CDC apply must deliver the old value");
             if !old_item.get_value().is_empty() {
                 row.set_old_value(old_item.get_value().to_vec());
             }
@@ -467,7 +468,7 @@ impl CdcApplyObserver {
                 true, // skip_lock, we need PUT/DELETE only.
                 true, // skip_check_not_exist
             );
-            iter.rewind();
+            iter.rewind().expect("CDC apply must read txn file");
 
             if is_locked {
                 let lock_ts = lock_prefix.unwrap().ts;
@@ -476,7 +477,7 @@ impl CdcApplyObserver {
                     if !is_index_key(&key) {
                         event_builder.track_txn_file_lock(&key, lock_ts);
                     }
-                    iter.next();
+                    iter.next().expect("CDC apply must read txn file");
                 }
                 REP_TXN_FILE_COUNTER_VEC.lock.inc();
             } else if is_commit {
@@ -488,7 +489,7 @@ impl CdcApplyObserver {
                         event_builder.add_txn_file_row(&key, value, start_ts);
                         event_builder.untrack_txn_file_lock(&key, start_ts);
                     }
-                    iter.next();
+                    iter.next().expect("CDC apply must read txn file");
                 }
                 event_builder.fetch_old_values().await;
                 REP_TXN_FILE_COUNTER_VEC.commit.inc();
@@ -499,7 +500,7 @@ impl CdcApplyObserver {
                     if !is_index_key(&key) {
                         event_builder.untrack_txn_file_lock(&key, start_ts);
                     }
-                    iter.next();
+                    iter.next().expect("CDC apply must read txn file");
                 }
                 REP_TXN_FILE_COUNTER_VEC.rollback.inc();
             } else {

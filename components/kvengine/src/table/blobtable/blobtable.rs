@@ -133,6 +133,9 @@ impl BlobTable {
         }
         verify_blob_checksum(footer.checksum_type, &index_data[..4], &index_data[4..])?;
         let index = Index::new_for_blob(index_data)?;
+        if index.num_blocks() == 0 && footer.index_offset != 0 {
+            return Err(Error::InvalidFileSize);
+        }
         let mut prev_block_offset = None;
         for pos in 0..index.num_blocks() {
             let block_offset = index.get_block_addr_for_blob(pos);
@@ -174,11 +177,21 @@ impl BlobTable {
         Ok(BlobProperties::parse(props_data.chunk())?.max_ts)
     }
 
-    /// Reads the raw record that `blob_ref` points to. Decode it with
-    /// [`Self::decode_entry`].
+    fn checked_entry_len(&self, blob_ref: &BlobRef) -> Result<usize> {
+        let len = blob_entry_len(blob_ref);
+        if u64::from(blob_ref.offset) + len as u64 > u64::from(self.meta_offset()) {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(len)
+    }
+
+    /// Reads the raw record for [`Self::decode_entry`].
     pub fn read_entry(&self, blob_ref: &BlobRef) -> Result<Bytes> {
-        self.file
-            .read(blob_ref.offset as u64, blob_entry_len(blob_ref))
+        crate::table::file::read(
+            &self.file,
+            blob_ref.offset as u64,
+            self.checked_entry_len(blob_ref)?,
+        )
     }
 
     /// Async version of [`Self::read_entry`]. Compaction reads streamed inputs
@@ -188,7 +201,7 @@ impl BlobTable {
             self.read_entry(blob_ref)
         } else {
             self.file
-                .read_async(blob_ref.offset as u64, blob_entry_len(blob_ref))
+                .read_async(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
                 .await
         }
     }
@@ -207,8 +220,10 @@ impl BlobTable {
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<&'a [u8]> {
-        let meta_slice = &entry[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &entry[BLOB_ENTRY_META_SIZE..];
+        if entry.len() != blob_entry_len(blob_ref) {
+            return Err(Error::InvalidFileSize);
+        }
+        let (meta_slice, mut data_slice) = entry.split_at(BLOB_ENTRY_META_SIZE);
         if let Err(err) = verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice) {
             self.remove_corrupted_local_file();
             return Err(err);
@@ -483,7 +498,10 @@ impl BlobTable {
         &self,
         data_bound: DataBound<'_>,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() || !self.data_bound().overlap_bound(data_bound) {
+        if self.is_sync()
+            || self.index.num_blocks() == 0
+            || !self.data_bound().overlap_bound(data_bound)
+        {
             return Ok((vec![], 0));
         }
 
@@ -540,13 +558,14 @@ impl BlobPrefetcher {
             .tables
             .get_by_ref(blob_ref)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
-        let data_size = blob_entry_len(blob_ref);
+        let data_size = blob_table.checked_entry_len(blob_ref)?;
+        let entry_end = blob_ref.offset as u64 + data_size as u64;
         let (buffer_offset, buffer) = self
             .tbl_buffers
             .entry(blob_ref.fid)
             .or_insert_with(|| (blob_ref.offset, vec![]));
         if !(blob_ref.offset >= *buffer_offset
-            && blob_ref.offset + data_size as u32 <= *buffer_offset + buffer.len() as u32)
+            && entry_end <= u64::from(*buffer_offset) + buffer.len() as u64)
         {
             // No prefetch for IA files to avoid read excess segment boundary.
             // TODO: Support read up to segment boundary for better prefetching.
@@ -563,7 +582,12 @@ impl BlobPrefetcher {
             if len != buffer.len() {
                 buffer.resize(len, 0);
             }
-            blob_table.file.read_at(buffer, read_off as u64)?;
+            if let Err(err) = crate::table::file::read_at(&blob_table.file, buffer, read_off as u64)
+            {
+                // read_at may have overwritten part of the previous window.
+                buffer.clear();
+                return Err(err);
+            }
             *buffer_offset = read_off as u32;
         }
         let start_off = (blob_ref.offset - *buffer_offset) as usize;
@@ -585,7 +609,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     };
 
@@ -866,6 +890,7 @@ mod tests {
     struct ReadCountingFile {
         inner: InMemFile,
         read_bytes: AtomicU64,
+        fail_next_read_at: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -886,6 +911,10 @@ mod tests {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
             self.read_bytes
                 .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            if self.fail_next_read_at.swap(false, Ordering::Relaxed) {
+                buf.fill(0xff);
+                return Err(Error::Io("interrupted prefetch".into()));
+            }
             self.inner.read_at(buf, offset)
         }
 
@@ -915,6 +944,30 @@ mod tests {
     }
 
     #[test]
+    fn test_prefetcher_reloads_after_a_failed_refill() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let first = builder
+            .add_blob(InnerKey::from_inner_buf(b"a"), 1, b"first", None)
+            .unwrap();
+        let second = builder
+            .add_blob(InnerKey::from_inner_buf(b"b"), 1, b"other", None)
+            .unwrap();
+        let file = Arc::new(ReadCountingFile {
+            inner: InMemFile::new(1, builder.finish()),
+            read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
+        });
+        let table = BlobTable::new(file.clone()).unwrap();
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        let mut reader = BlobPrefetcher::new(tables, 0, None, false);
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        file.fail_next_read_at.store(true, Ordering::Relaxed);
+        assert!(matches!(reader.get(&second), Err(Error::Io(_))));
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        assert_eq!(reader.get(&second).unwrap(), b"other");
+    }
+
+    #[test]
     fn test_prefetcher_bounds_read_bytes_in_both_directions() {
         const NUM_BLOBS: usize = 200;
         const PREFETCH_SIZE: usize = 4096;
@@ -931,6 +984,7 @@ mod tests {
         let file = Arc::new(ReadCountingFile {
             inner: InMemFile::new(1, builder.finish()),
             read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
         });
         let table = BlobTable::new(file.clone()).unwrap();
         let blob_tables: Arc<BlobTables> = Arc::new(HashMap::from([(1, table)]).into());
@@ -1026,6 +1080,38 @@ mod tests {
                 "compression type {}",
                 compression_type
             );
+        }
+    }
+
+    #[test]
+    fn test_blob_reads_reject_invalid_record_ranges() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let reference = builder
+            .add_blob(InnerKey::from_inner_buf(b"k"), 1, b"v", None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+        assert!(matches!(
+            table.decode_entry(
+                &reference,
+                &[],
+                true,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            ),
+            Err(Error::InvalidFileSize)
+        ));
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        for reversed in [false, true] {
+            let mut prefetcher = BlobPrefetcher::new(tables.clone(), 1024, None, reversed);
+            assert!(matches!(
+                prefetcher.get(&BlobRef {
+                    offset: u32::MAX,
+                    ..reference
+                }),
+                Err(Error::InvalidFileSize)
+            ));
+            assert_eq!(prefetcher.get(&reference).unwrap(), b"v");
         }
     }
 

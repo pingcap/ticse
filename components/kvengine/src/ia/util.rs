@@ -337,7 +337,9 @@ const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10;
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
-const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
+// With three replicas and balanced leaders, leader replicas account for
+// roughly a third of each store's IA data.
+const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.33;
 const IA_CACHE_CAPACITY_SHRINK_STEP_DEF: ReadableSize = ReadableSize::gb(4);
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
@@ -407,6 +409,7 @@ pub struct IaManagerOptionsBuilder {
     dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
     cache_capacity_shrink_step: Option<ReadableSize>,
+    keyspace_isolation: bool,
 
     disable_sync_read: bool,
     sync_read_concurrency: Option<usize>,
@@ -458,6 +461,12 @@ impl IaManagerOptionsBuilder {
 
     pub fn cache_cap_to_total_data_size_ratio(mut self, ratio: f64) -> Self {
         self.cache_cap_to_total_data_size_ratio = Some(ratio);
+        self
+    }
+
+    /// Give each keyspace its own main queue with a hard capacity.
+    pub fn keyspace_isolation(mut self, enable: bool) -> Self {
+        self.keyspace_isolation = enable;
         self
     }
 
@@ -593,6 +602,7 @@ impl IaManagerOptionsBuilder {
             dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio: cache_cap_to_total_data_size_ratio.into(),
             cache_capacity_shrink_step: cache_capacity_shrink_step.into(),
+            keyspace_isolation: self.keyspace_isolation,
             disable_sync_read: self.disable_sync_read,
             sync_read_concurrency: self
                 .sync_read_concurrency
@@ -656,8 +666,19 @@ pub struct IaConfig {
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
     /// Maximum main-queue capacity decrease applied by one periodic
-    /// reconciliation. The small queue uses a proportional step.
+    /// reconciliation. With keyspace isolation, each shrinking keyspace queue
+    /// adds up to this much to a node-wide allowance split by excess, so one
+    /// queue may drop more. The small queue uses a proportional step.
     pub cache_capacity_shrink_step: ReadableSize,
+    /// Give each keyspace its own main queue with a capacity derived from the
+    /// keyspace `ia_cache_ratio` in PD keyspace meta, which TiKV then watches
+    /// through PD `WatchKeyspaces` and panics if PD does not support it.
+    /// Keyspaces without the key use `cache-cap-to-total-data-size-ratio`.
+    /// Takes effect only with `dynamic-capacity`; ignored otherwise.
+    ///
+    /// Default is false.
+    #[online_config(skip)]
+    pub keyspace_isolation: bool,
 
     #[online_config(skip)]
     pub disable_sync_read: bool,
@@ -691,6 +712,7 @@ impl Default for IaConfig {
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
             cache_capacity_shrink_step: IA_CACHE_CAPACITY_SHRINK_STEP_DEF,
+            keyspace_isolation: false,
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
@@ -731,6 +753,7 @@ impl IaConfig {
             .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
             .cache_capacity_shrink_step(self.cache_capacity_shrink_step)
+            .keyspace_isolation(self.keyspace_isolation)
             .sync_read(
                 self.disable_sync_read,
                 sync_read_concurrency,

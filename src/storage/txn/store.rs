@@ -143,6 +143,13 @@ pub trait Scanner: Send {
     #[maybe_async]
     fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>>;
 
+    /// Where supported, advance within the active interval to the outer raw
+    /// key boundary, inclusive forward and exclusive backward.
+    #[maybe_async]
+    async fn advance_to(&mut self, _boundary: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns whether the underlying snapshot can be read synchronously.
     fn is_snapshot_sync(&self) -> bool;
 

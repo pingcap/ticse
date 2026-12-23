@@ -92,6 +92,14 @@ pub enum Error {
         safe_ts: u64,
     },
 
+    /// Export progress cannot yet satisfy a requested backup position.
+    #[error("{message}")]
+    ExportNotReady {
+        region_id: u64,
+        peer_id: u64,
+        message: String,
+    },
+
     #[error("{0:?}")]
     Other(#[from] Box<dyn StdError + Sync + Send>),
 
@@ -283,6 +291,12 @@ impl From<Error> for errorpb::Error {
                 e.set_safe_ts(safe_ts);
                 errorpb.set_data_is_not_ready(e);
             }
+            Error::ExportNotReady {
+                region_id, peer_id, ..
+            } => {
+                errorpb.mut_data_is_not_ready().set_region_id(region_id);
+                errorpb.mut_data_is_not_ready().set_peer_id(peer_id);
+            }
             Error::RegionNotInitialized(region_id) => {
                 let mut e = errorpb::RegionNotInitialized::default();
                 e.set_region_id(region_id);
@@ -360,7 +374,9 @@ impl ErrorCodeExt for Error {
             Error::Coprocessor(e) => e.error_code(),
             Error::Transport(_) => error_code::raftstore::TRANSPORT,
             Error::Encryption(e) => e.error_code(),
-            Error::DataIsNotReady { .. } => error_code::raftstore::DATA_IS_NOT_READY,
+            Error::DataIsNotReady { .. } | Error::ExportNotReady { .. } => {
+                error_code::raftstore::DATA_IS_NOT_READY
+            }
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
             Error::MismatchPeerId { .. } => error_code::raftstore::MISMATCH_PEER_ID,
 

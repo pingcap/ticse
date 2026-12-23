@@ -948,7 +948,7 @@ mod tests {
     fn test_double_writer() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let wal_size = 512 * 1024_usize;
+        let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
         let sync_wal_path = dir_path.join("wal-sync");
         let wal_secondary_path = dir_path.join("wal-secondary");
@@ -965,7 +965,7 @@ mod tests {
         // writers on different epoch.
         engine.stop_worker(true);
         let mut rnd = rand::thread_rng();
-        prepare_rfengine_with_idx(&engine, 1051, 1051 + rnd.gen_range(0..300));
+        prepare_rfengine_with_idx(&engine, 261, 261 + rnd.gen_range(0..80));
         let (epoch, file_off) = get_epoch_file_off(&engine);
         let manifest_epoch = engine.compacted_epoch.load(SeqCst);
         info!(

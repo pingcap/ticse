@@ -980,13 +980,13 @@ mod tests {
                     let txn_file =
                         TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
                     let mut iter = TxnFileIterator::new(txn_file, false);
-                    iter.rewind();
+                    iter.rewind().unwrap();
                     let mut i = 0;
                     while iter.valid() {
                         assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
                         assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
-                        assert_eq!(iter.get_op(), super::OP_PUT);
-                        iter.next();
+                        assert_eq!(iter.get_op().unwrap(), super::OP_PUT);
+                        iter.next().unwrap();
                         i += 1;
                     }
                     assert_eq!(i, 100);

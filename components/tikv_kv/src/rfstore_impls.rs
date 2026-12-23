@@ -3,15 +3,13 @@
 
 use std::{num::NonZeroU64, sync::Arc};
 
-use engine_traits::{CfName, IterOptions, ReadOptions};
-use kvengine::{SnapAccess, ValueCache};
+use kvengine::SnapAccess;
 use kvproto::kvrpcpb::ExtraOp as TxnExtraOp;
 use pd_client::BucketMeta;
 use raftstore::store::TxnExt;
 use rfstore::Error as RaftServerError;
-use txn_types::{Key, Value};
 
-use crate::{self as kv, Error, ErrorInner, Iterator, Snapshot, SnapshotExt};
+use crate::{Error, ErrorInner, Snapshot, SnapshotExt};
 
 impl From<RaftServerError> for Error {
     fn from(e: RaftServerError) -> Error {
@@ -63,34 +61,7 @@ impl SnapshotExt for RegionSnapshotExt<'_> {
 }
 
 impl Snapshot for rfstore::store::RegionSnapshot {
-    type Iter = rfstore::store::RegionSnapshotIterator;
     type Ext<'a> = RegionSnapshotExt<'a>;
-
-    fn get(&self, _key: &Key) -> kv::Result<Option<Value>> {
-        unreachable!()
-    }
-
-    fn get_cf(&self, _cf: CfName, _key: &Key) -> kv::Result<Option<Value>> {
-        unreachable!()
-    }
-
-    fn get_cf_opt(&self, _opts: ReadOptions, _cf: CfName, _key: &Key) -> kv::Result<Option<Value>> {
-        unreachable!()
-    }
-
-    fn iter(&self, _cf: CfName, _iter_opt: IterOptions) -> kv::Result<Self::Iter> {
-        unreachable!()
-    }
-
-    #[inline]
-    fn lower_bound(&self) -> Option<&[u8]> {
-        unreachable!()
-    }
-
-    #[inline]
-    fn upper_bound(&self) -> Option<&[u8]> {
-        unreachable!()
-    }
 
     fn ext(&self) -> RegionSnapshotExt<'_> {
         RegionSnapshotExt { snapshot: self }
@@ -100,51 +71,8 @@ impl Snapshot for rfstore::store::RegionSnapshot {
         Some(&self.snap)
     }
 
-    fn get_value_cache(&self) -> Option<&ValueCache> {
-        self.value_cache.as_ref()
-    }
-
     fn is_sync(&self) -> bool {
         self.snap.is_sync()
-    }
-}
-
-#[allow(dead_code)]
-impl Iterator for rfstore::store::RegionSnapshotIterator {
-    fn next(&mut self) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn prev(&mut self) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn seek(&mut self, _key: &Key) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn seek_for_prev(&mut self, _key: &Key) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn seek_to_first(&mut self) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn seek_to_last(&mut self) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn valid(&self) -> kv::Result<bool> {
-        unreachable!()
-    }
-
-    fn key(&self) -> &[u8] {
-        unreachable!()
-    }
-
-    fn value(&self) -> &[u8] {
-        unreachable!()
     }
 }
 
@@ -152,6 +80,7 @@ impl Iterator for rfstore::store::RegionSnapshotIterator {
 mod tests {
     use kvengine::{WRITE_CF, WriteBatch};
     use kvproto::metapb::Region;
+    use rfstore::store::RegionSnapshot;
     use tikv_util::mpsc;
 
     use super::*;
@@ -161,8 +90,12 @@ mod tests {
         let (engine, applier_tx) = kvengine::test_engine::new_test_engine();
         let mut region = Region::default();
         region.set_id(1);
+        let snapshot = || {
+            let snap = engine.get_snap_access(region.get_id()).unwrap();
+            RegionSnapshot::from_snapshot(snap, Some(Arc::new(region.clone())))
+        };
 
-        let old_snap = rfstore::store::RegionSnapshot::from_raw(&engine, &region);
+        let old_snap = snapshot();
         let old_applied_index = old_snap.get_applied_index();
         assert_eq!(old_snap.ext().get_data_version(), Some(old_applied_index));
 
@@ -171,7 +104,7 @@ mod tests {
         wb.put(WRITE_CF, b"key", b"value", 0, &[], 1);
         let write_sequence = write_data(wb, &applier_tx);
 
-        let new_snap = rfstore::store::RegionSnapshot::from_raw(&engine, &region);
+        let new_snap = snapshot();
         assert!(new_snap.get_applied_index() > old_applied_index);
         assert_eq!(new_snap.get_applied_index(), write_sequence);
         assert_eq!(new_snap.ext().get_data_version(), Some(write_sequence));

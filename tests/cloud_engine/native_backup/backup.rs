@@ -95,7 +95,6 @@ fn start_cluster_and_backup(
     let backup_ts = client.get_ts().into_inner();
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         backup_name,
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -274,7 +273,7 @@ fn test_periodic_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file.name(),
+        restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),
@@ -377,7 +376,7 @@ fn test_batch_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file,
+        restore_keyspace::RestoreSource::BackupName(backup_file.to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),

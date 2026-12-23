@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod test_pd_worker;
+pub(crate) mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
 
@@ -45,6 +45,10 @@ use crate::{
     RaftRouter,
     store::{Config, initial_region, prepare_bootstrap_cluster, *},
 };
+
+// Hold this guard through the last writer, including background PD tasks, when
+// testing the process-wide NULL gauge or the fixed SYSTEM label.
+pub(super) static GC_SAFE_POINT_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
@@ -129,6 +133,17 @@ pub(crate) fn new_test_engines_with_options(
     prepare_bootstrap_cluster(&engines, region, peer_id).unwrap();
 
     (engines, tmp_dir)
+}
+
+/// Builds a Peer and its Raft context for a Region with a local Peer on Store
+/// 1.
+pub(crate) fn new_test_peer_env(
+    region: &metapb::Region,
+    pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (engines, dir) = new_test_engines_with_region(region);
+    let peer = new_test_peer_fsm(engines.clone(), region).unwrap();
+    (peer, new_test_raft_ctx(engines, pd_scheduler), dir)
 }
 
 // A mock transport implementation that captures Raft messages sent by peers.
@@ -238,6 +253,7 @@ pub(crate) fn new_test_raft_ctx(
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
+        backup_policy: Default::default(),
         cfg,
         engines,
         store: metapb::Store::default(),
@@ -246,6 +262,7 @@ pub(crate) fn new_test_raft_ctx(
         cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
         pd_scheduler,
+        split_validator: SplitValidator::new(),
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         split_check_scheduler,

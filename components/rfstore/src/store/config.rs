@@ -596,6 +596,8 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
+    // Restart-only: each peer captures it in its `Lease` when created.
+    #[online_config(skip)]
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
@@ -776,6 +778,19 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    /// Compression algorithm for committed Raft log data files.
+    #[online_config(skip)]
+    pub raft_log_export_compression_type: rfengine::CompressionType,
+
+    /// Estimated unexported Raft log bytes above which the store publishes.
+    #[online_config(skip)]
+    pub raft_log_export_pending_size_limit: ReadableSize,
+
+    /// Soft limit on uncompressed Raft entry bytes per Region per publication.
+    /// The last entry may cross the limit.
+    #[online_config(skip)]
+    pub raft_log_export_region_size_limit: ReadableSize,
+
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
@@ -791,8 +806,19 @@ pub struct Config {
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    /// Apply `skip-storage-size-metrics-threshold` to GC safe point metrics
+    /// only when the known GC keyspace count, excluding NULL, is
+    /// greater than this threshold. SYSTEM is always exempt from size
+    /// filtering. Zero filters any nonempty keyspace population. This
+    /// switches reporting modes; it is not a metric-series cap. Changing it
+    /// requires a restart.
+    #[online_config(skip)]
+    pub gc_safe_point_metrics_keyspace_count_threshold: usize,
 
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
@@ -948,6 +974,13 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
+            raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
+            raft_log_export_pending_size_limit: ReadableSize(
+                ReadableSize::gb(1)
+                    .0
+                    .min(SysQuota::sysinfo_memory_limit_in_bytes() / 16),
+            ),
+            raft_log_export_region_size_limit: ReadableSize::mb(256),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -958,6 +991,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            gc_safe_point_metrics_keyspace_count_threshold: 256,
         }
     }
 }
@@ -1174,7 +1208,13 @@ impl Config {
         ) {
             return Err(box_err!(error));
         }
-
+        // Leave room below the LZ4 input limit for the final Raft entry and
+        // the extra per-entry fields in an archive block.
+        if !(1..=ReadableSize::mb(512).0).contains(&self.raft_log_export_region_size_limit.0) {
+            return Err(box_err!(
+                "raft-log-export-region-size-limit must be positive and at most 512MiB"
+            ));
+        }
         if self.txn_file_lock_active_resolve.concurrency == 0 {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
@@ -1536,6 +1576,29 @@ mod tests {
     }
 
     #[test]
+    fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
+        let default_cfg = Config::default();
+        let omitted: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            omitted.gc_safe_point_metrics_keyspace_count_threshold,
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold
+        );
+
+        let [zero_cfg, nonzero_cfg] = [0, 7].map(|threshold| {
+            let cfg: Config = toml::from_str(&format!(
+                "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            cfg
+        });
+        assert!(zero_cfg.diff(&nonzero_cfg).is_empty());
+    }
+
+    #[test]
     fn test_cold_region_policy_semantics() {
         assert!(!ColdRegionPolicy::Disabled.is_enabled());
         assert!(!ColdRegionPolicy::Disabled.allows_cold(false));
@@ -1555,6 +1618,14 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            default_cfg.raft_log_export_pending_size_limit
+        );
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::Lz4Compression
+        );
     }
 
     #[test]
@@ -1666,6 +1737,9 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        raft-log-export-compression-type = "none"
+        raft-log-export-pending-size-limit = "128MB"
+        raft-log-export-region-size-limit = "64MB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1700,6 +1774,15 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            ReadableSize::mb(128)
+        );
+        assert_eq!(cfg.raft_log_export_region_size_limit, ReadableSize::mb(64));
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::NoCompression
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);

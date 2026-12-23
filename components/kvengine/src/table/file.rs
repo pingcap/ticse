@@ -2,8 +2,9 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt,
-    ops::Deref,
+    ops::{Deref, Range},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -19,6 +20,8 @@ use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 
+pub use super::file_retry::FileRange;
+pub(super) use super::file_retry::{FillOrigin, read, read_at};
 use crate::{
     error::IoContext,
     ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
@@ -86,8 +89,24 @@ pub trait File: std::any::Any + Sync + Send {
     /// `read` reads the data at given offset.
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes>;
 
+    /// `read_async` is async version of `read`.
+    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        self.read(off, length)
+    }
+
     /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
+
+    /// `read_at_async` is async version of `read_at`.
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        self.read_at(buf, offset)
+    }
+
+    /// Tries a local read on an async-backed file. A miss leaves remote IO to
+    /// the caller. Implementations must propagate actual local IO errors.
+    fn try_read_cached(&self, _buf: &mut [u8], _offset: u64) -> table::Result<bool> {
+        Ok(false)
+    }
 
     fn read_all(&self) -> table::Result<Bytes> {
         self.read(0, self.size() as usize)
@@ -110,16 +129,6 @@ pub trait File: std::any::Any + Sync + Send {
         self.read_table_meta(off, footer_length)
     }
 
-    /// `read_async` is async version of `read`.
-    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        self.read(off, length)
-    }
-
-    /// `read_at_async` is async version of `read_at`.
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        self.read_at(buf, offset)
-    }
-
     /// `expire_open_file` closes the file if it's idle for a long time.
     ///
     /// It will be reopened and cached on next read.
@@ -132,14 +141,14 @@ pub trait File: std::any::Any + Sync + Send {
     /// Deprecated. Recommend to use mmap2 instead.
     fn mmap(&self) -> table::Result<MmapData>;
 
+    /// TODO: Remove. We should provide this method on `IaFile` only.
+    async fn mmap_async(&self) -> table::Result<MmapData> {
+        self.mmap()
+    }
+
     /// Create a memory-map of the whole file.
     /// The memory-map is valid even if the file is dropped, closed or removed.
     fn mmap2(&self) -> table::Result<Bytes>;
-
-    /// TODO: Remove. We should provide this method on `IaFile` only.
-    async fn mmap_async(&self) -> table::Result<MmapData> {
-        unimplemented!()
-    }
 
     /// Mmaps a range of this file, returning both the `Bytes` and a guard.
     ///
@@ -161,7 +170,10 @@ pub trait File: std::any::Any + Sync + Send {
     /// `get_segment_ident` returns the segment ident of the file. Used for
     /// getting the segment ident of the file. Available for IA files only.
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
-        unimplemented!()
+        Err(table::Error::Other(format!(
+            "file {} has no IA segments",
+            self.id()
+        )))
     }
 
     /// Note: the result is NOT strongly consistent.
@@ -322,6 +334,12 @@ impl File for LocalFile {
         fail_point!("local_file_read_io_error", |_| {
             Err(table::Error::Io("injected EIO".to_string()))
         });
+        if off
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
+        }
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
         fd.read_exact_at(&mut buf, off)
@@ -369,6 +387,9 @@ impl File for LocalFile {
         }
 
         let bytes = self.mmap_cached()?;
+        if bytes.len() as u64 != self.size {
+            return Err(table::Error::InvalidFileSize);
+        }
         let slice = bytes.slice(offset as usize..offset as usize + length);
 
         Ok((slice, FileMmapGuard::None))
@@ -413,24 +434,33 @@ impl InMemFile {
 
     #[cfg(any(test, feature = "testexport"))]
     pub async fn new_async(id: u64, data: Bytes) -> Self {
-        let size = data.len() as u64;
+        Self::new_async_only(id, data)
+    }
+
+    /// Creates a test file that only serves data reads through the async API.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn new_async_only(id: u64, data: Bytes) -> Self {
         Self {
-            id,
-            data,
-            size,
             is_sync: false,
+            ..Self::new(id, data)
         }
     }
 
+    fn read_range(&self, offset: u64, length: usize) -> table::Result<Range<usize>> {
+        let start = usize::try_from(offset).map_err(|_| table::Error::InvalidFileSize)?;
+        let end = start
+            .checked_add(length)
+            .filter(|&end| end <= self.data.len())
+            .ok_or(table::Error::InvalidFileSize)?;
+        Ok(start..end)
+    }
+
     fn read_inner(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        let off_usize = off as usize;
-        Ok(self.data.slice(off_usize..off_usize + length))
+        Ok(self.data.slice(self.read_range(off, length)?))
     }
 
     fn read_at_inner(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        let off_usize = offset as usize;
-        let length = buf.len();
-        buf.copy_from_slice(&self.data[off_usize..off_usize + length]);
+        buf.copy_from_slice(&self.data[self.read_range(offset, buf.len())?]);
         Ok(())
     }
 }
@@ -455,29 +485,31 @@ impl File for InMemFile {
         self.read_inner(off, length)
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    #[inline]
+    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        #[cfg(test)]
+        debug_assert!(!self.is_sync);
+        self.read_inner(off, length)
+    }
+
     #[inline]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         debug_assert!(self.is_sync);
         self.read_at_inner(buf, offset)
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    #[inline]
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        #[cfg(test)]
+        debug_assert!(!self.is_sync);
+        self.read_at_inner(buf, offset)
+    }
+
     fn read_table_meta(&self, off: u64, length: usize) -> table::Result<Bytes> {
         // Skip the `is_sync` checking.
         self.read_inner(off, length)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        debug_assert!(!self.is_sync);
-        self.read_inner(off, length)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        debug_assert!(!self.is_sync);
-        self.read_at_inner(buf, offset)
     }
 
     fn mmap(&self) -> table::Result<MmapData> {
@@ -493,18 +525,7 @@ impl File for InMemFile {
         offset: u64,
         length: usize,
     ) -> table::Result<(Bytes, FileMmapGuard)> {
-        if offset
-            .checked_add(length as u64)
-            .is_none_or(|end| end > self.size)
-        {
-            return Err(table::Error::InvalidFileSize);
-        }
-        let data = if length == 0 {
-            Bytes::new()
-        } else {
-            let off_usize = offset as usize;
-            self.data.slice(off_usize..off_usize + length)
-        };
+        let data = self.read_inner(offset, length)?;
         Ok((data, FileMmapGuard::None))
     }
 
@@ -671,7 +692,35 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::file::{File, InMemFile, LocalFile, MmapData, TtlCache};
+
+    #[test]
+    fn test_local_file_rejects_out_of_bounds_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"x").unwrap();
+        let file = LocalFile::open(1, path).unwrap();
+        assert!(matches!(
+            file.read(1, usize::MAX),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
+    fn test_in_mem_file_rejects_out_of_bounds_reads() {
+        let file = InMemFile::new(1, Bytes::from_static(b"abcd"));
+        for offset in [4, u64::MAX] {
+            assert!(matches!(
+                file.read(offset, 1),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+            assert!(matches!(
+                file.read_at(&mut [0], offset),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
+        assert!(file.read(4, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn test_mmap_data_to_aligned() {

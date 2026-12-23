@@ -223,7 +223,9 @@ pub enum TxnFileLatchTarget {
 impl TxnFileLatchTarget {
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         match self {
-            TxnFileLatchTarget::Present(txn_file) => txn_file.key_hash_exists(key_hashes),
+            TxnFileLatchTarget::Present(txn_file) => txn_file
+                .key_hash_exists(key_hashes)
+                .expect("read transaction file hash index"),
             TxnFileLatchTarget::Missing { .. } => false,
         }
     }
