@@ -57,6 +57,60 @@ fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
 }
 
 #[test]
+fn test_word_options_treat_exact_text_as_one_literal_token() -> Result<()> {
+    use serde_json::json;
+    let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+    let index_fields = [
+        exact_index_field(101, true),
+        standard_index_field(202, true),
+    ];
+    let mut writer =
+        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+    for (a, b) in [
+        ("Data Base", "other"),
+        ("Data", "Base"),
+        ("data base", "other"),
+        ("other", "base data"),
+    ] {
+        writer.add_document_fields([(Field::from_field_id(0), a), (Field::from_field_id(1), b)])?;
+    }
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+    for (text, options, expected) in [
+        ("Data Base", json!({"operator":"AND"}), vec![0, 3]),
+        (
+            "Data B",
+            json!({"operator":"AND","last_as_prefix":true}),
+            vec![0, 3],
+        ),
+        (
+            "Dxta B",
+            json!({"operator":"AND","distance":1,"last_as_prefix":true}),
+            vec![0, 3],
+        ),
+        (
+            "Data Bxse",
+            json!({"operator":"AND","distance":1}),
+            vec![0, 3],
+        ),
+    ] {
+        let mut info = word_info(
+            text,
+            vec![
+                field_ref(101, "EXACT_VALUE_V1"),
+                field_ref(202, "STANDARD_V1"),
+            ],
+            options,
+        );
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        let mut hits = Vec::new();
+        reader.search(&query, &mut hits)?;
+        assert_eq!(doc_ids(&hits), expected, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),

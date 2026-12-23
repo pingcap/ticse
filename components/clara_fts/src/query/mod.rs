@@ -33,7 +33,8 @@ mod expr;
 mod tantivy_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
-    FtsMatchPredicate, FtsMatchType, FtsScoreMode, parse_match_exprs,
+    FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator, FtsWordOptions,
+    parse_match_exprs,
 };
 
 /// Represent a Full Text Query. It is the parsed form of a query from the user.
@@ -981,6 +982,174 @@ mod tests {
         Ok(())
     }
 
+    fn word_info(
+        text: &str,
+        fields: Vec<serde_json::Value>,
+        options: serde_json::Value,
+    ) -> tipb::FtsQueryInfo {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        let mut leaf = match_leaf(tipb::ScalarFuncSig::FtsMatchWord, "inherit", text, fields);
+        let mut metadata: serde_json::Value = serde_json::from_slice(leaf.get_val()).unwrap();
+        metadata["word_options"] = options;
+        leaf.set_val(serde_json::to_vec(&metadata).unwrap());
+        info.mut_match_expr().push(leaf);
+        info
+    }
+
+    #[test]
+    fn test_word_options_index_and_fallback_agree() -> Result<()> {
+        use serde_json::json;
+
+        let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+        let index_fields = [
+            standard_index_field(101, true),
+            standard_index_field(202, true),
+        ];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        let title = Field::from_field_id(0);
+        let body = Field::from_field_id(1);
+        let documents = [
+            ("recovery of database", "other"),
+            ("database", "recovery"),
+            ("other", "database recovery"),
+            ("databases recovery", "other"),
+            ("rec", "other"),
+        ];
+        for (a, b) in documents {
+            writer.add_document_fields([(title, a), (body, b)])?;
+        }
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        // Each row specifies the expected hits and number of scored exact terms.
+        for (text, options, expected, bm25_terms) in [
+            (
+                "database recovery",
+                json!({"operator":"AND"}),
+                vec![0, 2],
+                4,
+            ),
+            (
+                "database recovery",
+                json!({"operator":"OR"}),
+                vec![0, 1, 2, 3],
+                4,
+            ),
+            (
+                "database rec!!!",
+                json!({"operator":"AND","last_as_prefix":true}),
+                vec![0, 2],
+                2,
+            ),
+            (
+                "databse revov",
+                json!({"operator":"AND","distance":1,"last_as_prefix":true}),
+                vec![0, 2],
+                0,
+            ),
+            ("revovery", json!({"distance":1}), vec![0, 1, 2, 3], 0),
+            ("recoveryx", json!({"distance":1}), vec![0, 1, 2, 3], 0),
+            ("reocvery", json!({"distance":1}), vec![], 0),
+            ("reocvery", json!({"distance":2}), vec![0, 1, 2, 3], 0),
+            (
+                "rec rec",
+                json!({"operator":"AND","last_as_prefix":true}),
+                vec![4],
+                2,
+            ),
+            (
+                "!!!",
+                json!({"operator":"AND","last_as_prefix":true}),
+                vec![],
+                0,
+            ),
+        ] {
+            let info = word_info(
+                text,
+                vec![field_ref(101, "STANDARD_V1"), field_ref(202, "STANDARD_V1")],
+                options,
+            );
+            let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+            assert_eq!(query.bm25_terms().len(), bm25_terms, "{text}");
+            let mut stats = Bm25Stats::empty(&query);
+            reader.accumulate_bm25_stats(&query, &mut stats)?;
+            query.prepare_bm25_once(stats)?;
+            let mut hits = Vec::new();
+            reader.search(&query, &mut hits)?;
+            let mut ids = doc_ids(&hits);
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{text}");
+
+            let mut brute = crate::BruteScoredSearcher::new(&query)?;
+            for (id, (a, b)) in documents.iter().enumerate() {
+                let mut doc = tantivy::TantivyDocument::new();
+                doc.add_text(title, *a);
+                doc.add_text(body, *b);
+                let evaluation = brute.evaluate_document(&doc)?;
+                match hits.iter().find(|hit| hit.doc_id == id as u32) {
+                    Some(hit) => {
+                        let DocumentEvaluation::Match(score) = evaluation else {
+                            panic!("fallback missed {text} in doc {id}");
+                        };
+                        assert!((score - hit.score).abs() < 1e-5, "{text} in doc {id}");
+                    }
+                    None => assert_eq!(
+                        evaluation,
+                        DocumentEvaluation::NoMatch,
+                        "{text} in doc {id}"
+                    ),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_word_options_validate_metadata_and_every_field() {
+        use serde_json::json;
+
+        for options in [
+            json!({"operator":"XOR"}),
+            json!({"distance":3}),
+            json!({"distance":-1}),
+            json!({"last_as_prefix":1}),
+            json!({"boost":1}),
+        ] {
+            let info = word_info("ab", vec![field_ref(101, "STANDARD_V1")], options);
+            assert!(Query::validate_info(&info).is_err());
+        }
+        let mut info = word_info(
+            "abc",
+            vec![field_ref(101, "STANDARD_V1")],
+            json!({"distance":1}),
+        );
+        info.mut_match_expr()[0].set_sig(tipb::ScalarFuncSig::FtsMatchPrefix);
+        assert!(Query::validate_info(&info).is_err());
+
+        let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+        for (name, field) in [
+            (
+                "NGRAM_V1",
+                ngram_index_field(202, 3, 3, "WORD", false, true),
+            ),
+            ("PATH_HIERARCHY_V1", path_index_field(202, "/", true)),
+        ] {
+            let fields = [standard_index_field(101, true), field];
+            for options in [json!({"distance":1}), json!({"last_as_prefix":true})] {
+                let info = word_info(
+                    "ab",
+                    vec![field_ref(101, "STANDARD_V1"), field_ref(202, name)],
+                    options,
+                );
+                let err = Query::new_with_index_layout(info, &fields, &layout)
+                    .err()
+                    .unwrap();
+                assert!(err.to_string().contains(name), "{err}");
+            }
+        }
+    }
+
     #[test]
     fn test_match_expr_ngram_terms_use_and() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
@@ -1012,6 +1181,17 @@ mod tests {
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
         assert_eq!(doc_ids(&results), vec![0]);
+
+        let mut info = word_info(
+            "database systems",
+            vec![field_ref(202, "NGRAM_V1")],
+            serde_json::json!({"operator":"OR"}),
+        );
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        results.clear();
+        reader.search(&query, &mut results)?;
+        assert_eq!(doc_ids(&results), vec![0, 1]);
         Ok(())
     }
 

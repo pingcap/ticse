@@ -74,12 +74,36 @@ struct FtsExprMetadataV1 {
     query: Option<serde_json::Value>,
     #[serde(default)]
     fields: Option<Vec<FtsMatchFieldRef>>,
+    #[serde(default)]
+    word_options: Option<FtsWordOptions>,
+}
+
+/// How to combine tokens within one field. Fields are always disjoined.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FtsWordOperator {
+    /// Require every token.
+    And,
+    /// Require at least one token.
+    Or,
+}
+
+/// Analyzer-independent options for an FtsMatchWord leaf.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FtsWordOptions {
+    /// Use the field's default when omitted (AND for NGRAM, OR otherwise).
+    pub operator: Option<FtsWordOperator>,
+    /// Maximum edit distance per token, excluding transpositions.
+    pub distance: u8,
+    /// Match the last token as a prefix of an indexed term.
+    pub last_as_prefix: bool,
 }
 
 /// The FTS matching operation represented by a match-expression leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FtsMatchType {
-    /// Match one analyzer-specific query term exactly.
+    /// Match analyzed terms according to the word options.
     Word,
     /// Match one analyzer-specific query-term prefix.
     Prefix,
@@ -100,6 +124,8 @@ pub struct FtsMatchFieldRef {
 pub struct FtsMatchPredicate {
     /// The matching operation requested by TiDB.
     pub match_type: FtsMatchType,
+    /// Only word predicates may specify non-default options.
+    pub word_options: FtsWordOptions,
     /// Query payload supplied to the matching operation.
     ///
     /// Text fields interpret a string as literal UTF-8 analyzer input. Native
@@ -286,7 +312,7 @@ fn parse_match_expr(
 }
 
 fn validate_logical_node_metadata(expr: &tipb::Expr, metadata: &FtsExprMetadataV1) -> Result<()> {
-    if metadata.query.is_some() || metadata.fields.is_some() {
+    if metadata.query.is_some() || metadata.fields.is_some() || metadata.word_options.is_some() {
         bail!(
             "FTS match_expr node {:?} contains leaf-only metadata",
             expr.get_sig()
@@ -300,7 +326,19 @@ fn parse_match_predicate(
     function_name: &str,
     metadata: FtsExprMetadataV1,
 ) -> Result<FtsMatchPredicate> {
-    let FtsExprMetadataV1 { query, fields, .. } = metadata;
+    let FtsExprMetadataV1 {
+        query,
+        fields,
+        word_options,
+        ..
+    } = metadata;
+    if word_options.is_some() && match_type != FtsMatchType::Word {
+        bail!("word_options requires FtsMatchWord");
+    }
+    let word_options = word_options.unwrap_or_default();
+    if word_options.distance > 2 {
+        bail!("FtsMatchWord distance must be 0, 1 or 2");
+    }
     let query = query.ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
     let fields = fields.ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
     if fields.is_empty() {
@@ -327,6 +365,7 @@ fn parse_match_predicate(
 
     Ok(FtsMatchPredicate {
         match_type,
+        word_options,
         query,
         fields,
     })
@@ -483,6 +522,7 @@ mod tests {
     fn predicate(match_type: FtsMatchType, query: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
+            word_options: FtsWordOptions::default(),
             query: serde_json::Value::String(query.to_owned()),
             fields: column_ids
                 .into_iter()
@@ -596,11 +636,13 @@ mod tests {
             node(FtsMatchExprKind::And(vec![
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
+                    word_options: FtsWordOptions::default(),
                     query: serde_json::Value::String("README.md".to_owned()),
                     fields: vec![field_ref(TITLE_COL_ID, "EXACT_VALUE_V1")],
                 })),
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
+                    word_options: FtsWordOptions::default(),
                     query: serde_json::Value::String("/src".to_owned()),
                     fields: vec![field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1")],
                 })),
@@ -623,6 +665,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("database systems".to_owned()),
                 fields: vec![field_ref(BODY_COL_ID, "NGRAM_V1")],
             }))
@@ -644,6 +687,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("/src".to_owned()),
                 fields: vec![
                     field_ref(BODY_COL_ID, "EXACT_VALUE_V1"),
@@ -668,6 +712,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("rust".to_owned()),
                 fields: vec![field_ref(TITLE_COL_ID, "STANDARD_V1")],
             }))
