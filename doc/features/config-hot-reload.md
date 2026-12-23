@@ -38,8 +38,17 @@ settings masked by a command-line flag or an environment variable, with the
 source kind. Responses never contain config values. `applied_sha256` appears
 only on success.
 
-Known gap: lowering a nonzero `kvengine.ia.mem-cap` returns `reloaded`, but the
-IA read-memory admission limit only drops after a restart.
+Known gaps: these changes return `reloaded` but take full effect only after a
+restart.
+
+- Lowering a nonzero `kvengine.ia.mem-cap`: the IA read-memory admission limit
+  does not drop.
+- `raftstore.pd-store-heartbeat-tick-interval`: heartbeats follow the new
+  interval, but heartbeat delay detection, store statistics collection, and the
+  store write throttling rate keep the startup interval.
+- Raising `raftstore.local-file-gc-timeout` with CDC enabled: file GC follows the
+  new timeout, but CDC incremental scans still time out at two thirds of the
+  startup value.
 
 ## Rollout protocol
 
