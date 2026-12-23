@@ -45,10 +45,16 @@ restart.
   does not drop.
 - `raftstore.pd-store-heartbeat-tick-interval`: heartbeats follow the new
   interval, but heartbeat delay detection, store statistics collection, and the
-  store write throttling rate keep the startup interval.
+  store write throttling rate keep the startup interval. Use at least `1ms`.
+  Reload accepts `0s`, but periodic store heartbeats then stop at once, and the
+  server cannot start with that file. To recover, reload a valid interval before
+  any restart.
 - Raising `raftstore.local-file-gc-timeout` with CDC enabled: file GC follows the
   new timeout, but CDC incremental scans still time out at two thirds of the
   startup value.
+- `raftstore.raft-max-inflight-msgs`: the new limit applies to a region's current
+  peers. In regions that were already loaded, peers added later still get the
+  limit that was configured when the region was loaded.
 
 ## Rollout protocol
 
@@ -61,7 +67,9 @@ restart.
    matches. Send one request per Pod at a time. If a response is lost, send
    the same request again: a reload of applied content returns `unchanged`.
 5. On `restart_required`, `runtime_state_uncertain`, or `apply_failed`, restart
-   the Pod, which then starts from the published file.
+   the Pod, which then starts from the published file. That file must be safe to
+   start from; in particular, `raftstore.pd-store-heartbeat-tick-interval` must
+   be at least `1ms`.
 6. Before retrying, marking a Pod done, or restarting it, check that the digest
    is still the desired one. Cancel attempts superseded by a newer rollout, so
    a late response from an old attempt cannot complete or restart the wrong
