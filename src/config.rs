@@ -27,7 +27,7 @@ use engine_rocks::{
     },
 };
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
-use kvengine::{KvEngineConfig, dfs::DFSConfig};
+use kvengine::{KvEngineConfig, dfs::DFSConfig, ia::util::IaConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
 use memory_profile::MemoryProfileAutoDumpConfig;
@@ -95,6 +95,7 @@ const RAFT_MIN_MEM: usize = 256 * MIB as usize;
 const RAFT_MAX_MEM: usize = 2 * GIB as usize;
 /// Configs that actually took effect in the last run
 pub const LAST_CONFIG_FILE: &str = "last_tikv.toml";
+const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 const TMP_CONFIG_FILE: &str = "tmp_tikv.toml";
 const MAX_BLOCK_SIZE: usize = 32 * MIB as usize;
 const ALIBABA_CLOUD_REGION_ID: &str = "ALIBABA_CLOUD_REGION_ID";
@@ -2988,7 +2989,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub resource_metering: ResourceMeteringConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub dfs: DFSConfig,
 
     #[online_config(submodule)]
@@ -3052,6 +3053,44 @@ impl Default for TikvConfig {
 }
 
 impl TikvConfig {
+    /// Applies server environment overrides before initialization.
+    pub fn override_from_env(&mut self) {
+        self.dfs.override_from_env();
+        self.security.override_from_env();
+        self.override_extra_dirs_from_env();
+    }
+
+    fn override_extra_dirs_from_env(&mut self) {
+        if let Ok(dirs) = std::env::var("KVENGINE_EXTRA_DIRS") {
+            self.kvengine.extra_dirs = if dirs.trim().is_empty() {
+                Vec::new()
+            } else {
+                dirs.split(',').map(|dir| dir.trim().to_owned()).collect()
+            };
+        }
+    }
+
+    /// Whether startup constructs builtin DFS, after environment overrides.
+    pub fn uses_builtin_dfs(&self) -> bool {
+        !self.dfs.backend.eq_ignore_ascii_case("azure")
+            && self.dfs.s3_bucket.is_empty()
+            && self.dfs.s3_endpoint.is_empty()
+    }
+
+    /// Applies DFS-dependent defaults without constructing a DFS client.
+    /// Call after environment overrides. Returns whether builtin DFS is
+    /// selected.
+    pub fn adjust_dfs_config(&mut self) -> bool {
+        if self.dfs.zstd_compression_level.is_empty() {
+            self.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_owned();
+        }
+        let builtin = self.uses_builtin_dfs();
+        if builtin {
+            self.kvengine.ia = IaConfig::disabled();
+        }
+        builtin
+    }
+
     pub fn infer_raft_db_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         if self.raft_store.raftdb_path.is_empty() {
             let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
@@ -3191,6 +3230,8 @@ impl TikvConfig {
             self.coprocessor.region_bucket_size,
         )?;
         self.security.validate()?;
+        self.dfs
+            .validate_remote_compactor_addr(!self.security.ca_path.is_empty())?;
         self.import.validate()?;
         self.backup.validate()?;
         self.backup_stream.validate()?;
@@ -3202,6 +3243,14 @@ impl TikvConfig {
         self.quota.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
+        if !self.kvengine.extra_dirs.is_empty() {
+            if self.uses_builtin_dfs() {
+                return Err("kvengine.extra-dirs cannot be used with builtin DFS".into());
+            }
+            if self.raft_store.capacity.0 != 0 {
+                return Err("kvengine.extra-dirs requires raftstore.capacity to be zero".into());
+            }
+        }
         if !self.kvengine.enable_crossbeam_memtable
             && self.raft_store.raft_entry_max_size > ReadableSize::mb(16)
         {
@@ -3509,6 +3558,14 @@ impl TikvConfig {
             .get_or_insert(if rpc_streams_on_read_pool { 0.8 } else { 0.6 });
     }
 
+    fn check_extra_dirs_with(&self, last_cfg: &Self) -> Result<(), String> {
+        // File IDs hash into the primary directory followed by these paths.
+        if last_cfg.kvengine.extra_dirs != self.kvengine.extra_dirs {
+            return Err("kvengine.extra-dirs and its order cannot be changed".into());
+        }
+        Ok(())
+    }
+
     pub fn check_critical_cfg_with(&self, last_cfg: &Self) -> Result<(), String> {
         if last_cfg.storage.data_dir != self.storage.data_dir {
             // In tikv 3.0 the default value of storage.data-dir changed
@@ -3524,6 +3581,7 @@ impl TikvConfig {
                 ));
             }
         }
+        self.check_extra_dirs_with(last_cfg)?;
         if last_cfg.rocksdb.wal_dir != self.rocksdb.wal_dir {
             return Err(format!(
                 "db wal dir have been changed, former is '{}', \
@@ -4073,6 +4131,7 @@ pub enum Module {
     BackupStream,
     Quota,
     Kvengine,
+    Dfs,
     Log,
     Memory,
     Unknown(String),
@@ -4106,6 +4165,7 @@ impl From<&str> for Module {
             "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
             "kvengine" => Module::Kvengine,
+            "dfs" => Module::Dfs,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -4146,6 +4206,9 @@ impl ConfigController {
         let current = self.get_current();
         match TikvConfig::from_file(Path::new(&current.cfg_path), None) {
             Ok(mut incoming) => {
+                // The online diff skips extra-dirs. Check the effective layout first.
+                incoming.override_extra_dirs_from_env();
+                incoming.check_extra_dirs_with(&current)?;
                 // The omitted ratio was resolved at startup. Reloading RPC
                 // task settings must not implicitly change the current ratio.
                 incoming.resource_control.max_read_cpu_ratio = incoming
@@ -4278,6 +4341,138 @@ mod tests {
 
         let h = snake_case!(WelcomeToMyHouse);
         assert_eq!(h, "welcome_to_my_house");
+    }
+
+    #[test]
+    fn test_extra_dirs_require_external_dfs_and_automatic_capacity() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.raft_store.capacity = ReadableSize::gb(100);
+        cfg.validate().unwrap();
+        cfg.kvengine.extra_dirs = vec!["/disk1".into()];
+        cfg.raft_store.capacity = ReadableSize(0);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("builtin DFS")
+        );
+        cfg.dfs.s3_endpoint = "memory".into();
+        cfg.raft_store.capacity = ReadableSize::gb(100);
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("raftstore.capacity")
+        );
+        cfg.raft_store.capacity = ReadableSize(0);
+        cfg.validate().unwrap();
+        cfg.kvengine.extra_dirs.push(" ".into());
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("empty path")
+        );
+    }
+
+    #[test]
+    fn test_extra_dirs_are_immutable_across_restart_and_reload() {
+        let (mut cfg, dir) = TikvConfig::with_tmp().unwrap();
+        cfg.cfg_path = dir.path().join("config.toml").display().to_string();
+        cfg.dfs.s3_bucket = "bucket".into();
+        cfg.validate().unwrap();
+        persist_config(&cfg).unwrap();
+        cfg.kvengine.extra_dirs = vec!["/disk1".into(), "/disk2".into()];
+        check_critical_config(&cfg).unwrap_err();
+        persist_config(&cfg).unwrap();
+        check_critical_config(&cfg).unwrap();
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        controller.update_from_toml_file().unwrap();
+
+        for dirs in [
+            vec![],
+            vec!["/disk1"],
+            vec!["/disk2", "/disk1"],
+            vec!["/disk1", "/disk3"],
+            vec!["/disk1", "/disk2", "/disk3"],
+        ] {
+            cfg.kvengine.extra_dirs = dirs.into_iter().map(String::from).collect();
+            assert!(
+                check_critical_config(&cfg)
+                    .unwrap_err()
+                    .contains("kvengine.extra-dirs")
+            );
+            cfg.write_to_file(&cfg.cfg_path).unwrap();
+            controller.update_from_toml_file().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
+        let mut config = TikvConfig::default();
+        assert!(config.uses_builtin_dfs());
+        assert!(config.adjust_dfs_config());
+        assert_eq!(config.kvengine.ia, IaConfig::disabled());
+        assert_eq!(config.dfs.zstd_compression_level, "3");
+        for backend in ["azure", "AZURE"] {
+            let mut config = TikvConfig::default();
+            config.dfs.backend = backend.into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+        }
+        for (bucket, endpoint) in [("bucket", ""), ("", "memory")] {
+            let mut config = TikvConfig::default();
+            config.dfs.s3_bucket = bucket.into();
+            config.dfs.s3_endpoint = endpoint.into();
+            config.dfs.zstd_compression_level = "5".into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+            assert_eq!(config.dfs.zstd_compression_level, "5");
+        }
+    }
+
+    #[test]
+    fn test_extra_dirs_environment_overrides_only_live_config() {
+        if std::env::var_os("CSE_EXTRA_DIRS_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::test_extra_dirs_environment_overrides_only_live_config",
+                ])
+                .env("CSE_EXTRA_DIRS_TEST_CHILD", "1")
+                .env("DFS_S3_ENDPOINT", "memory")
+                .env("KVENGINE_EXTRA_DIRS", " /disk2, /disk1 ")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (mut cfg, dir) = TikvConfig::with_tmp().unwrap();
+        cfg.cfg_path = dir.path().join("config.toml").display().to_string();
+        cfg.kvengine.extra_dirs = vec!["/file-dir".into()];
+        cfg.write_to_file(&cfg.cfg_path).unwrap();
+        cfg.override_from_env();
+        cfg.adjust_dfs_config();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.kvengine.extra_dirs, ["/disk2", "/disk1"]);
+        let mut previous = cfg.clone();
+        previous.kvengine.extra_dirs.reverse();
+        persist_config(&previous).unwrap();
+        check_critical_config(&cfg).unwrap_err();
+
+        persist_config(&cfg).unwrap();
+        let controller = ConfigController::new(cfg);
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(
+            controller.get_current().kvengine.extra_dirs,
+            ["/disk2", "/disk1"]
+        );
     }
 
     #[test]
@@ -6056,6 +6251,7 @@ mod tests {
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
             ("kvengine", Module::Kvengine),
+            ("dfs", Module::Dfs),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

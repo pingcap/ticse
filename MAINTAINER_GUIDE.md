@@ -872,6 +872,15 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
+  See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block storage node resources.
@@ -1049,6 +1058,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

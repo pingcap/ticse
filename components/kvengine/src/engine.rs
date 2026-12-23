@@ -1525,6 +1525,28 @@ impl EngineCore {
         }
     }
 
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for remote compaction.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Remove a worker registration and reschedule work using the remaining
+    /// routes.
+    pub fn deregister_remote_compactor(&self, url: &str) {
+        if self.comp_client.remove_registered_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
     /// Get the compacting status of a shard.
     /// Returns None if shard not found, otherwise returns the compacting
     /// status.

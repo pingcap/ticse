@@ -12,9 +12,30 @@ use tikv_util::{
 };
 
 use crate::{
-    config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
+    Engine, config::Config as KvEngineConfig, context::IaCtx, ia::transition::TransitionLimiter,
     options::Options,
 };
+
+/// Applies the DFS compaction route to the already-open engine.
+pub struct DfsConfigManager {
+    engine: Engine,
+}
+
+impl DfsConfigManager {
+    /// Creates a manager for the running engine.
+    pub fn new(engine: Engine) -> Self {
+        Self { engine }
+    }
+}
+
+impl ConfigManager for DfsConfigManager {
+    fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        if let Some(ConfigValue::String(url)) = change.remove("remote_compactor_addr") {
+            self.engine.set_remote_compactor_addr(url);
+        }
+        Ok(())
+    }
+}
 
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
