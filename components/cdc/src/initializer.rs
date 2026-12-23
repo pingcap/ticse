@@ -281,9 +281,13 @@ impl Initializer {
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
+        // The lock scan may have used up the time, and the probe below reads files.
+        self.check_incremental_scan_deadline(deadline)?;
         // TODO: Before enabling CDC with IA, handle cold reads in both the
         // timestamp filter's SST probe and the incremental scan.
-        let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
+        let filter_by_ts = self
+            .ts_filter_is_helpful(&snap.snap, &start_key, &end_key)
+            .map_err(tikv::storage::mvcc::Error::from)?;
 
         let upper_boundary = if end_key.as_encoded().is_empty() {
             // Region upper boundary could be an empty slice.
@@ -529,9 +533,9 @@ impl Initializer {
 
     /// Returns when a scan that starts now must stop reading its snapshot.
     ///
-    /// GC keeps a retired local file for at least the timeout loaded here, even
-    /// if the config changes during the scan. Stopping at two thirds of it
-    /// leaves one third for a batch in flight.
+    /// A timeout change during the scan does not shorten the file lifetime
+    /// loaded here. Stopping at two thirds of it leaves one third as an
+    /// allowance for the batch in flight, which is not interrupted.
     fn new_incremental_scan_deadline(&self) -> StdInstant {
         // Take the start time first, as `RaftBatchSystem::local_file_gc_timeout`
         // requires.
@@ -539,9 +543,14 @@ impl Initializer {
         start + self.local_file_gc_timeout.load() * 2 / 3
     }
 
-    fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
+    fn ts_filter_is_helpful(
+        &self,
+        snap: &SnapAccess,
+        start_key: &Key,
+        end_key: &Key,
+    ) -> kvengine::table::Result<bool> {
         if self.ts_filter_ratio < f64::EPSILON {
-            return false;
+            return Ok(false);
         }
 
         let hint_min_ts = self.checkpoint_ts.into_inner();
@@ -553,37 +562,40 @@ impl Initializer {
             false,
         );
         let (mut total_bytes, mut filtered_bytes, mut tables) = (0u64, 0u64, 0u64);
-        snap.iter_tables(WRITE_CF, |tbl| {
+        let mut probe_table = |tbl: TableRef<'_>| -> kvengine::table::Result<()> {
             tables += 1;
             match tbl {
                 TableRef::Memtable(m) => {
                     let size = m.get_cf(WRITE_CF).size() as u64;
-                    if m.data_max_ts() < hint_min_ts
-                        || !m.has_data_in_bound(range).expect("probe memtable range")
-                    {
+                    if m.data_max_ts() < hint_min_ts || !m.has_data_in_bound(range)? {
                         filtered_bytes += size;
                     }
                     total_bytes += size;
                 }
                 TableRef::L0(l) => {
                     if let Some(tbl) = l.get_cf(WRITE_CF) {
-                        if tbl.max_ts < hint_min_ts
-                            || !tbl.has_overlap(range).expect("probe SST range")
-                        {
+                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range)? {
                             filtered_bytes += tbl.kv_size;
                         }
                         total_bytes += tbl.kv_size;
                     }
                 }
                 TableRef::SsTable(tbl) => {
-                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range).expect("probe SST range")
-                    {
+                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range)? {
                         filtered_bytes += tbl.kv_size;
                     }
                     total_bytes += tbl.kv_size;
                 }
             }
+            Ok(())
+        };
+        let mut probed = Ok(());
+        snap.iter_tables(WRITE_CF, |tbl| {
+            if probed.is_ok() {
+                probed = probe_table(tbl);
+            }
         });
+        probed?;
 
         let valid_bytes = total_bytes.saturating_sub(filtered_bytes);
         let use_ts_filter = valid_bytes as f64 <= total_bytes as f64 * self.ts_filter_ratio;
@@ -593,7 +605,7 @@ impl Initializer {
             "mvcc_bytes" => total_bytes,
             "filtered_bytes" => filtered_bytes,
             "tables" => tables);
-        use_ts_filter
+        Ok(use_ts_filter)
     }
 }
 

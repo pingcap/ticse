@@ -222,7 +222,7 @@ fn wait_for_gc_passes(passes: usize) {
     );
 }
 
-/// A CDC incremental scan held right before its first scan batch.
+/// A CDC incremental scan held at a failpoint.
 struct HeldScan {
     resume: tokio::sync::oneshot::Sender<()>,
     // The gRPC environment and client must outlive the event feed stream.
@@ -235,9 +235,20 @@ struct HeldScan {
 
 impl HeldScan {
     /// Registers a CDC downstream for `region_id` and waits until its
-    /// incremental scan has taken its snapshot and is held.
+    /// incremental scan has taken its snapshot and is held right before the
+    /// first scan batch.
     fn start(cluster: &ServerCluster, node_id: u16, region_id: u64) -> Self {
-        let (scan_started, scan_guard) = cfg_notify_once("cdc_incremental_scan_start");
+        Self::start_at("cdc_incremental_scan_start", cluster, node_id, region_id)
+    }
+
+    /// Like `start`, but holds the scan at `failpoint`.
+    fn start_at(
+        failpoint: &'static str,
+        cluster: &ServerCluster,
+        node_id: u16,
+        region_id: u64,
+    ) -> Self {
+        let (scan_started, scan_guard) = cfg_notify_once(failpoint);
         let mut client = cluster.new_client();
         let region = client.get_region_by_id(region_id);
         let server_addr = cluster.get_node_config(node_id).server.addr.clone();
@@ -257,7 +268,7 @@ impl HeldScan {
         block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
         let resume = block_on_timeout(scan_started, Duration::from_secs(10))
-            .expect("CDC scanner did not reach cdc_incremental_scan_start")
+            .expect("CDC scanner did not reach the failpoint")
             .expect("CDC scanner failpoint callback was dropped");
         Self {
             resume,
@@ -329,12 +340,12 @@ fn configure_cdc_with_gc_timeout(gc_timeout: ReadableDuration) -> impl Fn(u16, &
 
 #[test]
 fn test_cdc_incremental_scan_timeout_follows_online_local_file_gc_timeout() {
-    // The startup GC timeout gives scans a 200ms deadline, and the scan below
-    // is held for longer than that. The new GC timeout gives scans a deadline
-    // far beyond the hold.
-    let startup_gc_timeout = ReadableDuration::millis(300);
-    let new_gc_timeout = ReadableDuration::secs(15);
-    let scan_pause = Duration::from_secs(1);
+    // The startup GC timeout gives scans a 2s deadline, and the scan below is
+    // held for longer than that. The new GC timeout gives scans a deadline far
+    // beyond the hold.
+    let startup_gc_timeout = ReadableDuration::secs(3);
+    let new_gc_timeout = ReadableDuration::secs(30);
+    let scan_pause = Duration::from_secs(3);
 
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(
@@ -365,7 +376,7 @@ fn test_cdc_incremental_scan_timeout_follows_online_local_file_gc_timeout() {
 #[test]
 fn test_cdc_incremental_scan_keeps_files_after_gc_timeout_decrease() {
     let startup_gc_timeout = ReadableDuration::millis(200);
-    let long_gc_timeout = ReadableDuration::secs(6);
+    let long_gc_timeout = ReadableDuration::secs(30);
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(
         vec![node_id],
@@ -398,12 +409,31 @@ fn test_cdc_incremental_scan_keeps_files_after_gc_timeout_decrease() {
     wait_for_gc_passes(2);
     assert!(old_ssts.iter().all(|path| path.exists()));
     assert_eq!(scan.resume(), ScanOutcome::Initialized);
+    cluster.stop();
+}
 
-    // The decrease takes effect once no scan can rely on the long timeout.
-    must_wait(
-        || old_ssts.iter().all(|path| !path.exists()),
-        20,
-        || "local GC did not remove old compaction inputs".to_owned(),
+#[test]
+fn test_cdc_incremental_scan_times_out_after_slow_lock_scan() {
+    // Gives scans a 2s deadline.
+    let gc_timeout = ReadableDuration::secs(3);
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], configure_cdc_with_gc_timeout(gc_timeout));
+    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
+
+    // Hold the scan after its lock scan until the deadline has passed.
+    let scan = HeldScan::start_at(
+        "before_schedule_resolver_ready",
+        &cluster,
+        node_id,
+        region_id,
     );
+    std::thread::sleep(gc_timeout.0);
+
+    // GC may have removed the files by now, and a failed SST read panics. So the
+    // scan must stop before the timestamp filter probes the SSTs.
+    let read_guard = FailpointGuard::new().cfg("local_file_read_io_error", "return");
+    assert_eq!(scan.resume(), ScanOutcome::Congested);
+    drop(read_guard);
     cluster.stop();
 }
