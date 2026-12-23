@@ -4404,7 +4404,7 @@ mod tests {
         config.enabled = false;
         subscriber.update_config(&config);
         waiting_read.recv_timeout(Duration::from_secs(5)).unwrap();
-        let cold_pool = build_pool(ReadLimiter::new(config));
+        let cold_pool = build_pool(ReadLimiter::new(config.clone()));
         assert!(!cold_pool.handle().uses_fair_global_cpu_gate());
         for pool in [&cold_pool, &pool] {
             spawn_read(pool)
@@ -4418,6 +4418,15 @@ mod tests {
         assert!(debt > 0);
         assert_eq!(permit.consume(1_000_000), FairCpuBudgetAction::Continue);
         assert!(manager.global_debt() <= debt);
+
+        // Enabling again enforces the debt that is left.
+        config.enabled = true;
+        subscriber.update_config(&config);
+        assert!(matches!(
+            gate.precheck(),
+            FairQueueAdmissionResult::Pending { .. }
+        ));
+        assert_eq!(permit.consume(1), FairCpuBudgetAction::YieldToScheduler);
     }
 
     #[test]

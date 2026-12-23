@@ -162,6 +162,13 @@ impl ReadLimiter {
         }
     }
 
+    /// Wakes the resident service_limit fetcher, if one is installed.
+    pub fn wake_service_limit_fetcher(&self) {
+        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
+            fetcher.wake();
+        }
+    }
+
     pub fn register_keyspace_for_service_limit(&self, keyspace_id: u32) {
         if self
             .cpu_throttle_manager

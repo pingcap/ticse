@@ -146,15 +146,16 @@ impl ReadSubscriberData {
                 manager.update_enforce_global_limit(new_cpu.enforce_global_limit);
             }
 
-            if old_cpu.enable_pd_service_limit != new_cpu.enable_pd_service_limit
+            let pd_config_changed = old_cpu.enable_pd_service_limit
+                != new_cpu.enable_pd_service_limit
                 || old_tenant_cap_enabled != new_tenant_cap_enabled
                 || old_cpu.pd_service_limit_fetch_interval
                     != new_cpu.pd_service_limit_fetch_interval
                 || old_cpu.pd_service_limit_request_timeout
                     != new_cpu.pd_service_limit_request_timeout
                 || old_cpu.pd_override_config != new_cpu.pd_override_config
-                || old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas
-            {
+                || old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas;
+            if pd_config_changed {
                 // Push the latest PD config into the resident fetcher *before*
                 // flipping the enabled flag, so the first fetch after a
                 // cap -> PD service_limit transition uses fresh config rather
@@ -187,13 +188,24 @@ impl ReadSubscriberData {
                 manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
             }
 
-            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
+            // Without the override, PD no longer updates configured keyspaces, so
+            // return them to their static quotas.
+            let pd_override_disabled = old_cpu.enable_pd_service_limit
+                && new_cpu.enable_pd_service_limit
+                && old_cpu.pd_override_config
+                && !new_cpu.pd_override_config;
+            if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas || pd_override_disabled {
                 let refill_interval_ms = manager.refill_interval_ms();
                 let quotas = CpuThrottleConfig::parse_keyspace_quotas(
                     &new_cpu.keyspace_cpu_quotas,
                     refill_interval_ms,
                 );
                 manager.update_config_keyspace_quotas(quotas);
+            }
+
+            // Wake the fetcher last, so that its next fetch sees the whole change.
+            if pd_config_changed {
+                self.read_limiter.wake_service_limit_fetcher();
             }
         }
         let ratio = self
@@ -575,6 +587,36 @@ mod tests {
         monitor.set_ratio(0.42);
         std::thread::sleep(Duration::from_millis(1));
         assert!(monitor.ratio().is_none());
+    }
+
+    #[test]
+    fn test_disabling_pd_override_restores_static_quotas() {
+        const OVERRIDDEN: u32 = 991012;
+        const REMOVED: u32 = 991013;
+        const PD_ONLY: u32 = 991014;
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.keyspace_cpu_quotas = format!("{OVERRIDDEN}:100,{REMOVED}:200");
+        let cpu = config.to_cpu_throttle_config();
+        let quotas = cpu.keyspace_cpu_us();
+        let manager = Arc::new(CpuThrottleManager::new(cpu, 100_000, quotas.clone()));
+        let mut subscriber = ReadSubscriber::new(ReadLimiter::new(config.clone()), config.clone());
+        subscriber.set_cpu_throttle_manager(manager.clone());
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(OVERRIDDEN, 42));
+        assert!(manager.remove_keyspace_for_pd_service_limit(REMOVED));
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(PD_ONLY, 42));
+
+        config.cpu_throttle.pd_override_config = false;
+        subscriber.update_config(&config);
+        for keyspace_id in [OVERRIDDEN, REMOVED] {
+            assert_eq!(
+                manager.keyspace_base_refill_rate(keyspace_id),
+                Some(quotas[&keyspace_id])
+            );
+        }
+        // PD still owns the quota of a keyspace without a static one.
+        assert_eq!(manager.keyspace_base_refill_rate(PD_ONLY), Some(42));
     }
 
     #[test]
