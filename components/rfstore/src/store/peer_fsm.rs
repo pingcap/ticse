@@ -1441,7 +1441,16 @@ impl<'a> PeerMsgHandler<'a> {
             .engine_total_keys_written
             .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
-        if !self.fsm.stopped {
+        // A delayed flush can overwrite the marker in ShardMeta. Use it only as
+        // a post-apply hint and let maintenance ticks check the live request.
+        let meta = self.peer.get_store().shard_meta.as_ref();
+        if !self.fsm.stopped
+            && self.peer.is_leader()
+            && meta.is_some_and(|m| {
+                m.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
+                    == Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
+            })
+        {
             self.maybe_complete_empty_manual_columnar();
         }
     }
@@ -3586,8 +3595,6 @@ impl<'a> PeerMsgHandler<'a> {
             || store.is_applying_snapshot()
             || store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
             || store.applied_index_term() != self.peer.term()
-            || meta.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
-                != Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
         {
             return;
         }
