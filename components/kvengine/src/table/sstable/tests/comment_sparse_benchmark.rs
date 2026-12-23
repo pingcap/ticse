@@ -25,9 +25,7 @@ use tidb_query_datatype::{
 use super::{
     BlockV1Builder, BuilderImpl, SsTable,
     split_columns_block_builder::SplitColumnsBlockBuilder,
-    split_columns_block_codec::{
-        BlockMode, HEADER_BLOCK_MODE_OFFSET, HEADER_MODE_PARAMETER_OFFSET,
-    },
+    split_columns_encoding::{BlockMode, HEADER_BLOCK_MODE_OFFSET, HEADER_MODE_PARAMETER_OFFSET},
 };
 use crate::table::{
     ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Value, ZSTD_COMPRESSION,

@@ -24,230 +24,31 @@ use bytes::{Buf, Bytes};
 use tidb_query_common::storage::{self, RequestedColumns, RowBlock, RowCell, RowValue};
 use tidb_query_datatype::codec::row::v2::CODEC_VERSION as ROW_V2_VERSION;
 
+use super::split_columns_encoding::{
+    BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
+    COLUMN_STATE_MASK, COLUMN_VALUE_MASK, COLUMN_VALUE_SHIFT, DictionaryHeader,
+    END_CHECKPOINT_STRIDE, HAS_BLOB_REFS_FLAG, HAS_COLUMNS_FLAG, HAS_OLD_VERSIONS_FLAG,
+    HAS_ROW_SUMMARIES_FLAG, HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET,
+    HEADER_BODY_LEN_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET, HEADER_FLAGS_OFFSET,
+    HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN, HEADER_MAGIC_OFFSET,
+    HEADER_MODE_PARAMETER_OFFSET, HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET,
+    HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET,
+    HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+    HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
+    HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET, KEY_SUFFIX_FIXED, KNOWN_FLAGS,
+    MAX_COLUMNIZED_INPUT_BYTES, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN,
+    ROW_TAG_HAS_OLD_VERSION, ROW_TAG_KIND_MASK, ROW_TAG_KNOWN_BITS, RecordKind, RowV2CellState,
+    RowV2ColumnStateEncoding, RowV2ColumnValueEncoding, SPLIT_COLUMNS_BLOCK_MAGIC, USER_META_FIXED,
+    USER_META_NONE, USER_META_OFFSETS16, USER_META_OFFSETS32, column_rank_bytes,
+    decode_dictionary_value_range, decode_var_u32, decode_var_u64, fixed_key_suffix_len, invalid,
+    invalid_file_size, read_byte_plane_packed_at, read_column_value_end, read_end_range,
+    read_packed_at,
+};
 use crate::table::{
     BIT_BLOB_REF, BIT_DELETE, BIT_HAS_OLD_VERSION, Error, Result, VALUE_VERSION_LEN, Value,
 };
 
-pub(super) const SPLIT_COLUMNS_BLOCK_MAGIC: &[u8; 4] = b"SPLT";
-
-pub(super) const HEADER_LEN: usize = 70;
-pub(super) const RANK_CHECKPOINT_STRIDE: usize = 64;
-const KEY_END_CHECKPOINT_STRIDE: usize = 64;
-const VALUE_END_CHECKPOINT_STRIDE: usize = 64;
-// Rank entries contain cumulative RawValue ordinals, BlobRef ordinals, and
-// old-version counts. Integrity follows the outer SST block-checksum contract,
-// matching Block V1.
-pub(super) const ROW_RANK_ENTRY_LEN: usize = 3 * std::mem::size_of::<u32>();
-pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u16>();
-// A zero key-end width omits the stream; suffix width follows the arena length.
-pub(super) const KEY_SUFFIX_FIXED: usize = 0;
-pub(super) const BLOB_REF_WIRE_LEN: usize = 20;
-pub(super) const MAX_COLUMNIZED_INPUT_BYTES: usize = 8 * 1024 * 1024;
-pub(super) const MAX_COLUMN_STATE_CELLS: usize = 16 * 1024 * 1024;
 const ROW_V2_HEADER_LEN: usize = 6;
-
-pub(super) const HAS_COLUMNS_FLAG: u16 = 1 << 0;
-pub(super) const HAS_BLOB_REFS_FLAG: u16 = 1 << 1;
-pub(super) const HAS_OLD_VERSIONS_FLAG: u16 = 1 << 2;
-pub(super) const HAS_USER_METAS_FLAG: u16 = 1 << 3;
-pub(super) const HAS_ROW_SUMMARIES_FLAG: u16 = 1 << 4;
-pub(super) const KNOWN_FLAGS: u16 = HAS_COLUMNS_FLAG
-    | HAS_BLOB_REFS_FLAG
-    | HAS_OLD_VERSIONS_FLAG
-    | HAS_USER_METAS_FLAG
-    | HAS_ROW_SUMMARIES_FLAG;
-pub(super) const KNOWN_META_BITS: u8 = BIT_DELETE | BIT_HAS_OLD_VERSION | BIT_BLOB_REF;
-
-pub(super) const HEADER_MAGIC_OFFSET: usize = 0;
-pub(super) const HEADER_FLAGS_OFFSET: usize = 4;
-pub(super) const HEADER_ROW_COUNT_OFFSET: usize = 6;
-pub(super) const HEADER_BLOCK_MODE_OFFSET: usize = 10;
-pub(super) const HEADER_ROW_VALUE_LEN_WIDTH_OFFSET: usize = 11;
-pub(super) const HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET: usize = 12;
-pub(super) const HEADER_COMMON_PREFIX_LEN_OFFSET: usize = 14;
-pub(super) const HEADER_KEY_END_WIDTH_OFFSET: usize = 18;
-pub(super) const HEADER_VERSION_WIDTH_OFFSET: usize = 19;
-pub(super) const HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET: usize = 20;
-pub(super) const HEADER_USER_META_MODE_OFFSET: usize = 21;
-pub(super) const HEADER_VERSION_BASE_OFFSET: usize = 22;
-pub(super) const HEADER_ROW_AREA_OFFSET: usize = 30;
-pub(super) const HEADER_MODE_PARAMETER_OFFSET: usize = 34;
-pub(super) const HEADER_MODE_SECTION_1_OFFSET: usize = 38;
-pub(super) const HEADER_MODE_SECTION_2_OFFSET: usize = 42;
-pub(super) const HEADER_KEY_SUFFIXES_OFFSET: usize = 46;
-pub(super) const HEADER_OLD_VERSIONS_OFFSET: usize = 50;
-pub(super) const HEADER_USER_METAS_OFFSET: usize = 54;
-pub(super) const HEADER_RAW_VALUES_OFFSET: usize = 58;
-pub(super) const HEADER_BLOB_REFS_OFFSET: usize = 62;
-pub(super) const HEADER_BODY_LEN_OFFSET: usize = 66;
-
-pub(super) const USER_META_NONE: u8 = 0;
-pub(super) const USER_META_FIXED: u8 = 1;
-pub(super) const USER_META_OFFSETS16: u8 = 2;
-pub(super) const USER_META_OFFSETS32: u8 = 3;
-
-const ROW_TAG_KIND_MASK: u8 = 0b0000_0011;
-pub(super) const ROW_TAG_HAS_OLD_VERSION: u8 = 1 << 2;
-const ROW_TAG_KNOWN_BITS: u8 = ROW_TAG_KIND_MASK | ROW_TAG_HAS_OLD_VERSION;
-
-// The high bit extends the state code without moving value or payload flags.
-const COLUMN_STATE_MASK: u8 = 0b1000_0011;
-const COLUMN_VALUE_MASK: u8 = 0b0001_1100;
-pub(super) const COLUMN_VALUE_SHIFT: u8 = 2;
-pub(super) const COLUMN_INLINE_VALUE: u8 = 1 << 5;
-pub(super) const COLUMN_HAS_AUX: u8 = 1 << 6;
-
-pub(super) fn append_row_rank_checkpoint(output: &mut Vec<u8>, ranks: [u32; 3]) {
-    for rank in ranks {
-        output.extend_from_slice(&rank.to_le_bytes());
-    }
-}
-
-pub(super) fn append_column_rank_checkpoint(output: &mut Vec<u8>, rank: u16) {
-    output.extend_from_slice(&rank.to_le_bytes());
-}
-
-/// Derives a fixed key suffix width, including the zero-width repeated-key
-/// case.
-pub(super) fn fixed_key_suffix_len(key_suffix_bytes: usize, row_count: usize) -> Result<usize> {
-    if row_count == 0 || !key_suffix_bytes.is_multiple_of(row_count) {
-        return Err(invalid("fixed key suffix arena is invalid"));
-    }
-    Ok(key_suffix_bytes / row_count)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum RecordKind {
-    RawValue = 0,
-    RowV2Columns = 1,
-    Tombstone = 2,
-    BlobRef = 3,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum BlockMode {
-    Raw = 0,
-    // The previous Split body stored its table-run count at this offset.
-    Hybrid = 4,
-}
-
-impl BlockMode {
-    fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Raw),
-            4 => Some(Self::Hybrid),
-            _ => None,
-        }
-    }
-}
-
-impl RecordKind {
-    fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::RawValue),
-            1 => Some(Self::RowV2Columns),
-            2 => Some(Self::Tombstone),
-            3 => Some(Self::BlobRef),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum RowV2CellState {
-    Absent = 0,
-    Null = 1,
-    Value = 2,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum RowV2ColumnStateEncoding {
-    AllValue = 0,
-    AllNull = 1,
-    Bitmaps = 2,
-    // Single bitmaps set the bit for the first named state.
-    ValueOrNull = 3,
-    ValueOrAbsent = 0x80,
-    NullOrAbsent = 0x81,
-}
-
-impl RowV2ColumnStateEncoding {
-    fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::AllValue),
-            1 => Some(Self::AllNull),
-            2 => Some(Self::Bitmaps),
-            3 => Some(Self::ValueOrNull),
-            0x80 => Some(Self::ValueOrAbsent),
-            0x81 => Some(Self::NullOrAbsent),
-            _ => None,
-        }
-    }
-
-    /// Missing cells include physical rows that have no column data.
-    pub(super) fn from_counts(row_count: usize, value_count: usize, null_count: usize) -> Self {
-        if value_count == row_count {
-            Self::AllValue
-        } else if null_count == row_count {
-            Self::AllNull
-        } else if value_count == 0 {
-            Self::NullOrAbsent
-        } else if null_count == 0 {
-            Self::ValueOrAbsent
-        } else if value_count + null_count == row_count {
-            Self::ValueOrNull
-        } else {
-            Self::Bitmaps
-        }
-    }
-
-    pub(super) fn bitmap_count(self) -> usize {
-        match self {
-            Self::AllValue | Self::AllNull => 0,
-            Self::ValueOrNull | Self::ValueOrAbsent | Self::NullOrAbsent => 1,
-            Self::Bitmaps => 2,
-        }
-    }
-
-    /// A value bitmap requires an explicit value count and per-stride ranks.
-    pub(super) fn has_ranks(self) -> bool {
-        matches!(
-            self,
-            Self::ValueOrNull | Self::ValueOrAbsent | Self::Bitmaps
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub(super) enum RowV2ColumnValueEncoding {
-    NoValues = 0,
-    FixedWidth = 1,
-    Constant = 4,
-    Dictionary = 5,
-    // Cumulative value ends in byte planes. Tags 2 and 3 belonged to the
-    // removed length/checkpoint encoding and must not be reinterpreted.
-    Offset16 = 6,
-    Offset32 = 7,
-}
-
-impl RowV2ColumnValueEncoding {
-    fn from_wire(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::NoValues),
-            1 => Some(Self::FixedWidth),
-            4 => Some(Self::Constant),
-            5 => Some(Self::Dictionary),
-            6 => Some(Self::Offset16),
-            7 => Some(Self::Offset32),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 struct Section {
@@ -269,198 +70,8 @@ impl Section {
     }
 }
 
-fn invalid(reason: impl Into<String>) -> Error {
-    Error::Other(format!("invalid SplitColumnsBlock: {}", reason.into()))
-}
-
-// Use this factory with `ok_or_else` on read hot paths. Eager `ok_or` leaves
-// table::Error construction and destructor calls on successful reads in the
-// release build, even though InvalidFileSize itself owns no allocation.
-fn invalid_file_size() -> Error {
-    Error::InvalidFileSize
-}
-
 fn valid_width(width: usize, choices: &[usize]) -> bool {
     choices.contains(&width)
-}
-
-// The high bit distinguishes packed IDs from the removed byte-width dictionary
-// layout. The low bits hold 0 for equal-width entries, or 2/4 for offsets.
-pub(super) const DICTIONARY_LAYOUT_FLAG: u8 = 0x80;
-pub(super) const DICTIONARY_HEADER_LEN: usize = 3;
-
-/// Number of bits needed for a zero-based ID in a representable dictionary.
-pub(super) fn dictionary_id_bits(dictionary_count: usize) -> Option<usize> {
-    if dictionary_count == 0 || dictionary_count > u16::MAX as usize {
-        return None;
-    }
-    Some((usize::BITS - (dictionary_count - 1).leading_zeros()) as usize)
-}
-
-/// Packed IDs contain only non-NULL values, in their original row order.
-pub(super) fn dictionary_ids_len(value_count: usize, dictionary_count: usize) -> Option<usize> {
-    Some(
-        value_count
-            .checked_mul(dictionary_id_bits(dictionary_count)?)?
-            .div_ceil(8),
-    )
-}
-
-pub(super) fn packed_width(max_value: u64, choices: &[usize]) -> usize {
-    choices
-        .iter()
-        .copied()
-        .find(|width| match width {
-            1 => max_value <= u8::MAX as u64,
-            2 => max_value <= u16::MAX as u64,
-            4 => max_value <= u32::MAX as u64,
-            8 => true,
-            _ => false,
-        })
-        .expect("width choices must contain a sufficient representation")
-}
-
-pub(super) fn put_packed(output: &mut Vec<u8>, value: u64, width: usize) {
-    match width {
-        1 => output.push(value as u8),
-        2 => output.extend_from_slice(&(value as u16).to_le_bytes()),
-        4 => output.extend_from_slice(&(value as u32).to_le_bytes()),
-        8 => output.extend_from_slice(&value.to_le_bytes()),
-        _ => unreachable!(),
-    }
-}
-
-fn read_packed_at(bytes: &[u8], index: usize, width: usize) -> Result<u64> {
-    let start = index.checked_mul(width).ok_or_else(invalid_file_size)?;
-    let end = start.checked_add(width).ok_or_else(invalid_file_size)?;
-    let value = match width {
-        1 => u64::from(*bytes.get(start).ok_or_else(invalid_file_size)?),
-        2 => u64::from(LittleEndian::read_u16(
-            bytes.get(start..end).ok_or_else(invalid_file_size)?,
-        )),
-        4 => u64::from(LittleEndian::read_u32(
-            bytes.get(start..end).ok_or_else(invalid_file_size)?,
-        )),
-        8 => LittleEndian::read_u64(bytes.get(start..end).ok_or_else(invalid_file_size)?),
-        _ => return Err(invalid("unsupported packed integer width")),
-    };
-    Ok(value)
-}
-
-fn read_byte_plane_packed_at(
-    bytes: &[u8],
-    index: usize,
-    count: usize,
-    width: usize,
-) -> Result<u64> {
-    if index >= count || !matches!(width, 1 | 2 | 4 | 8) {
-        return Err(Error::InvalidFileSize);
-    }
-    let expected_len = count.checked_mul(width).ok_or_else(invalid_file_size)?;
-    if bytes.len() != expected_len {
-        return Err(Error::InvalidFileSize);
-    }
-    // The exact extent check above makes every plane index valid. Keep the
-    // row-navigation hot path branch-bounded instead of repeating checked
-    // arithmetic once per byte plane.
-    Ok(match width {
-        1 => u64::from(bytes[index]),
-        2 => u64::from(bytes[index]) | (u64::from(bytes[count + index]) << 8),
-        4 => {
-            u64::from(bytes[index])
-                | (u64::from(bytes[count + index]) << 8)
-                | (u64::from(bytes[2 * count + index]) << 16)
-                | (u64::from(bytes[3 * count + index]) << 24)
-        }
-        8 => {
-            u64::from(bytes[index])
-                | (u64::from(bytes[count + index]) << 8)
-                | (u64::from(bytes[2 * count + index]) << 16)
-                | (u64::from(bytes[3 * count + index]) << 24)
-                | (u64::from(bytes[4 * count + index]) << 32)
-                | (u64::from(bytes[5 * count + index]) << 40)
-                | (u64::from(bytes[6 * count + index]) << 48)
-                | (u64::from(bytes[7 * count + index]) << 56)
-        }
-        _ => unreachable!("packed width was validated above"),
-    })
-}
-
-/// Reads a cumulative column-value end and validates the selected value range.
-fn read_column_value_end(
-    offsets: &[u8],
-    rank: usize,
-    count: usize,
-    width: usize,
-    start: usize,
-    payload_len: usize,
-) -> Result<usize> {
-    let end = usize::try_from(read_byte_plane_packed_at(offsets, rank, count, width)?)
-        .map_err(|_| Error::InvalidFileSize)?;
-    if start > end || end > payload_len {
-        return Err(invalid("column offset range is invalid"));
-    }
-    Ok(end)
-}
-
-/// Reads one logical value range. The stream stores lengths except at every
-/// 64th word, which is the cumulative end of that stride. A lookup reads at
-/// most one prior checkpoint, 63 lengths, and the selected checkpoint (65
-/// words).
-fn read_end_range(
-    bytes: &[u8],
-    index: usize,
-    count: usize,
-    width: usize,
-    checkpoint_stride: usize,
-) -> Result<(usize, usize)> {
-    if index >= count || !matches!(width, 2 | 4) {
-        return Err(Error::InvalidFileSize);
-    }
-    let expected_len = count.checked_mul(width).ok_or_else(invalid_file_size)?;
-    if bytes.len() != expected_len {
-        return Err(Error::InvalidFileSize);
-    }
-    let stride_start = index / checkpoint_stride * checkpoint_stride;
-    let mut end = if stride_start == 0 {
-        0
-    } else {
-        let checkpoint = stride_start - 1;
-        let mut value = 0u64;
-        for plane in 0..width {
-            value |= u64::from(bytes[plane * count + checkpoint]) << (plane * 8);
-        }
-        usize::try_from(value).map_err(|_| Error::InvalidFileSize)?
-    };
-    let mut preceding_lengths = 0u64;
-    for plane in 0..width {
-        let plane_start = plane * count + stride_start;
-        let plane_end = plane * count + index;
-        let plane_sum = bytes[plane_start..plane_end]
-            .iter()
-            .map(|byte| u64::from(*byte))
-            .sum::<u64>();
-        // At most 63 four-byte lengths fit comfortably in a u64.
-        preceding_lengths += plane_sum << (plane * 8);
-    }
-    end = end
-        .checked_add(usize::try_from(preceding_lengths).map_err(|_| Error::InvalidFileSize)?)
-        .ok_or_else(invalid_file_size)?;
-    let start = end;
-    let mut encoded = 0u64;
-    for plane in 0..width {
-        encoded |= u64::from(bytes[plane * count + index]) << (plane * 8);
-    }
-    let encoded = usize::try_from(encoded).map_err(|_| Error::InvalidFileSize)?;
-    if (index + 1).is_multiple_of(checkpoint_stride) {
-        end = encoded;
-        if end < start {
-            return Err(invalid("end checkpoint precedes its values"));
-        }
-    } else {
-        end = end.checked_add(encoded).ok_or_else(invalid_file_size)?;
-    }
-    Ok((start, end))
 }
 
 fn checked_u32(bytes: &[u8], offset: usize) -> Result<usize> {
@@ -1179,7 +790,7 @@ impl SplitColumnsBlockView {
                         row_count - 1,
                         row_count,
                         row_end_width,
-                        VALUE_END_CHECKPOINT_STRIDE,
+                        END_CHECKPOINT_STRIDE,
                     )?;
                     if final_end > mode_section_2_len
                         || (column_count == 0 && final_end != mode_section_2_len)
@@ -1459,7 +1070,7 @@ impl SplitColumnsBlockView {
             row,
             self.row_count,
             self.key_end_width,
-            KEY_END_CHECKPOINT_STRIDE,
+            END_CHECKPOINT_STRIDE,
         )
     }
 
@@ -1479,7 +1090,7 @@ impl SplitColumnsBlockView {
             ordinal,
             self.raw_value_count,
             self.raw_value_offset_width,
-            VALUE_END_CHECKPOINT_STRIDE,
+            END_CHECKPOINT_STRIDE,
         )
     }
 
@@ -1574,7 +1185,7 @@ impl SplitColumnsBlockView {
         }
         let key_start = entry.key_end;
         let length_or_checkpoint = self.key_length_or_checkpoint_at(row)?;
-        let key_end = if (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE) {
+        let key_end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
             length_or_checkpoint
         } else {
             key_start
@@ -1586,8 +1197,7 @@ impl SplitColumnsBlockView {
 
     pub(super) fn previous_row_entry(&self, entry: RowEntry) -> Result<RowEntry> {
         let row = entry.row.checked_sub(1).ok_or(Error::InvalidFileSize)?;
-        if self.key_end_width == KEY_SUFFIX_FIXED
-            || (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE)
+        if self.key_end_width == KEY_SUFFIX_FIXED || (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE)
         {
             // Fixed suffixes use direct arithmetic. A variable-length checkpoint
             // stores its cumulative end, so it needs the bounded random decoder.
@@ -1681,14 +1291,14 @@ impl SplitColumnsBlockView {
         &self,
         stride_start: usize,
         stride_len: usize,
-        ends: &mut [usize; KEY_END_CHECKPOINT_STRIDE + 1],
+        ends: &mut [usize; END_CHECKPOINT_STRIDE + 1],
     ) -> Result<()> {
         let stride_end = stride_start
             .checked_add(stride_len)
             .ok_or(Error::InvalidFileSize)?;
         if stride_len == 0
-            || stride_len > KEY_END_CHECKPOINT_STRIDE
-            || !stride_start.is_multiple_of(KEY_END_CHECKPOINT_STRIDE)
+            || stride_len > END_CHECKPOINT_STRIDE
+            || !stride_start.is_multiple_of(END_CHECKPOINT_STRIDE)
             || stride_end > self.row_count
         {
             return Err(Error::InvalidFileSize);
@@ -1730,7 +1340,7 @@ impl SplitColumnsBlockView {
         &self,
         stride_start: usize,
         stride_len: usize,
-        ends: &mut [usize; KEY_END_CHECKPOINT_STRIDE + 1],
+        ends: &mut [usize; END_CHECKPOINT_STRIDE + 1],
         mut encoded_at: impl FnMut(usize) -> usize,
     ) -> Result<()> {
         ends[0] = if stride_start == 0 {
@@ -1741,7 +1351,7 @@ impl SplitColumnsBlockView {
         for local_row in 0..stride_len {
             let row = stride_start + local_row;
             let encoded = encoded_at(row);
-            let end = if (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE) {
+            let end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
                 encoded
             } else {
                 ends[local_row]
@@ -1782,13 +1392,13 @@ impl SplitColumnsBlockView {
                 self.row_entry(left).map(Some)
             };
         }
-        let stride_count = self.row_count.div_ceil(KEY_END_CHECKPOINT_STRIDE);
+        let stride_count = self.row_count.div_ceil(END_CHECKPOINT_STRIDE);
         let mut left = 0usize;
         let mut right = stride_count;
         while left < right {
             let middle = left + (right - left) / 2;
             let row = middle
-                .checked_mul(KEY_END_CHECKPOINT_STRIDE)
+                .checked_mul(END_CHECKPOINT_STRIDE)
                 .ok_or(Error::InvalidFileSize)?;
             if self.key_suffix_at(row)? < target {
                 left = middle + 1;
@@ -1801,16 +1411,16 @@ impl SplitColumnsBlockView {
         }
 
         let stride_start = (left - 1)
-            .checked_mul(KEY_END_CHECKPOINT_STRIDE)
+            .checked_mul(END_CHECKPOINT_STRIDE)
             .ok_or(Error::InvalidFileSize)?;
         let stride_end = stride_start
-            .checked_add(KEY_END_CHECKPOINT_STRIDE)
+            .checked_add(END_CHECKPOINT_STRIDE)
             .ok_or(Error::InvalidFileSize)?
             .min(self.row_count);
         let stride_len = stride_end
             .checked_sub(stride_start)
             .ok_or(Error::InvalidFileSize)?;
-        let mut ends = [0usize; KEY_END_CHECKPOINT_STRIDE + 1];
+        let mut ends = [0usize; END_CHECKPOINT_STRIDE + 1];
         self.decode_key_end_stride(stride_start, stride_len, &mut ends)?;
 
         let suffixes = self.key_suffixes.get(self.body());
@@ -2002,7 +1612,7 @@ impl SplitColumnsBlockView {
                 row_end_width,
             )?)
             .map_err(|_| Error::InvalidFileSize)?;
-            let end = if (row + 1).is_multiple_of(VALUE_END_CHECKPOINT_STRIDE) {
+            let end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
                 if encoded < start {
                     return Err(invalid("end checkpoint precedes its values"));
                 }
@@ -2017,7 +1627,7 @@ impl SplitColumnsBlockView {
                 row,
                 self.row_count,
                 row_end_width,
-                VALUE_END_CHECKPOINT_STRIDE,
+                END_CHECKPOINT_STRIDE,
             )?
         };
         if end > self.hybrid_row_area_len {
@@ -2074,7 +1684,7 @@ impl SplitColumnsBlockView {
             let state_len = layout.row_count.div_ceil(8) * state_encoding.bitmap_count();
             // The rank at row zero is implicit. NULL-only bitmaps have no ranks.
             let rank_len = if state_encoding.has_ranks() {
-                (layout.row_count.div_ceil(RANK_CHECKPOINT_STRIDE) - 1) * COLUMN_RANK_ENTRY_LEN
+                column_rank_bytes(layout.row_count)
             } else {
                 0
             };
@@ -3168,56 +2778,6 @@ impl RowBlock for SplitIndexedRow {
     }
 }
 
-fn decode_var_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32> {
-    let mut value = 0u32;
-    for shift in (0..35).step_by(7) {
-        let byte = *bytes
-            .get(*cursor)
-            .ok_or_else(|| invalid("varint is truncated"))?;
-        *cursor += 1;
-        if shift == 28 && byte & 0xf0 != 0 {
-            return Err(invalid("varint overflows u32"));
-        }
-        value |= u32::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            if shift != 0 && byte == 0 {
-                return Err(invalid("varint is not canonical"));
-            }
-            return Ok(value);
-        }
-    }
-    Err(invalid("varint is too long"))
-}
-
-fn decode_var_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
-    let mut value = 0u64;
-    for shift in (0..70).step_by(7) {
-        let byte = *bytes
-            .get(*cursor)
-            .ok_or_else(|| invalid("varint is truncated"))?;
-        *cursor += 1;
-        if shift == 63 && byte & 0x7e != 0 {
-            return Err(invalid("varint overflows u64"));
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            if shift != 0 && byte == 0 {
-                return Err(invalid("varint is not canonical"));
-            }
-            return Ok(value);
-        }
-    }
-    Err(invalid("varint is too long"))
-}
-
-pub(super) fn put_var_u32(output: &mut Vec<u8>, mut value: u32) {
-    while value >= 0x80 {
-        output.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    output.push(value as u8);
-}
-
 fn write_width(output: &mut [u8], offset: usize, value: u32, width: usize) -> Result<()> {
     let end = offset.checked_add(width).ok_or_else(invalid_file_size)?;
     let target = output.get_mut(offset..end).ok_or_else(invalid_file_size)?;
@@ -3231,385 +2791,6 @@ fn write_width(output: &mut [u8], offset: usize, value: u32, width: usize) -> Re
         _ => return Err(invalid("unsupported RowV2 output width")),
     }
     Ok(())
-}
-
-fn decode_dictionary_value_range(
-    bytes: &[u8],
-    value_count: usize,
-    rank: usize,
-) -> Result<(usize, usize)> {
-    if rank >= value_count {
-        return Err(invalid("dictionary header or rank is invalid"));
-    }
-    DictionaryHeader::parse(bytes, value_count)?.value_range(bytes, rank)
-}
-
-/// Validated immutable dictionary sections. Row indexes and selected value
-/// offsets remain checked on access by both full-row and direct-cell readers.
-#[derive(Debug)]
-struct DictionaryHeader {
-    dictionary_count: usize,
-    value_count: usize,
-    id_bits: usize,
-    offsets_start: usize,
-    offset_width: usize,
-    fixed_width: usize,
-    values_start: usize,
-    values_end: usize,
-}
-
-impl DictionaryHeader {
-    #[inline(always)]
-    fn parse(bytes: &[u8], value_count: usize) -> Result<Self> {
-        if bytes.len() < DICTIONARY_HEADER_LEN {
-            return Err(invalid("dictionary header is truncated"));
-        }
-        let dictionary_count = LittleEndian::read_u16(bytes) as usize;
-        let id_bits = dictionary_id_bits(dictionary_count)
-            .ok_or_else(|| invalid("dictionary count is invalid"))?;
-        if dictionary_count > value_count {
-            return Err(invalid("dictionary count exceeds value count"));
-        }
-        let offset_width = match bytes[2] {
-            DICTIONARY_LAYOUT_FLAG => 0,
-            value if value == (DICTIONARY_LAYOUT_FLAG | 2) => 2,
-            value if value == (DICTIONARY_LAYOUT_FLAG | 4) => 4,
-            _ => return Err(invalid("dictionary layout is invalid")),
-        };
-        let ids_len =
-            dictionary_ids_len(value_count, dictionary_count).ok_or_else(invalid_file_size)?;
-        let offsets_start = DICTIONARY_HEADER_LEN
-            .checked_add(ids_len)
-            .ok_or_else(invalid_file_size)?;
-        let values_start = offsets_start
-            .checked_add(
-                dictionary_count
-                    .checked_mul(offset_width)
-                    .ok_or_else(invalid_file_size)?,
-            )
-            .ok_or_else(invalid_file_size)?;
-        let values_len = bytes
-            .len()
-            .checked_sub(values_start)
-            .ok_or_else(invalid_file_size)?;
-        // Unused high bits of the final ID byte have no semantic meaning.
-        // Writers zero them; readers only inspect the selected ID's bits.
-        let fixed_width = if offset_width == 0 {
-            if values_len % dictionary_count != 0 {
-                return Err(invalid("fixed dictionary payload length is invalid"));
-            }
-            values_len / dictionary_count
-        } else {
-            let end = read_packed_at(
-                &bytes[offsets_start..values_start],
-                dictionary_count - 1,
-                offset_width,
-            )?;
-            if end != values_len as u64 {
-                return Err(invalid("dictionary payload length is invalid"));
-            }
-            0
-        };
-        Ok(Self {
-            dictionary_count,
-            value_count,
-            id_bits,
-            offsets_start,
-            offset_width,
-            fixed_width,
-            values_start,
-            values_end: bytes.len(),
-        })
-    }
-
-    #[inline(always)]
-    fn value_range(&self, bytes: &[u8], rank: usize) -> Result<(usize, usize)> {
-        if rank >= self.value_count || bytes.len() != self.values_end {
-            return Err(invalid("dictionary rank or payload length is invalid"));
-        }
-        // Parsing checked the complete ID stream; rank is within that stream.
-        let bit_start = rank * self.id_bits;
-        let shift = bit_start % 8;
-        let byte_start = DICTIONARY_HEADER_LEN + bit_start / 8;
-        let byte_count = (shift + self.id_bits).div_ceil(8);
-        let byte_end = byte_start + byte_count;
-        if byte_end > self.offsets_start {
-            return Err(invalid("dictionary ID is truncated"));
-        }
-        // An ID occupies at most 16 bits and starts at any bit within a byte.
-        // Spell out the bounded loads so this cell path needs no general loop.
-        let packed = match bytes
-            .get(byte_start..byte_end)
-            .ok_or_else(invalid_file_size)?
-        {
-            [] => 0,
-            [first] => u32::from(*first),
-            [first, second] => u32::from(u16::from_le_bytes([*first, *second])),
-            [first, second, third] => {
-                u32::from(u16::from_le_bytes([*first, *second])) | (u32::from(*third) << 16)
-            }
-            _ => return Err(invalid("dictionary ID width is invalid")),
-        };
-        let dictionary_index = ((packed >> shift) & ((1u32 << self.id_bits) - 1)) as usize;
-        if dictionary_index >= self.dictionary_count {
-            return Err(invalid("dictionary index is out of range"));
-        }
-        let (start, end) = if self.offset_width == 0 {
-            let start = dictionary_index * self.fixed_width;
-            (start, start + self.fixed_width)
-        } else {
-            let offsets = &bytes[self.offsets_start..self.values_start];
-            let start = if dictionary_index == 0 {
-                0
-            } else {
-                read_packed_at(offsets, dictionary_index - 1, self.offset_width)? as usize
-            };
-            let end = read_packed_at(offsets, dictionary_index, self.offset_width)? as usize;
-            (start, end)
-        };
-        if start > end || end > self.values_end - self.values_start {
-            return Err(invalid("dictionary value range is invalid"));
-        }
-        Ok((self.values_start + start, self.values_start + end))
-    }
-}
-
-#[cfg(test)]
-pub(super) const VARINT_FIXTURES: &[(u64, &[u8])] = &[
-    (0, &[0]),
-    (127, &[127]),
-    (128, &[0x80, 1]),
-    (16383, &[0xff, 0x7f]),
-    (16384, &[0x80, 0x80, 1]),
-    (0x0fff_ffff, &[0xff, 0xff, 0xff, 0x7f]),
-    (0x1000_0000, &[0x80, 0x80, 0x80, 0x80, 1]),
-    (u32::MAX as u64, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
-    (
-        u64::MAX,
-        &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1],
-    ),
-];
-
-#[cfg(test)]
-mod encoding_tests {
-    use super::*;
-
-    #[test]
-    fn column_tags_distinguish_bitmap_states_and_cumulative_offsets() {
-        use RowV2ColumnStateEncoding::{NullOrAbsent, ValueOrAbsent, ValueOrNull};
-
-        for (tag, expected) in [
-            (0x33, ValueOrNull),
-            (0xb0, ValueOrAbsent),
-            (0x81, NullOrAbsent),
-        ] {
-            assert_eq!(
-                RowV2ColumnStateEncoding::from_wire(tag & COLUMN_STATE_MASK),
-                Some(expected)
-            );
-        }
-        assert!(RowV2ColumnStateEncoding::from_wire(0x82).is_none());
-        assert!(RowV2ColumnStateEncoding::from_wire(0x83).is_none());
-        assert_eq!(
-            RowV2ColumnValueEncoding::from_wire(6),
-            Some(RowV2ColumnValueEncoding::Offset16)
-        );
-        assert_eq!(
-            RowV2ColumnValueEncoding::from_wire(7),
-            Some(RowV2ColumnValueEncoding::Offset32)
-        );
-        for removed_tag in [2, 3] {
-            assert_eq!(RowV2ColumnValueEncoding::from_wire(removed_tag), None);
-        }
-    }
-
-    #[test]
-    fn packed_integers_and_varints_require_valid_widths_and_canonical_values() {
-        assert_eq!(read_packed_at(&[1, 2, 3, 4], 1, 2).unwrap(), 0x0403);
-        for (bytes, index, width) in [(&[1][..], 0, 2), (&[1], usize::MAX, 4), (&[1], 0, 3)] {
-            read_packed_at(bytes, index, width).unwrap_err();
-        }
-
-        for &(value, expected) in VARINT_FIXTURES {
-            let mut cursor = 0;
-            assert_eq!(decode_var_u64(expected, &mut cursor).unwrap(), value);
-            assert_eq!(cursor, expected.len());
-            if let Ok(value) = u32::try_from(value) {
-                assert_eq!(decode_var_u32(expected, &mut 0).unwrap(), value);
-            }
-        }
-        for bytes in [&[][..], &[0x80], &[0x80, 0], &[0x81, 0]] {
-            decode_var_u32(bytes, &mut 0).unwrap_err();
-            decode_var_u64(bytes, &mut 0).unwrap_err();
-        }
-        decode_var_u32(&[0xff, 0xff, 0xff, 0xff, 0x10], &mut 0).unwrap_err();
-        decode_var_u64(
-            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2],
-            &mut 0,
-        )
-        .unwrap_err();
-        decode_var_u64(&[0xff; 11], &mut 0).unwrap_err();
-    }
-
-    #[test]
-    fn column_ends_and_checkpoints_validate_selected_ranges() {
-        let cumulative = [0, 1, 3, 0, 0, 0];
-        assert_eq!(
-            read_column_value_end(&cumulative, 0, 3, 2, 0, 3).unwrap(),
-            0
-        );
-        assert_eq!(
-            read_column_value_end(&cumulative, 2, 3, 2, 1, 3).unwrap(),
-            3
-        );
-        read_column_value_end(&cumulative, 1, 3, 2, 2, 3).unwrap_err();
-        read_column_value_end(&cumulative, 2, 3, 2, 1, 2).unwrap_err();
-
-        let mut bounded = vec![2; 65];
-        bounded[63] = 128;
-        bounded.extend_from_slice(&[0; 65]);
-        for (index, range) in [(62, (124, 126)), (63, (126, 128)), (64, (128, 130))] {
-            assert_eq!(read_end_range(&bounded, index, 65, 2, 64).unwrap(), range);
-        }
-        bounded[63] = 100;
-        read_end_range(&bounded, 63, 65, 2, 64).unwrap_err();
-        read_byte_plane_packed_at(&[0; 5], 0, 3, 2).unwrap_err();
-        read_byte_plane_packed_at(&[], usize::MAX, 0, 2).unwrap_err();
-
-        let cumulative = [0xff, 0, 0xff, 0, 0, 1, 0, 0];
-        assert_eq!(
-            read_column_value_end(&cumulative, 1, 2, 4, 65535, 65536).unwrap(),
-            65536
-        );
-        assert_eq!(
-            read_end_range(&[1, 2, 3, 0, 0, 0], 1, 3, 2, 64).unwrap(),
-            (1, 3)
-        );
-    }
-}
-
-#[cfg(test)]
-mod dictionary_tests {
-    use super::*;
-
-    #[test]
-    fn packed_dictionary_reads_all_id_widths_and_unaligned_final_ids() {
-        for (count, bits) in [
-            (2usize, 1usize),
-            (3, 2),
-            (4, 2),
-            (7, 3),
-            (8, 3),
-            (16, 4),
-            (255, 8),
-            (256, 8),
-            (257, 9),
-            (32768, 15),
-            (32769, 16),
-            (65535, 16),
-        ] {
-            let ids_len = (count * bits).div_ceil(8);
-            let mut bytes = vec![0; 3 + ids_len];
-            LittleEndian::write_u16(&mut bytes, count as u16);
-            bytes[2] = 0x80;
-            for rank in 0..count {
-                let id = count - rank - 1;
-                // Build an independent bit-by-bit fixture, not the writer's byte accumulator.
-                for bit in 0..bits {
-                    let position = rank * bits + bit;
-                    bytes[3 + position / 8] |= (((id >> bit) & 1) as u8) << (position % 8);
-                }
-            }
-            for id in 0..count {
-                bytes.extend_from_slice(&(id as u16).to_le_bytes());
-            }
-            let header = DictionaryHeader::parse(&bytes, count).unwrap();
-            for rank in 0..count {
-                let (start, end) = header.value_range(&bytes, rank).unwrap();
-                assert_eq!(
-                    LittleEndian::read_u16(&bytes[start..end]) as usize,
-                    count - rank - 1
-                );
-            }
-            header.value_range(&bytes, count).unwrap_err();
-            header.value_range(&bytes, usize::MAX).unwrap_err();
-        }
-    }
-
-    #[test]
-    fn packed_dictionary_rejects_invalid_headers_and_preserves_per_id_errors() {
-        let valid = [3, 0, 0x80, 0x24, b'a', b'b', b'c'];
-        for truncated in 0..4 {
-            DictionaryHeader::parse(&valid[..truncated], 3).unwrap_err();
-        }
-        for layout in [0, 2, 4, 0x81, 0x83, 0x85, 0xff] {
-            let mut bytes = valid;
-            bytes[2] = layout;
-            DictionaryHeader::parse(&bytes, 3).unwrap_err();
-        }
-        DictionaryHeader::parse(&[0, 0, 0x80], 3).unwrap_err();
-        DictionaryHeader::parse(&valid, 2).unwrap_err();
-        DictionaryHeader::parse(&valid, usize::MAX).unwrap_err();
-        DictionaryHeader::parse(&valid[..6], 3).unwrap_err();
-        let mut bytes = valid;
-        bytes[3] |= 3;
-        let header = DictionaryHeader::parse(&bytes, 3).unwrap();
-        header.value_range(&bytes, 0).unwrap_err();
-        let (start, end) = header.value_range(&bytes, 1).unwrap();
-        assert_eq!(&bytes[start..end], b"b");
-        header.value_range(&bytes[..6], 1).unwrap_err();
-
-        // The final byte's unused high bits do not belong to any selected ID.
-        bytes = valid;
-        bytes[3] |= 0xc0;
-        let header = DictionaryHeader::parse(&bytes, 3).unwrap();
-        assert_eq!(header.value_range(&bytes, 2).unwrap(), (6, 7));
-
-        // A singleton dictionary of empty values needs no IDs or payload.
-        assert_eq!(
-            decode_dictionary_value_range(&[1, 0, 0x80], 2, 1).unwrap(),
-            (3, 3)
-        );
-    }
-
-    #[test]
-    fn packed_dictionary_checks_only_selected_variable_value_offsets() {
-        // IDs [0, 1, 2], then cumulative ends [0, 1, 3], then values ["", "a", "bc"].
-        let valid = [3, 0, 0x82, 0x24, 0, 0, 1, 0, 3, 0, b'a', b'b', b'c'];
-        let header = DictionaryHeader::parse(&valid, 3).unwrap();
-        for (rank, expected) in [b"".as_slice(), b"a", b"bc"].iter().enumerate() {
-            let (start, end) = header.value_range(&valid, rank).unwrap();
-            assert_eq!(&valid[start..end], *expected);
-        }
-        for truncated in 4..valid.len() {
-            DictionaryHeader::parse(&valid[..truncated], 3).unwrap_err();
-        }
-        let mut bytes = valid;
-        LittleEndian::write_u16(&mut bytes[6..], 4);
-        let header = DictionaryHeader::parse(&bytes, 3).unwrap();
-        let (start, end) = header.value_range(&bytes, 0).unwrap();
-        assert_eq!(&bytes[start..end], b"");
-        header.value_range(&bytes, 1).unwrap_err();
-        header.value_range(&bytes, 2).unwrap_err();
-
-        let mut wide = vec![3, 0, 0x84, 0x24];
-        for end in [0u32, 1, 65537] {
-            wide.extend_from_slice(&end.to_le_bytes());
-        }
-        wide.push(b'a');
-        wide.resize(wide.len() + 65536, b'z');
-        let header = DictionaryHeader::parse(&wide, 3).unwrap();
-        let (start, end) = header.value_range(&wide, 2).unwrap();
-        assert_eq!(&wide[start..end], vec![b'z'; 65536]);
-
-        // Reject an unchecked wire offset before adding the payload base.
-        LittleEndian::write_u32(&mut wide[8..12], u32::MAX);
-        let header = DictionaryHeader::parse(&wide, 3).unwrap();
-        let (start, end) = header.value_range(&wide, 0).unwrap();
-        assert_eq!(&wide[start..end], b"");
-        header.value_range(&wide, 1).unwrap_err();
-        header.value_range(&wide, 2).unwrap_err();
-    }
 }
 
 #[cfg(test)]
@@ -3626,6 +2807,7 @@ mod directory_tests {
     use super::*;
     use crate::table::sstable::{
         BlockBuilder, split_columns_block_builder::SplitColumnsBlockBuilder,
+        split_columns_encoding::put_var_u32,
     };
 
     fn mixed_block() -> (Vec<u8>, Vec<Vec<u8>>) {

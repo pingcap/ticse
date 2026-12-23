@@ -15,9 +15,8 @@ use crate::table::{
     sstable::{
         BLOCK_V1_FORMAT_ID, BlockFormat,
         cache_item::DataBlockHandle,
-        split_columns_block_codec::{
-            RecordKind, RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView,
-        },
+        split_columns_block_codec::{RowEntry, RowV2MaterializationBuffer, SplitColumnsBlockView},
+        split_columns_encoding::RecordKind,
     },
     table::{self, RowValueEntry, VALUE_VERSION_LEN, Value, is_old_version},
 };

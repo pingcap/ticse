@@ -56,7 +56,8 @@ execution, and local fallback use the format recorded in the task.
 | --- | --- |
 | [SST builder](../../components/kvengine/src/table/sstable/builder.rs) | Dispatches the format, manages current and old version sections, and writes the shared block frame and indexes. |
 | [Split block builder](../../components/kvengine/src/table/sstable/split_columns_block_builder.rs) | Classifies input, tracks column statistics, selects a layout, and serializes the body. |
-| [Split block codec](../../components/kvengine/src/table/sstable/split_columns_block_codec.rs) | Defines the body representation, validates accessed data, locates cells, and reconstructs RowV2. |
+| [Split block encoding](../../components/kvengine/src/table/sstable/split_columns_encoding.rs) | Defines the wire format and shares encoding, decoding, and size calculations between the builder and reader. |
+| [Split block codec](../../components/kvengine/src/table/sstable/split_columns_block_codec.rs) | Opens the block, validates accessed data, locates cells, and reconstructs RowV2. |
 | [Block iterator](../../components/kvengine/src/table/sstable/block_iterator.rs) | Owns the current position, row preparation buffer, and forward column cursors. |
 | [SST reader](../../components/kvengine/src/table/sstable/sstable.rs) | Selects the codec and uses shared block loading, caching, and version lookup. |
 

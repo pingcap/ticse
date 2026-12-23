@@ -10,6 +10,7 @@ mod cache_item;
 pub mod l0table;
 mod split_columns_block_builder;
 mod split_columns_block_codec;
+mod split_columns_encoding;
 pub mod sstable;
 mod table_iterator;
 

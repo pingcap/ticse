@@ -27,7 +27,8 @@ use super::{
     block_iterator::{BlockIterator, SplitColumnsBlockIterator, SstBlockIterator},
     cache_item::{CacheItem, DataBlockHandle},
     split_columns_block_builder::SplitColumnsBlockBuilder,
-    split_columns_block_codec::{
+    split_columns_block_codec::{RowV2MaterializationBuffer, SplitColumnsBlockView},
+    split_columns_encoding::{
         BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
         COLUMN_VALUE_SHIFT, HAS_ROW_SUMMARIES_FLAG, HEADER_BLOB_REFS_OFFSET,
         HEADER_BLOCK_MODE_OFFSET, HEADER_BODY_LEN_OFFSET, HEADER_FLAGS_OFFSET,
@@ -37,8 +38,7 @@ use super::{
         HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
         HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
         HEADER_VERSION_WIDTH_OFFSET, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, RecordKind,
-        RowV2ColumnValueEncoding, RowV2MaterializationBuffer, SPLIT_COLUMNS_BLOCK_MAGIC,
-        SplitColumnsBlockView, USER_META_FIXED, USER_META_OFFSETS16,
+        RowV2ColumnValueEncoding, SPLIT_COLUMNS_BLOCK_MAGIC, USER_META_FIXED, USER_META_OFFSETS16,
     },
 };
 use crate::table::{
