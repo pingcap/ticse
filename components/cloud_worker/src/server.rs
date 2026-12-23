@@ -327,18 +327,35 @@ fn is_authorized(
 
 /// Handles `PUT /config/reload`; see `ConfigReloader::reload`. The response
 /// body is the serialized `ReloadOutcome`, as on the `tikv-server` status
-/// server.
+/// server. A draining worker rejects the request with HTTP 503 instead.
 async fn handle_config_reload(
     ctx: Arc<Context>,
     req: Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
-    let outcome = match cloud_server::config_reload::read_reload_request(req.into_body()).await? {
+    let Some(request) = receive_body_while_accepting(
+        &ctx.lifecycle,
+        cloud_server::config_reload::read_reload_request(req.into_body()),
+    )
+    .await
+    else {
+        return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+    };
+    let outcome = match request? {
         None => ReloadOutcome::InvalidRequest,
         Some(request) => {
+            fail::fail_point!("worker_config_reload_before_admission");
+            let Some(work) = ctx.lifecycle.try_admit() else {
+                return http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining");
+            };
             let config_reloader = ctx.config_reloader.clone();
-            // Reading the file and validation block.
+            // Reading the file and validation block. The task owns admission,
+            // so drain waits for it even if the client disconnects.
             ctx.thread_pool
-                .spawn_blocking(move || config_reloader.reload(&request.expected_sha256))
+                .spawn_blocking(move || {
+                    let _work = work;
+                    fail::fail_point!("worker_config_reload_before_execute");
+                    config_reloader.reload(&request.expected_sha256)
+                })
                 .await
                 // A panic may have stopped it while applying; a cancelled task
                 // never ran, but cannot be told apart here.

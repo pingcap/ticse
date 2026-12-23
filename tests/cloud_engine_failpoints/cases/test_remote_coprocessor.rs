@@ -737,6 +737,44 @@ impl WorkerHttpFixture {
         worker
     }
 
+    /// Restarts the worker from a config file in `dir`, as `tikv-worker
+    /// --config` does, then publishes a live change of the native BR global
+    /// rate limit. Returns the worker and the body of the request that reloads
+    /// the change.
+    fn restart_with_pending_reload(
+        &mut self,
+        dir: &std::path::Path,
+    ) -> (cloud_worker::CloudWorker, String) {
+        use cloud_worker::{CommandLineOverrides, StartupConfigSource, resolve_config};
+
+        let mut config = self.worker_config().clone();
+        self.cluster.stop_tikv_workers();
+        config.dfs.conn_options = Default::default();
+        let path = dir.join("worker.toml");
+        let contents = toml::to_string(&config).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        let command_line = CommandLineOverrides::default();
+        let resolved = resolve_config(&contents, &command_line).unwrap().config;
+        let source = StartupConfigSource {
+            path: path.clone(),
+            command_line,
+        };
+        let mut worker = cloud_worker::CloudWorker::new(
+            resolved,
+            Some(source),
+            4,
+            self.cluster.get_pure_pd_client(),
+        );
+        worker.start();
+
+        config.native_br.restore_rate_limit.enable = true;
+        let contents = toml::to_string(&config).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        let digest = hex::encode(openssl::sha::sha256(contents.as_bytes()));
+        let body = serde_json::json!({ "expected_sha256": digest }).to_string();
+        (worker, body)
+    }
+
     fn send(&self, keyspace: u32) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
         self.send_with_accept(keyspace, false)
     }
@@ -842,10 +880,13 @@ fn worker_probe_status(
     path: &str,
 ) -> http::StatusCode {
     fixture.runtime.block_on(async {
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            sender.send_request(http::Request::get(path).body(hyper::Body::empty()).unwrap()),
-        )
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            // The connection may still be finishing the previous exchange.
+            std::future::poll_fn(|cx| sender.poll_ready(cx)).await?;
+            sender
+                .send_request(http::Request::get(path).body(hyper::Body::empty()).unwrap())
+                .await
+        })
         .await
         .unwrap()
         .unwrap();
@@ -943,12 +984,18 @@ fn test_worker_shutdown_rejects_incomplete_uploads() {
     let worker = fixture.restart_with_memory_limit(1 << 30);
     let uploads = fixture.runtime.block_on(async {
         let mut uploads = Vec::new();
-        for path in ["/coprocessor/batch", "/compact", "/load_data", "/coprocessor"] {
+        for (method, path) in [
+            ("POST", "/coprocessor/batch"),
+            ("POST", "/compact"),
+            ("POST", "/load_data"),
+            ("POST", "/coprocessor"),
+            ("PUT", "/config/reload"),
+        ] {
             let mut stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)
                 .await
                 .unwrap();
             let headers = format!(
-                "POST {path} HTTP/1.1\r\nHost: worker\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nHost: worker\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n"
             );
             stream.write_all(headers.as_bytes()).await.unwrap();
             // Hyper sends 100 Continue when the handler starts reading the body.
@@ -1034,6 +1081,103 @@ fn test_worker_close_counts_coprocessor_rejections_after_upload() {
         assert_eq!(remote_cop_failures("draining"), draining_before + 1.0);
         worker.shutdown();
     }
+}
+
+#[test]
+fn test_worker_close_rejects_config_reload_after_upload() {
+    use std::sync::mpsc;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, body) = fixture.restart_with_pending_reload(dir.path());
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (received, received_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_config_reload_before_admission", move || {
+            received.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+    let request = http::Request::put(format!("http://{}/config/reload", worker.addr()))
+        .body(hyper::Body::from(body))
+        .unwrap();
+    let response = fixture.runtime.spawn(async move {
+        let response = hyper::Client::new().request(request).await.unwrap();
+        let status = response.status();
+        (
+            status,
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        )
+    });
+
+    // Close after the complete body has been read, but before admission.
+    received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    worker.close_admission();
+    gate.release();
+    let (status, body) = fixture.runtime.block_on(response).unwrap();
+    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body.as_ref(), b"worker is draining");
+    assert_eq!(worker.native_br_global_speed_limit(), f64::INFINITY);
+    worker.shutdown();
+}
+
+#[test]
+fn test_worker_shutdown_drains_detached_config_reload() {
+    use std::sync::mpsc;
+
+    use tokio::io::AsyncWriteExt;
+
+    let mut fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, body) = fixture.restart_with_pending_reload(dir.path());
+    let mut sender = worker_keepalive(&fixture);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_config_reload_before_execute", move || {
+            entered.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+    let connection = fixture.runtime.block_on(async {
+        let mut stream = tokio::net::TcpStream::connect(worker.addr()).await.unwrap();
+        let request = format!(
+            "PUT /config/reload HTTP/1.1\r\nHost: worker\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    });
+
+    // The client goes away while the admitted reload runs.
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    drop(connection);
+    let (stopped, stopped_rx) = mpsc::channel();
+    let shutdown = std::thread::spawn(move || {
+        worker.shutdown();
+        stopped.send(()).unwrap();
+    });
+    must_wait(
+        || {
+            worker_probe_status(&fixture, &mut sender, "/readyz")
+                == http::StatusCode::SERVICE_UNAVAILABLE
+        },
+        5,
+        || "worker did not close admission".to_owned(),
+    );
+    // Shutdown stops HTTP only after drain, so the reused connection keeps
+    // being served while the reload runs.
+    assert_eq!(
+        stopped_rx.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    assert_eq!(
+        worker_probe_status(&fixture, &mut sender, "/healthz"),
+        http::StatusCode::OK
+    );
+    gate.release();
+    stopped_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    shutdown.join().unwrap();
 }
 
 #[test]

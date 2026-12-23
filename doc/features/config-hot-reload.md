@@ -95,7 +95,10 @@ address (`addr`), with the worker's access policy: when TLS is enabled
 (`security.ca-path` is set), a trusted client certificate, and a CN in
 `security.cert-allowed-cn` when it is set; without TLS the route is served over
 plain HTTP to any client that reaches the address. A worker
-started without `--config` returns `config_read_failed`. The file is resolved
+started without `--config` returns `config_read_failed`. A worker that is
+shutting down answers a reload it has not started with 503 and the plain text
+body `worker is draining`, and applies nothing; send the request again once
+the Pod has restarted. The file is resolved
 as `tikv-worker` startup resolves it: defaults, the file, the command-line
 flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
 `CERT_PATH`, `KEY_PATH` and master-key environment variables, and validation.
