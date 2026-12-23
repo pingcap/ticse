@@ -429,17 +429,7 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                 self.block_builder
                     .set_last_entry_old_ver_if_zero(val.version);
                 self.old_builder.add_entry(key, *val, blob_ref);
-                let uncompressed_size = self.old_builder.uncompressed_block_size();
-                if uncompressed_size > self.old_block_uncompressed_size_limit {
-                    return Err(Error::OldVersionBlockTooLarge {
-                        size: uncompressed_size,
-                        limit: self.old_block_uncompressed_size_limit,
-                    });
-                }
-                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
-                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
-                self.old_entries += 1;
+                self.record_old_entry_stats(key, val, value_blob_ref.as_ref())?;
             }
             Some(Ordering::Greater) => {
                 return Err(Error::OutOfOrder(
@@ -457,49 +447,11 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                     self.old_builder
                         .finish_block(self.sst_fid, self.checksum_type)?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
                 self.block_builder.add_entry(key, *val, blob_ref);
-                self.key_hashes.push(farmhash::fingerprint64(key));
-                if self.smallest.is_empty() {
-                    self.smallest.extend_from_slice(key);
-                }
-                if self.max_ts < val.version {
-                    self.max_ts = val.version;
-                }
-                // Only count tombstones of the latest (main-region) version of a
-                // key. Old-version entries go into `old_builder` and are tracked
-                // separately by `old_entries`; counting their tombstones here
-                // would make `tombs` inconsistent with `entries` (which only
-                // covers the main region) and skew the tombstone-ratio used to
-                // trigger major compaction. See issue #5409.
-                if val.value_len() == 0 {
-                    self.tombs += 1;
-                }
+                self.record_current_entry_stats(key, val, value_blob_ref.as_ref());
             }
         }
-        // Blob and eligible-inline totals include every version; `kv_size`
-        // above only counts the latest version of each key.
-        if let Some(blob_ref) = value_blob_ref {
-            self.total_blob_size += blob_ref.len as u64;
-        } else if self
-            .min_blob_size
-            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
-        {
-            self.blob_eligible_inline_size += val.value_len() as u64;
-        }
-        if self.is_lock_cf && !val.get_value().is_empty() {
-            // Lock-CF files in generic engine tests may contain arbitrary bytes
-            // rather than MVCC lock encodings. Preserve the historical
-            // parse_ts-based behavior here: ignore malformed lock payloads when
-            // collecting the optional max_lock_ts SST property.
-            if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
-                let ts = ts.into_inner();
-                if self.max_lock_ts < ts {
-                    self.max_lock_ts = ts;
-                }
-            }
-        }
+        self.record_common_entry_stats(val, value_blob_ref.as_ref());
         Ok(())
     }
 
@@ -553,17 +505,7 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                         return Err(Error::InvalidFileSize);
                     }
                 }
-                let uncompressed_size = self.old_builder.uncompressed_block_size();
-                if uncompressed_size > self.old_block_uncompressed_size_limit {
-                    return Err(Error::OldVersionBlockTooLarge {
-                        size: uncompressed_size,
-                        limit: self.old_block_uncompressed_size_limit,
-                    });
-                }
-                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
-                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
-                self.old_entries += 1;
+                self.record_old_entry_stats(key, val, value_blob_ref.as_ref())?;
             }
             Some(Ordering::Greater) => {
                 return Err(Error::OutOfOrder(
@@ -609,20 +551,56 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                         self.old_block_uncompressed_size_limit,
                     )?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
-                self.key_hashes.push(farmhash::fingerprint64(key));
-                if self.smallest.is_empty() {
-                    self.smallest.extend_from_slice(key);
-                }
-                if self.max_ts < val.version {
-                    self.max_ts = val.version;
-                }
-                if val.value_len() == 0 {
-                    self.tombs += 1;
-                }
+                self.record_current_entry_stats(key, val, value_blob_ref.as_ref());
             }
         }
+        self.record_common_entry_stats(val, value_blob_ref.as_ref());
+        Ok(())
+    }
+
+    // Check the hard limit after admission and before counting this version.
+    fn record_old_entry_stats(
+        &mut self,
+        key: &[u8],
+        val: &Value,
+        value_blob_ref: Option<&BlobRef>,
+    ) -> Result<()> {
+        let uncompressed_size = self.old_builder.uncompressed_block_size();
+        if uncompressed_size > self.old_block_uncompressed_size_limit {
+            return Err(Error::OldVersionBlockTooLarge {
+                size: uncompressed_size,
+                limit: self.old_block_uncompressed_size_limit,
+            });
+        }
+        self.old_kv_size += (key.len() + val.user_meta_len()) as u64
+            + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+        self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
+        self.old_entries += 1;
+        Ok(())
+    }
+
+    fn record_current_entry_stats(
+        &mut self,
+        key: &[u8],
+        val: &Value,
+        value_blob_ref: Option<&BlobRef>,
+    ) {
+        self.kv_size += (key.len() + val.user_meta_len()) as u64
+            + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+        self.key_hashes.push(farmhash::fingerprint64(key));
+        if self.smallest.is_empty() {
+            self.smallest.extend_from_slice(key);
+        }
+        self.max_ts = self.max_ts.max(val.version);
+        // Only the latest version contributes to entries and tombs. Counting
+        // historical deletes would inflate the major compaction ratio (#5409).
+        if val.value_len() == 0 {
+            self.tombs += 1;
+        }
+    }
+
+    fn record_common_entry_stats(&mut self, val: &Value, value_blob_ref: Option<&BlobRef>) {
+        // Blob and eligible-inline totals include every version.
         if let Some(blob_ref) = value_blob_ref {
             self.total_blob_size += blob_ref.len as u64;
         } else if self
@@ -632,11 +610,12 @@ impl<B: BlockBuilder> BuilderImpl<B> {
             self.blob_eligible_inline_size += val.value_len() as u64;
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
+            // Generic engine tests can write arbitrary lock-CF bytes. Ignore
+            // malformed locks when collecting the optional max_lock_ts.
             if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
                 self.max_lock_ts = self.max_lock_ts.max(ts.into_inner());
             }
         }
-        Ok(())
     }
 
     fn estimated_size(&self) -> usize {
@@ -1307,7 +1286,10 @@ mod tests {
     use super::*;
     use crate::table::{
         BIT_BLOB_REF,
-        sstable::{BlockCache, BlockCacheType, SsTable},
+        sstable::{
+            BlockCache, BlockCacheType, SsTable,
+            split_columns_block_builder::SplitColumnsBlockBuilder,
+        },
     };
 
     #[test]
@@ -1723,6 +1705,57 @@ mod tests {
     }
 
     #[test]
+    fn test_split_and_block_v1_properties_match_across_rotations() {
+        // Force rotations of both current and historical blocks.
+        fn builder<B: BlockBuilder>() -> BuilderImpl<B> {
+            let mut builder =
+                BuilderImpl::new(123, 1, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+            builder.set_min_blob_size(4);
+            builder
+        }
+        let mut v1 = builder::<BlockV1Builder>();
+        let mut split = builder::<SplitColumnsBlockBuilder>();
+
+        // Separate a new blob and pass through a reference from an older SST.
+        let latest = Value::new_with_meta_version(BIT_BLOB_REF, 20, 0, b"blob");
+        let mut old_blob = [0; mem::size_of::<BlobRef>()];
+        BlobRef::new(3, 0, 9, 48).serialize(&mut old_blob);
+        let old = Value::new_with_meta_version(BIT_BLOB_REF, 10, 0, &old_blob);
+        let inline = Value::new_with_meta_version(0, 25, 1, b"mvalue");
+        for (key, value, blob) in [
+            (b"a", latest, Some(BlobRef::new(7, 0, 8, 32))),
+            (b"a", Value::new_tombstone(15), None),
+            (b"a", Value::new_with_version(b"abcd", 10), None),
+            (b"b", Value::new_tombstone(30), None),
+            (b"b", old, None),
+            (b"c", inline, None),
+        ] {
+            let key = InnerKey::from_inner_buf(key);
+            v1.add(key, &value, blob).unwrap();
+            split.add_split_columns(key, &value, blob).unwrap();
+        }
+
+        // Compare the serialized properties, excluding format-specific offsets.
+        let mut v1_buf = Vec::new();
+        let mut split_buf = Vec::new();
+        let v1_start = v1.finish(0, &mut v1_buf).unwrap().tiny_meta_offset as usize;
+        let split_start = split.finish(0, &mut split_buf).unwrap().tiny_meta_offset as usize;
+        assert_eq!(
+            &v1_buf[v1_start..v1_buf.len() - FOOTER_SIZE],
+            &split_buf[split_start..split_buf.len() - FOOTER_SIZE]
+        );
+        assert_eq!(v1.key_hashes, split.key_hashes);
+        assert_eq!(split.max_ts, 30);
+        assert_eq!(
+            (split.key_hashes.len(), split.old_entries, split.tombs),
+            (3, 3, 1)
+        );
+        assert_eq!((split.kv_size, split.old_kv_size), (41, 55));
+        assert_eq!((split.total_blob_size, split.old_blob_size), (17, 48));
+        assert_eq!(split.blob_eligible_inline_size, 9);
+    }
+
+    #[test]
     fn test_builder_is_empty() {
         let builder = Builder::new(
             123,                  // sst_fid
@@ -1785,16 +1818,22 @@ mod tests {
         assert_eq!(result.biggest, b"key3");
     }
 
+    fn assert_max_lock_ts(lock: &[u8], expected: u64) {
+        let key = InnerKey::from_inner_buf(b"key");
+        let value = Value::new_with_version(lock, 1);
+        let mut v1 = create_test_builder();
+        let mut split = BuilderImpl::<SplitColumnsBlockBuilder>::default();
+        v1.set_is_lock_cf();
+        split.set_is_lock_cf();
+        v1.add(key, &value, None).unwrap();
+        split.add_split_columns(key, &value, None).unwrap();
+        assert_eq!(v1.0.max_lock_ts, expected);
+        assert_eq!(split.max_lock_ts, expected);
+    }
+
     #[test]
     fn test_lock_cf_max_lock_ts_ignores_invalid_lock_bytes() {
-        let mut builder = create_test_builder();
-        builder.set_is_lock_cf();
-        let value = Value::new_with_meta_version(0, 1, 0, b"not-a-lock");
-        builder
-            .add(InnerKey::from_inner_buf(b"key"), &value, None)
-            .unwrap();
-
-        assert_eq!(builder.0.max_lock_ts, 0);
+        assert_max_lock_ts(b"not-a-lock", 0);
     }
 
     #[test]
@@ -1815,15 +1854,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut builder = create_test_builder();
-        builder.set_is_lock_cf();
-        let shared_lock_bytes = shared_locks.to_bytes();
-        let value = Value::new_with_meta_version(0, 1, 0, &shared_lock_bytes);
-        builder
-            .add(InnerKey::from_inner_buf(b"key"), &value, None)
-            .unwrap();
-
-        assert_eq!(builder.0.max_lock_ts, 40);
+        assert_max_lock_ts(&shared_locks.to_bytes(), 40);
     }
 
     #[test]
@@ -1911,6 +1942,7 @@ mod tests {
             }
             other => panic!("unexpected error: {:?}", other),
         }
+        assert_eq!(builder.0.old_entries, 1);
     }
 
     #[test]
