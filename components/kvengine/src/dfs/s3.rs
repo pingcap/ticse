@@ -2515,9 +2515,7 @@ struct TagSet {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct Tag {
-    #[serde(rename = "$unflatten=Key")]
     key: String,
-    #[serde(rename = "$unflatten=Value")]
     value: String,
 }
 
@@ -2571,14 +2569,10 @@ impl CompleteMultipartUpload {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct CompletedPart {
-    #[serde(rename = "$unflatten=PartNumber")]
     part_number: u64,
-    #[serde(rename = "$unflatten=ETag")]
+    #[serde(rename = "ETag")]
     e_tag: String,
-    #[serde(
-        rename = "$unflatten=ChecksumCRC32",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "ChecksumCRC32", skip_serializing_if = "Option::is_none")]
     checksum_crc32: Option<String>,
 }
 
@@ -3101,6 +3095,8 @@ mod tests {
             "<Tagging><TagSet><Tag><Key>deleted</Key><Value>true</Value></Tag></TagSet></Tagging>"
         );
         assert_eq!(tagging_deleted.to_url_encoded(), "deleted=true");
+        let decoded: Tagging = quick_xml::de::from_str(&tagging_deleted.to_xml()).unwrap();
+        assert_eq!(decoded.tag_set.tag, tagging_deleted.tag_set.tag);
         assert_eq!(
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
@@ -3126,8 +3122,10 @@ mod tests {
 
         assert_eq!(
             upload.to_xml(),
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag-&amp;-2&quot;</ETag></Part></CompleteMultipartUpload>"
+            r#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"etag-1"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>"etag-&amp;-2"</ETag></Part></CompleteMultipartUpload>"#
         );
+        let decoded: CompleteMultipartUpload = quick_xml::de::from_str(&upload.to_xml()).unwrap();
+        assert_eq!(decoded, upload);
 
         let upload = CompleteMultipartUpload {
             parts: vec![CompletedPart {
@@ -3139,8 +3137,10 @@ mod tests {
 
         assert_eq!(
             upload.to_xml(),
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag><ChecksumCRC32>AQIDBA==</ChecksumCRC32></Part></CompleteMultipartUpload>"
+            r#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"etag-1"</ETag><ChecksumCRC32>AQIDBA==</ChecksumCRC32></Part></CompleteMultipartUpload>"#
         );
+        let decoded: CompleteMultipartUpload = quick_xml::de::from_str(&upload.to_xml()).unwrap();
+        assert_eq!(decoded, upload);
     }
 
     fn make_unknown_error_with_body<T>(status: StatusCode, body: &str) -> RusotoError<T> {
