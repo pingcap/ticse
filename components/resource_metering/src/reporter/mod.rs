@@ -314,12 +314,7 @@ mod tests {
             max_resource_groups: 3000,
             precision: ReadableDuration::secs(2),
             enable_network_io_collection: false,
-<<<<<<< HEAD
-        }));
-=======
-            enable_detailed_io_collection: false,
         })))));
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(
@@ -439,12 +434,7 @@ mod tests {
             max_resource_groups: 3000,
             precision: ReadableDuration::secs(2),
             enable_network_io_collection: true,
-<<<<<<< HEAD
-        }));
-=======
-            enable_detailed_io_collection: false,
         })))));
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(

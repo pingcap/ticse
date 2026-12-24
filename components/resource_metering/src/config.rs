@@ -1,16 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-<<<<<<< HEAD
-use std::{error::Error, sync::atomic::AtomicBool};
-=======
 use std::{
     error::Error,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
 
 use online_config::{ConfigChange, OnlineConfig};
 use serde_derive::{Deserialize, Serialize};
@@ -179,6 +172,8 @@ impl online_config::ConfigManager for ConfigManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use tikv_util::config::ReadableDuration;
 
     use super::*;
@@ -188,13 +183,8 @@ mod tests {
         use online_config::ConfigManager as _;
         use tikv_util::worker::{Runnable, RunnableWithTimer, dummy_scheduler};
 
-        use crate::{
-            CollectorRegHandle, IO_COLLECTION_TEST_LOCK, IoCollectionConfigGuard, RecorderBuilder,
-            Reporter,
-        };
+        use crate::{CollectorRegHandle, RecorderBuilder, Reporter};
 
-        let _lock = IO_COLLECTION_TEST_LOCK.lock().unwrap();
-        let _restore = IoCollectionConfigGuard::set(true, true);
         let (recorder_tx, mut recorder_rx) = dummy_scheduler();
         let (reporter_tx, mut reporter_rx) = dummy_scheduler();
         let (address_tx, _address_rx) = dummy_scheduler();
@@ -213,7 +203,7 @@ mod tests {
         );
 
         let settings = Config {
-            enable_network_io_collection: false,
+            enable_network_io_collection: true,
             report_receiver_interval: ReadableDuration::secs(2),
             ..initial.clone()
         };
@@ -231,7 +221,7 @@ mod tests {
         manager.dispatch(initial.diff(&with_address)).unwrap_err();
         recorder.run(recorder_rx.recv().unwrap());
         reporter.run(reporter_rx.recv().unwrap());
-        assert!(io_collection_config().network_io_collection_enabled());
+        assert!(!ENABLE_NETWORK_IO_COLLECTION.load(Relaxed));
         assert_eq!(reporter.get_interval(), initial.report_receiver_interval.0);
         assert_eq!(manager.current_config, initial);
 
@@ -239,7 +229,7 @@ mod tests {
         manager.dispatch(initial.diff(&settings)).unwrap();
         recorder.run(recorder_rx.recv().unwrap());
         reporter.run(reporter_rx.recv().unwrap());
-        assert!(!io_collection_config().network_io_collection_enabled());
+        assert!(ENABLE_NETWORK_IO_COLLECTION.swap(false, Relaxed));
         assert_eq!(reporter.get_interval(), settings.report_receiver_interval.0);
         assert_eq!(manager.current_config, settings);
     }

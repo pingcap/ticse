@@ -437,63 +437,6 @@ impl IaManager {
         mgr.init()?;
         Ok(mgr)
     }
-<<<<<<< HEAD
-=======
-
-    /// Publish IA cache queue capacity limits for the next data-size report.
-    /// Validation uses only configuration values; the next successful disk
-    /// sample resolves percentage limits.
-    /// Switching `mem_cap` between zero and nonzero requires a restart.
-    pub fn update_cache_capacity(
-        &self,
-        mem_cap: AbsoluteOrPercentSize,
-        disk_cap: AbsoluteOrPercentSize,
-    ) -> Result<()> {
-        self.core.update_cache_capacity(mem_cap, disk_cap)
-    }
-
-    pub(crate) fn update_cache_capacity_config(
-        &self,
-        mem_cap: Option<AbsoluteOrPercentSize>,
-        disk_cap: Option<AbsoluteOrPercentSize>,
-        cache_cap_to_total_data_size_ratio: Option<f64>,
-        shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
-        self.core.update_cache_capacity_config(
-            mem_cap,
-            disk_cap,
-            cache_cap_to_total_data_size_ratio,
-            shrink_step,
-        )
-    }
-
-    /// Checks a cache capacity update as `update_cache_capacity_config` would,
-    /// without applying it.
-    pub(crate) fn check_cache_capacity_config(
-        &self,
-        mem_cap: Option<AbsoluteOrPercentSize>,
-        disk_cap: Option<AbsoluteOrPercentSize>,
-        cache_cap_to_total_data_size_ratio: Option<f64>,
-        shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
-        self.core
-            .check_cache_capacity_config(
-                mem_cap,
-                disk_cap,
-                cache_cap_to_total_data_size_ratio,
-                shrink_step,
-            )
-            .map(|_| ())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cache_queue_capacities(&self) -> (i64, i64) {
-        (
-            self.core.small_queue_cap.load(Ordering::Relaxed),
-            self.core.main_queue_cap.load(Ordering::Relaxed),
-        )
-    }
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
 }
 
 pub struct IaManagerCore {
@@ -1164,7 +1107,6 @@ impl IaManagerCore {
         self.persist_manifest();
     }
 
-<<<<<<< HEAD
     fn adjust_queue_cap(&self, main_queue_cap: i64) {
         if !self.opts.dynamic_capacity {
             return;
@@ -1172,98 +1114,6 @@ impl IaManagerCore {
 
         let main_cap =
             main_queue_cap.clamp(self.opts.main_queue_min_cap(), self.opts.main_queue.cap);
-=======
-    /// Publish IA cache queue capacity limits for the next data-size report.
-    /// Validation uses only configuration values; the next successful disk
-    /// sample resolves percentage limits.
-    /// Switching `mem_cap` between zero and nonzero requires a restart.
-    pub fn update_cache_capacity(
-        &self,
-        mem_cap: AbsoluteOrPercentSize,
-        disk_cap: AbsoluteOrPercentSize,
-    ) -> Result<()> {
-        self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
-    }
-
-    /// Checks a cache capacity update without applying it. Returns the new
-    /// small queue capacity, if `mem_cap` changes.
-    fn check_cache_capacity_config(
-        &self,
-        mem_cap: Option<AbsoluteOrPercentSize>,
-        disk_cap: Option<AbsoluteOrPercentSize>,
-        cache_cap_to_total_data_size_ratio: Option<f64>,
-        shrink_step: Option<ReadableSize>,
-    ) -> Result<Option<i64>> {
-        if self.memory_budget.is_some() {
-            return Err(Error::IaMgr(
-                "bounded memory store capacities require restart".into(),
-            ));
-        }
-        let small_queue_max_cap = mem_cap
-            .map(|cap| {
-                if cap.is_zero() {
-                    Ok(0)
-                } else {
-                    Self::cache_cap_to_i64("ia.mem-cap", cap.as_memory_size())
-                }
-            })
-            .transpose()?;
-        if let Some(ratio) = cache_cap_to_total_data_size_ratio {
-            validate_cache_capacity_ratio(ratio)?;
-        }
-        if let Some(step) = shrink_step {
-            validate_cache_capacity_shrink_step(step)?;
-        }
-        if let Some(cap) = small_queue_max_cap {
-            if (cap == 0) != (self.opts.mem_cap.load() == 0) {
-                return Err(Error::IaMgr(
-                    "changing ia.mem-cap between zero and nonzero requires a restart".into(),
-                ));
-            }
-            Self::calc_local_segment_memory_cap_for_small_queue(&self.opts, cap)?;
-        }
-
-        if let Some(cap) = disk_cap {
-            IaManagerOptions::validate_disk_cap_update(cap)?;
-        }
-        Ok(small_queue_max_cap)
-    }
-
-    fn update_cache_capacity_config(
-        &self,
-        mem_cap: Option<AbsoluteOrPercentSize>,
-        disk_cap: Option<AbsoluteOrPercentSize>,
-        cache_cap_to_total_data_size_ratio: Option<f64>,
-        shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
-        let small_queue_max_cap = self.check_cache_capacity_config(
-            mem_cap,
-            disk_cap,
-            cache_cap_to_total_data_size_ratio,
-            shrink_step,
-        )?;
-        if let Some(cap) = small_queue_max_cap {
-            self.opts.mem_cap.store(cap);
-        }
-        if let Some(cap) = disk_cap {
-            self.opts.disk_cap.store(cap);
-        }
-        if let Some(ratio) = cache_cap_to_total_data_size_ratio {
-            self.opts.cache_cap_to_total_data_size_ratio.store(ratio);
-        }
-        if let Some(step) = shrink_step {
-            self.opts.cache_capacity_shrink_step.store(step);
-        }
-        info!(
-            "update desired IA cache capacity options";
-            "mem_cap" => ?small_queue_max_cap,
-            "disk_cap" => ?disk_cap,
-            "ratio" => ?cache_cap_to_total_data_size_ratio,
-            "shrink_step" => ?shrink_step,
-        );
-        Ok(())
-    }
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
 
         // Should use f64. Otherwise, overflow may happen.
         let small_cap = (main_cap as f64 / self.opts.main_queue.cap as f64

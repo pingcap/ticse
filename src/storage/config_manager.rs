@@ -91,21 +91,7 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-<<<<<<< HEAD
-=======
         self.check_change(&change)?;
-        let committed = change
-            .remove("committed_locks_allowed_origins")
-            .map(String::from);
-        let resolved = change
-            .remove("resolved_locks_allowed_origins")
-            .map(String::from);
-        if committed.is_some() || resolved.is_some() {
-            self.runtime_config
-                .lock_hints()
-                .update(committed.as_deref(), resolved.as_deref())?;
-        }
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;

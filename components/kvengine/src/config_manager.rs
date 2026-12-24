@@ -130,12 +130,6 @@ impl KvEngineConfigManager {
         }))
     }
 
-<<<<<<< HEAD
-    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
-        let transition_limiter = self.ia_ctx.transition_limiter();
-        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
-
-=======
     /// Returns the config after `change` and its IA side effects, or an error
     /// if `dispatch` can not apply `change`.
     fn check_change(
@@ -145,32 +139,14 @@ impl KvEngineConfigManager {
         let mut new_config = self.config.value().clone();
         new_config.update(change.clone())?;
         new_config.validate()?;
-        let ia_side_effects = Self::collect_ia_side_effects(change, &new_config)?;
-        if let Some(update) = ia_side_effects
-            .as_ref()
-            .and_then(|effects| effects.cache_capacity)
-        {
-            match &self.ia_ctx {
-                IaCtx::Enabled(ia_mgr, _) => ia_mgr.check_cache_capacity_config(
-                    update.mem_cap,
-                    update.disk_cap,
-                    update.cache_cap_to_total_data_size_ratio,
-                    update.shrink_step,
-                )?,
-                IaCtx::Disabled(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "IA cache capacity can not be updated because IA is disabled",
-                    )
-                    .into());
-                }
-            }
-        }
+        let ia_side_effects = Self::collect_ia_side_effects(change)?;
         Ok((new_config, ia_side_effects))
     }
 
-    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) -> CfgResult<()> {
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
+    fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
+        let transition_limiter = self.ia_ctx.transition_limiter();
+        Self::apply_transition_side_effects(&transition_limiter, &side_effects);
+
         match &self.ia_ctx {
             IaCtx::Enabled(ia_mgr, _) => {
                 if let Some(max_throughput) = side_effects.remote_read_max_throughput {
@@ -181,11 +157,6 @@ impl KvEngineConfigManager {
                 }
             }
             IaCtx::Disabled(_) => {
-<<<<<<< HEAD
-=======
-                // `check_change` rejects cache capacity changes when IA is disabled.
-                debug_assert!(side_effects.cache_capacity.is_none());
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
                 if side_effects.remote_read_max_throughput.is_some()
                     || side_effects.local_write_max_throughput.is_some()
                 {
@@ -218,11 +189,7 @@ impl ConfigManager for KvEngineConfigManager {
             "change" => ?change,
         );
 
-<<<<<<< HEAD
-        let ia_side_effects = Self::collect_ia_side_effects(&change)?;
-=======
         let (new_config, ia_side_effects) = self.check_change(&change)?;
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
         let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
@@ -231,12 +198,9 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
-        self.config.update(|c| {
-            let mut updated = c.clone();
-            updated.update(change)?;
-            updated.validate()?;
-            *c = updated;
-            Ok::<(), Box<dyn std::error::Error>>(())
+        self.config.update(|config| -> CfgResult<()> {
+            *config = new_config;
+            Ok(())
         })?;
         if update_compaction_old_data_opts {
             let cfg = self.config.value();
@@ -634,32 +598,13 @@ mod tests {
         change.extend(compaction_change);
         assert!(manager.dry_run(&change).is_empty());
 
-        // IA is disabled, so `dispatch` would reject a cache capacity change.
+        // `dispatch` rejects IA fields that it can not apply, such as the cache
+        // capacity.
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "mem_cap".to_owned(),
             ConfigValue::Size(ReadableSize::mb(64).0),
         );
         assert!(manager.dry_run(&change_ia(ia_change)).is_empty());
-    }
-
-    #[test]
-    fn test_dry_run_checks_cache_capacity_with_enabled_ia() {
-        let mut cfg = KvEngineConfig::default();
-        cfg.ia.segment_size = 1;
-        cfg.ia.mem_cap = 64_u64.into();
-        cfg.ia.disk_cap = 100_u64.into();
-        let (_track, manager, _ia_mgr) = new_enabled_manager(cfg.clone(), 64, 100);
-
-        // The IA manager accepts this cache capacity change.
-        let mut larger_disk = cfg.clone();
-        larger_disk.ia.disk_cap = 200_u64.into();
-        let change = cfg.diff(&larger_disk);
-        assert_eq!(manager.dry_run(&change), change);
-
-        // Changing ia.mem-cap between zero and nonzero requires a restart.
-        let mut zero_mem = cfg.clone();
-        zero_mem.ia.mem_cap = 0_u64.into();
-        assert!(manager.dry_run(&cfg.diff(&zero_mem)).is_empty());
     }
 }

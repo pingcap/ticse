@@ -757,6 +757,8 @@ pub struct Config {
     /// `0.0` disables discounting and preserves separate IA reporting; any
     /// non-zero value keeps the legacy discounted single-bucket accounting.
     // TODO: Deprecate this when metering no longer relies on it.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
     // Enable kv engine meta persist by diff. Default is false.

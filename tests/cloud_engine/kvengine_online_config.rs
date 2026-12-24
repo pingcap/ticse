@@ -277,7 +277,7 @@ fn test_dry_run_block_cache_capacity_requires_enabled_cache() {
         // A capacity change requires a live cache that dispatch can resize.
         let current = &cluster.get_node_config(node).storage;
         let mut candidate = current.clone();
-        candidate.block_cache.capacity = Some(ReadableSize::mb(8).into());
+        candidate.block_cache.capacity = Some(ReadableSize::mb(8));
         let change = current.diff(&candidate);
         assert!(change.contains_key("block_cache"));
         if cache_type == BlockCacheType::None {

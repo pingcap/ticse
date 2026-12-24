@@ -17,14 +17,9 @@ use tikv_util::{
 
 use self::{collector_reg::CollectorReg, sub_recorder::SubRecorder};
 use crate::{
-<<<<<<< HEAD
-    Config, RawRecords, ResourceTagFactory, collector::Collector,
-    config::ENABLE_NETWORK_IO_COLLECTION,
-=======
     Config, RawRecords, ResourceTagFactory,
     collector::Collector,
-    config::{PendingConfig, set_io_collection_config},
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
+    config::{ENABLE_NETWORK_IO_COLLECTION, PendingConfig},
 };
 mod collector_reg;
 mod localstorage;
