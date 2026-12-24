@@ -130,7 +130,7 @@ pub struct Shard {
 
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
-    pub(crate) compacting: AtomicBool, // for statistics only
+    compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
@@ -571,10 +571,12 @@ impl Shard {
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && ctx.schema_files.is_some() {
-                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
-                    cs.set_schema_file(Some(schema_file.clone()));
-                    continue;
+            if fm.is_schema_file() {
+                if let Some(schema_files) = ctx.schema_files.as_ref() {
+                    if let Some(schema_file) = schema_files.get(&id) {
+                        cs.set_schema_file(Some(schema_file.clone()));
+                        continue;
+                    }
                 }
             }
             if write_cf_only && fm.get_cf() != WRITE_CF as i32 && fm.get_level() != 0 {
@@ -2268,6 +2270,11 @@ impl Shard {
 
     pub fn is_compacting(&self) -> bool {
         load_bool(&self.compacting)
+    }
+
+    /// Sets the compaction status reported in shard statistics.
+    pub(crate) fn set_compacting(&self, compacting: bool) {
+        store_bool(&self.compacting, compacting);
     }
 
     /// Check whether to trigger GC-related compaction.

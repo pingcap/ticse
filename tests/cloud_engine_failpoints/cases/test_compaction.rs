@@ -79,10 +79,15 @@ fn test_resume_failed_compaction() {
     cluster.stop();
 }
 
-#[test]
-fn test_reactivated_shard_resumes_after_obsolete_compaction() {
+#[rstest::rstest]
+#[case::legacy(None)]
+#[case::local_first(std::num::NonZeroUsize::new(1))]
+fn test_reactivated_shard_resumes_after_obsolete_compaction(
+    #[case] local_limit: Option<std::num::NonZeroUsize>,
+) {
     let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
+    let mut cluster = ServerCluster::new(vec![node_id], move |_, cfg| {
+        cfg.kvengine.num_local_compactors = local_limit;
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(4);
         // Completion must resume compaction without the periodic retry.
         cfg.raft_store.peer_long_check_interval = ReadableDuration::secs(3600);
@@ -103,7 +108,6 @@ fn test_reactivated_shard_resumes_after_obsolete_compaction() {
     // Hold the old task before it sets compacting, then discard its result.
     let (mut started, _start_guard) = cfg_notify_once("before_kvengine_compact");
     let _failure_guard = FailpointGuard::new().cfg("kvengine_compact", "1*return");
-    drop(trigger_guard);
     kv.trigger_compact(kv.get_shard(region_id).unwrap().id_ver());
     let mut resume = None;
     must_wait(
@@ -115,10 +119,11 @@ fn test_reactivated_shard_resumes_after_obsolete_compaction() {
         || "first compaction did not start".to_string(),
     );
 
-    // Clear and the reactivation request are queued before the old Finish.
-    // The runner drops that request while the old task still occupies its slot.
+    // Queue Clear before Finish and suppress the reactivation request so
+    // the obsolete completion must requeue the published priority.
     kv.set_shard_active(region_id, false);
     kv.set_shard_active(region_id, true);
+    drop(trigger_guard);
     resume.unwrap().send(()).unwrap();
 
     must_wait(

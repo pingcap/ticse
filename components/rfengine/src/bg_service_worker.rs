@@ -474,11 +474,14 @@ impl CompactWorker {
     fn compact(&mut self, epoch_id: u32, delayed_epoches: u32) -> Result<()> {
         try_force_stop_err!(self);
         let timer = Instant::now_coarse();
-        let mut batch = if let Some(wb) = self.cached_write_batches.front()
-            && wb.epoch_id <= epoch_id
-        {
-            assert_eq!(wb.epoch_id, epoch_id);
-            let wb = self.cached_write_batches.pop_front().unwrap();
+        let cached_wb = match self.cached_write_batches.front().map(|wb| wb.epoch_id) {
+            Some(cached_epoch_id) if cached_epoch_id <= epoch_id => {
+                assert_eq!(cached_epoch_id, epoch_id);
+                Some(self.cached_write_batches.pop_front().unwrap())
+            }
+            _ => None,
+        };
+        let mut batch = if let Some(wb) = cached_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
             self.check_async_compact_wb(epoch_id, &wb.wb);
@@ -635,14 +638,14 @@ impl CompactWorker {
             while i + count < raft_logs.len() {
                 let op = &raft_logs[i + count];
                 let size = (op.encoded_len() as u32) + 4 /* checksum */;
-                if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= self.rlog_file_size
-                {
-                    log_end_off = new_off;
-                    count += 1;
-                } else {
-                    break;
+                if let Some(new_off) = log_end_off.checked_add(size) {
+                    if new_off <= self.rlog_file_size {
+                        log_end_off = new_off;
+                        count += 1;
+                        continue;
+                    }
                 }
+                break;
             }
             if count == 0 {
                 // A legal Raft entry may exceed the target `rlog_file_size`.

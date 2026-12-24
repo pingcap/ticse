@@ -1,5 +1,4 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-#![feature(let_chains)]
 #![feature(never_type)]
 #![cfg_attr(test, feature(test))]
 // Bytes as map key

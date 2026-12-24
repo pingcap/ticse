@@ -841,7 +841,7 @@ async fn test_edge_cases() -> Result<()> {
     let empty_index_pairs = &[];
     let empty_index_layouts = legacy_index_layouts(empty_index_pairs);
     let opts_empty = ColumnarToFtsL0Opts {
-        columnar_files: &[columnar_file.clone()],
+        columnar_files: std::slice::from_ref(&columnar_file),
         schema_file: schema_file.clone(),
         index_pairs: empty_index_pairs, // Empty index pairs list
         index_layouts: &empty_index_layouts,

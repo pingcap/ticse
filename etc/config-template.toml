@@ -575,6 +575,11 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
+## Opt in to local-first compaction. The startup-only limit is capped by
+## rocksdb.max-background-jobs. Remote jobs that fall back locally keep their
+## original slot and can run alongside the configured number of local jobs.
+# num-local-compactors = 1
+
 ## Additional KV data directories in file hash order, after storage.data-dir/db.
 ## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
 ## value clears it. Paths and order are immutable after the first startup.

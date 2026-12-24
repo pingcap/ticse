@@ -118,6 +118,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use self::authorization::is_authorized;
 use crate::{
+    config_reload,
     server::Result,
     status_server::metrics::{
         DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
@@ -378,6 +379,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
+    reload_context: Option<Arc<config_reload::ReloadContext>>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -431,6 +433,7 @@ impl StatusServer {
             addr: None,
             server_config,
             cfg_controller,
+            reload_context: None,
             router,
             security_config,
             kvengine,
@@ -439,6 +442,17 @@ impl StatusServer {
             pd_client,
             region_info_accessor,
         })
+    }
+
+    /// Retains startup inputs without enabling a reload route.
+    pub fn set_reload_context(&mut self, context: Arc<config_reload::ReloadContext>) {
+        self.reload_context = Some(context);
+    }
+
+    /// Startup resolution evidence, absent for standalone status-server
+    /// callers.
+    pub fn reload_context(&self) -> Option<&config_reload::ReloadContext> {
+        self.reload_context.as_deref()
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
@@ -4282,10 +4296,13 @@ impl StatusServer {
 
     fn handle_get_metrics(
         req: Request<Body>,
-        mgr: &ConfigController,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
-        let should_simplify = mgr.get_current().server.simplify_metrics;
+        let should_simplify = ctx.cfg_controller.get_current().server.simplify_metrics;
         let gz_encoding = client_accept_gzip(&req);
+        // Scrapes must be serialized across the process so each dump reads
+        // the compaction gauges prepared for that scrape.
+        ctx.kvengine.gather_compaction_demand_metrics();
         let metrics = if gz_encoding {
             // gzip can reduce the body size to less than 1/10.
             let mut encoder = GzEncoder::new(vec![], Compression::default());
@@ -4406,7 +4423,7 @@ impl StatusServer {
                         let start = Instant::now();
                         let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
-                                Self::handle_get_metrics(req, &ctx.cfg_controller)
+                                Self::handle_get_metrics(req, &ctx)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
                             (Method::GET, "/ready") => {

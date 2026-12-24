@@ -151,8 +151,8 @@ impl ResourceValue {
             ResourceValue::Num { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Num { value: rhs_value } = rhs {
-                    if *rhs_value != 0 {
-                        new_value /= *rhs_value;
+                    if let Some(value) = new_value.checked_div(*rhs_value) {
+                        new_value = value;
                     } else {
                         error!(
                             "resource value Num {}/{} err, division by zero",
@@ -179,8 +179,8 @@ impl ResourceValue {
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Bytes { value: rhs_value } = rhs {
-                    if *rhs_value != 0 {
-                        new_value /= *rhs_value;
+                    if let Some(value) = new_value.checked_div(*rhs_value) {
+                        new_value = value;
                     } else {
                         error!(
                             "resource value Bytes {}/{} err, division by zero",
@@ -193,8 +193,8 @@ impl ResourceValue {
             ResourceValue::Nanos { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Nanos { value: rhs_value } = rhs {
-                    if *rhs_value != 0 {
-                        new_value /= *rhs_value;
+                    if let Some(value) = new_value.checked_div(*rhs_value) {
+                        new_value = value;
                     } else {
                         error!(
                             "resource value Nanos {}/{} err, division by zero",

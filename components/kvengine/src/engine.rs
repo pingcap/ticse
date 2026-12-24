@@ -46,7 +46,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{CompactionMetrics, ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -189,6 +189,7 @@ impl Engine {
             per_keyspace_configs,
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -544,6 +545,7 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -1483,7 +1485,7 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
@@ -1498,7 +1500,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -1552,8 +1554,7 @@ impl EngineCore {
     /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
-        self.get_shard(shard_id)
-            .map(|shard| load_bool(&shard.compacting))
+        self.get_shard(shard_id).map(|shard| shard.is_compacting())
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {

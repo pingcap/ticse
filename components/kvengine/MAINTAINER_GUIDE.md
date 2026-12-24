@@ -1002,10 +1002,11 @@ Why:
 
 Fallback behavior:
 
-- `dfs.remote-compactor-addr` and periodic worker registrations independently
-  supply endpoints. Clearing the configured URL or deregistering a worker
-  removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints.
+- The configured URL and periodic worker registrations supply endpoints to
+  both routing modes. Clearing the URL or deregistering a worker removes only
+  that source, even when both use the same URL. The client picks a worker when
+  it sends the first request. An empty pool at dispatch sends legacy work to
+  the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
   selects an eligible endpoint after its delay; changing the route does not
@@ -1013,11 +1014,18 @@ Fallback behavior:
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes. Obsolete completion
-  resets the same-version shard's compacting flag and retries the published
-  priority if the shard is ready. This recovers dropped reactivation requests
-  without overwriting a concurrent flush's priority with a stale snapshot.
+  compaction. `Clear` marks a result obsolete. The worker's finish guard
+  reports completion even if the future is dropped before polling, allowing
+  the runner to release the slot exactly once. On discarded completion, the
+  runner clears the compacting flag for the same shard version and retries its
+  published priority if the shard is ready. Reusing that priority preserves
+  work published by a concurrent flush.
+- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
+  total limit. Overflow waits for capacity or an eligible endpoint. The task
+  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
+  the configured local fallback policy after remote errors and retain the
+  remote slot through inline fallback. Restore compaction runs locally. Other
+  unscoped calls use legacy routing.
 
 Why:
 
@@ -1648,6 +1656,15 @@ Why:
   across accounts. Copy-source routes must prove equivalence to ordinary reads
   before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
@@ -1769,7 +1786,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the

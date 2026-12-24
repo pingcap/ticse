@@ -20,8 +20,8 @@ fn main() {
     let matches = App::new("TiKV")
         .about("A distributed transactional key-value database powered by Rust and Raft")
         .author(crate_authors!())
-        .version(version_info.as_ref())
-        .long_version(version_info.as_ref())
+        .version(version_info.as_str())
+        .long_version(version_info.as_str())
         .arg(
             Arg::with_name("config")
                 .short("C")
@@ -211,7 +211,8 @@ fn main() {
             })
         });
 
-    cloud_server::setup::overwrite_config_with_cmd_args(&mut config, &matches);
+    let overrides = cloud_server::setup::CommandLineOverrides::from_matches(&matches);
+    overrides.apply(&mut config);
     config.logger_compatible_adjust();
 
     if is_config_check {
@@ -234,7 +235,7 @@ fn main() {
         process::exit(0);
     }
 
-    let mut tikv = TikvServer::new(config);
+    let mut tikv = TikvServer::new(config, overrides);
     tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();

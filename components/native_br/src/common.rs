@@ -1429,10 +1429,7 @@ impl LocalObject {
                     file.metadata()?.len()
                 );
                 debug_assert!(false);
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "file length changed".to_string(),
-                ));
+                return Err(io::Error::other("file length changed".to_string()));
             }
             self.file = Some(Arc::new(file));
         }

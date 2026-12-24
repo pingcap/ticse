@@ -1,4 +1,4 @@
-use std::{assert_matches::assert_matches, time::Duration};
+use std::{assert_matches, time::Duration};
 
 use kvproto::{kvrpcpb, kvrpcpb::KeyRange, metapb, pdpb};
 use pd_client::{BucketMeta, PdClient};

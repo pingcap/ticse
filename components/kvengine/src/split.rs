@@ -653,10 +653,12 @@ impl Engine {
             let mut schema_file = old_data.schema_file.clone();
             // If the target shard has no schema file and the source has schema file, we
             // should merge the schema file to target.
-            if schema_file.is_none() && source.schema_file.is_some() {
-                schema_version = source.schema_file.as_ref().unwrap().get_version();
-                restore_version = source.schema_file.as_ref().unwrap().get_restore_version();
-                schema_file = source.schema_file.clone();
+            if schema_file.is_none() {
+                if let Some(source_schema_file) = source.schema_file.as_ref() {
+                    schema_version = source_schema_file.get_version();
+                    restore_version = source_schema_file.get_restore_version();
+                    schema_file = source.schema_file.clone();
+                }
             }
             let source_data_bound = DataBound::new(
                 InnerKey::from_outer_key(source_snap.get_outer_start()),
