@@ -1118,6 +1118,12 @@ mod tests {
             .unwrap();
         let ia_mgr =
             IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let sync = ia_mgr.clone();
+        ia_mgr.runtime_handle().block_on(async move {
+            sync.flush_tasks(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        });
         let track = Arc::new(VersionTrack::new(cfg.clone()));
         let mut manager = KvEngineConfigManager::new(
             track.clone(),
@@ -1126,11 +1132,9 @@ mod tests {
         );
         // Default max-disk-usage = 0.85: on a 10,000-byte disk with 86% non-cache
         // (available = 1400), headroom is 0.
-        for _ in 0..3 {
-            ia_mgr
-                .notify_total_data_size(100 * GIB, 10_000, 1_400)
-                .unwrap();
-        }
+        ia_mgr
+            .notify_total_data_size(100 * GIB, 10_000, 1_400)
+            .unwrap();
         assert_eq!(ia_mgr.cache_queue_capacities(), (64, 0));
 
         // Valid max-disk-usage passes dry_run, updates VersionTrack, AND takes

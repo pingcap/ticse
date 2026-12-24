@@ -5047,9 +5047,10 @@ pub mod tests {
         )
         .unwrap();
         let mgr_writer = mgr.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_writer = stop.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier_writer = barrier.clone();
         let handle = std::thread::spawn(move || {
+            barrier_writer.wait();
             for i in 0..2000 {
                 let (cap, usage) = if i % 2 == 0 {
                     (AbsoluteOrPercentSize::Percent(80.0), 0.70)
@@ -5060,10 +5061,15 @@ pub mod tests {
                     .update_cache_capacity_config(None, Some(cap), Some(usage), None, None)
                     .unwrap();
             }
-            stop_writer.store(true, Ordering::Relaxed);
         });
-        while !stop.load(Ordering::Relaxed) {
+        barrier.wait();
+        for _ in 0..2000 {
             let b = mgr.opts.main_queue_disk_budget(1000, 500, Some(0)).unwrap();
+            assert!(
+                (b.disk_cap == AbsoluteOrPercentSize::Percent(20.0) && b.max_disk_usage == 0.95)
+                    || (b.disk_cap == AbsoluteOrPercentSize::Percent(80.0)
+                        && b.max_disk_usage == 0.70)
+            );
             assert_eq!(b.effective_max_cap, 200);
         }
         handle.join().unwrap();
@@ -6340,6 +6346,43 @@ pub mod tests {
             .unwrap();
         flush_fifo(mgr);
         mgr.fifo.reconciled_keyspace_queues().unwrap().caps
+    }
+
+    #[test]
+    fn test_keyspace_isolation_enforces_max_disk_usage_and_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mib = 1_u64 << 20;
+        let mgr = isolated_disk_manager(dir.path(), 40 * mib);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let sizes = HashMap::from([(1_u32, 20 * mib), (2_u32, 20 * mib)]);
+        // 100 MiB disk, default max_disk_usage = 0.85 -> disk_limit = 85 MiB.
+        // Non-cache = 75 MiB (available = 25 MiB, cache = 0) -> headroom = 10 MiB.
+        // Total wanted = 40 MiB, squeezed to 10 MiB (pressure = 0.75 -> Squeezed).
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 100 * mib, 25 * mib)
+            .unwrap();
+        flush_fifo(&mgr);
+        let caps = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        let total_cap: i64 = caps.values().sum();
+        assert_eq!(total_cap, (10 * mib) as i64);
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Squeezed
+        );
+
+        // Non-cache crosses 85% (90 MiB used -> available = 10 MiB): headroom = 0 ->
+        // Starved.
+        mgr.update_cache_capacity_config(None, None, None, None, Some(ReadableSize(20 * mib)))
+            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 100 * mib, 10 * mib)
+            .unwrap();
+        flush_fifo(&mgr);
+        let caps = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(caps.values().sum::<i64>(), 0);
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Starved
+        );
     }
 
     fn fetch_disk_segment(mgr: &IaManager, key: u32, ident: FileSegmentIdent, create: bool) {

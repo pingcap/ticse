@@ -683,12 +683,16 @@ mod tests {
         }
 
         // Legacy config without `max-disk-usage` defaults to 0.85; explicit
-        // field round-trips.
+        // field round-trips through JSON serialize + deserialize.
         let legacy: Config = serde_json::from_str(r#"{"ia":{"disk-cap":"70%"}}"#).unwrap();
         assert_eq!(legacy.ia.max_disk_usage, 0.85);
-        let explicit: Config =
-            serde_json::from_str(r#"{"ia":{"disk-cap":"70%","max-disk-usage":0.9}}"#).unwrap();
-        assert_eq!(explicit.ia.max_disk_usage, 0.9);
+        let mut explicit = Config::default();
+        explicit.ia.disk_cap = tikv_util::config::AbsoluteOrPercentSize::Percent(70.0);
+        explicit.ia.max_disk_usage = 0.9;
+        let json = serde_json::to_string(&explicit).unwrap();
+        let round_trip: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.ia.max_disk_usage, 0.9);
+        assert_eq!(round_trip.ia.disk_cap, explicit.ia.disk_cap);
     }
 
     #[test]

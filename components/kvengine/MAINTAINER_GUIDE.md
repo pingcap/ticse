@@ -1793,12 +1793,13 @@ Why:
   proportionally. When disabled, reports ignore data size and ratio and use the
   configured memory and disk capacities as the queue targets. Cloud worker does
   not run the reporting task and therefore keeps its fixed startup caps.
-- Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
+- Online memory cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates write individual atomic fields in
-  `IaManagerOptions`. A report may observe a mixture of old and new fields;
-  subsequent reports pick up the remaining updates. The periodic data-size
-  reporter is the sole runtime writer of live caps, memory admission, trim
-  requests, and the IA manifest.
+  `IaManagerOptions`, while `disk-cap` and `max-disk-usage` are published and
+  read together as one atomic pair. A report may observe a mixture of old and
+  new independent fields; subsequent reports pick up the remaining updates. The
+  periodic data-size reporter is the sole runtime writer of live caps, memory
+  admission, trim requests, and the IA manifest.
 - The options builder resolves `IaCapacity` into memory/disk limits and store
   paths without filesystem IO. Disk percentages remain unresolved in options;
   online validation does not depend on a disk sample. The existing rfstore
