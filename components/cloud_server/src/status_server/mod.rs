@@ -27,7 +27,7 @@ use api_version::{
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, InvalidMaxTsUpdate};
 use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
@@ -1584,6 +1584,16 @@ impl StatusServer {
         start: &[u8],
         end: &[u8],
     ) -> std::result::Result<(), CopError> {
+        // Fast commits need a successor of R below the reserved maximum.
+        let max_read_ts = TimeStamp::new(u64::MAX - 2);
+        if read_ts > max_read_ts {
+            return Err(InvalidMaxTsUpdate {
+                attempted_ts: read_ts,
+                limit: max_read_ts,
+            }
+            .into());
+        }
+
         // Publish R before scanning. A fast commit must either observe R when
         // choosing its minimum or be visible via its lock or the later snapshot.
         let manager = &ctx.concurrency_manager;
@@ -1599,7 +1609,13 @@ impl StatusServer {
                 .map_err(|_| {
                     CopError::RemoteServiceUnavailable("snapshot TSO unavailable".into())
                 })?;
-            publish(tso)?;
+            // get_tso() samples group 0. A different keyspace group may
+            // already have issued R, so a second miss is retryable.
+            publish(tso).map_err(|_| {
+                CopError::RemoteServiceUnavailable(
+                    "default TSO cannot confirm snapshot timestamp".into(),
+                )
+            })?;
         }
         manager
             .read_range_check(

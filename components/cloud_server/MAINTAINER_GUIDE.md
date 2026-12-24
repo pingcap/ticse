@@ -1305,9 +1305,17 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
-For real-timestamp `/kvengine/snapshot` reads, publish the read timestamp
-before checking memory locks. Confirm leadership and revalidate the shard
-range before capture. Check `LOCK_CF` on that snapshot over the same clipped
+For real-timestamp `/kvengine/snapshot` reads, advancing the store-wide
+`max_ts` must leave room for a fast commit below the maximum sentinel.
+Check the live drift allowance against local time, then the default TSO
+on a local miss. Another group may already have issued a timestamp beyond
+both bounds, so return a retryable 503 without publishing it. Publication
+is local to the store. Cross-group leader transfers and merges depend on
+transaction-layer synchronization (#2977).
+
+Check memory locks after publication even when `max_ts` already covers the
+read. Confirm leadership and revalidate the shard range before capture.
+Check `LOCK_CF` on that snapshot over the same clipped
 range before reading the captured memtable generation's live started version.
 Only a successful check permits a payload or a cache hit. Return 304
 only when it is no newer than the snapshot's captured `SnapVersion` and both

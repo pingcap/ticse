@@ -495,6 +495,9 @@ fn test_snapshot_checks_timestamp_before_publication_and_cache_hit() {
     let cached = cached_request(&future, version);
     {
         let _guard = FailpointGuard::new().cfg("test_raftstore_get_tso", "return(0)");
+        // Reject R with no usable successor even when PD is unavailable.
+        assert_eq!(request_snapshot(&invalid).0, StatusCode::BAD_REQUEST);
+        assert_eq!(manager.max_ts(), published);
         assert_eq!(
             dump_snapshot(&cached_request(&uri, version)).0,
             StatusCode::NOT_MODIFIED
@@ -521,6 +524,68 @@ fn test_snapshot_checks_timestamp_before_publication_and_cache_hit() {
     assert_eq!(dump_snapshot(&cached).0, StatusCode::NOT_MODIFIED);
     assert_eq!(manager.max_ts(), read_ts);
     assert_eq!(dump_snapshot(&future).0, StatusCode::OK);
+}
+
+#[rstest::rstest]
+fn test_snapshot_retries_when_keyspace_tso_leads_default_group(
+    #[values(false, true)] kv_get: bool,
+) {
+    let (cluster, node_id, manager, key) = snapshot_fixture();
+    let mut client = cluster.new_client();
+    let shard_id = client.get_region_id(&key);
+    let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
+    let endpoint = format!(
+        "http://{}/kvengine/snapshot/{shard_id}",
+        cluster.status_addr(node_id)
+    );
+    let base = format!("{endpoint}?shard_ver={}", shard.ver);
+
+    // Keep group 0 ahead of the wall clock but below the warmed maximum.
+    // Group 1 leads both clocks by more than the default 60 s allowance.
+    let pd = cluster.get_pd_client();
+    let group_zero = TimeStamp::physical_now() + 10_000;
+    pd.set_group_tso(1, TimeStamp::compose(group_zero + 65_000, 0).into_inner());
+    pd.set_group_tso(0, TimeStamp::compose(group_zero, 0).into_inner());
+    pd.set_keyspace_tso_group(42, 1);
+    let published = TimeStamp::compose(group_zero + 10_000, 0);
+    let version = cache_version(&warm_cache(&format!("{base}&start_ts={published}")));
+    let read_ts = pd.get_tso_for_keyspace(42);
+    assert!(read_ts.physical() > TimeStamp::physical_now() + 60_000);
+    assert_eq!(manager.max_ts(), published);
+    let full = format!("{base}&start_ts={read_ts}");
+    let cached = cached_request(&full, version);
+    for uri in [&full, &cached] {
+        assert_eq!(request_snapshot(uri).0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(manager.max_ts(), published);
+    }
+
+    // Routing errors take precedence over the provisional timestamp result.
+    let (status, _, body) = {
+        let _guard = FailpointGuard::new().cfg("check_leader_peer_is_leader", "return(false)");
+        request_snapshot(&cached)
+    };
+    assert_eq!(status, StatusCode::OK);
+    let redirect: DelegateResponse = protobuf::parse_from_bytes(&body).unwrap();
+    assert!(redirect.get_region_error().has_not_leader());
+    let stale = format!("{endpoint}?shard_ver={}&start_ts={read_ts}", shard.ver + 1);
+    let (status, _, body) = request_snapshot(&stale);
+    assert_eq!(status, StatusCode::OK);
+    let redirect: DelegateResponse = protobuf::parse_from_bytes(&body).unwrap();
+    assert!(redirect.get_region_error().has_epoch_not_match());
+    assert_eq!(manager.max_ts(), published);
+
+    if kv_get {
+        // Ordinary KV Get publishes R on this store even while group 0 lags.
+        let value = client.get_key_version(&key, read_ts.into_inner()).unwrap();
+        assert_eq!(value.unwrap(), b"old");
+        assert_eq!(manager.max_ts(), read_ts);
+    } else {
+        // Group 0 catches up enough to confirm R within the drift allowance.
+        pd.set_group_tso(0, published.into_inner());
+    }
+    assert_eq!(dump_snapshot(&full).0, StatusCode::OK);
+    assert_eq!(manager.max_ts(), read_ts);
+    assert_eq!(dump_snapshot(&cached).0, StatusCode::NOT_MODIFIED);
 }
 
 #[test]
@@ -644,6 +709,8 @@ fn test_snapshot_fast_commit(
         let encoded_key = log_wrappers::hex_encode_upper(&key);
         let (_, excluded) =
             dump_snapshot(&format!("{base}&start_ts={read_ts}&end_key={encoded_key}"));
+        // A covered R still has to check in-range memory locks on every read.
+        assert!(manager.max_ts() >= read_ts);
         let (status, pending) = dump_snapshot(&uri);
         let (_, included) = dump_snapshot(&format!(
             "{base}&start_ts={read_ts}&start_key={encoded_key}"
