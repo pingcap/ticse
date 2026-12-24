@@ -156,6 +156,9 @@ pub struct Options {
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table.
     build_columnar: AtomicBool,
+    /// Enable reclaimable-ratio columnar L2 GC. Atomic so online config can
+    /// update it.
+    enable_columnar_gc: AtomicBool,
     /// Export row-to-columnar sync bytes by keyspace in addition to the total.
     pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index.
@@ -230,6 +233,7 @@ impl Default for Options {
             ia: IaConfig::disabled(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
+            enable_columnar_gc: AtomicBool::new(false),
             enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,
@@ -248,6 +252,14 @@ impl Options {
 
     pub fn set_build_columnar(&self, switch: bool) -> bool /* previous */ {
         self.build_columnar.swap(switch, Ordering::Relaxed)
+    }
+
+    pub fn enable_columnar_gc(&self) -> bool {
+        self.enable_columnar_gc.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enable_columnar_gc(&self, enable: bool) {
+        self.enable_columnar_gc.store(enable, Ordering::Relaxed);
     }
 
     pub fn build_fts_index(&self) -> bool {
@@ -439,6 +451,11 @@ pub trait MetaIterator {
 
 pub trait MetaChangeListener: DynClone + Sync + Send {
     fn on_change_set(&self, cs: kvenginepb::ChangeSet);
+
+    /// Raft listeners keep the task ID local through proposal completion.
+    fn on_columnar_gc(&self, cs: kvenginepb::ChangeSet, _task_id: u64) {
+        self.on_change_set(cs);
+    }
 }
 
 dyn_clone::clone_trait_object!(MetaChangeListener);

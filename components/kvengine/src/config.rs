@@ -209,6 +209,11 @@ pub struct Config {
     #[online_config(skip)]
     pub flush_split_l0: bool,
 
+    /// Compress L0 data blocks with LZ4 during memtable flush. Requires
+    /// restart.
+    #[online_config(skip)]
+    pub enable_l0_lz4_compression: bool,
+
     /// Use Crossbeam-backed memtables for serving shards. Set to false to use
     /// Arena for those memtables. This is a startup-only rollout switch.
     #[online_config(skip)]
@@ -220,6 +225,10 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
+    /// Rewrite the entire columnar L2 when its reclaimable row fraction (old
+    /// MVCC versions plus latest-version tombstones) reaches
+    /// `compaction-tombs-ratio` and the GC safe point covers all L2 files.
+    pub enable_columnar_gc: bool,
     /// Export per-keyspace row-to-columnar sync byte counters. Enable only
     /// when the number of keyspaces is small enough. Requires restart.
     #[online_config(skip)]
@@ -355,6 +364,7 @@ impl Default for Config {
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
+            enable_l0_lz4_compression: false,
             enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
@@ -378,6 +388,7 @@ impl Default for Config {
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
+            enable_columnar_gc: false,
             enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: false,
             read_columnar: false,
@@ -388,6 +399,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the SST compression type for newly flushed L0 files.
+    pub(crate) fn l0_flush_compression(&self) -> u8 {
+        if self.enable_l0_lz4_compression {
+            LZ4_COMPRESSION
+        } else {
+            NO_COMPRESSION
+        }
+    }
+
     fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
         let opts = &self.blob_table_build_options;
         if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
@@ -473,6 +493,14 @@ impl Config {
         if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
             return Err(err.to_string().into());
         }
+        // `force-ia` is meant for offline tools such as native BR restore and
+        // merged engine, and keyspace isolation does not count its SSTs.
+        if self.ia.force_ia && self.ia.keyspace_isolation {
+            return Err(
+                "kvengine.ia.force-ia and kvengine.ia.keyspace-isolation cannot both be enabled"
+                    .into(),
+            );
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -518,6 +546,17 @@ mod tests {
             Config::default().remote_coprocessor_topn_max_pushdown_rows,
             DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS
         );
+    }
+
+    #[test]
+    fn test_l0_lz4_compression_is_disabled_by_default_and_startup_only() {
+        let cfg = Config::default();
+        assert_eq!(cfg.l0_flush_compression(), NO_COMPRESSION);
+
+        let enabled: Config =
+            serde_json::from_str(r#"{"enable-l0-lz4-compression":true}"#).unwrap();
+        assert_eq!(enabled.l0_flush_compression(), LZ4_COMPRESSION);
+        assert!(cfg.diff(&enabled).is_empty());
     }
 
     #[test]
@@ -649,6 +688,18 @@ mod tests {
         assert!(err.contains("cache-capacity-shrink-step"));
 
         cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_force_ia_with_keyspace_isolation() {
+        let mut cfg = Config::default();
+        cfg.ia.force_ia = true;
+        cfg.ia.keyspace_isolation = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("force-ia"));
+
+        cfg.ia.keyspace_isolation = false;
         cfg.validate().unwrap();
     }
 
