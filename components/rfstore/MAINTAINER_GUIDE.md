@@ -177,8 +177,15 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
-- Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
+- Before delegating an inbox, the main worker submits any pending Ready-only notifications. WAL writes, deferred releases, and ordering barriers keep the inboxes on the main worker for that round.
+- `PersistBatch::work` exhaustively classifies its fields for both submission
+  and auxiliary handoff. New post-persist actions must update this classification.
 - The main worker syncs with aux workers each loop to avoid races.
+- On normal exit the main worker drains auxiliary work before closing its task
+  senders. Every exit from its run loop signals IO explicitly, including unwind
+  and peer-channel disconnection. Configuration senders can outlive the worker,
+  so IO shutdown must not depend on the channel reaching EOF. Auxiliary workers
+  do not own their own task senders.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
 
@@ -314,8 +321,12 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  All ChangeSets, including flushes and compactions, fence the envelope.
+  Decode legacy 0x88 as PRE_PROCESS but keep the raw byte for WAL replay.
+  A commit-only Ready must retain the fence even for duplicate entries.
+  Reject multi-byte entry contexts before Raft accepts an append or proposal.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain
@@ -962,7 +973,7 @@ Dependency mechanics.
 - A child region depends on its parent until initial flush or snapshot.
 - rfengine stores dependent relationships between region ids.
 - Dependency releases from preprocessing, snapshot replacement, and destruction
-  run only after the corresponding state is persisted. These transitions remain
+  match the historical parent version and run only after the corresponding state is persisted. These transitions remain
   ordering barriers, so parent cleanup cannot overtake child recovery metadata.
 - A delayed destroy retains its parent dependency until its own tombstone is
   prepared and persisted. A self-dependency does not block that destruction

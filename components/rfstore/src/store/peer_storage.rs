@@ -35,7 +35,7 @@ use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 use crate::{
     errors::*,
     store::{
-        BarrierReason, Engines, PeerTag, PersistBatch, RaftApplyState, RaftContext, RaftState,
+        BarrierReason, Engines, PeerTag, RaftApplyState, RaftContext, RaftState,
         RaftTruncatedState, RegionIdVer, SLOW_LOG_DURATION, TERM_KEY,
         recovery_dependency::{DependencyRelease, RecoveryDependency},
         worker::ReadTask,
@@ -548,10 +548,7 @@ impl PeerStorage {
         if apply_state.applied_index > 0 {
             let mut meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
             if let Some(edge) = RecoveryDependency::from_meta(&meta, meta.id) {
-                if engines
-                    .raft
-                    .add_dependent(edge.parent.id, edge.dependent.id)
-                {
+                if engines.raft.add_dependent(edge.split_dependency()) {
                     edge.log(store_id, "recovered", "peer_open");
                 }
             }
@@ -745,12 +742,8 @@ impl PeerStorage {
         // Check newly received entries before appending, including uncommitted
         // follower logs. A snapshot is a barrier even without a recovery parent.
         // Permission can never relax an earlier producer's ordering constraint.
-        if ctx.cfg.io_worker_keyspace_fairness {
-            if !ready.snapshot().is_empty() {
-                ctx.persist.require_barrier(BarrierReason::Snapshot);
-            } else if let Some(reason) = ready.entries().iter().find_map(BarrierReason::for_entry) {
-                ctx.persist.require_barrier(reason);
-            }
+        if ctx.cfg.io_worker_keyspace_fairness && !ready.snapshot().is_empty() {
+            ctx.persist.require_barrier(BarrierReason::Snapshot);
         }
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
@@ -764,7 +757,7 @@ impl PeerStorage {
             })
         }
         if !ready.entries().is_empty() {
-            self.append(ready.take_entries(), &mut ctx.persist);
+            self.append(ready.take_entries(), ctx);
         }
 
         // Not initialized means the peer is created from raft message
@@ -854,14 +847,15 @@ impl PeerStorage {
         Ok(())
     }
 
-    fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut PersistBatch) {
-        if entries.is_empty() {
+    fn append(&mut self, entries: Vec<eraftpb::Entry>, ctx: &mut RaftContext) {
+        let Some(last_entry) = entries.last() else {
+            debug_assert!(false, "empty Ready must bypass append");
             return;
-        }
+        };
         for e in &entries {
-            raft_wb.append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
+            ctx.persist
+                .append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
         }
-        let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();
         self.last_term = last_entry.get_term();
     }
@@ -1278,7 +1272,7 @@ pub fn load_engine_meta(
 
 /// Reads a pending metadata replacement and its diffs from the same batch.
 /// An empty base is a tombstone, even if the engine still holds a parent.
-fn load_engine_meta_from_wb(
+pub(super) fn load_engine_meta_from_wb(
     wb: &rfengine::WriteBatch,
     store_id: u64,
     peer_id: u64,

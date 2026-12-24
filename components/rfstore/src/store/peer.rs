@@ -245,6 +245,12 @@ impl ProposalQueue {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProposalSource {
+    Other,
+    InlineMvcc,
+}
+
 bitflags! {
     // TODO: maybe declare it as protobuf struct is better.
     /// A bitmap contains some useful flags when dealing with `eraftpb::Entry`.
@@ -256,6 +262,10 @@ bitflags! {
         const ENCRYPTED      = 0b0001_0000;
         /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
         const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
+        /// A single-peer memtable switch. Older readers retain Store ordering.
+        const INDEPENDENT_MEMTABLE_SWITCH = 0b0100_0000;
+        // Bit 0x80 is reserved. Older leaders sent 0x88 for maintenance.
+        // Decode PRE_PROCESS as usual but never grant reordering for that byte.
     }
 }
 
@@ -268,12 +278,15 @@ impl ProposalContext {
     /// flags remain barriers. Inspect raw bytes because `from_bytes`
     /// intentionally discards unknown bits.
     pub fn allows_independent_peer_persist(context: &[u8]) -> bool {
-        if context.len() != 1 {
-            return false;
-        }
-        let flags = context[0];
-        flags == Self::INDEPENDENT_PEER_PERSIST.bits()
-            || flags == (Self::INDEPENDENT_PEER_PERSIST | Self::ENCRYPTED).bits()
+        Self::is_independent_mvcc(context) || Self::is_independent_switch(context)
+    }
+
+    pub(super) fn is_independent_mvcc(context: &[u8]) -> bool {
+        matches!(context, [flags] if flags & !Self::ENCRYPTED.bits() == Self::INDEPENDENT_PEER_PERSIST.bits())
+    }
+
+    pub(super) fn is_independent_switch(context: &[u8]) -> bool {
+        matches!(context, [flags] if flags & !Self::ENCRYPTED.bits() == Self::INDEPENDENT_MEMTABLE_SWITCH.bits())
     }
 
     /// Converts itself to a vector.
@@ -1370,7 +1383,7 @@ impl Peer {
             .raft
             .with_dependents(self.region_id, |dependents| {
                 empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+                    || (dependents.len() == 1 && dependents.contains_key(&self.region_id))
             });
         empty_or_only_self
     }
@@ -1593,6 +1606,23 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
+        // Reject the entire message before a WAL round trip could change
+        // an entry's term or give it a different persistence permission.
+        let msg_type = m.get_msg_type();
+        if matches!(msg_type, MessageType::MsgAppend | MessageType::MsgPropose) {
+            if let Some(entry) = m
+                .get_entries()
+                .iter()
+                .find(|e| !rfengine::RaftLogOp::supports_entry(e))
+            {
+                return Err(box_err!(
+                    "unsupported Raft WAL entry: term {}, context length {} at index {}",
+                    entry.term,
+                    entry.context.len(),
+                    entry.index
+                ));
+            }
+        }
         self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
             self.peer_heartbeats.insert(m.get_from(), Instant::now());
@@ -1602,7 +1632,6 @@ impl Peer {
             // As another role know we're not missing.
             self.leader_missing_time.take();
         }
-        let msg_type = m.get_msg_type();
         if msg_type == MessageType::MsgReadIndex {
             fail_point!("on_step_read_index_msg");
             ctx.global
@@ -2762,33 +2791,44 @@ impl PreprocessRef<'_> {
         entry: &Entry,
     ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
-        // A committed Ready may produce metadata without appending any entries.
-        // Keep the veto monotonic, including when this entry was preprocessed
-        // already and the duplicate check below skips its semantic effects.
         let barrier_reason = if ctx.cfg.io_worker_keyspace_fairness {
             BarrierReason::for_entry(entry)
         } else {
             None
         };
-        if let Some(reason) = barrier_reason {
-            ctx.writes.require_barrier(reason);
-        }
+        // A commit-only Ready can observe different dependencies from the append.
+        // A duplicate skips its writes, but must still keep any ordering veto.
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
+            if let Some(reason) = barrier_reason {
+                ctx.writes.require_barrier(reason);
+            }
             return PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
                 report_err: None,
             };
         }
         *self.preprocessed_index = entry.index;
-        if let Some(cmd) = get_preprocess_cmd(entry) {
+        let cmd = get_preprocess_cmd(entry);
+        if let Some(cmd) = cmd.as_ref().filter(|cmd| {
+            cmd.has_custom_request() && is_engine_meta_log(cmd.get_custom_request().get_data())
+        }) {
+            let log = rlog::CustomRaftLog::new_from_data(cmd.get_custom_request().get_data());
+            let cs = log.get_change_set().unwrap();
+            // A commit-only Ready can publish a manifest without appending a
+            // log. Fence the whole envelope, including for legacy 0x88 entries.
+            if ctx.cfg.io_worker_keyspace_fairness {
+                ctx.writes
+                    .require_barrier(BarrierReason::for_change_set(&cs));
+            }
+            return self.preprocess_change_set(ctx, entry, cs);
+        }
+        if let Some(reason) = barrier_reason {
+            ctx.writes.require_barrier(reason);
+        }
+        if let Some(cmd) = cmd {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
-                if is_engine_meta_log(custom_req.get_data()) {
-                    let preprocess_result = self.preprocess_change_set(ctx, entry, custom_req);
-                    if !matches!(preprocess_result, PreprocessResult::Ok) {
-                        return preprocess_result;
-                    }
-                } else if is_txn_file_ref(custom_req.get_data()) {
+                if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);
                     }
@@ -2839,23 +2879,8 @@ impl PreprocessRef<'_> {
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
-        custom_req: &CustomRequest,
+        mut cs: kvenginepb::ChangeSet,
     ) -> PreprocessResult {
-        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        let mut cs = custom_log.get_change_set().unwrap();
-        if ctx.cfg.io_worker_keyspace_fairness && BarrierReason::for_entry(entry).is_some() {
-            let reason = if cs.has_initial_flush() || cs.has_flush() {
-                BarrierReason::Flush
-            } else if cs.has_compaction()
-                || cs.has_major_compaction()
-                || cs.has_columnar_compaction()
-            {
-                BarrierReason::Compaction
-            } else {
-                BarrierReason::EngineMeta
-            };
-            ctx.writes.require_barrier(reason);
-        }
         cs.set_sequence(entry.get_index());
         let peer_id = self.peer_id();
         let region_id = self.region_id();
@@ -3323,13 +3348,10 @@ impl PreprocessRef<'_> {
                     keyspace_id,
                 );
             }
-            if ctx
-                .raft
-                .add_dependent(self.region_id(), new_region.get_id())
-            {
-                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
-                    edge.log(ctx.store_id, "established", "split");
-                }
+            let edge = RecoveryDependency::from_meta(new_meta, new_region.id)
+                .expect("split metadata carries its parent");
+            if ctx.raft.add_dependent(edge.split_dependency()) {
+                edge.log(ctx.store_id, "established", "split");
             }
         }
         Ok(())
@@ -4119,7 +4141,7 @@ impl Peer {
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) -> bool {
         if self.pending_remove {
             return false;
@@ -4146,7 +4168,7 @@ impl Peer {
             }
             RequestPolicy::ProposeNormal => {
                 // TODO: check disk usage.
-                self.propose_normal(ctx, req, inline_mvcc)
+                self.propose_normal(ctx, req, source)
             }
             RequestPolicy::ProposeTransferLeader => {
                 return self.propose_transfer_leader(ctx, req, cb);
@@ -4658,7 +4680,7 @@ impl Peer {
         // update leader lease.
         if self.leader_lease.inspect(Some(now)) == LeaseState::Suspect {
             let req = RaftCmdRequest::default();
-            if let Ok(Either::Left(index)) = self.propose_normal(ctx, req, false) {
+            if let Ok(Either::Left(index)) = self.propose_normal(ctx, req, ProposalSource::Other) {
                 let p = Proposal {
                     is_conf_change: false,
                     index,
@@ -4799,7 +4821,7 @@ impl Peer {
         &mut self,
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) -> Result<ProposalContext> {
         raft_ctx
             .global
@@ -4817,9 +4839,11 @@ impl Peer {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
             }
-            // The ordinary transaction encoder grants permission. Check the
-            // final envelope after proposal hooks before recording it in Raft.
-            if inline_mvcc
+            // Mark audited operations after proposal hooks. The IO worker
+            // controls whether eligible entries can reorder on this Store.
+            if is_plain_memtable_switch(req) {
+                ctx.insert(ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
+            } else if source == ProposalSource::InlineMvcc
                 && !ctx.contains(ProposalContext::PRE_PROCESS)
                 && !req.has_admin_request()
                 && req.get_requests().is_empty()
@@ -4879,7 +4903,7 @@ impl Peer {
         &mut self,
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) -> Result<Either<u64, u64>> {
         if Self::is_encryption_meta_change_request(&req) {
             if !self.has_applied_to_current_term() {
@@ -4986,7 +5010,7 @@ impl Peer {
         }
 
         // TODO: validate request for unexpected changes.
-        let ctx = match self.pre_propose(raft_ctx, &mut req, inline_mvcc) {
+        let ctx = match self.pre_propose(raft_ctx, &mut req, source) {
             Ok(ctx) => ctx,
             Err(e) => {
                 if !matches!(e, Error::PendingPrepareMerge(_)) {
@@ -5463,7 +5487,7 @@ impl Peer {
 
         // Propose the locks - errors will be handled by the caller which will
         // call post_propose_fail to reset the status.
-        self.propose_normal(raft_ctx, cmd, false)?;
+        self.propose_normal(raft_ctx, cmd, ProposalSource::Other)?;
         Ok(())
     }
 
@@ -5934,7 +5958,7 @@ enum PreprocessWriteTarget<'a> {
     Online(&'a mut PersistBatch),
     Offline {
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     },
 }
 
@@ -5948,7 +5972,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Borrows an offline replay batch; it cannot authorize live reordering.
     pub fn offline(
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     ) -> Self {
         Self {
             target: PreprocessWriteTarget::Offline {
@@ -5969,7 +5993,7 @@ impl<'a> PreprocessWrites<'a> {
             PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
-            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+            } => remove_dependents.push(release.edge.split_dependency()),
         }
     }
 
@@ -5985,7 +6009,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Takes dependency cleanup produced by offline replay.
     ///
     /// Live cleanup is owned by the IO worker and cannot be removed here.
-    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<rfengine::SplitDependency> {
         match &mut self.target {
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
@@ -6125,6 +6149,26 @@ where
     Ok(())
 }
 
+/// Recognize only the exact request produced for an ordinary memtable switch.
+/// Rebuilding the allowed envelope rejects mixed operations, non-routing
+/// header fields and protobuf extensions after proposal hooks have run.
+fn is_plain_memtable_switch(req: &RaftCmdRequest) -> bool {
+    let data = req.get_custom_request().get_data();
+    if !matches!(data, [ty, 0, _, _, _, _, _, _, _, _] if *ty == CustomRaftLogType::SwitchMemTable as u8)
+    {
+        return false;
+    }
+    let header = req.get_header();
+    let mut expected = RaftCmdRequest::default();
+    let routing = expected.mut_header();
+    routing.set_region_id(header.get_region_id());
+    routing.set_term(header.get_term());
+    routing.set_peer(header.get_peer().clone());
+    routing.set_region_epoch(header.get_region_epoch().clone());
+    expected.mut_custom_request().set_data(data.to_vec());
+    req == &expected
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -6134,6 +6178,59 @@ mod tests {
     use kvproto::metapb::Region;
 
     use super::*;
+
+    #[test]
+    fn test_plain_memtable_switch_rejects_mixed_or_extended_requests() {
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().mut_peer().set_id(8);
+        req.mut_header().mut_region_epoch().set_version(1);
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(1024);
+        req.set_custom_request(builder.build());
+        assert!(is_plain_memtable_switch(&req));
+        let mut mixed = req.clone();
+        mixed.mut_admin_request().set_cmd_type(AdminCmdType::Split);
+        assert!(!is_plain_memtable_switch(&mixed));
+        let mut extended = req.clone();
+        extended
+            .mut_custom_request()
+            .mut_unknown_fields()
+            .add_varint(10, 1);
+        assert!(!is_plain_memtable_switch(&extended));
+        let mut flagged = req.clone();
+        flagged.mut_header().set_sync_log(true);
+        assert!(!is_plain_memtable_switch(&flagged));
+        let mut wrong_type = req.clone();
+        wrong_type.mut_custom_request().mut_data()[0] = CustomRaftLogType::EngineMeta as u8;
+        assert!(!is_plain_memtable_switch(&wrong_type));
+        let mut bytes = req.get_custom_request().get_data().to_vec();
+        bytes.push(0);
+        req.mut_custom_request().set_data(bytes);
+        assert!(!is_plain_memtable_switch(&req));
+    }
+
+    #[test]
+    fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
+        // Check all flag combinations, including future/unknown bits. Encryption
+        // is the only additional flag allowed alongside the explicit marker.
+        for flags in 0..=u8::MAX {
+            let expected = matches!(flags, 0x20 | 0x30 | 0x40 | 0x50);
+            assert_eq!(
+                ProposalContext::is_independent_mvcc(&[flags]),
+                matches!(flags, 0x20 | 0x30)
+            );
+            assert_eq!(
+                ProposalContext::allows_independent_peer_persist(&[flags]),
+                expected,
+                "flags={flags:#04x}"
+            );
+        }
+        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0], vec![0x40, 0]] {
+            assert!(!ProposalContext::allows_independent_peer_persist(
+                &malformed
+            ));
+        }
+    }
 
     #[test]
     fn test_cold_trim_releases_empty_peer_queues() {
@@ -6181,6 +6278,11 @@ mod tests {
         builder.set_switch_mem_table(0);
         let mut switch_memtable = RaftCmdRequest::default();
         switch_memtable.set_custom_request(builder.build());
+        let mut routed_switch = switch_memtable.clone();
+        let routing = routed_switch.mut_header();
+        routing.set_region_id(fsm.peer.region().id);
+        routing.set_peer(fsm.peer.peer.clone());
+        routing.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
 
         for encrypted in [false, true] {
             fsm.peer.encryption_state = if encrypted {
@@ -6194,12 +6296,17 @@ mod tests {
             };
             let switch_context = fsm
                 .peer
-                .pre_propose(&mut raft_ctx, &mut switch_memtable, false)
+                .pre_propose(&mut raft_ctx, &mut switch_memtable, ProposalSource::Other)
                 .unwrap();
             assert_eq!(switch_context, ProposalContext::empty());
+            let routed_context = fsm
+                .peer
+                .pre_propose(&mut raft_ctx, &mut routed_switch, ProposalSource::Other)
+                .unwrap();
+            assert_eq!(routed_context, ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
             let write_context = fsm
                 .peer
-                .pre_propose(&mut raft_ctx, &mut write, false)
+                .pre_propose(&mut raft_ctx, &mut write, ProposalSource::Other)
                 .unwrap();
             assert_eq!(
                 write_context.contains(ProposalContext::ENCRYPTED),
@@ -6207,25 +6314,6 @@ mod tests {
             );
         }
         mark_shutdown();
-    }
-
-    #[test]
-    fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
-        // Check all flag combinations, including future/unknown bits. Encryption
-        // is the only additional flag allowed alongside the explicit marker.
-        for flags in 0..=u8::MAX {
-            let expected = flags == 0x20 || flags == 0x30;
-            assert_eq!(
-                ProposalContext::allows_independent_peer_persist(&[flags]),
-                expected,
-                "flags={flags:#04x}"
-            );
-        }
-        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0]] {
-            assert!(!ProposalContext::allows_independent_peer_persist(
-                &malformed
-            ));
-        }
     }
 
     #[test]
@@ -6254,6 +6342,20 @@ mod tests {
         builder.set_txn_file(&kvenginepb::TxnFileRef::default());
         let mut txn_file = RaftCmdRequest::default();
         txn_file.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_trigger_trim_over_bound(&Default::default());
+        let mut trim = RaftCmdRequest::default();
+        trim.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(0);
+        let mut switch_memtable = RaftCmdRequest::default();
+        let routing = switch_memtable.mut_header();
+        routing.set_region_id(fsm.peer.region().id);
+        routing.set_peer(fsm.peer.peer.clone());
+        routing.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+        switch_memtable.set_custom_request(builder.build());
 
         let mut malformed = write.clone();
         malformed.mut_custom_request().mut_data()[1] = 1;
@@ -6291,6 +6393,20 @@ mod tests {
                 } else {
                     EncryptionState::Disabled
                 };
+                // Trimming after a merge must retain preprocessing, even if
+                // the caller mistakenly supplies the ordinary write origin.
+                for source in [ProposalSource::Other, ProposalSource::InlineMvcc] {
+                    let context = fsm
+                        .peer
+                        .pre_propose(&mut raft_ctx, &mut trim.clone(), source)
+                        .unwrap();
+                    assert_eq!(context, ProposalContext::PRE_PROCESS);
+                }
+                let switch_context = fsm
+                    .peer
+                    .pre_propose(&mut raft_ctx, &mut switch_memtable, ProposalSource::Other)
+                    .unwrap();
+                assert_eq!(switch_context, ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
                 for (mut req, inline_mvcc, allowed) in [
                     (write.clone(), true, true),
                     (write.clone(), false, false),
@@ -6304,9 +6420,14 @@ mod tests {
                     (unknown_field.clone(), true, false),
                     (unknown_custom_field.clone(), true, false),
                 ] {
+                    let source = if inline_mvcc {
+                        ProposalSource::InlineMvcc
+                    } else {
+                        ProposalSource::Other
+                    };
                     let context = fsm
                         .peer
-                        .pre_propose(&mut raft_ctx, &mut req, inline_mvcc)
+                        .pre_propose(&mut raft_ctx, &mut req, source)
                         .unwrap();
                     assert_eq!(
                         context.contains(ProposalContext::INDEPENDENT_PEER_PERSIST),

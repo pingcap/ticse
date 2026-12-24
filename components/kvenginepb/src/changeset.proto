@@ -63,6 +63,9 @@ message Compaction {
   repeated uint64 bottomDeletes = 5;
   bool conflicted = 6;
   repeated BlobCreate blobTables = 7;
+  // Legacy rewrite hint. Retain field 8 for older producers and stored logs.
+  // It grants no permission to reorder persistence.
+  bool size_driven_rewrite = 8;
 }
 
 message MajorCompaction {
