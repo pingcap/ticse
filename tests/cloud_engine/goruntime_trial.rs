@@ -27,8 +27,9 @@ use std::{
 use api_version::ApiV2;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, RpcStatusCode};
 use grpcio_health::{HealthClient, ServingStatus, proto::HealthCheckRequest};
+use kvengine::{metrics::ENGINE_DEFERRED_READ_MISSES, table::sstable::BlockCacheType};
 use kvproto::{
-    kvrpcpb::{SplitRegionRequest, UnsafeDestroyRangeRequest},
+    kvrpcpb::{GetRequest, SplitRegionRequest, UnsafeDestroyRangeRequest},
     tikvpb::TikvClient,
 };
 use test_cloud_server::{ServerCluster, try_wait};
@@ -345,6 +346,60 @@ fn test_trial_scheduler_commands() {
         let commands = trial_count(pool, "scheduler_command") - before;
         assert!(commands >= 2, "{pool} {commands}");
         assert_eq!(client.verify_data_with_ref_store(), (100, 0));
+        trial.cluster.stop();
+    }
+}
+
+/// Commands and point gets on the trial's workers give their thread back while
+/// a local file is read, and still see the right data.
+#[test]
+fn test_trial_deferred_reads() {
+    test_util::init_log_for_test();
+    for (pool, offset) in [("tokio", 0), ("goruntime", 1)] {
+        std::env::set_var("CSE_SCHED_TRIAL", pool);
+        std::env::set_var("CSE_DEFER_READS_TRIAL", "1");
+        let mut trial = TrialCluster::new(|conf| {
+            conf.kvengine.block_cache_type = BlockCacheType::None;
+        });
+        std::env::remove_var("CSE_SCHED_TRIAL");
+        std::env::remove_var("CSE_DEFER_READS_TRIAL");
+        let mut client = trial.cluster.new_client();
+        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+        client.put_kv(100..200, trial_key, i_to_val);
+        let region_id = client.get_region_id(&trial_key(100));
+        trial.cluster.flush_memtable(region_id).unwrap();
+        assert!(
+            trial
+                .cluster
+                .wait_for_memtable_flushed(region_id, Duration::from_secs(20))
+        );
+
+        fail::cfg("local_file_page_cache_miss", "return").unwrap();
+        let before = ENGINE_DEFERRED_READ_MISSES.get();
+        let flushed_ts = client.get_ts().into_inner();
+        // Prewrites look for newer versions in the flushed file.
+        client.put_kv(100..200, trial_key, |i| i_to_val(i + 1));
+        let written = ENGINE_DEFERRED_READ_MISSES.get();
+        assert!(written > before, "{} {}", pool, before);
+        let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", trial.port + offset)));
+        // The older version is only in the file.
+        for i in 100..200 {
+            let key = trial_key(i);
+            let mut req = GetRequest::default();
+            req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
+            req.set_key(key);
+            req.set_version(flushed_ts);
+            let resp = tikv.kv_get(&req).unwrap();
+            assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
+            assert_eq!(resp.get_value(), i_to_val(i));
+        }
+        assert!(
+            ENGINE_DEFERRED_READ_MISSES.get() >= written + 100,
+            "{}",
+            pool
+        );
+        assert_eq!(client.verify_data_with_ref_store(), (100, 0));
+        fail::remove("local_file_page_cache_miss");
         trial.cluster.stop();
     }
 }

@@ -757,7 +757,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         false,
                         runtime_config,
                     );
-                    let res = if snap_store.is_snapshot_sync() {
+                    let res = if snap_store.is_snapshot_sync()
+                        && !kvengine::table::file::local_reads_deferred()
+                    {
                         snap_store.get(&key, &mut statistics)
                     } else {
                         snap_store.get_async(&key, &mut statistics).await

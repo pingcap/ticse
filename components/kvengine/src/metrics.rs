@@ -331,6 +331,22 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
+    pub static ref ENGINE_DEFERRED_READ_HITS: IntCounter = register_int_counter!(
+        "kv_engine_deferred_local_read_hit_total",
+        "Local file reads that the page cache served while misses are deferred"
+    )
+    .unwrap();
+    pub static ref ENGINE_DEFERRED_READ_MISSES: IntCounter = register_int_counter!(
+        "kv_engine_deferred_local_read_miss_total",
+        "Local file reads that left their thread to wait for the disk"
+    )
+    .unwrap();
+    pub static ref ENGINE_DEFERRED_READ_DURATION: Histogram = register_histogram!(
+        "kv_engine_deferred_local_read_duration_seconds",
+        "Time from a page cache miss until the reader runs again",
+        exponential_buckets(0.00001, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref ENGINE_SEEK_DURATION_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_seek_duration_seconds",
         "Bucketed histogram of KV Engine seek duration",

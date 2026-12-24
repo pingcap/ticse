@@ -960,7 +960,9 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0)?;
+                let v = tbl
+                    .get(inner_key, version, key_hash, out_val_owner, 0)
+                    .await?;
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     return Ok(v);
@@ -1947,7 +1949,9 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0)?;
+                let v = tbl
+                    .get_newer(inner_key, version, key_hash, out_val_owner, 0)
+                    .await?;
                 if v.is_valid() {
                     return Ok(v);
                 }

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -21,10 +21,12 @@ use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 
 pub use super::file_retry::FileRange;
+use super::file_retry::can_retry;
 pub(super) use super::file_retry::{FillOrigin, read, read_at};
 use crate::{
     error::IoContext,
     ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
+    metrics::{ENGINE_DEFERRED_READ_HITS, ENGINE_DEFERRED_READ_MISSES},
     table::table,
 };
 
@@ -84,6 +86,12 @@ pub trait File: std::any::Any + Sync + Send {
     /// be read by sync methods.
     fn is_sync(&self) -> bool {
         true
+    }
+
+    /// Whether a read that would wait for IO may ask the caller to load the
+    /// range first. See `with_not_ready_retry`.
+    fn defers_misses(&self) -> bool {
+        !self.is_sync()
     }
 
     /// `read` reads the data at given offset.
@@ -232,6 +240,21 @@ impl MmapData {
     }
 }
 
+static DEFER_LOCAL_READS: AtomicBool = AtomicBool::new(false);
+
+/// Lets reads of local files that can retry leave their thread while the disk
+/// works. Readers that share a thread with network tasks need this. Only
+/// Linux can tell a page cache miss before it blocks. Elsewhere nothing
+/// changes.
+pub fn defer_local_reads(on: bool) {
+    DEFER_LOCAL_READS.store(on, Relaxed);
+}
+
+#[inline]
+pub fn local_reads_deferred() -> bool {
+    DEFER_LOCAL_READS.load(Relaxed)
+}
+
 pub struct LocalFile {
     id: u64,
     size: u64,
@@ -303,6 +326,39 @@ impl LocalFile {
         self.fd_cache.get(self.id, self.path.as_path())
     }
 
+    /// Reads from the page cache only. A short read is a miss.
+    #[cfg(target_os = "linux")]
+    fn read_page_cache(fd: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        // Safety: `iov` covers `buf`, which outlives the call.
+        let n = unsafe {
+            libc::preadv2(
+                fd.as_raw_fd(),
+                &iov,
+                1,
+                offset as libc::off_t,
+                libc::RWF_NOWAIT,
+            )
+        };
+        if n >= 0 {
+            return Ok(n as usize == buf.len());
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(false),
+            _ => Err(err),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_page_cache(fd: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<bool> {
+        fd.read_exact_at(buf, offset).map(|_| true)
+    }
+
     fn mmap_cached(&self) -> table::Result<Bytes> {
         let mut guard = self.mmap_bytes.lock().unwrap();
         if let Some(bytes) = guard.as_ref() {
@@ -345,6 +401,42 @@ impl File for LocalFile {
         fd.read_exact_at(&mut buf, off)
             .table_ctx(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
+    }
+
+    fn defers_misses(&self) -> bool {
+        local_reads_deferred() && can_retry()
+    }
+
+    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if local_reads_deferred() => runtime,
+            _ => return self.read(off, length),
+        };
+        let (id, fd) = (self.id, self.get_file()?);
+        let load = runtime.spawn_blocking(move || {
+            let mut buf = vec![0; length];
+            fd.read_exact_at(&mut buf, off)
+                .table_ctx(id, "local.read_async")?;
+            Ok(buf.into())
+        });
+        load.await
+            .map_err(|e| table::Error::Io(format!("local.read_async {id}: {e}")))?
+    }
+
+    fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> table::Result<bool> {
+        fail_point!("local_file_page_cache_miss", |_| {
+            ENGINE_DEFERRED_READ_MISSES.inc();
+            Ok(false)
+        });
+        let fd = self.get_file()?;
+        let hit = Self::read_page_cache(&fd, buf, offset)
+            .table_ctx(self.id(), "local.try_read_cached")?;
+        if hit {
+            ENGINE_DEFERRED_READ_HITS.inc();
+        } else {
+            ENGINE_DEFERRED_READ_MISSES.inc();
+        }
+        Ok(hit)
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {

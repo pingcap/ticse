@@ -884,7 +884,10 @@ pub trait ReadCommand<S: Snapshot>: CommandExt {
 macro_rules! command_process_read {
     ($cmd:expr, $snapshot:expr, $statistics:expr) => {{
         // Local snapshots still need the async path to reach cooperative safe points.
-        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
+        if $snapshot.is_sync()
+            && !tikv_util::cooperative_safe_points_active()
+            && !kvengine::table::file::local_reads_deferred()
+        {
             $cmd.process_read($snapshot, $statistics)
         } else {
             $cmd.process_read_async($snapshot, $statistics).await
@@ -903,7 +906,10 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 #[macro_export]
 macro_rules! command_process_write {
     ($cmd:expr, $snapshot:expr, $context:expr) => {{
-        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
+        if $snapshot.is_sync()
+            && !tikv_util::cooperative_safe_points_active()
+            && !kvengine::table::file::local_reads_deferred()
+        {
             $cmd.process_write($snapshot, $context)
         } else {
             let task = async { $cmd.process_write_async($snapshot, $context).await };

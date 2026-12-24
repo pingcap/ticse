@@ -33,6 +33,7 @@ use bytes::{Buf, BufMut};
 use futures::{Stream, future::BoxFuture};
 use grpcio_health::proto::{HealthCheckRequest, HealthCheckResponse};
 use hyper::{Body, Request, Response, rt::Executor, server::conn::Http, service::service_fn};
+use kvengine::table::file::defer_local_reads;
 use kvproto::{
     kvrpcpb::{
         BatchGetRequest, BatchGetResponse, GetRequest, GetResponse, MvccGetByKeyRequest,
@@ -554,7 +555,8 @@ impl Worker {
 impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
     fn execute(&self, task: J) {
         let mut stop = self.stop.clone();
-        let task = async move {
+        // Reads record their region for the panic report.
+        let task = tikv_util::init_task_local(async move {
             if *stop.borrow() {
                 return;
             }
@@ -562,7 +564,7 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
                 _ = stop.changed() => {},
                 () = task => {},
             }
-        };
+        });
         if self.go {
             let handle = self.handle.clone();
             let mut task = Box::pin(task);
@@ -707,6 +709,7 @@ impl Trial {
         };
         let raft_pool = mover("CSE_RAFT_TRIAL")?;
         let command_pool = mover("CSE_SCHED_TRIAL")?;
+        let defer_reads = std::env::var_os("CSE_DEFER_READS_TRIAL").is_some();
         let scheduler = service.storage.get_scheduler().get_sched_pool().clone();
         let lodge = move |spawner| match &scheduler {
             SchedulerPool::Separated(pool) => pool.lodge_with(spawner),
@@ -795,10 +798,12 @@ impl Trial {
                             "CSE_SCHED_TRIAL needs the scheduler's Tokio pool"
                         );
                     }
+                    defer_local_reads(defer_reads);
                     tokio::select! {
                         _ = futures::future::join_all(listeners) => {},
                         _ = exit => {},
                     }
+                    defer_local_reads(false);
                     raft.send_with(None);
                     lodge(None);
                     drop(worker);
