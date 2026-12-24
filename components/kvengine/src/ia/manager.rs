@@ -58,7 +58,8 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MAIN_QUEUE_DISK_PRESSURE_RATIO,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
@@ -99,6 +100,50 @@ pub fn validate_cache_capacity_ratio(ratio: f64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validate the total-disk usage watermark for dynamic IA cache: must be
+/// finite and in `(0.0, 1.0]`.
+pub fn validate_max_disk_usage(max_disk_usage: f64) -> Result<()> {
+    if !max_disk_usage.is_finite() || max_disk_usage <= 0.0 || max_disk_usage > 1.0 {
+        return Err(Error::IaMgr(format!(
+            "ia.max-disk-usage must be finite and in (0.0, 1.0], got {max_disk_usage}"
+        )));
+    }
+    Ok(())
+}
+
+const DISK_PRESSURE_WARN_RATIO: f64 = 0.5;
+const DISK_PRESSURE_LOG_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DiskPressureLevel {
+    Normal,
+    Squeezed,
+    Starved,
+}
+
+#[derive(Debug)]
+struct DiskPressureLogState {
+    level: DiskPressureLevel,
+    last_warn_sec: Option<i64>,
+}
+
+impl Default for DiskPressureLogState {
+    fn default() -> Self {
+        Self {
+            level: DiskPressureLevel::Normal,
+            last_warn_sec: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskBudget {
+    cache_limit: i64,
+    effective_max_cap: i64,
+    disk_limit: Option<u64>,
+    non_cache_used: Option<u64>,
 }
 
 pub(crate) fn validate_cache_capacity_shrink_step(step: ReadableSize) -> Result<()> {
@@ -277,10 +322,15 @@ pub struct IaManagerOptions {
     /// Desired memory queue capacity; online updates apply on the next report.
     /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AtomicCell<i64>,
-    /// Main-queue capacity target. Disk stores resolve percentages against a
-    /// fresh filesystem sample; bounded memory stores resolve them against the
-    /// process/container memory limit and clamp the result to retention.
+    /// Main-queue IA cache ceiling. Disk stores resolve percentages against a
+    /// fresh filesystem sample; ready dynamic managers also bound the budget
+    /// by `max_disk_usage * total - non_cache_used`. Bounded memory stores
+    /// resolve percentages against the process/container memory limit and clamp
+    /// the result to retention.
     pub disk_cap: AtomicCell<AbsoluteOrPercentSize>,
+    /// Total-disk usage watermark in `(0.0, 1.0]` for ready dynamic disk-backed
+    /// managers.
+    pub max_disk_usage: AtomicCell<f64>,
     pub main_store_paths: Vec<PathBuf>,
     /// Bound shared payload backing when main_store_paths is empty.
     pub bounded_memory_store: bool,
@@ -431,9 +481,28 @@ impl IaManagerOptions {
         available: u64,
         cache_size: Option<u64>,
     ) -> Result<i64> {
+        self.main_queue_disk_budget(total, available, cache_size)
+            .map(|budget| budget.effective_max_cap)
+    }
+
+    fn main_queue_disk_budget(
+        &self,
+        total: u64,
+        available: u64,
+        cache_size: Option<u64>,
+    ) -> Result<DiskBudget> {
         let disk_cap = self.disk_cap.load();
-        let bytes = match disk_cap {
-            AbsoluteOrPercentSize::Abs(size) => size.0,
+        let max_disk_usage = self.max_disk_usage.load();
+        validate_max_disk_usage(max_disk_usage)?;
+        let cache_limit_u64 = match disk_cap {
+            AbsoluteOrPercentSize::Abs(size) => {
+                if total > 0 && available > total {
+                    return Err(Error::IaMgr(format!(
+                        "invalid disk sample: total={total}, available={available}"
+                    )));
+                }
+                size.0
+            }
             AbsoluteOrPercentSize::Percent(_) => {
                 Self::validate_disk_cap_update(disk_cap)?;
                 if total == 0 || available > total {
@@ -441,18 +510,35 @@ impl IaManagerOptions {
                         "invalid disk sample: total={total}, available={available}"
                     )));
                 }
-                let limit = disk_cap.absolute(total);
-                i64::try_from(limit)
-                    .map_err(|_| Error::IaMgr(format!("ia.disk-cap exceeds i64::MAX: {limit}")))?;
-                // Only ready dynamic managers supply a cache size.
-                match cache_size {
-                    Some(size) => limit.saturating_sub((total - available).saturating_sub(size)),
-                    None => limit,
-                }
+                disk_cap.absolute(total)
             }
         };
-        i64::try_from(bytes)
-            .map_err(|_| Error::IaMgr(format!("ia.disk-cap exceeds i64::MAX: {bytes}")))
+        let cache_limit = i64::try_from(cache_limit_u64).map_err(|_| {
+            Error::IaMgr(format!("ia.disk-cap exceeds i64::MAX: {cache_limit_u64}"))
+        })?;
+        // Only ready dynamic managers with a real filesystem sample apply the
+        // total-disk usage watermark.
+        let (effective_u64, disk_limit, non_cache_used) = match cache_size {
+            Some(size) if total > 0 => {
+                let disk_limit = ((total as f64) * max_disk_usage).clamp(0.0, total as f64) as u64;
+                let non_cache_used = (total - available).saturating_sub(size);
+                let headroom = disk_limit.saturating_sub(non_cache_used);
+                (
+                    cache_limit_u64.min(headroom),
+                    Some(disk_limit),
+                    Some(non_cache_used),
+                )
+            }
+            _ => (cache_limit_u64, None, None),
+        };
+        let effective_max_cap = i64::try_from(effective_u64)
+            .map_err(|_| Error::IaMgr(format!("ia.disk-cap exceeds i64::MAX: {effective_u64}")))?;
+        Ok(DiskBudget {
+            cache_limit,
+            effective_max_cap,
+            disk_limit,
+            non_cache_used,
+        })
     }
 
     fn validate_disk_cap_update(disk_cap: AbsoluteOrPercentSize) -> Result<()> {
@@ -487,6 +573,7 @@ impl IaManager {
         meta_fd_cache: Option<FdCache>,
         runtime: WorkerPool,
     ) -> Result<Self> {
+        validate_max_disk_usage(opts.max_disk_usage.load())?;
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio.load())?;
         validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step.load())?;
         let memory_budget = if opts.bounded_memory_store {
@@ -614,6 +701,7 @@ impl IaManager {
             io_limiter,
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
+            disk_pressure_log: Mutex::new(DiskPressureLogState::default()),
             sync_read_counter: Arc::new(()),
             restored_segments: Mutex::new(Vec::new()),
         });
@@ -639,12 +727,14 @@ impl IaManager {
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
+        max_disk_usage: Option<f64>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         self.core.update_cache_capacity_config(
             mem_cap,
             disk_cap,
+            max_disk_usage,
             cache_cap_to_total_data_size_ratio,
             shrink_step,
         )
@@ -656,6 +746,7 @@ impl IaManager {
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
+        max_disk_usage: Option<f64>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
@@ -663,6 +754,7 @@ impl IaManager {
             .check_cache_capacity_config(
                 mem_cap,
                 disk_cap,
+                max_disk_usage,
                 cache_cap_to_total_data_size_ratio,
                 shrink_step,
             )
@@ -709,6 +801,7 @@ pub struct IaManagerCore {
     transition_limiter: TransitionLimiter,
 
     last_persist_manifest_time: AtomicI64,
+    disk_pressure_log: Mutex<DiskPressureLogState>,
 
     sync_read_counter: Arc<()>,
 
@@ -1579,14 +1672,101 @@ impl IaManagerCore {
         } else {
             None
         };
-        let main_queue_max_cap = self.opts.main_queue_max_cap(total, available, cache_size)?;
+        let budget = self
+            .opts
+            .main_queue_disk_budget(total, available, cache_size)?;
         let desired_main_queue_cap = Self::desired_main_queue_cap(
             total_data_size,
             self.opts.cache_cap_to_total_data_size_ratio.load(),
         );
-        self.apply_cache_capacity(desired_main_queue_cap, main_queue_max_cap)?;
+        self.record_disk_pressure(budget, desired_main_queue_cap, total, available, cache_size);
+        self.apply_cache_capacity(desired_main_queue_cap, budget.effective_max_cap)?;
         self.persist_manifest();
         Ok(())
+    }
+
+    fn compute_disk_pressure_ratio(budget: DiskBudget, desired_main_queue_cap: i64) -> f64 {
+        if budget.disk_limit.is_none() {
+            return 0.0;
+        }
+        let expected = desired_main_queue_cap.min(budget.cache_limit);
+        if expected <= 0 || budget.effective_max_cap >= expected {
+            0.0
+        } else {
+            ((expected - budget.effective_max_cap) as f64 / expected as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    fn record_disk_pressure(
+        &self,
+        budget: DiskBudget,
+        desired_main_queue_cap: i64,
+        total: u64,
+        available: u64,
+        cache_size: Option<u64>,
+    ) {
+        let Some(disk_limit) = budget.disk_limit else {
+            ENGINE_IA_MAIN_QUEUE_DISK_PRESSURE_RATIO.set(0.0);
+            return;
+        };
+        let expected = desired_main_queue_cap.min(budget.cache_limit);
+        let ratio = Self::compute_disk_pressure_ratio(budget, desired_main_queue_cap);
+        ENGINE_IA_MAIN_QUEUE_DISK_PRESSURE_RATIO.set(ratio);
+
+        let level = if expected > 0 && budget.effective_max_cap == 0 {
+            DiskPressureLevel::Starved
+        } else if ratio >= DISK_PRESSURE_WARN_RATIO {
+            DiskPressureLevel::Squeezed
+        } else {
+            DiskPressureLevel::Normal
+        };
+
+        let now_sec = Instant::now_coarse().second();
+        let mut state = self.disk_pressure_log.lock().unwrap();
+        let prev_level = state.level;
+        state.level = level;
+        match level {
+            DiskPressureLevel::Normal => {
+                if prev_level != DiskPressureLevel::Normal {
+                    state.last_warn_sec = None;
+                    info!(
+                        "IA disk cache pressure recovered";
+                        "total" => total,
+                        "available" => available,
+                        "cache_size" => ?cache_size,
+                        "non_cache_used" => ?budget.non_cache_used,
+                        "disk_cap" => ?self.opts.disk_cap.load(),
+                        "max_disk_usage" => self.opts.max_disk_usage.load(),
+                        "disk_limit" => disk_limit,
+                        "desired" => desired_main_queue_cap,
+                        "effective_max_cap" => budget.effective_max_cap,
+                    );
+                }
+            }
+            DiskPressureLevel::Squeezed | DiskPressureLevel::Starved => {
+                let escalated = level > prev_level;
+                let interval_elapsed = state.last_warn_sec.is_none_or(|last| {
+                    now_sec.saturating_sub(last) >= DISK_PRESSURE_LOG_INTERVAL.as_secs() as i64
+                });
+                if escalated || interval_elapsed {
+                    state.last_warn_sec = Some(now_sec);
+                    warn!(
+                        "IA disk cache capacity suppressed by max-disk-usage";
+                        "level" => ?level,
+                        "pressure_ratio" => ratio,
+                        "total" => total,
+                        "available" => available,
+                        "cache_size" => ?cache_size,
+                        "non_cache_used" => ?budget.non_cache_used,
+                        "disk_cap" => ?self.opts.disk_cap.load(),
+                        "max_disk_usage" => self.opts.max_disk_usage.load(),
+                        "disk_limit" => disk_limit,
+                        "desired" => desired_main_queue_cap,
+                        "effective_max_cap" => budget.effective_max_cap,
+                    );
+                }
+            }
+        }
     }
 
     /// Reconcile main-queue capacities with keyspace isolation. Each queue in
@@ -1612,9 +1792,10 @@ impl IaManagerCore {
         else {
             return Ok(());
         };
-        let main_queue_max_cap =
-            self.opts
-                .main_queue_max_cap(total, available, Some(cache_size))?;
+        let budget = self
+            .opts
+            .main_queue_disk_budget(total, available, Some(cache_size))?;
+        let main_queue_max_cap = budget.effective_max_cap;
         let queue_sizes = Self::queue_data_sizes(data_sizes, &groups, keyspace_files);
         let wanted = Self::wanted_keyspace_caps(
             &queue_sizes,
@@ -1624,6 +1805,7 @@ impl IaManagerCore {
         let wanted_total = wanted
             .values()
             .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
+        self.record_disk_pressure(budget, wanted_total, total, available, Some(cache_size));
         // Size the shared small queue from all keyspaces' IA data and the
         // global ratio, so one keyspace's ratio never changes another's hit rate.
         let small_queue_basis = Self::desired_main_queue_cap(
@@ -1710,7 +1892,7 @@ impl IaManagerCore {
         mem_cap: AbsoluteOrPercentSize,
         disk_cap: AbsoluteOrPercentSize,
     ) -> Result<()> {
-        self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
+        self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None, None)
     }
 
     /// Checks a cache capacity update without applying it. Returns the new
@@ -1719,6 +1901,7 @@ impl IaManagerCore {
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
+        max_disk_usage: Option<f64>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<Option<i64>> {
@@ -1736,6 +1919,9 @@ impl IaManagerCore {
                 }
             })
             .transpose()?;
+        if let Some(usage) = max_disk_usage {
+            validate_max_disk_usage(usage)?;
+        }
         if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             validate_cache_capacity_ratio(ratio)?;
         }
@@ -1761,12 +1947,14 @@ impl IaManagerCore {
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
+        max_disk_usage: Option<f64>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         let small_queue_max_cap = self.check_cache_capacity_config(
             mem_cap,
             disk_cap,
+            max_disk_usage,
             cache_cap_to_total_data_size_ratio,
             shrink_step,
         )?;
@@ -1775,6 +1963,9 @@ impl IaManagerCore {
         }
         if let Some(cap) = disk_cap {
             self.opts.disk_cap.store(cap);
+        }
+        if let Some(usage) = max_disk_usage {
+            self.opts.max_disk_usage.store(usage);
         }
         if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             self.opts.cache_cap_to_total_data_size_ratio.store(ratio);
@@ -1786,6 +1977,7 @@ impl IaManagerCore {
             "update desired IA cache capacity options";
             "mem_cap" => ?small_queue_max_cap,
             "disk_cap" => ?disk_cap,
+            "max_disk_usage" => ?max_disk_usage,
             "ratio" => ?cache_cap_to_total_data_size_ratio,
             "shrink_step" => ?shrink_step,
         );
@@ -1969,6 +2161,7 @@ impl IaManagerCore {
         self.update_cache_capacity_config(
             Some((small_queue_max_cap as u64).into()),
             Some((main_queue_max_cap as u64).into()),
+            None,
             None,
             None,
         )?;
@@ -4176,6 +4369,7 @@ pub mod tests {
                 Some(2000_u64.into()),
                 None,
                 None,
+                None,
             )
             .unwrap_err();
         assert!(format!("{err:?}").contains("admission capacity is out of range"));
@@ -4532,7 +4726,7 @@ pub mod tests {
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
 
-        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.0), None)
             .unwrap();
         mgr.core.notify_total_data_size(0, 0, 0).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
@@ -4646,15 +4840,18 @@ pub mod tests {
             mgr.runtime_handle().block_on(async move {
                 sync.flush_tasks(Duration::from_secs(5)).await.unwrap();
             });
-            // 200 cache + 400 other bytes on a 2000-byte disk, target 80%.
+            // 200 cache + 400 other bytes on a 2000-byte disk, disk_cap 80%,
+            // default max_disk_usage 85% (1700 bytes total watermark).
             mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(80.0))
                 .unwrap();
             // Before restoration, use the raw percentage limit.
             assert_eq!(mgr.opts.main_queue_max_cap(2000, 1400, None).unwrap(), 1600);
+            // Ready dynamic manager: min(disk_cap=1600, max_disk_usage(1700) - other(400) =
+            // 1300) = 1300.
             mgr.notify_total_data_size(100 * GIB, 2000, 1400).unwrap();
             assert_eq!(
                 mgr.cache_queue_capacities(),
-                (100, if dynamic { 1200 } else { 1600 })
+                (100, if dynamic { 1300 } else { 1600 })
             );
 
             // Cache growth alone must not change the budget for cache.
@@ -4669,22 +4866,110 @@ pub mod tests {
             mgr.notify_total_data_size(100 * GIB, 2000, 1200).unwrap();
             assert_eq!(
                 mgr.cache_queue_capacities(),
-                (100, if dynamic { 1200 } else { 1600 })
+                (100, if dynamic { 1300 } else { 1600 })
             );
 
-            // Other files grow to 1000 bytes; shrink by at most 400 per report.
-            for expected in if dynamic { [800, 600] } else { [1600, 1600] } {
+            // Other files grow to 1000 bytes (headroom = 1700 - 1000 = 700);
+            // shrink by at most 400 per report (1300 -> 900 -> 700).
+            for expected in if dynamic { [900, 700] } else { [1600, 1600] } {
                 mgr.notify_total_data_size(100 * GIB, 2000, 600).unwrap();
                 assert_eq!(mgr.cache_queue_capacities(), (100, expected));
             }
-            // Absolute caps continue to limit IA bytes independently.
+            // Absolute caps are also bounded by max_disk_usage in ready dynamic mode,
+            // while fixed-capacity managers keep the raw absolute limit.
             mgr.update_cache_capacity(100_u64.into(), 1000_u64.into())
                 .unwrap();
             for _ in 0..2 {
                 mgr.notify_total_data_size(100 * GIB, 2000, 600).unwrap();
             }
-            assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
+            assert_eq!(
+                mgr.cache_queue_capacities(),
+                (100, if dynamic { 700 } else { 1000 })
+            );
         }
+    }
+
+    #[test]
+    fn test_legacy_disk_cap_70pct_survives_and_reports_disk_pressure() {
+        let (_dir, mgr) = new_disk_capacity_test_manager(1000_u64.into(), true);
+        // Legacy cluster config: disk-cap = 70%, default max-disk-usage = 0.85.
+        mgr.update_cache_capacity(100_u64.into(), AbsoluteOrPercentSize::Percent(70.0))
+            .unwrap();
+        // TokenPocket-like state: 79% non-cache usage on a 10,000-byte disk (available
+        // = 2100, cache = 0). Under old #6428 semantics this clamped to 0; with
+        // max-disk-usage=0.85 it keeps 600 bytes (6%).
+        mgr.notify_total_data_size(100 * GIB, 10_000, 2_100)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (100, 600));
+        let budget = mgr
+            .opts
+            .main_queue_disk_budget(10_000, 2_100, Some(0))
+            .unwrap();
+        let squeezed_ratio = IaManagerCore::compute_disk_pressure_ratio(budget, 100 * GIB as i64);
+        // expected = min(desired, 7000) = 7000; suppressed = (7000 - 600) / 7000
+        assert!((squeezed_ratio - (6_400.0 / 7_000.0)).abs() < 1e-6);
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Squeezed
+        );
+
+        // Non-cache crosses 85% (86% used -> available = 1400): budget clamps to 0 and
+        // pressure = 1.0.
+        for _ in 0..3 {
+            mgr.notify_total_data_size(100 * GIB, 10_000, 1_400)
+                .unwrap();
+        }
+        assert_eq!(mgr.cache_queue_capacities(), (64, 0));
+        let starved_budget = mgr
+            .opts
+            .main_queue_disk_budget(10_000, 1_400, Some(0))
+            .unwrap();
+        assert_eq!(
+            IaManagerCore::compute_disk_pressure_ratio(starved_budget, 100 * GIB as i64),
+            1.0
+        );
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Starved
+        );
+
+        // Raising max-disk-usage online to 0.90 restores 400 bytes of headroom.
+        mgr.update_cache_capacity_config(None, None, Some(0.90), None, None)
+            .unwrap();
+        mgr.notify_total_data_size(100 * GIB, 10_000, 1_400)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (100, 400));
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Squeezed
+        );
+
+        // When non-cache drops to 10% (available = 9000), disk_cap=70% is the binding
+        // limit -> pressure = 0.0.
+        mgr.notify_total_data_size(100 * GIB, 10_000, 9_000)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (100, 7_000));
+        let normal_budget = mgr
+            .opts
+            .main_queue_disk_budget(10_000, 9_000, Some(0))
+            .unwrap();
+        assert_eq!(
+            IaManagerCore::compute_disk_pressure_ratio(normal_budget, 100 * GIB as i64),
+            0.0
+        );
+        assert_eq!(
+            mgr.core.disk_pressure_log.lock().unwrap().level,
+            DiskPressureLevel::Normal
+        );
+
+        // Invalid online max-disk-usage updates are rejected without mutating state.
+        for invalid in [0.0, -0.5, 1.05, f64::NAN, f64::INFINITY] {
+            assert!(
+                mgr.update_cache_capacity_config(None, None, Some(invalid), None, None)
+                    .is_err()
+            );
+        }
+        assert_eq!(mgr.opts.max_disk_usage.load(), 0.90);
     }
 
     #[test]
@@ -4751,7 +5036,7 @@ pub mod tests {
         mgr.notify_total_data_size(100 * GIB, 4000, 4000).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), (200, 2000));
         let before = capacity_options(&mgr);
-        mgr.update_cache_capacity_config(Some(300_u64.into()), None, None, None)
+        mgr.update_cache_capacity_config(Some(300_u64.into()), None, None, None, None)
             .unwrap();
         assert_eq!(capacity_options(&mgr), (300, before.1, before.2, before.3));
         assert_eq!(mgr.cache_queue_capacities(), (200, 2000));
@@ -4780,33 +5065,47 @@ pub mod tests {
             mgr.update_cache_capacity_config(
                 Some(200_u64.into()),
                 Some(disk_cap),
+                None,
                 Some(0.5),
                 Some(ReadableSize(800)),
             )
             .unwrap_err();
             assert_eq!(capacity_options(&mgr), before);
         }
-        mgr.update_cache_capacity_config(Some(u64::MAX.into()), Some(500_u64.into()), None, None)
-            .unwrap_err();
+        mgr.update_cache_capacity_config(
+            Some(u64::MAX.into()),
+            Some(500_u64.into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
         for mem_cap in [
             AbsoluteOrPercentSize::Percent(-1.0),
             AbsoluteOrPercentSize::Percent(f64::NAN),
         ] {
-            mgr.update_cache_capacity_config(Some(mem_cap), None, None, None)
+            mgr.update_cache_capacity_config(Some(mem_cap), None, None, None, None)
                 .unwrap_err();
             assert_eq!(capacity_options(&mgr), before);
         }
-        mgr.update_cache_capacity_config(None, Some(500_u64.into()), Some(f64::NAN), None)
+        mgr.update_cache_capacity_config(None, Some(500_u64.into()), None, Some(f64::NAN), None)
             .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
-        mgr.update_cache_capacity_config(None, Some(500_u64.into()), None, Some(ReadableSize(0)))
-            .unwrap_err();
+        mgr.update_cache_capacity_config(
+            None,
+            Some(500_u64.into()),
+            None,
+            None,
+            Some(ReadableSize(0)),
+        )
+        .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
         let err = mgr
             .update_cache_capacity_config(
                 Some(0_u64.into()),
                 Some(500_u64.into()),
+                None,
                 Some(0.5),
                 Some(ReadableSize(800)),
             )
@@ -4943,6 +5242,7 @@ pub mod tests {
             .update_cache_capacity_config(
                 Some(64_u64.into()),
                 Some(500_u64.into()),
+                None,
                 Some(0.5),
                 Some(ReadableSize(800)),
             )
@@ -4954,6 +5254,7 @@ pub mod tests {
         mgr.update_cache_capacity_config(
             None,
             Some(AbsoluteOrPercentSize::Percent(50.0)),
+            None,
             None,
             None,
         )
@@ -5025,10 +5326,12 @@ pub mod tests {
                                     None,
                                     None,
                                     None,
+                                    None,
                                 )
                                 .unwrap(),
                             1 => mgr
                                 .update_cache_capacity_config(
+                                    None,
                                     None,
                                     None,
                                     Some(round as f64 / 200.0),
@@ -5039,6 +5342,7 @@ pub mod tests {
                                 .update_cache_capacity_config(
                                     None,
                                     Some(AbsoluteOrPercentSize::Percent(round as f64)),
+                                    None,
                                     None,
                                     None,
                                 )
@@ -5128,7 +5432,7 @@ pub mod tests {
         mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
 
         // Ratio updates publish desired state without changing live caps.
-        mgr.update_cache_capacity_config(None, None, Some(0.5), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.5), None)
             .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
@@ -5150,7 +5454,7 @@ pub mod tests {
         );
 
         // Ratio changes wait for the next size notification.
-        mgr.update_cache_capacity_config(None, None, Some(0.1), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.1), None)
             .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
@@ -5170,7 +5474,7 @@ pub mod tests {
             256 * MIB as i64
         );
 
-        mgr.update_cache_capacity_config(None, None, Some(0.75), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.75), None)
             .unwrap();
         assert_eq!(
             mgr.core.small_queue_cap.load(Ordering::Relaxed),
@@ -5191,7 +5495,7 @@ pub mod tests {
         );
 
         assert!(
-            mgr.update_cache_capacity_config(None, None, Some(f64::NAN), None)
+            mgr.update_cache_capacity_config(None, None, None, Some(f64::NAN), None)
                 .is_err()
         );
         mgr.notify_total_data_size(2 * GIB, 0, 0).unwrap();
@@ -5244,7 +5548,7 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
-        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.0), None)
             .unwrap();
         mgr
     }
@@ -5263,7 +5567,7 @@ pub mod tests {
 
         // Replace the target while a shrink is in progress. The next report
         // moves toward the latest target, not the superseded one.
-        mgr.update_cache_capacity_config(None, None, Some(0.5), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.5), None)
             .unwrap();
         mgr.notify_total_data_size(20 * GIB, 0, 0).unwrap();
         assert_eq!(
@@ -5278,7 +5582,7 @@ pub mod tests {
 
         // Growth is not rate limited, even when the previous shrink has only
         // just converged.
-        mgr.update_cache_capacity_config(None, None, Some(1.0), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(1.0), None)
             .unwrap();
         mgr.notify_total_data_size(20 * GIB, 0, 0).unwrap();
         assert_eq!(
@@ -5286,7 +5590,7 @@ pub mod tests {
             (5 * GIB as i64, 20 * GIB as i64)
         );
 
-        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.0), None)
             .unwrap();
         for expected_main_gib in [16, 12, 8, 4] {
             mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
@@ -5337,7 +5641,7 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         mgr.notify_total_data_size(100 * GIB, 0, 0).unwrap();
-        mgr.update_cache_capacity_config(None, None, Some(0.0), None)
+        mgr.update_cache_capacity_config(None, None, None, Some(0.0), None)
             .unwrap();
         let idents: Vec<_> = (0..300)
             .map(|offset| FileSegmentIdent::new(1, offset, offset + 1))
@@ -5948,7 +6252,7 @@ pub mod tests {
             mgr.restore_segment_keyspaces(owners).unwrap();
             flush_fifo(&mgr);
             assert!(files.iter().all(|&id| mgr.is_segment_cached(id)));
-            mgr.update_cache_capacity_config(None, None, None, Some(ReadableSize(5 * mib)))
+            mgr.update_cache_capacity_config(None, None, None, None, Some(ReadableSize(5 * mib)))
                 .unwrap();
             for _ in 0..5 {
                 assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);

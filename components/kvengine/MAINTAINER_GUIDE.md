@@ -1842,7 +1842,7 @@ Why:
   queue. Each round reads groups and ratios from one PD snapshot. A missing
   shard or changed shard version invalidates that round's isolation sample,
   since a partial count could transfer a share permanently.
-  The node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  The node target is the wanted total clamped by `min(disk-cap, max(0, total * max-disk-usage - non-cache))` (`max-disk-usage` defaults to `0.85`, above the 80% auto-scale disk expansion line and below 90% critical disk alerts). Each keyspace keeps
   `min(wanted, current cap)`; the rest of the node target goes to keyspaces
   below their wanted capacity in proportion to their shortfall, so a ratio
   raise, IA data growth or a new keyspace never shrinks another keyspace and
