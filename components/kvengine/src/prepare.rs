@@ -172,6 +172,7 @@ impl EngineCore {
             l0_flush_compression: table::NO_COMPRESSION,
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs,
             cache,
             comp_client,

@@ -562,7 +562,7 @@ impl EngineCore {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.fts_update.inc();
                 self.apply_fts_update(&shard, cs);
             }
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
