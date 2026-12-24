@@ -998,6 +998,10 @@ impl ObjectStorageWorker {
         self.reset(epoch_id + 1);
         if require_snapshot {
             self.request_snapshot();
+            #[cfg(feature = "failpoints")]
+            if matches!(self.snapshot_state, SnapshotState::Preparing(_)) {
+                fail_point!("rfengine_forced_rotation_snapshot_requested");
+            }
             return;
         }
         if epoch_id.is_multiple_of(EPOCH_SNAPSHOT_LEN) {

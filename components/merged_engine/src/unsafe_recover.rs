@@ -361,19 +361,41 @@ mod tests {
                     state: PeerState::Normal,
                     parent_id: None,
                 },
+                RegionSpec {
+                    region_id: 44,
+                    region_ver: 1,
+                    keyspace_id: 1,
+                    state: PeerState::Normal,
+                    parent_id: Some(40),
+                },
             ],
-            &[(40, 41), (43, 42)],
+            &[(40, 41), (40, 44), (43, 42)],
             &[],
         );
 
         assert!(env.engine.delay_destroy_regions.contains_key(&40));
         assert!(!env.engine.delay_destroy_regions.contains_key(&43));
 
+        // The tombstoned parent must survive a partial clear. Its other child
+        // still needs the recovery logs until the last edge is removed.
+        let parent_index = env.engine.raft.get_truncated_index(40);
+        let first = env
+            .engine
+            .unsafe_recover_execute_clear_regions(&[44])
+            .unwrap();
+        assert_eq!(first, vec![44]);
+        assert_eq!(env.engine.raft.dependent_version(40, 44), None);
+        assert!(env.engine.raft.dependent_version(40, 41).is_some());
+        assert!(env.engine.delay_destroy_regions.contains_key(&40));
+        assert_eq!(env.engine.raft.get_truncated_index(40), parent_index);
+
         let destroyed = env
             .engine
             .unsafe_recover_execute_clear_regions(&[41, 42])
             .unwrap();
         assert_eq!(destroyed, vec![41, 42, 40]);
+        assert!(!env.engine.raft.has_dependents(40));
+        assert!(!env.engine.delay_destroy_regions.contains_key(&40));
         assert_eq!(
             env.engine.raft.get_truncated_index(40),
             Some(TRUNCATE_ALL_INDEX),

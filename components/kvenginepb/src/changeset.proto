@@ -63,8 +63,8 @@ message Compaction {
   repeated uint64 bottomDeletes = 5;
   bool conflicted = 6;
   repeated BlobCreate blobTables = 7;
-  // Set by the scheduling store for size-driven row rewrites only. GC jobs
-  // can produce an otherwise identical input/output list.
+  // Legacy rewrite hint. Retain field 8 for older producers and stored logs.
+  // It grants no permission to reorder persistence.
   bool size_driven_rewrite = 8;
 }
 

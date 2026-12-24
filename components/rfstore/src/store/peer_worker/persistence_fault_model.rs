@@ -78,6 +78,173 @@ fn unit_bit(index: usize) -> Units {
     1 << index
 }
 
+fn production_unit(index: usize, fairness: bool) -> super::PersistUnit {
+    use raft_proto::eraftpb::Entry;
+    let mut batch = super::PersistBatch::new();
+    let (peer, keyspace) = if let Some((peer, keyspace)) = WORK[index].owner {
+        let peer = u64::from(peer);
+        let keyspace = u32::from(keyspace);
+        batch.append_raft_log(
+            peer,
+            peer * 10,
+            keyspace,
+            &Entry {
+                index: index as u64 + 1,
+                term: 1,
+                context: super::ProposalContext::INDEPENDENT_PEER_PERSIST
+                    .to_vec()
+                    .into(),
+                data: vec![index as u8; WORK[index].estimated_bytes * 16].into(),
+                ..Default::default()
+            },
+        );
+        (peer, keyspace)
+    } else {
+        // Use two actual peer updates for the model's atomic split envelope.
+        for peer in [10, 20] {
+            batch.unclassified_writes().set_state(
+                peer,
+                peer * 10,
+                0,
+                &[index as u8],
+                &[index as u8],
+            );
+        }
+        (10, 0)
+    };
+    batch.record_ready(
+        super::PersistReady {
+            region_id: peer * 10,
+            peer_id: peer,
+            keyspace_id: keyspace,
+            ready_number: index as u64 + 1,
+            check_merge_after_persist: false,
+            _commit_idx: index as u64 + 1,
+            raft_messages: vec![],
+        },
+        vec![],
+    );
+    let mut units = super::build_persist_units(batch, fairness).0;
+    assert_eq!(units.len(), 1);
+    let unit = units.pop().unwrap();
+    if fairness {
+        assert_eq!(
+            unit.peer_id.zip(unit.keyspace_id),
+            WORK[index].owner.map(|(p, k)| (u64::from(p), u32::from(k)))
+        );
+        assert_eq!(unit.barrier_reason.is_some(), WORK[index].owner.is_none());
+    }
+    unit
+}
+
+#[test]
+fn test_production_builder_and_queue_refine_crash_model() {
+    fn plans(pushed: usize, popped: usize, plan: &mut Vec<bool>, out: &mut Vec<Vec<bool>>) {
+        if popped == WORK.len() {
+            out.push(plan.clone());
+            return;
+        }
+        if pushed < WORK.len() {
+            plan.push(true);
+            plans(pushed + 1, popped, plan, out);
+            plan.pop();
+        }
+        if popped < pushed {
+            plan.push(false);
+            plans(pushed, popped + 1, plan, out);
+            plan.pop();
+        }
+    }
+    let mut inputs = vec![];
+    plans(0, 0, &mut vec![], &mut inputs);
+    assert_eq!(inputs.len(), 429);
+    let mut traces = 0;
+    let mut overtook = false;
+    for mode in [Mode::Fifo, Mode::Fair] {
+        let fairness = matches!(mode, Mode::Fair);
+        for plan in &inputs {
+            let mut queue = if fairness {
+                super::PersistQueue::Fair(super::ThroughputFairQueue::new(4, 8))
+            } else {
+                super::PersistQueue::Fifo(VecDeque::new())
+            };
+            // An existing hot tenant may retain debt from an earlier batch.
+            // This history is outside the seven operations being refined.
+            if fairness {
+                queue.push(production_unit(0, true));
+                queue.pop_if(|_| true).unwrap();
+            }
+            let mut state = State::initial();
+            let mut pushed = 0;
+            let mut legal = true;
+            for &push in plan {
+                if push {
+                    let Some(next) = state.enqueue_next() else {
+                        assert_eq!(pushed, CLEANUP_PARENT);
+                        legal = false;
+                        break;
+                    };
+                    state = next;
+                    queue.push(production_unit(pushed, fairness));
+                    pushed += 1;
+                } else {
+                    // The abstract model intentionally admits any eligible head.
+                    // Production must select one of them, without copying its
+                    // ledger algorithm into the independent specification.
+                    let permitted = state.heads(mode);
+                    let (unit, barrier, ..) = queue.pop_if(|_| true).unwrap();
+                    let index = unit.readies[0].ready_number as usize - 1;
+                    assert!(
+                        permitted.contains(&index),
+                        "mode={:?}, permitted={:?}, selected={}, plan={:?}",
+                        mode,
+                        permitted,
+                        index,
+                        plan
+                    );
+                    overtook |= fairness && state.media & WORK[0].records == 0 && index == 1;
+                    state.pending &= !unit_bit(index);
+                    state.phase = Phase::Selected(vec![index]);
+                    loop {
+                        assert_eq!(check(&state, mode), Ok(()), "{mode:?} {state:?}");
+                        // Pair every production selection with both legal
+                        // outcomes at its modeled write/crash boundary.
+                        for retain in [false, true] {
+                            if retain && !matches!(state.phase, Phase::Writing(_)) {
+                                continue;
+                            }
+                            let image = state.crash(retain);
+                            assert_eq!(check(&image, mode), Ok(()));
+                            let reopened = image.step(mode, BatchLimit::Units(1)).remove(0);
+                            assert_eq!(check(&reopened, mode), Ok(()));
+                        }
+                        if matches!(state.phase, Phase::Idle) {
+                            break;
+                        }
+                        state = state.step(mode, BatchLimit::Units(1)).remove(0);
+                    }
+                    if barrier {
+                        queue.finish_barrier();
+                    }
+                }
+            }
+            if legal {
+                assert_eq!(
+                    state.media,
+                    records_for(&(0..WORK.len()).collect::<Vec<_>>())
+                );
+                assert_eq!(state.notified, (1 << WORK.len()) - 1);
+                assert_eq!(queue.len(), 0);
+                assert!(queue.pop_if(|_| true).is_none());
+                traces += 1;
+            }
+        }
+    }
+    assert_eq!(traces, 264);
+    assert!(overtook);
+    println!("production/model refinement checked {traces} legal enqueue/selection traces");
+}
+
 fn has_unit(records: Records, index: usize) -> bool {
     records & WORK[index].records == WORK[index].records
 }

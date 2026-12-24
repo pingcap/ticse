@@ -849,39 +849,14 @@ impl PeerStorage {
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, ctx: &mut RaftContext) {
-        if entries.is_empty() {
+        let Some(last_entry) = entries.last() else {
+            debug_assert!(false, "empty Ready must bypass append");
             return;
-        }
+        };
         for e in &entries {
-            if super::peer::independent_maintenance_entry(
-                e,
-                &ctx.cfg,
-                &self.engines.raft,
-                self.shard_meta.as_ref(),
-                self.region(),
-                || {
-                    e.index > self.raft_state.last_index
-                        && self.region_match_preprocessed()
-                        && !self.is_applying_snapshot()
-                        && !ctx.global.destroying.contains(&self.get_region_id())
-                },
-            ) {
-                ctx.persist.append_reorder_eligible_maintenance(
-                    self.peer_id,
-                    self.get_region_id(),
-                    self.keyspace_id,
-                    e,
-                );
-            } else {
-                ctx.persist.append_raft_log(
-                    self.peer_id,
-                    self.get_region_id(),
-                    self.keyspace_id,
-                    e,
-                );
-            }
+            ctx.persist
+                .append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
         }
-        let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();
         self.last_term = last_entry.get_term();
     }
