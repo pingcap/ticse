@@ -265,14 +265,14 @@ fn test_trial_unsafe_destroy_range() {
     trial.cluster.stop();
 }
 
-fn raft_streams(listener: &str) -> u64 {
+fn trial_count(listener: &str, kind: &str) -> u64 {
     prometheus::gather()
         .iter()
         .filter(|family| family.get_name() == "cse_trial_commands_total")
         .flat_map(|family| family.get_metric())
         .filter(|metric| {
             let has = |value| metric.get_label().iter().any(|l| l.get_value() == value);
-            has(listener) && has("raft_stream")
+            has(listener) && has(kind)
         })
         .map(|metric| metric.get_counter().get_value() as u64)
         .sum()
@@ -311,14 +311,14 @@ fn test_trial_raft_messages() {
         client.put_kv(100..200, trial_key, i_to_val);
         replicated(&cluster, 199);
         // The leader sends to two followers, and each of them answers it.
-        let streams = raft_streams(pool);
+        let streams = trial_count(pool, "raft_stream");
         assert!(streams >= 4, "{pool} {streams}");
 
         // A store that comes back has a stream in each direction again.
         cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
         client.put_kv(200..300, trial_key, i_to_val);
         replicated(&cluster, 299);
-        let streams = raft_streams(pool) - streams;
+        let streams = trial_count(pool, "raft_stream") - streams;
         assert!(streams >= 2, "{pool} {streams}");
         cluster.stop();
     }
@@ -328,5 +328,23 @@ fn test_trial_raft_messages() {
         "CSE_RAFT_TRIAL_PEERS",
     ] {
         std::env::remove_var(name);
+    }
+}
+
+#[test]
+fn test_trial_scheduler_commands() {
+    for pool in ["tokio", "goruntime"] {
+        std::env::set_var("CSE_SCHED_TRIAL", pool);
+        let mut trial = TrialCluster::new(|_| {});
+        std::env::remove_var("CSE_SCHED_TRIAL");
+        let mut client = trial.cluster.new_client();
+        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+        let before = trial_count(pool, "scheduler_command");
+        client.put_kv(100..200, trial_key, i_to_val);
+        // At least one prewrite and one commit.
+        let commands = trial_count(pool, "scheduler_command") - before;
+        assert!(commands >= 2, "{pool} {commands}");
+        assert_eq!(client.verify_data_with_ref_store(), (100, 0));
+        trial.cluster.stop();
     }
 }

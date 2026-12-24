@@ -49,7 +49,11 @@ use tikv::{
         config::TxnProtocolAdmissionConfig,
         metrics::{GRPC_MSG_FAIL_COUNTER, GRPC_MSG_HISTOGRAM_STATIC},
     },
-    storage::{Storage, lock_manager::LockManager},
+    storage::{
+        Storage,
+        lock_manager::LockManager,
+        txn::{SchedulerPool, sched_pool::TaskSpawner},
+    },
 };
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::Instant};
 use tokio::{
@@ -522,6 +526,26 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    /// Starts a command of the transaction scheduler. Unlike connection tasks
+    /// it always runs to its end.
+    fn command_spawner(&self) -> TaskSpawner {
+        let (go, handle) = (self.go, self.handle.clone());
+        let commands = TRIAL_REQUESTS
+            .with_label_values(&[if go { "goruntime" } else { "tokio" }, "scheduler_command"]);
+        Box::new(move |mut task| {
+            commands.inc();
+            if go {
+                let handle = handle.clone();
+                proc::spawn_io(poll_fn(move |cx| {
+                    let _guard = handle.enter();
+                    task.as_mut().poll(cx)
+                }));
+            } else {
+                handle.spawn(task);
+            }
+        })
+    }
+
     pub(crate) fn is_goruntime(&self) -> bool {
         self.go
     }
@@ -671,16 +695,22 @@ impl Trial {
                 ));
             }
         };
-        let raft_pool = match std::env::var("CSE_RAFT_TRIAL").as_deref() {
-            Err(_) => None,
-            Ok("tokio") if use_tokio => Some(false),
-            Ok("goruntime") if use_go => Some(true),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "CSE_RAFT_TRIAL must name a running pool, tokio or goruntime",
-                ));
-            }
+        // Which pool also takes other work, if any.
+        let mover = |name: &str| match std::env::var(name).as_deref() {
+            Err(_) => Ok(None),
+            Ok("tokio") if use_tokio => Ok(Some(false)),
+            Ok("goruntime") if use_go => Ok(Some(true)),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name} must name a running pool, tokio or goruntime"),
+            )),
+        };
+        let raft_pool = mover("CSE_RAFT_TRIAL")?;
+        let command_pool = mover("CSE_SCHED_TRIAL")?;
+        let scheduler = service.storage.get_scheduler().get_sched_pool().clone();
+        let lodge = move |spawner| match &scheduler {
+            SchedulerPool::Separated(pool) => pool.lodge_with(spawner),
+            SchedulerPool::Merged(_) => false,
         };
         // Reserve the ports before publishing the store as ready.
         let bind = |port| -> io::Result<_> {
@@ -755,11 +785,22 @@ impl Trial {
                             ..worker.clone()
                         }));
                     }
+                    if let Some(go) = command_pool {
+                        let worker = Worker {
+                            go,
+                            ..worker.clone()
+                        };
+                        assert!(
+                            lodge(Some(worker.command_spawner())),
+                            "CSE_SCHED_TRIAL needs the scheduler's Tokio pool"
+                        );
+                    }
                     tokio::select! {
                         _ = futures::future::join_all(listeners) => {},
                         _ = exit => {},
                     }
                     raft.send_with(None);
+                    lodge(None);
                     drop(worker);
                     cancel.send_replace(true);
                     cancel.closed().await;

@@ -14,9 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwapOption;
 use collections::HashMap;
 use cpu_time::ThreadTime;
-use file_system::{IoType, set_io_type};
+use file_system::{IoType, get_io_type, set_io_type};
+use futures::future::BoxFuture;
 use kvproto::{kvrpcpb::CommandPri, pdpb::QueryKind};
 use pd_client::{Feature, FeatureGate, keyspace::to_keyspace_name};
 use pin_project::pin_project;
@@ -62,6 +64,78 @@ thread_local! {
     static TLS_FEATURE_GATE: RefCell<FeatureGate> = RefCell::new(latest_feature_gate());
 
     static TLS_SCHED_TICKER: RefCell<Option<Box<dyn SchedTickerHandle>>> = RefCell::new(None);
+
+    /// The pool this borrowed thread is prepared for. See `Lodging`.
+    static TLS_LODGER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Starts a task on threads that belong to someone else.
+pub type TaskSpawner = Box<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
+
+/// Lets the pool run its commands on borrowed threads, next to the network
+/// tasks that receive them, so that a command needs no hand-off to a thread.
+#[derive(Clone)]
+pub struct Lodging {
+    spawner: Arc<ArcSwapOption<TaskSpawner>>,
+    /// Sets the thread locals that commands need, if another pool used this
+    /// thread last.
+    prepare: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Lodging {
+    fn new<E: Engine, R: FlowStatsReporter>(
+        engine: Arc<Mutex<E>>,
+        ticker: yatp_pool::TickerWrapper<SchedTicker<R>>,
+        feature_gate: FeatureGate,
+    ) -> Self {
+        let id = Arc::as_ptr(&engine) as usize;
+        let state = Mutex::new((ticker, feature_gate));
+        Self {
+            spawner: Arc::default(),
+            prepare: Arc::new(move || {
+                if TLS_LODGER.replace(id) == id {
+                    return;
+                }
+                flush_sched_ticker();
+                destroy_sched_ticker();
+                // Safety: only this function sets the engine of a borrowed
+                // thread, always with the same type.
+                unsafe { destroy_tls_engine::<E>() };
+                set_tls_engine(engine.lock().unwrap().clone());
+                let (ticker, feature_gate) = &*state.lock().unwrap();
+                set_sched_ticker(ticker.clone());
+                TLS_FEATURE_GATE.with(|c| *c.borrow_mut() = feature_gate.clone());
+            }),
+        }
+    }
+
+    fn lodge(&self, future: impl Future<Output = ()> + Send + 'static) -> BoxFuture<'static, ()> {
+        Box::pin(Lodger {
+            future,
+            prepare: self.prepare.clone(),
+        })
+    }
+}
+
+#[pin_project]
+struct Lodger<F> {
+    #[pin]
+    future: F,
+    prepare: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl<F: Future> Future for Lodger<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        (this.prepare)();
+        let io_type = get_io_type();
+        set_io_type(IoType::ForegroundWrite);
+        let result = this.future.poll(cx);
+        set_io_type(io_type);
+        result
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +149,7 @@ pub enum SchedPool {
     Tokio {
         handle: ScalableTokioHandle,
         task_monitor: tokio_metrics::TaskMonitor,
+        lodging: Lodging,
     },
 }
 
@@ -152,6 +227,18 @@ impl<R: FlowStatsReporter> SchedTickerHandle for yatp_pool::TickerWrapper<SchedT
 }
 
 impl SchedPool {
+    /// Moves the pool's commands to other threads, or back with `None`. Only
+    /// the Tokio pool can move.
+    pub fn lodge_with(&self, spawner: Option<TaskSpawner>) -> bool {
+        match self {
+            SchedPool::Yatp { .. } => false,
+            SchedPool::Tokio { lodging, .. } => {
+                lodging.spawner.store(spawner.map(Arc::new));
+                true
+            }
+        }
+    }
+
     pub fn new_yatp<E: Engine, R: FlowStatsReporter>(
         engine: E,
         pool_size: usize,
@@ -235,6 +322,7 @@ impl SchedPool {
             SysQuota::cpu_cores_quota().ceil() as usize,
         );
         let ticker = yatp_pool::TickerWrapper::new(SchedTicker { reporter });
+        let lodging = Lodging::new(engine.clone(), ticker.clone(), feature_gate.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name_fn(move || {
                 static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -294,6 +382,7 @@ impl SchedPool {
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                lodging,
             },
             scalable_runtime,
         )
@@ -367,6 +456,7 @@ impl SchedPool {
             SchedPool::Tokio {
                 handle,
                 task_monitor,
+                lodging,
             } => {
                 let future = TrackedFuture::new(async move {
                     tikv_util::init_task_local(tracked_future).await;
@@ -374,7 +464,12 @@ impl SchedPool {
                 });
                 // Instrument with tokio-metrics to track schedule wait time
                 let instrumented = task_monitor.instrument(future);
-                handle.spawn(instrumented);
+                match lodging.spawner.load().as_deref() {
+                    Some(spawn) => spawn(lodging.lodge(instrumented)),
+                    None => {
+                        handle.spawn(instrumented);
+                    }
+                }
                 Ok(())
             }
         }
