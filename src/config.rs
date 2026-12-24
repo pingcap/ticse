@@ -1278,6 +1278,8 @@ pub struct UnifiedReadPoolConfig {
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
     // FIXME: Add more configs when they are effective in yatp
+    /// Chooses the pool implementation at startup. Requires a restart.
+    #[online_config(skip)]
     pub use_tokio: bool,
     /// Enables per-keyspace YATP metrics independently of keyspace fairness.
     /// Disabled by default to avoid unbounded metric cardinality.
@@ -4782,6 +4784,7 @@ mod tests {
             ("rocksdb.xxx.block-cache-size".to_owned(), "50MB".to_owned()),
             ("rocksdb.block-cache-size".to_owned(), "50MB".to_owned()),
             // not support change config
+            ("readpool.unified.use-tokio".to_owned(), "true".to_owned()),
             (
                 "raftstore.raft-heartbeat-ticks".to_owned(),
                 "100".to_owned(),
@@ -4812,13 +4815,8 @@ mod tests {
             panic!("resource-control change should be a module");
         };
         assert_eq!(
-<<<<<<< HEAD
             resource_control.get("max_read_cpu_ratio"),
             Some(&ConfigValue::F64(0.9))
-=======
-            to_config_change(change).unwrap_err().to_string(),
-            "config max_read_cpu_ratio can not be changed online, restart required"
->>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         );
 
         let mut change = HashMap::new();
@@ -5150,6 +5148,15 @@ mod tests {
             .update_config("quota.max-delay-duration", "213504d")
             .unwrap_err();
         assert_eq!(cfg_controller.get_current(), cfg);
+
+        // The dry run accepts a change of every quota field.
+        let mut candidate = cfg.clone();
+        candidate.quota = QuotaConfig {
+            enable_auto_tune: true,
+            ..Default::default()
+        };
+        let change = cfg.diff(&candidate);
+        assert_eq!(cfg_controller.dry_run(&candidate).unwrap(), change);
 
         cfg_controller
             .update_config("quota.foreground-cpu-time", "2000")
