@@ -17,7 +17,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use collections::HashMap;
 use cpu_time::ThreadTime;
-use file_system::{IoType, get_io_type, set_io_type};
+use file_system::{IoType, set_io_type};
 use futures::future::BoxFuture;
 use kvproto::{kvrpcpb::CommandPri, pdpb::QueryKind};
 use pd_client::{Feature, FeatureGate, keyspace::to_keyspace_name};
@@ -105,6 +105,10 @@ impl Lodging {
                 let (ticker, feature_gate) = &*state.lock().unwrap();
                 set_sched_ticker(ticker.clone());
                 TLS_FEATURE_GATE.with(|c| *c.borrow_mut() = feature_gate.clone());
+                // Once per thread, not around each command: on Linux every
+                // change reads the thread's counters from /proc. All local
+                // I/O of a borrowed thread counts as foreground write.
+                set_io_type(IoType::ForegroundWrite);
             }),
         }
     }
@@ -130,11 +134,7 @@ impl<F: Future> Future for Lodger<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         (this.prepare)();
-        let io_type = get_io_type();
-        set_io_type(IoType::ForegroundWrite);
-        let result = this.future.poll(cx);
-        set_io_type(io_type);
-        result
+        this.future.poll(cx)
     }
 }
 
