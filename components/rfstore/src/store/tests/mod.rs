@@ -238,6 +238,7 @@ pub(crate) fn new_test_raft_ctx(
         cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
         pd_scheduler,
+        split_validator: SplitValidator::new(),
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         split_check_scheduler,
