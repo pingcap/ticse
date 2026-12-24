@@ -2116,6 +2116,7 @@ mod tests {
     #[test]
     fn test_versioned_transactions_preserve_one_pc_and_rollback_logs() {
         use tikv::storage::mvcc::MvccTxn;
+        use txn_types::TimeStamp;
 
         for raw_key in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
             for delete_lock in [false, true] {

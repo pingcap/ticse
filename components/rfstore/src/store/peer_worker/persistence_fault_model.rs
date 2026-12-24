@@ -172,7 +172,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
             // This history is outside the seven operations being refined.
             if fairness {
                 queue.push(production_unit(0, true));
-                queue.pop(None).unwrap();
+                queue.pop_if(|_| true).unwrap();
             }
             let mut state = State::initial();
             let mut pushed = 0;
@@ -192,7 +192,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
                     // Production must select one of them, without copying its
                     // ledger algorithm into the independent specification.
                     let permitted = state.heads(mode);
-                    let (unit, barrier, ..) = queue.pop(None).unwrap();
+                    let (unit, barrier, ..) = queue.pop_if(|_| true).unwrap();
                     let index = unit.readies[0].ready_number as usize - 1;
                     assert!(
                         permitted.contains(&index),
@@ -235,7 +235,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
                 );
                 assert_eq!(state.notified, (1 << WORK.len()) - 1);
                 assert_eq!(queue.len(), 0);
-                assert!(queue.pop(None).is_none());
+                assert!(queue.pop_if(|_| true).is_none());
                 traces += 1;
             }
         }
