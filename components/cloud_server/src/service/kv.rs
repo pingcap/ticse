@@ -533,8 +533,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     /// service.
     fn codec_batch_commands_send_stream<R, RC>(
         &self,
-        initial_tasks: RpcWorkerTasks,
-        relevant_tasks: RpcWorkerTasks,
+        heavy_codec: bool,
         keyspace_id: Option<u32>,
         stream: impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static,
         codec: RC,
@@ -547,28 +546,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             > + Send
             + 'static,
     {
-        let config = self.rpc_worker_runtime_config.clone();
-        let store_id = self.store_id;
-        let mut reconnect_logged = false;
-        let stream = stream.map_ok(move |(mut response, flags)| {
-            if keyspace_id.is_none() {
-                return (response, flags);
-            }
-            // A client may skip a hint while another stream is reconnecting.
-            // Repeat it while settings differ. Preserve hints from the target.
-            let current_tasks = config.tasks();
-            if (initial_tasks ^ current_tasks).intersects(relevant_tasks) {
-                response.batch_resp.set_graceful_reconnect(true);
-                if !reconnect_logged {
-                    reconnect_logged = true;
-                    info!("set graceful reconnect hint on BatchCommands response";
-                        "store_id" => store_id, "keyspace_id" => keyspace_id,
-                        "initial_tasks" => ?initial_tasks, "current_tasks" => ?current_tasks);
-                }
-            }
-            (response, flags)
-        });
-        if !initial_tasks.contains(RpcWorkerTasks::HEAVY_CODEC) {
+        if !heavy_codec {
             return future::Either::Left(inline_batch_commands_codec_stream(stream, codec));
         }
         let outputs = self
@@ -581,6 +559,48 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
                     .and_then(|(result, _)| result)
             });
         future::Either::Right(Box::pin(outputs))
+    }
+
+    /// Suggests opening a new BatchCommands stream to pick up online changes
+    /// to `server.rpc-worker.tasks`. The hint leaves the current stream open
+    /// so the client can still receive responses to in-flight requests.
+    ///
+    /// For streams with a keyspace ID, we compare the current settings with
+    /// `initial_tasks`, the snapshot taken when the stream opened. The
+    /// `relevant_tasks` mask selects the settings that affect this path.
+    /// Local streams check `stream-recv`, `stream-send` and `heavy-codec`.
+    /// A proxy runs both forwarding tasks on gRPC, so it checks only
+    /// `heavy-codec` and preserves any hint from the target.
+    ///
+    /// The client may skip a hint while another stream is reconnecting, so
+    /// we set `graceful_reconnect` on every successful response while the
+    /// relevant settings differ. Reverting those settings stops local hints.
+    fn with_graceful_reconnect_hint(
+        &self,
+        initial_tasks: RpcWorkerTasks,
+        relevant_tasks: RpcWorkerTasks,
+        keyspace_id: Option<u32>,
+        stream: impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static,
+    ) -> impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static {
+        let config = self.rpc_worker_runtime_config.clone();
+        let store_id = self.store_id;
+        let mut reconnect_logged = false;
+        stream.map_ok(move |(mut response, flags)| {
+            if keyspace_id.is_none() {
+                return (response, flags);
+            }
+            let current_tasks = config.tasks();
+            if (initial_tasks ^ current_tasks).intersects(relevant_tasks) {
+                response.batch_resp.set_graceful_reconnect(true);
+                if !reconnect_logged {
+                    reconnect_logged = true;
+                    info!("set graceful reconnect hint on BatchCommands response";
+                        "store_id" => store_id, "keyspace_id" => keyspace_id,
+                        "initial_tasks" => ?initial_tasks, "current_tasks" => ?current_tasks);
+                }
+            }
+            (response, flags)
+        })
     }
 
     /// Dispatches request and response codecs through the shared RPC pool.
@@ -618,13 +638,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             sink,
             responses => {
                 // Both proxy tasks run on gRPC. Only codec placement can change here.
-                service.codec_batch_commands_send_stream(
+                let responses = service.with_graceful_reconnect_hint(
                     tasks,
                     RpcWorkerTasks::HEAVY_CODEC,
                     keyspace_id,
                     responses,
-                    sink_codec,
-                )
+                );
+                service.codec_batch_commands_send_stream(heavy_codec, keyspace_id, responses, sink_codec)
             }
         );
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
@@ -715,9 +735,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             ))
         });
 
-        let responses = self.codec_batch_commands_send_stream(
+        let response_retriever = self.with_graceful_reconnect_hint(
             tasks,
             RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND | RpcWorkerTasks::HEAVY_CODEC,
+            keyspace_id,
+            response_retriever,
+        );
+        let responses = self.codec_batch_commands_send_stream(
+            heavy_codec,
             keyspace_id,
             response_retriever,
             sink_codec,
