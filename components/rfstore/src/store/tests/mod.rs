@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-mod test_pd_worker;
+pub(crate) mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
 

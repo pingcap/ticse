@@ -330,9 +330,13 @@ impl RegionCpuRecord {
     /// Accumulates a raw record's CPU fields into this region-level record.
     #[inline]
     pub fn merge_raw_record(&mut self, raw: &RawRecord) {
-        self.cpu_time_ms += raw.cpu_time;
-        self.unified_read_cpu_time_ms += raw.unified_read_cpu_time;
-        self.scheduler_cpu_time_ms += raw.scheduler_cpu_time;
+        self.cpu_time_ms = self.cpu_time_ms.saturating_add(raw.cpu_time);
+        self.unified_read_cpu_time_ms = self
+            .unified_read_cpu_time_ms
+            .saturating_add(raw.unified_read_cpu_time);
+        self.scheduler_cpu_time_ms = self
+            .scheduler_cpu_time_ms
+            .saturating_add(raw.scheduler_cpu_time);
     }
 }
 
@@ -430,7 +434,7 @@ impl RawRecords {
     pub fn aggregate_by_extra_tag(&self) -> HashMap<Arc<Vec<u8>>, RawRecord> {
         let mut raw_map: HashMap<Arc<Vec<u8>>, RawRecord> = HashMap::default();
         for (tag_info, record) in self.records.iter() {
-            let tag = &tag_info.extra_attachment;
+            let tag = tag_info.extra_attachment();
             if tag.is_empty() {
                 continue;
             }
@@ -452,7 +456,7 @@ impl RawRecords {
         let mut raw_map: HashMap<Arc<Vec<u8>>, RawRecord> = HashMap::default();
         let mut region_raw_map: HashMap<u64, RawRecord> = HashMap::default();
         for (tag_info, record) in self.records.iter() {
-            let tag = &tag_info.extra_attachment;
+            let tag = tag_info.extra_attachment();
             if !tag.is_empty() {
                 let value = raw_map.get_mut(tag);
                 if let Some(val) = value {
@@ -462,7 +466,7 @@ impl RawRecords {
                 }
             }
 
-            let region_id = tag_info.region_id;
+            let region_id = tag_info.region_id();
             if region_id != 0 {
                 let value = region_raw_map.get_mut(&region_id);
                 if let Some(val) = value {
@@ -938,7 +942,7 @@ mod tests {
     use collections::HashSet;
 
     use super::*;
-    use crate::TagInfos;
+    use crate::{ReadCpuTag, TagInfos};
 
     fn record_with_block_read_count(block_read_count: u64) -> Record {
         Record {
@@ -1092,27 +1096,27 @@ mod tests {
 
     #[test]
     fn test_records() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
         let mut records = Records::default();
         let mut raw_map = HashMap::default();
         raw_map.insert(
@@ -1316,27 +1320,27 @@ mod tests {
 
     #[test]
     fn test_raw_records_agg_and_top_k() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
         let mut records = HashMap::default();
         records.insert(
             tag1,
@@ -1423,27 +1427,27 @@ mod tests {
     // Issue: https://github.com/tikv/tikv/issues/12234
     #[test]
     fn test_issue_12234() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
 
         // Keep cpu_time same for all tags.
         let mut raw_records = RawRecords {
@@ -1511,51 +1515,51 @@ mod tests {
 
     #[test]
     fn test_raw_records_agg() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
         // tag4's extra tag is equal to tag1's
-        let tag4 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(
+            0,
+            2,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
         // tag5's extra tag is equal to tag1's
-        let tag5 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 3,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag5 = Arc::new(TagInfos::new(
+            0,
+            3,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
         // tag6's extra tag is equal to tag2's
-        let tag6 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 5,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
+        let tag6 = Arc::new(TagInfos::new(
+            0,
+            5,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
         let mut records = HashMap::default();
         records.insert(
             tag1.clone(),
@@ -1644,99 +1648,99 @@ mod tests {
         let agg_map = rs.aggregate_by_extra_tag();
         assert_eq!(agg_map.len(), 3);
         assert_eq!(
-            agg_map.get(&tag1.extra_attachment).unwrap().cpu_time,
+            agg_map.get(tag1.extra_attachment()).unwrap().cpu_time,
             111 + 1110 + 4440
         );
         assert_eq!(
-            agg_map.get(&tag1.extra_attachment).unwrap().read_keys,
+            agg_map.get(tag1.extra_attachment()).unwrap().read_keys,
             222 + 2220 + 5550
         );
         assert_eq!(
-            agg_map.get(&tag1.extra_attachment).unwrap().write_keys,
+            agg_map.get(tag1.extra_attachment()).unwrap().write_keys,
             333 + 3330 + 6660
         );
         assert_eq!(
             agg_map
-                .get(&tag1.extra_attachment)
+                .get(tag1.extra_attachment())
                 .unwrap()
                 .network_in_bytes,
             1111 + 11110 + 44440
         );
         assert_eq!(
             agg_map
-                .get(&tag1.extra_attachment)
+                .get(tag1.extra_attachment())
                 .unwrap()
                 .network_out_bytes,
             2222 + 22220 + 55550
         );
         assert_eq!(
             agg_map
-                .get(&tag1.extra_attachment)
+                .get(tag1.extra_attachment())
                 .unwrap()
                 .logical_read_bytes,
             3333 + 33330 + 66660
         );
         assert_eq!(
             agg_map
-                .get(&tag1.extra_attachment)
+                .get(tag1.extra_attachment())
                 .unwrap()
                 .logical_write_bytes,
             4444 + 44440 + 77770
         );
         assert_eq!(
-            agg_map.get(&tag2.extra_attachment).unwrap().cpu_time,
+            agg_map.get(tag2.extra_attachment()).unwrap().cpu_time,
             444 + 7770
         );
-        assert_eq!(agg_map.get(&tag3.extra_attachment).unwrap().cpu_time, 777);
+        assert_eq!(agg_map.get(tag3.extra_attachment()).unwrap().cpu_time, 777);
     }
 
     #[test]
     fn test_raw_records_agg_by_region() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 3,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            1,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            2,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            3,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
         // tag4's region_id is equal to tag1's
-        let tag4 = Arc::new(TagInfos {
-            store_id: 1,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(
+            1,
+            1,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
         // tag5's region_id is equal to tag1's
-        let tag5 = Arc::new(TagInfos {
-            store_id: 2,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag5 = Arc::new(TagInfos::new(
+            2,
+            1,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
         // tag6's region_id is equal to tag2's
-        let tag6 = Arc::new(TagInfos {
-            store_id: 3,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
+        let tag6 = Arc::new(TagInfos::new(
+            3,
+            2,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
         let mut records = HashMap::default();
         records.insert(
             tag1.clone(),
@@ -1825,60 +1829,60 @@ mod tests {
         let (_, agg_map) = rs.aggregate_by_extra_tag_and_region();
         assert_eq!(agg_map.len(), 3);
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().cpu_time,
+            agg_map.get(&tag1.region_id()).unwrap().cpu_time,
             111 + 1110 + 4440
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().read_keys,
+            agg_map.get(&tag1.region_id()).unwrap().read_keys,
             222 + 2220 + 5550
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().write_keys,
+            agg_map.get(&tag1.region_id()).unwrap().write_keys,
             333 + 3330 + 6660
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().network_in_bytes,
+            agg_map.get(&tag1.region_id()).unwrap().network_in_bytes,
             1111 + 11110 + 44440
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().network_out_bytes,
+            agg_map.get(&tag1.region_id()).unwrap().network_out_bytes,
             2222 + 22220 + 55550
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().logical_read_bytes,
+            agg_map.get(&tag1.region_id()).unwrap().logical_read_bytes,
             3333 + 33330 + 66660
         );
         assert_eq!(
-            agg_map.get(&tag1.region_id).unwrap().logical_write_bytes,
+            agg_map.get(&tag1.region_id()).unwrap().logical_write_bytes,
             4444 + 44440 + 77770
         );
-        assert_eq!(agg_map.get(&tag2.region_id).unwrap().cpu_time, 444 + 7770);
-        assert_eq!(agg_map.get(&tag3.region_id).unwrap().cpu_time, 777);
+        assert_eq!(agg_map.get(&tag2.region_id()).unwrap().cpu_time, 444 + 7770);
+        assert_eq!(agg_map.get(&tag3.region_id()).unwrap().cpu_time, 777);
     }
 
     #[test]
     fn test_pick_top_k_cpu_network_io() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"a".to_vec()),
+        ));
+        let tag2 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"b".to_vec()),
+        ));
+        let tag3 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"c".to_vec()),
+        ));
         let mut records = HashMap::default();
         // tag1 largest network
         records.insert(
@@ -1942,20 +1946,20 @@ mod tests {
         assert_eq!(others.cpu_time, 0);
 
         // With unpicked tags
-        let tag4 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"d".to_vec()),
-        });
-        let tag5 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"ad".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"d".to_vec()),
+        ));
+        let tag5 = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"ad".to_vec()),
+        ));
         let mut records = rs.records.clone();
         // tag4 won't be picked
         records.insert(
@@ -2008,5 +2012,15 @@ mod tests {
         assert_eq!(others.network_out_bytes, 222 + 22);
         assert_eq!(others.logical_read_bytes, 333 + 33);
         assert_eq!(others.logical_write_bytes, 444 + 44);
+    }
+
+    #[test]
+    fn test_region_cpu_record_saturates_across_merges() {
+        let mut raw = RawRecord::default();
+        raw.add_cpu_time(u32::MAX, ThreadPoolType::UnifiedRead);
+        let mut region = RegionCpuRecord::default();
+        region.merge_raw_record(&raw);
+        region.merge_raw_record(&raw);
+        assert_eq!(region.unified_read_cpu_time_ms, u32::MAX);
     }
 }

@@ -2039,7 +2039,7 @@ mod tests {
         fn collect(&self, records: Arc<resource_metering::RawRecords>) {
             let mut bytes = self.0.lock();
             for (tag, record) in &records.records {
-                *bytes.entry(tag.extra_attachment.to_vec()).or_default() +=
+                *bytes.entry(tag.extra_attachment().to_vec()).or_default() +=
                     record.network_out_bytes;
             }
         }

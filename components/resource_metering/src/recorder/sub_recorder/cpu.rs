@@ -78,10 +78,12 @@ impl SubRecorder for CpuRecorder {
     fn cleanup(
         &mut self,
         _records: &mut RawRecords,
-        _thread_stores: &mut HashMap<Pid, LocalStorage>,
+        thread_stores: &mut HashMap<Pid, LocalStorage>,
     ) {
         const THREAD_STAT_LEN_THRESHOLD: usize = 500;
 
+        self.thread_stats
+            .retain(|tid, _| thread_stores.contains_key(tid));
         if self.thread_stats.capacity() > THREAD_STAT_LEN_THRESHOLD
             && self.thread_stats.len() < THREAD_STAT_LEN_THRESHOLD / 2
         {
@@ -106,7 +108,7 @@ impl SubRecorder for CpuRecorder {
             id,
             ThreadStat {
                 attached_tag: store.attached_tag.clone(),
-                stat: Default::default(),
+                stat: thread::thread_stat(thread::process_id(), id).unwrap_or_default(),
                 pool_type,
             },
         );
@@ -139,7 +141,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{RawRecords, TagInfos};
+    use crate::{RawRecords, ReadCpuTag, TagInfos};
 
     fn heavy_job() -> u64 {
         let m: u64 = rand::random();
@@ -154,13 +156,13 @@ mod tests {
 
     #[test]
     fn test_record() {
-        let info = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"abc".to_vec()),
-        });
+        let info = Arc::new(TagInfos::new(
+            0,
+            0,
+            0,
+            ReadCpuTag::Excluded,
+            Arc::new(b"abc".to_vec()),
+        ));
         let store = LocalStorage {
             attached_tag: SharedTagInfos::new(info),
             ..Default::default()
@@ -181,5 +183,20 @@ mod tests {
         let mut records = RawRecords::default();
         recorder.tick(&mut records, &mut HashMap::default());
         assert!(!records.records.is_empty());
+    }
+
+    #[test]
+    fn test_cleanup_evicts_exited_threads() {
+        let live_tid = thread::thread_id();
+        let exited_tid = live_tid.wrapping_add(1_000_000);
+        let store = LocalStorage::default();
+        let mut recorder = CpuRecorder::default();
+        recorder.thread_created(live_tid, &store);
+        recorder.thread_created(exited_tid, &store);
+        let mut stores = std::iter::once((live_tid, store)).collect();
+        recorder.cleanup(&mut RawRecords::default(), &mut stores);
+
+        assert_eq!(recorder.thread_stats.len(), 1);
+        assert!(recorder.thread_stats.contains_key(&live_tid));
     }
 }

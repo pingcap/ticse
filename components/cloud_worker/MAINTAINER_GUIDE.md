@@ -495,6 +495,10 @@ Key metrics:
   even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
+- Successful HTTP DAG responses carry write/default CF read flow, undiscounted
+  logical read bytes and worker scan duration in optional headers for the
+  originating store. Workers without these headers provide no read-flow sample.
+  The protobuf scan sizes retain the TiDB RU discount.
 
 Key log context:
 - request tag (keyspace, region, epoch, start_ts)

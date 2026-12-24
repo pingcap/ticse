@@ -17,7 +17,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use codec::number::NumberDecoder;
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
     coprocessor::{KeyRange, Response},
@@ -26,6 +26,7 @@ use kvproto::{
     metapb,
 };
 use protobuf::{Message, ProtobufResult};
+use raftstore::store::FlowStatistics;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
@@ -58,6 +59,15 @@ use crate::{
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
+
+/// Optional worker response headers for the combined write/default CF read
+/// flow.
+pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
+pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
+/// Undiscounted logical read bytes before the TiDB RU adjustment.
+pub const COP_LOGICAL_READ_BYTES_HEADER: &str = "x-tikv-cop-logical-read-bytes";
+/// Worker scan execution time in nanoseconds.
+pub const COP_PROCESS_TIME_NS_HEADER: &str = "x-tikv-cop-process-time-ns";
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -146,13 +156,44 @@ pub struct RemoteRequest {
     pub worker_url: Arc<str>,
 }
 
-pub async fn remote_request(
+struct RemoteResponse {
+    body: Vec<u8>,
+    read_stats: RemoteReadStats,
+}
+
+#[derive(Default)]
+struct RemoteReadStats {
+    flow: FlowStatistics,
+    logical_read_bytes: Option<usize>,
+    process_time_ns: Option<usize>,
+}
+
+impl RemoteReadStats {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let read = |name| headers.get(name)?.to_str().ok()?.parse::<usize>().ok();
+        let flow = read(COP_READ_KEYS_HEADER)
+            .zip(read(COP_READ_BYTES_HEADER))
+            .map_or_else(FlowStatistics::default, |(read_keys, read_bytes)| {
+                FlowStatistics {
+                    read_keys,
+                    read_bytes,
+                }
+            });
+        Self {
+            flow,
+            logical_read_bytes: read(COP_LOGICAL_READ_BYTES_HEADER),
+            process_time_ns: read(COP_PROCESS_TIME_NS_HEADER),
+        }
+    }
+}
+
+async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -172,6 +213,7 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                let read_stats = RemoteReadStats::from_headers(response.headers());
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
@@ -184,7 +226,10 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                Ok(RemoteResponse {
+                    body: body.to_vec(),
+                    read_stats,
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -202,8 +247,9 @@ pub async fn remote_handle_request(
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let resp_body =
-        remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline).await?;
+    let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
+        .await?
+        .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -1200,6 +1246,7 @@ pub struct RemoteDagDispatcher {
     worker_addr: String,
     tag: String,
     exec_details: Option<ExecDetailsV2>,
+    read_stats: RemoteReadStats,
     deadline: Deadline,
     /// The endpoint's resource attribution for offloaded response decoding.
     codec_metering: Option<CodecTaskMetering>,
@@ -1225,6 +1272,7 @@ impl RemoteDagDispatcher {
             worker_addr,
             tag,
             exec_details: None,
+            read_stats: RemoteReadStats::default(),
             deadline,
             codec_metering: None,
         }
@@ -1256,7 +1304,11 @@ impl RemoteDagDispatcher {
 
     /// Decodes the worker's response body, through the RPC codec dispatcher
     /// when the endpoint shares one.
-    async fn decode_response(&self, body: Vec<u8>) -> Result<ProtobufResult<Response>> {
+    async fn decode_response(
+        &mut self,
+        RemoteResponse { body, read_stats }: RemoteResponse,
+    ) -> Result<ProtobufResult<Response>> {
+        self.read_stats = read_stats;
         match &self.remote_ctx.rpc_codec {
             Some(rpc_codec) => {
                 rpc_codec
@@ -1272,7 +1324,7 @@ impl RemoteDagDispatcher {
         }
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
@@ -1349,9 +1401,9 @@ impl RequestHandler for RemoteDagDispatcher {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok((data, met_newer_ts)) => {
-                let memory_size = data.capacity();
-                let mut resp = self.decode_response(data).await?.map_err(|err| {
+            Ok((response, met_newer_ts)) => {
+                let memory_size = response.body.capacity();
+                let mut resp = self.decode_response(response).await?.map_err(|err| {
                     Error::Other(format!("{}: decode response failed: {err}", self.tag))
                 })?;
                 // The worker snapshot message does not carry the origin
@@ -1397,23 +1449,22 @@ impl RequestHandler for RemoteDagDispatcher {
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next = scan_detail_v2.total_versions as usize;
-                dest.total_size = scan_detail_v2.total_versions_size as usize;
-            }
-        }
+        collect_remote_scan_statistics(self.exec_details.as_ref(), &self.read_stats, dest);
     }
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(time_details) = exec_details_v2.time_detail.as_ref() {
-                dest.time_processed_ns = time_details.process_wall_time_ms as usize * 1000000;
-            }
+        if let Some(ns) = self.read_stats.process_time_ns {
+            dest.time_processed_ns = ns;
+        } else if let Some(details) = &self.exec_details {
+            dest.time_processed_ns = details.time_detail_v2.as_ref().map_or_else(
+                || {
+                    details
+                        .get_time_detail()
+                        .get_process_wall_time_ms()
+                        .saturating_mul(1_000_000)
+                },
+                |time| time.get_process_wall_time_ns(),
+            ) as usize;
         }
     }
 
@@ -1423,6 +1474,28 @@ impl RequestHandler for RemoteDagDispatcher {
 
     fn collect_executor_iterations(&self) -> u64 {
         collect_remote_executor_iterations(self.exec_details.as_ref())
+    }
+}
+
+fn collect_remote_scan_statistics(
+    exec_details: Option<&ExecDetailsV2>,
+    read_stats: &RemoteReadStats,
+    dest: &mut Statistics,
+) {
+    if let Some(exec_details_v2) = exec_details {
+        if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
+            dest.processed_size = scan_detail_v2.processed_versions_size as usize;
+            dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
+            // TODO: we treat arbitrary versions as write, this is not totally accurate,
+            // but it should be enough here.
+            dest.write.next = scan_detail_v2.total_versions as usize;
+            dest.total_size = scan_detail_v2.total_versions_size as usize;
+        }
+    }
+    // The worker sends a combined flow. The metrics collector sums write and data.
+    dest.write.flow_stats = read_stats.flow.clone();
+    if let Some(logical_read_bytes) = read_stats.logical_read_bytes {
+        dest.processed_size = logical_read_bytes;
     }
 }
 
@@ -2218,6 +2291,37 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_remote_scan_statistics_uses_optional_read_flow() {
+        let mut exec_details = ExecDetailsV2::default();
+        let scan_detail = exec_details.mut_scan_detail_v2();
+        scan_detail.set_processed_versions(12);
+        scan_detail.set_processed_versions_size(480);
+        scan_detail.set_total_versions(25);
+        scan_detail.set_total_versions_size(1024);
+
+        let mut headers = HeaderMap::new();
+        for (keys, bytes, logical_bytes) in [(0, 0, 480), (6, 223, 961)] {
+            let read_stats = RemoteReadStats::from_headers(&headers);
+            let mut stats = Statistics::default();
+            collect_remote_scan_statistics(Some(&exec_details), &read_stats, &mut stats);
+
+            assert_eq!(stats.write.processed_keys, 12);
+            assert_eq!(stats.processed_size, logical_bytes);
+            assert_eq!(stats.write.next, 25);
+            assert_eq!(stats.total_size, 1024);
+            assert_eq!(stats.write.flow_stats.read_keys, keys);
+            assert_eq!(stats.write.flow_stats.read_bytes, bytes);
+
+            headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+            headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+            headers.insert(
+                COP_LOGICAL_READ_BYTES_HEADER,
+                http::HeaderValue::from_static("961"),
+            );
+        }
+    }
+
+    #[test]
     fn test_remote_offload_without_load_aware_reports_eligibility_reason() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
@@ -2890,7 +2994,9 @@ mod tests {
             }
         }
 
-        const KEYSPACE_ID: u32 = 7;
+        let engine = cloud_server::mock_kv_engine::TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let keyspace_id = snap.get_keyspace_id();
         // One read-pool thread lets the test hold back offloaded decodes.
         let read_pool = crate::read_pool::build_keyspace_fair_read_pool(
             "test-remote-cop-decode-quota",
@@ -2940,7 +3046,7 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let mut server_decode = Box::pin(rpc_pool.codec_handle().dispatch_codec(
-            Some(KEYSPACE_ID + 1),
+            Some(keyspace_id + 1),
             RpcTaskType::ServerDecode,
             None,
             None,
@@ -2953,17 +3059,61 @@ mod tests {
         assert!(server_decode.as_mut().now_or_never().is_none());
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        let small = new_codec(body.len() - 1);
-        let rejected = small
-            .decode(KEYSPACE_ID, None, deadline, body.clone())
+        let small = Arc::new(new_codec(body.len() - 1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig::default())),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        remote_ctx.rpc_codec = Some(Arc::clone(&small));
+        let mut dispatcher = RemoteDagDispatcher::new(
+            Default::default(),
+            snap,
+            vec![],
+            TsSet::Empty,
+            remote_ctx,
+            String::new(),
+            "decode-quota".to_owned(),
+            deadline,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+        headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+        headers.insert(
+            COP_LOGICAL_READ_BYTES_HEADER,
+            http::HeaderValue::from_static("961"),
+        );
+        headers.insert(
+            COP_PROCESS_TIME_NS_HEADER,
+            http::HeaderValue::from_static("1923"),
+        );
+        let rejected = dispatcher
+            .decode_response(RemoteResponse {
+                body: body.clone(),
+                read_stats: RemoteReadStats::from_headers(&headers),
+            })
             .now_or_never();
         assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));
+        let mut stats = Statistics::default();
+        dispatcher.collect_scan_statistics(&mut stats);
+        assert_eq!(stats.write.flow_stats.read_keys, 6);
+        assert_eq!(stats.write.flow_stats.read_bytes, 223);
+        assert_eq!(stats.processed_size, 961);
+        let mut summary = ExecSummary::default();
+        dispatcher.collect_scan_summary(&mut summary);
+        assert_eq!(summary.time_processed_ns, 1923);
         assert_eq!(skipped_for_quota(), skipped_before + 1);
         assert_eq!(small.memory_quota.in_use(), 0);
 
         // Cancel after submission. Only the queued worker can release this body.
         let large = new_codec(body.len());
-        let mut queued = Box::pin(large.decode(KEYSPACE_ID, None, deadline, body.clone()));
+        let mut queued = Box::pin(large.decode(keyspace_id, None, deadline, body.clone()));
         assert!(queued.as_mut().now_or_never().is_none());
         drop(queued);
         assert_eq!(large.memory_quota.in_use(), body.len());
@@ -2976,8 +3126,8 @@ mod tests {
         }
 
         // With execution capacity available, both inline and offloaded decodes succeed.
-        for codec in [&small, &large] {
-            let decoded = block_on(codec.decode(KEYSPACE_ID, None, deadline, body.clone()));
+        for codec in [small.as_ref(), &large] {
+            let decoded = block_on(codec.decode(keyspace_id, None, deadline, body.clone()));
             assert_eq!(decoded.unwrap().unwrap(), response);
         }
         assert_eq!(large.memory_quota.in_use(), 0);

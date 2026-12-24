@@ -350,6 +350,7 @@ impl RaftBatchSystem {
             store_id,
             pd_client,
             self.router.clone(),
+            ctx.readers.clone(),
             ctx.cold_store_liveness.clone(),
             ctx.split_validator.clone(),
             workers.pd_worker.scheduler(),
@@ -3369,18 +3370,8 @@ impl<'a> StoreMsgHandler<'a> {
             let peer_id = peer_fsm.peer_id();
             meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
         }
+        let peer_tag = peer_fsm.peer.tag();
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
-        let task = PdTask::DestroyPeer {
-            region_id,
-            keyspace_id,
-        };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
-            error!(
-                "{}: failed to schedule destroy peer task {:?}",
-                peer_fsm.peer.tag(),
-                e
-            );
-        }
         if let Err(e) = peer_fsm
             .peer
             .destroy(self.ctx.persist.unclassified_writes(), merged_target)
@@ -3389,7 +3380,7 @@ impl<'a> StoreMsgHandler<'a> {
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
-            panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
+            panic!("{} destroy err {:?}", peer_tag, e);
         }
         if let Some(edge) = recovery_dependency {
             self.ctx
@@ -3426,6 +3417,14 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.remove_peer(region_id);
         self.ctx.global.engines.kv.remove_shard(region_id);
         self.ctx.global.destroying.insert(region_id);
+        // Clear PD counters after the local peer and shard have been detached.
+        let task = PdTask::DestroyPeer {
+            region_id,
+            keyspace_id,
+        };
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
+            error!("{}: failed to schedule destroy peer task {:?}", peer_tag, e);
+        }
         self.update_startup_batch_metrics();
         if startup_batch_updated && !self.ctx.startup_batch_state.activation_completed {
             self.maybe_progress_startup_batch(Instant::now());

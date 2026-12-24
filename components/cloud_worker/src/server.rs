@@ -63,7 +63,10 @@ use tikv::{
     coprocessor::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
-        remote_dispatcher::{decode_remote_cop_request, large_topn_paging_size},
+        remote_dispatcher::{
+            COP_LOGICAL_READ_BYTES_HEADER, COP_PROCESS_TIME_NS_HEADER, COP_READ_BYTES_HEADER,
+            COP_READ_KEYS_HEADER, decode_remote_cop_request, large_topn_paging_size,
+        },
     },
     server::status_server::StatusServer,
 };
@@ -1627,10 +1630,32 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         fail::fail_point!("worker_cop_before_encode_response");
+        let scan_process_time_ns = response
+            .get_exec_details_v2()
+            .get_time_detail_v2()
+            .get_process_wall_time_ns();
         match make_coprocessor_response(&response, &ctx.memory_limiter) {
-            Ok(response) => {
+            Ok(mut response) => {
                 if let Some(control) = &control {
                     control.check()?;
+                }
+                if req_type == REQ_TYPE_DAG {
+                    response.headers_mut().insert(
+                        COP_READ_KEYS_HEADER,
+                        HeaderValue::from(result.scan_stats.read_keys),
+                    );
+                    response.headers_mut().insert(
+                        COP_READ_BYTES_HEADER,
+                        HeaderValue::from(result.scan_stats.read_bytes),
+                    );
+                    response.headers_mut().insert(
+                        COP_LOGICAL_READ_BYTES_HEADER,
+                        HeaderValue::from(result.scan_stats.processed_bytes),
+                    );
+                    response.headers_mut().insert(
+                        COP_PROCESS_TIME_NS_HEADER,
+                        HeaderValue::from(scan_process_time_ns),
+                    );
                 }
                 outcome.record_success();
                 Ok(response)

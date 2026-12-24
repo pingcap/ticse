@@ -188,12 +188,18 @@ impl BucketMeta {
         self.sizes.remove(idx);
     }
 
+    /// Counts internal bucket boundaries strictly inside the requested range.
     pub fn span_count(&self, encoded_lower_bound: &[u8], encoded_upper_bound: &[u8]) -> usize {
+        if self.keys.len() <= 2 {
+            return 0;
+        }
         let mut overlap_count = 0;
         let start = 1;
         let end = self.keys.len() - 1;
         for key in &self.keys[start..end] {
-            if encoded_lower_bound <= key.as_slice() && key.as_slice() < encoded_upper_bound {
+            if encoded_lower_bound < key.as_slice()
+                && (encoded_upper_bound.is_empty() || key.as_slice() < encoded_upper_bound)
+            {
                 overlap_count += 1;
             }
         }
@@ -979,5 +985,24 @@ mod tests {
         let bm2 = BucketMeta::from(&meta);
         assert_eq!(bm1.version, bm2.version);
         assert_eq!(bm1.keys, bm2.keys);
+    }
+
+    #[test]
+    fn test_bucket_meta_span_count_handles_unbounded_and_empty_bounds() {
+        let mut bm = BucketMeta::default();
+        assert_eq!(bm.span_count(b"", b""), 0);
+
+        bm.keys = vec![b"a".to_vec(), vec![]];
+        assert_eq!(bm.span_count(b"", b""), 0);
+
+        bm.keys = vec![b"a".to_vec(), b"g".to_vec(), b"p".to_vec(), vec![]];
+        assert_eq!(bm.span_count(b"b", b"k"), 1);
+        assert_eq!(bm.span_count(b"b", b""), 2);
+        assert_eq!(bm.span_count(b"g", b""), 1);
+        assert_eq!(bm.span_count(b"g", b"p"), 0);
+        assert_eq!(bm.span_count(b"", b"p"), 1);
+        assert_eq!(bm.span_count(b"", b""), 2);
+        assert_eq!(bm.span_count(b"g", b"g"), 0);
+        assert_eq!(bm.span_count(b"u", b"b"), 0);
     }
 }

@@ -6,12 +6,12 @@ use std::{marker::PhantomData, sync::Arc};
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
+use raftstore::store::is_load_based_split_enabled;
 use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
 };
-use txn_types::Key;
 
 use super::metrics::*;
 use crate::{coprocessor::*, storage::Statistics};
@@ -82,6 +82,7 @@ pub struct Tracker<E: Engine> {
     pub req_ctx: ReqContext,
 
     req_tag: ReqTag,
+    load_based_split_enabled: bool,
 
     _phantom: PhantomData<fn() -> E>,
 }
@@ -110,9 +111,18 @@ impl<E: Engine> Tracker<E> {
             slow_log_threshold,
             req_ctx,
             req_tag,
+            load_based_split_enabled: is_load_based_split_enabled(),
             buckets: None,
             _phantom: PhantomData,
         }
+    }
+
+    /// Returns the `enable-load-based-split` switch captured when this tracker
+    /// was constructed so resource-tag attachment and query sampling share one
+    /// decision across the request lifetime.
+    #[inline]
+    pub fn load_based_split_enabled(&self) -> bool {
+        self.load_based_split_enabled
     }
 
     pub fn on_scheduled(&mut self) {
@@ -264,6 +274,14 @@ impl<E: Engine> Tracker<E> {
         self.track();
     }
 
+    /// Observes the end-to-end request duration. The histogram's sample count
+    /// is the request count read by Grafana's "Total Requests" panel.
+    fn observe_request_duration(&self, req_lifetime: Duration) {
+        COPR_REQ_HISTOGRAM_STATIC
+            .get(self.req_tag)
+            .observe(time::duration_to_sec(req_lifetime));
+    }
+
     fn track(&mut self) {
         if self.current_stage != TrackerState::AllItemFinished {
             return;
@@ -324,9 +342,7 @@ impl<E: Engine> Tracker<E> {
         }
 
         // req time
-        COPR_REQ_HISTOGRAM_STATIC
-            .get(self.req_tag)
-            .observe(time::duration_to_sec(self.req_lifetime));
+        self.observe_request_duration(self.req_lifetime);
 
         // wait time
         COPR_REQ_WAIT_TIME_STATIC
@@ -373,36 +389,39 @@ impl<E: Engine> Tracker<E> {
         // must not feed PD flow accounting or load-based split sampling.
         // Ported from tikv#15406.
         if is_user_read_req(self.req_tag) {
-            let region_id = self.req_ctx.context.get_region_id();
-            let start_key = Key::from_raw(&self.req_ctx.lower_bound);
-            let end_key = Key::from_raw(&self.req_ctx.upper_bound);
-            let reverse_scan = self.req_ctx.is_desc_scan.unwrap_or_default();
-
-            tls_collect_query(
-                region_id,
-                start_key.as_encoded(),
-                end_key.as_encoded(),
-                reverse_scan,
-            );
-            tls_collect_read_flow(
-                region_id,
-                Some(start_key.as_encoded()),
-                Some(end_key.as_encoded()),
-                &total_storage_stats,
-                self.buckets.as_ref(),
-            );
+            let peer = (&self.req_ctx.context).into();
+            if let Some((start, end)) = self.req_ctx.encoded_key_span() {
+                tls_collect_query(peer, &start, &end, self.load_based_split_enabled);
+                tls_collect_read_flow(
+                    peer,
+                    Some(&start),
+                    Some(&end),
+                    &total_storage_stats,
+                    self.buckets.as_ref(),
+                );
+            } else {
+                tls_collect_query(peer, &[], &[], false);
+                tls_collect_read_flow(peer, None, None, &total_storage_stats, None);
+            }
         }
         self.current_stage = TrackerState::Tracked;
     }
 }
 
 impl<E: Engine> Drop for Tracker<E> {
-    /// `Tracker` may be dropped without even calling `on_begin_all_items`. For
-    /// example, if get snapshot failed. So we fast-forward if some steps
-    /// are missing.
+    /// Fast-forwards tracking for requests that started on the read pool and
+    /// exited early, for example during snapshot acquisition.
     fn drop(&mut self) {
         if self.current_stage == TrackerState::Initialized {
-            self.on_scheduled();
+            // The request was rejected before entering the read pool, for
+            // example by memory quota admission. The normal tracking chain
+            // below never runs, so record the request duration here to keep the
+            // request count and latency histogram accurate. Region load and
+            // flow statistics stay skipped because no data was read.
+            self.req_lifetime = Instant::now() - self.request_begin_at;
+            self.observe_request_duration(self.req_lifetime);
+            self.current_stage = TrackerState::Tracked;
+            return;
         }
         if let TrackerState::Scheduled(_) = self.current_stage {
             self.on_snapshot_finished();
@@ -437,129 +456,150 @@ impl<E: Engine> HeapSize for Tracker<E> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration, vec};
-
-    use kvproto::kvrpcpb;
     use pd_client::BucketMeta;
+    use raftstore::store::{RegionPeerId, util::build_key_range};
     use tikv_kv::BTreeEngine;
+    use tikv_util::codec::bytes::encode_bytes_maybe_empty;
 
-    use super::{ReqContext, ReqTag, TLS_COP_METRICS, TimeStamp, Tracker};
-    use crate::{coprocessor::ReqContextInner, storage::Statistics};
+    use super::*;
+    use crate::coprocessor::tests::req_ctx;
+
+    fn reset_metrics() -> tikv_util::DeferContext<impl FnOnce()> {
+        let clear = || TLS_COP_METRICS.with(|m| m.borrow_mut().clear_for_test());
+        clear();
+        tikv_util::DeferContext::new(clear)
+    }
 
     #[test]
-    fn test_track() {
+    fn test_track_range_and_bucket_accounting() {
+        let _reset = reset_metrics();
+        type Span<'a> = (&'a [u8], &'a [u8]);
+        type Case<'a> = (&'a [Span<'a>], bool, Option<Span<'a>>, Option<[u64; 2]>);
+        let cases: &[Case<'_>] = &[
+            (
+                &[(b"p", b""), (b"x", b"z")],
+                true,
+                Some((b"p", b"")),
+                Some([0, 64]),
+            ),
+            (&[(b"", b"")], true, Some((b"", b"")), Some([64, 0])),
+            (&[(b"b", b"d")], false, None, Some([64, 0])),
+            (&[], true, None, None),
+            (&[(b"z", b"a")], true, None, None),
+            (&[(b"b", b"b")], true, None, None),
+        ];
+        for (index, &(ranges, enabled, expected_span, expected_bytes)) in cases.iter().enumerate() {
+            let region_id = index as u64 + 1;
+            let mut context = kvrpcpb::Context::default();
+            context.set_region_id(region_id);
+            context.mut_peer().set_id(11);
+            let req = req_ctx(context, ranges, true);
+            let mut tracker = Tracker::<BTreeEngine>::new(req, ReqTag::select, Duration::ZERO);
+            tracker.load_based_split_enabled = enabled;
+            tracker.buckets = Some(Arc::new(BucketMeta {
+                region_id,
+                keys: vec![vec![], encode_bytes_maybe_empty(b"m"), vec![]],
+                ..Default::default()
+            }));
+            tracker.total_storage_stats.write.flow_stats.read_keys = 7;
+            tracker.total_storage_stats.write.flow_stats.read_bytes = 64;
+            tracker.on_scheduled();
+            drop(tracker);
+
+            TLS_COP_METRICS.with(|m| {
+                let metrics = m.borrow();
+                let stats = metrics.local_read_stats();
+                let peer = RegionPeerId::new(region_id, 11);
+                let region = &stats.region_infos[&peer];
+                assert_eq!(region.query_stats.get_read_query_num(), 1);
+                assert_eq!((region.flow.read_keys, region.flow.read_bytes), (7, 64));
+                let expected = expected_span.map(|(start, end)| {
+                    let start = encode_bytes_maybe_empty(start);
+                    let end = encode_bytes_maybe_empty(end);
+                    build_key_range(&start, &end, false)
+                });
+                assert_eq!(region.key_ranges.first(), expected.as_ref());
+                assert_eq!(region.key_ranges.len(), usize::from(expected.is_some()));
+                let buckets = &stats.region_buckets;
+                let bytes = buckets.get(&peer).map(|b| b.stats.read_bytes.as_slice());
+                assert_eq!(bytes, expected_bytes.as_ref().map(|bytes| bytes.as_slice()));
+            });
+        }
+    }
+
+    #[test]
+    fn test_drop_initialized_tracker_records_request_duration_without_region_stats() {
+        let _reset = reset_metrics();
         let mut context = kvrpcpb::Context::default();
         context.set_region_id(1);
+        context.mut_peer().set_id(11);
+        let req = req_ctx(context, &[(b"a", b"z")], false);
 
-        let req_ctx: ReqContext = {
-            let mut inner = ReqContextInner::new(
-                context,
-                vec![],
-                Duration::from_secs(0),
-                None,
-                None,
-                TimeStamp::max(),
-                None,
-                None,
-            );
-            inner.lower_bound = vec![
-                116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 67,
-            ];
-            inner.upper_bound = vec![
-                116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 167,
-            ];
-            inner.into()
-        };
-        let mut track: Tracker<BTreeEngine> =
-            Tracker::new(req_ctx, ReqTag::select, Duration::default());
-        let mut bucket = BucketMeta::default();
-        bucket.region_id = 1;
-        bucket.version = 1;
-        bucket.keys = vec![
-            vec![
-                116, 128, 0, 0, 0, 0, 0, 0, 255, 179, 95, 114, 128, 0, 0, 0, 0, 255, 0, 175, 155,
-                0, 0, 0, 0, 0, 250,
-            ],
-            vec![
-                116, 128, 0, 255, 255, 255, 255, 255, 255, 254, 0, 0, 0, 0, 0, 0, 0, 248,
-            ],
-        ];
-        track.buckets = Some(Arc::new(bucket));
+        // Index checksum requests are otherwise unused in the library tests.
+        let req_tag = ReqTag::checksum_index;
+        let local_histogram = COPR_REQ_HISTOGRAM_STATIC.get(req_tag);
+        let histogram = COPR_REQ_HISTOGRAM_VEC.with_label_values(&[req_tag.get_str()]);
+        local_histogram.flush();
+        let before = histogram.get_sample_count();
 
-        let mut stat = Statistics::default();
-        stat.write.flow_stats.read_keys = 10;
-        track.total_storage_stats = stat;
+        // Dropping an `Initialized` tracker models a request rejected by
+        // admission control before it entered the read pool.
+        for tag in [ReqTag::select, req_tag] {
+            let mut tracker = Tracker::<BTreeEngine>::new(req.clone(), tag, Duration::ZERO);
+            tracker.load_based_split_enabled = true;
+            tracker.total_storage_stats.write.flow_stats.read_keys = 5;
+            drop(tracker);
+        }
 
-        track.track();
-        drop(track);
+        local_histogram.flush();
+        assert_eq!(
+            histogram.get_sample_count(),
+            before + 1,
+            "request duration should be observed exactly once",
+        );
         TLS_COP_METRICS.with(|m| {
-            assert_eq!(
-                10,
-                m.borrow()
-                    .local_read_stats()
-                    .region_infos
-                    .get(&1)
-                    .unwrap()
-                    .flow
-                    .read_keys
-            );
-            assert_eq!(
-                vec![10],
-                m.borrow()
-                    .local_read_stats()
-                    .region_buckets
-                    .get(&1)
-                    .unwrap()
-                    .stats
-                    .read_keys
-            );
             let metrics = m.borrow();
-            let region_info = &metrics.local_read_stats().region_infos[&1];
-            assert_eq!(region_info.query_stats.get_read_query_num(), 1);
-            assert!(region_info.key_ranges.is_empty());
-            assert_eq!(region_info.key_ranges.capacity(), 0);
+            assert!(metrics.local_read_stats().is_empty());
+            assert!(metrics.local_scan_details().is_empty());
         });
     }
 
-    // Transient reads such as analyze and checksum must not feed PD flow
-    // accounting or load-based split sampling.
     #[test]
-    fn test_track_skips_read_stats_for_transient_reqs() {
-        for req_tag in [
-            ReqTag::analyze_table,
-            ReqTag::analyze_index,
-            ReqTag::analyze_full_sampling,
-            ReqTag::checksum_table,
-            ReqTag::checksum_index,
+    fn test_drop_tracks_scheduled_reads_only_for_user_requests() {
+        let _reset = reset_metrics();
+        for (region_id, tag, scheduled) in [
+            (1, ReqTag::index, false),
+            (2, ReqTag::analyze_table, true),
+            (3, ReqTag::select, true),
         ] {
             let mut context = kvrpcpb::Context::default();
-            context.set_region_id(1);
-
-            let req_ctx: ReqContext = ReqContextInner::new(
-                context,
-                vec![],
-                Duration::from_secs(0),
-                None,
-                None,
-                TimeStamp::max(),
-                None,
-                None,
-            )
-            .into();
-            let mut track: Tracker<BTreeEngine> =
-                Tracker::new(req_ctx, req_tag, Duration::default());
-
-            let mut stat = Statistics::default();
-            stat.write.flow_stats.read_keys = 10;
-            track.total_storage_stats = stat;
-
-            track.track();
-            drop(track);
+            context.set_region_id(region_id);
+            context.mut_peer().set_id(11);
+            let req = req_ctx(context, &[(b"a", b"z")], false);
+            let mut tracker = Tracker::<BTreeEngine>::new(req, tag, Duration::ZERO);
+            tracker.load_based_split_enabled = true;
+            tracker.total_storage_stats.write.flow_stats.read_keys = 5;
+            if scheduled {
+                tracker.on_scheduled();
+            }
+            drop(tracker);
         }
         TLS_COP_METRICS.with(|m| {
             let metrics = m.borrow();
-            assert!(metrics.local_read_stats().region_infos.is_empty());
-            assert!(metrics.local_read_stats().region_buckets.is_empty());
+            assert!(!metrics.local_scan_details().contains_key(&ReqTag::index));
+            assert!(
+                metrics
+                    .local_scan_details()
+                    .contains_key(&ReqTag::analyze_table)
+            );
+            let stats = metrics.local_read_stats();
+            let peer = RegionPeerId::new(3, 11);
+            assert_eq!(stats.region_infos.len(), 1);
+            assert_eq!(
+                stats.region_infos[&peer].query_stats.get_read_query_num(),
+                1
+            );
+            assert_eq!(stats.region_infos[&peer].flow.read_keys, 5);
         });
     }
 }
