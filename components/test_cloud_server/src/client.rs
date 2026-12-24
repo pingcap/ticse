@@ -847,6 +847,7 @@ impl ClusterClient {
                 }
             }
             info!("{} prewrite {:?}", tag, prewrite_req);
+            fail::fail_point!("client::before_prewrite_rpc");
             let result = kv_client.kv_prewrite(&prewrite_req);
             if let Err(err) = result {
                 errors.push((tag, err.into()));
@@ -1413,6 +1414,7 @@ impl ClusterClient {
         if let Some(region) = self.get_region_from_cache(key) {
             return region;
         }
+        fail::fail_point!("client::before_get_region_from_pd");
         let region: RawRegion = self
             .pd_client
             .get_region(&encode_bytes(key))
