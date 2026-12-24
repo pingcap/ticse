@@ -197,7 +197,9 @@ fn hybrid_selector_rows(shape: &str, prefix_len: usize, row_count: usize) -> Vec
 
 fn assert_hybrid_selector_rows(builder: &SplitColumnsBlockBuilder, rows: &[Vec<u8>]) {
     let mut body = Vec::new();
-    builder.finish_body_into(&mut body).unwrap();
+    builder
+        .finish_body_into(builder.layout, &builder.implicit_selected_ids, &mut body)
+        .unwrap();
     let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
     let mut buffer = RowV2MaterializationBuffer::default();
     for (index, expected) in rows.iter().enumerate() {
@@ -231,7 +233,9 @@ fn assert_prepared_hybrid_body_matches_layout(
     level: i32,
 ) {
     let mut body = Vec::new();
-    builder.finish_body_into(&mut body).unwrap();
+    builder
+        .finish_body_into(builder.layout, &builder.implicit_selected_ids, &mut body)
+        .unwrap();
     assert_eq!(body.len(), builder.estimated_body_size);
     let mut encoded = Vec::new();
     encode_block_body(&body, compression, level, &mut encoded).unwrap();
@@ -294,7 +298,7 @@ fn test_hybrid_selector_preserves_empty_rows_among_column_values() {
 fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
     let rows = hybrid_selector_rows("prefix_sparse_alternating", 8, 128);
     for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
-        let mut comparison = hybrid_selector_builder(&rows);
+        let comparison = hybrid_selector_builder(&rows);
         let (row_size, row_encoded) = comparison
             .encode_layout_candidate(
                 Some(HybridLayout::RowsOnly),
@@ -348,10 +352,141 @@ fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
 }
 
 #[test]
+fn test_columns_only_grouping_candidate_matches_baseline() {
+    fn row(index: usize) -> Vec<u8> {
+        let mut columns = vec![Column::new(1, ScalarValue::Bytes(Some(vec![b'Z'; 64])))];
+        if index < 2 {
+            let mut value = b"abcdefghijklmnop".to_vec();
+            value.extend((0..4080).map(|offset| (offset + index) as u8));
+            columns.push(Column::new(2, ScalarValue::Bytes(Some(value))));
+        }
+        let mut encoded = Vec::new();
+        encoded
+            .write_row(&mut EvalContext::default(), columns)
+            .unwrap();
+        encoded
+    }
+
+    let rows = (0..64).map(row).collect::<Vec<_>>();
+    for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
+        let mut builder = hybrid_selector_builder(&rows);
+        builder
+            .prepare_finish(compression, level, usize::MAX)
+            .unwrap();
+
+        assert!(matches!(builder.layout, Some(HybridLayout::ImplicitMixed)));
+        assert_eq!(builder.implicit_selected_ids, vec![1]);
+        assert_prepared_hybrid_body_matches_layout(&builder, compression, level);
+        assert_hybrid_selector_rows(&builder, &rows);
+
+        let comparison = hybrid_selector_builder(&rows);
+        let (_, empty_ids) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::ColumnsOnly),
+                &[],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        let (_, all_ids) = comparison
+            .encode_layout_candidate(
+                Some(HybridLayout::ColumnsOnly),
+                &[1, 2],
+                compression,
+                level,
+                usize::MAX,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty_ids, all_ids);
+    }
+}
+
+#[test]
+fn test_candidate_evaluation_does_not_mutate_selection_state() {
+    let rows = hybrid_selector_rows("prefix_sparse", 8, 8);
+    let mut builder = hybrid_selector_builder(&rows);
+    builder.set_row_baseline_for_test().unwrap();
+    let initial_layout = builder.layout;
+    let initial_ids = builder.implicit_selected_ids.clone();
+    let initial_prepared = builder.prepared_encoded_body.clone();
+
+    assert!(
+        builder
+            .encode_layout_candidate(initial_layout, &initial_ids, LZ4_COMPRESSION, 0, 0,)
+            .unwrap()
+            .is_none()
+    );
+    assert!(builder.layout == initial_layout);
+    assert_eq!(builder.implicit_selected_ids, initial_ids);
+    assert_eq!(builder.prepared_encoded_body, initial_prepared);
+
+    builder
+        .encode_layout_candidate(initial_layout, &initial_ids, LZ4_COMPRESSION, 0, usize::MAX)
+        .unwrap()
+        .unwrap();
+    assert!(builder.layout == initial_layout);
+    assert_eq!(builder.implicit_selected_ids, initial_ids);
+    assert_eq!(builder.prepared_encoded_body, initial_prepared);
+}
+
+#[test]
+fn test_first_dictionary_repeat_reuses_projected_overlap() {
+    fn apply_value(stats: &mut ColumnSizeStats, value: &[u8]) {
+        let cell = CellSpan {
+            id: 1,
+            state: CellState::Value,
+            value_start: 0,
+            value_len: u32::try_from(value.len()).unwrap(),
+        };
+        let projected = stats.projected(Some((&cell, value))).unwrap();
+        stats.apply_projected(&cell, value, projected).unwrap();
+    }
+
+    let mut stats = ColumnSizeStats::default();
+    apply_value(&mut stats, b"prefix-alpha");
+    apply_value(&mut stats, b"prefix-beta");
+
+    let projected = stats
+        .projected(Some((
+            &CellSpan {
+                id: 1,
+                state: CellState::Value,
+                value_start: 0,
+                value_len: 12,
+            },
+            b"prefix-alpha",
+        )))
+        .unwrap();
+    assert!(projected.dictionary_enabled);
+    let expected_overlap = projected.dictionary_overlap;
+    stats
+        .apply_projected(
+            &CellSpan {
+                id: 1,
+                state: CellState::Value,
+                value_start: 0,
+                value_len: 12,
+            },
+            b"prefix-alpha",
+            projected,
+        )
+        .unwrap();
+
+    assert!(stats.distinct_values.is_repeated());
+    assert_eq!(stats.dictionary_overlap, expected_overlap);
+
+    apply_value(&mut stats, b"prefix-gamma");
+    assert!(stats.dictionary_overlap >= expected_overlap);
+}
+
+#[test]
 fn test_hybrid_selector_preserves_winner_when_grouping_exceeds_size_limit() {
     let rows = hybrid_selector_rows("prefix_sparse_alternating", 8, 128);
     for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
-        let mut comparison = hybrid_selector_builder(&rows);
+        let comparison = hybrid_selector_builder(&rows);
         let (row_size, row_encoded) = comparison
             .encode_layout_candidate(
                 Some(HybridLayout::RowsOnly),
@@ -405,7 +540,7 @@ fn test_hybrid_selector_preserves_winner_without_sufficient_compression_gain() {
         assert!(!grouping.is_empty());
         assert!(!matches!(initial_layout, Some(HybridLayout::ColumnsOnly)));
 
-        let mut comparison = hybrid_selector_builder(&rows);
+        let comparison = hybrid_selector_builder(&rows);
         let (_, baseline_encoded) = comparison
             .encode_layout_candidate(initial_layout, &[], compression, level, usize::MAX)
             .unwrap()
