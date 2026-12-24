@@ -13,7 +13,10 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{RaftKv, TikvServer, setup::is_kubernetes_environment};
+use cloud_server::{
+    RaftKv, TikvServer,
+    setup::{CommandLineOverrides, is_kubernetes_environment},
+};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -268,7 +271,14 @@ impl ServerCluster {
                 .build(),
         );
 
-        let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
+        let mut server = TikvServer::setup(
+            config,
+            self.security_mgr.clone(),
+            env,
+            pd_client,
+            dfs,
+            CommandLineOverrides::default(),
+        );
         if let Some(ref mut hook) = self.before_run_server {
             hook(node_id, &mut server)
         }
