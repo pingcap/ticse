@@ -215,7 +215,15 @@ impl PdMocker for Service {
             replication_status,
             bucket_meta,
         )) {
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(queued) = self
+                    .inner
+                    .take_region_heartbeat_response(req.get_leader().get_store_id())
+                {
+                    resp = queued;
+                    resp.set_header(self.header());
+                }
+            }
             Err(e) => {
                 set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
             }

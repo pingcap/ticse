@@ -2023,6 +2023,168 @@ mod tests {
     }
 
     #[test]
+    fn test_write_origin_for_each_transaction_encoder() {
+        use rlog::CustomRaftLogType as Log;
+
+        let key = || Key::from_raw(b"row");
+        let put = |kind| {
+            Modify::Put(
+                CF_LOCK,
+                key(),
+                txn_types::Lock::new(
+                    kind,
+                    b"row".to_vec(),
+                    10.into(),
+                    100,
+                    None,
+                    10.into(),
+                    1,
+                    11.into(),
+                )
+                .to_bytes(),
+            )
+        };
+        let version = |kind| {
+            Modify::Put(
+                CF_WRITE,
+                key().append_ts(10.into()),
+                Write::new(kind, 10.into(), None).as_ref().to_bytes(),
+            )
+        };
+        for (kind, change, expected) in [
+            (ReqType::Prewrite, put(LockType::Put), Log::Prewrite),
+            (ReqType::Commit, version(WriteType::Lock), Log::Commit),
+            (
+                ReqType::PessimisticLock,
+                put(LockType::Pessimistic),
+                Log::PessimisticLock,
+            ),
+            (
+                ReqType::PessimisticRollback,
+                Modify::Delete(CF_LOCK, key()),
+                Log::PessimisticRollback,
+            ),
+            (
+                ReqType::CheckTxnStatus,
+                Modify::Delete(CF_LOCK, key()),
+                Log::PessimisticRollback,
+            ),
+            (
+                ReqType::CheckSecondaryLocks,
+                version(WriteType::Rollback),
+                Log::Rollback,
+            ),
+            (
+                ReqType::Rollback,
+                version(WriteType::Rollback),
+                Log::Rollback,
+            ),
+            (
+                ReqType::ResolveLock,
+                Modify::Delete(CF_LOCK, key()),
+                Log::ResolveLock,
+            ),
+            (ReqType::Heartbeat, put(LockType::Put), Log::Prewrite),
+        ] {
+            let mut data = WriteData::from_modifies(vec![change.clone()]);
+            data.set_req_type(kind.clone());
+            let mut flashback = WriteData::from_modifies(vec![change]);
+            flashback.set_req_type(kind.clone());
+            flashback.extra.for_flashback = true;
+            let EncodedWrite::InlineMvcc(req) = encode_write(&mut data) else {
+                panic!("unexpected barrier for {:?}", kind);
+            };
+            let EncodedWrite::Ordered(ordered) = encode_write(&mut flashback) else {
+                panic!("missing flashback barrier for {:?}", kind);
+            };
+            assert_eq!(req, ordered);
+            assert_eq!(
+                rlog::CustomRaftLog::new_from_data(req.get_data()).get_type(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "modifies:")]
+    fn test_noop_cannot_encode_nonempty_write() {
+        let mut data = WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"k"))]);
+        data.set_req_type(ReqType::Noop);
+        let _ = encode_write(&mut data);
+    }
+
+    #[test]
+    fn test_versioned_transactions_preserve_one_pc_and_rollback_logs() {
+        use tikv::storage::mvcc::MvccTxn;
+
+        for raw_key in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+            for delete_lock in [false, true] {
+                // 1PC must still match the unversioned lock key and preserve the
+                // data/extra-CF distinction for Put, Delete, and Lock records.
+                for write_type in [WriteType::Put, WriteType::Delete, WriteType::Lock] {
+                    let key = Key::from_raw(raw_key);
+                    let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                    let value = if write_type == WriteType::Put {
+                        b"value".as_slice()
+                    } else {
+                        b""
+                    };
+                    txn.put_write(
+                        key.clone(),
+                        TimeStamp::max(),
+                        Write::new(write_type, 10.into(), Some(value.to_vec()))
+                            .as_ref()
+                            .to_bytes(),
+                    );
+                    if delete_lock {
+                        txn.unlock_key(key, true, TimeStamp::max());
+                    }
+                    let mut data = WriteData::from_modifies(txn.into_modifies());
+                    data.extra.one_pc = true;
+                    let EncodedWrite::InlineMvcc(actual) = encode_write(&mut data) else {
+                        panic!("expected inline transaction");
+                    };
+                    let mut expected = CustomBuilder::new();
+                    expected.set_type(rlog::CustomRaftLogType::OnePc);
+                    expected.append_one_pc(
+                        raw_key,
+                        value,
+                        write_type == WriteType::Lock,
+                        delete_lock,
+                        10,
+                        u64::MAX,
+                    );
+                    assert_eq!(actual.get_data(), expected.build().get_data());
+                }
+
+                // Rollback writes carry start_ts as their version. The suffix
+                // must not affect whether the lock deletion matches this key.
+                let key = Key::from_raw(raw_key);
+                let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                txn.put_write(
+                    key.clone(),
+                    10.into(),
+                    Write::new(WriteType::Rollback, 10.into(), None)
+                        .as_ref()
+                        .to_bytes(),
+                );
+                if delete_lock {
+                    txn.unlock_key(key, false, TimeStamp::zero());
+                }
+                let mut data = WriteData::from_modifies(txn.into_modifies());
+                data.set_req_type(ReqType::Rollback);
+                let EncodedWrite::InlineMvcc(actual) = encode_write(&mut data) else {
+                    panic!("expected inline transaction");
+                };
+                let mut expected = CustomBuilder::new();
+                expected.set_type(rlog::CustomRaftLogType::Rollback);
+                expected.append_rollback(raw_key, 10, delete_lock);
+                assert_eq!(actual.get_data(), expected.build().get_data());
+            }
+        }
+    }
+
+    #[test]
     fn test_normal_commit_uses_legacy_commit_log() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Put(
@@ -2224,6 +2386,24 @@ mod tests {
         assert_eq!(log.get_type(), rlog::CustomRaftLogType::TxnFileRef);
         assert_eq!(log.get_txn_file_ref().unwrap(), txn_file_ref);
         assert!(data.txn_file.is_none());
+    }
+
+    #[test]
+    fn test_flashback_write_keeps_inline_payload_ordered() {
+        let write = |for_flashback| {
+            let mut data =
+                WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
+            data.set_req_type(ReqType::ResolveLock);
+            data.extra.for_flashback = for_flashback;
+            data
+        };
+        let EncodedWrite::InlineMvcc(ordinary) = encode_write(&mut write(false)) else {
+            panic!("ordinary ResolveLock should allow independent persistence");
+        };
+        let EncodedWrite::Ordered(flashback) = encode_write(&mut write(true)) else {
+            panic!("flashback must use ordered persistence");
+        };
+        assert_eq!(flashback, ordinary);
     }
 
     #[test]

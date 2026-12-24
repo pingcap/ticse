@@ -1512,6 +1512,23 @@ impl TestPdClient {
         self.cluster.wl().enable_peer_count_check = false;
     }
 
+    /// Takes a queued operator response for a store using the mock RPC server.
+    /// In-process clients consume the same queue through their heartbeat
+    /// stream.
+    pub fn take_region_heartbeat_response(
+        &self,
+        store_id: u64,
+    ) -> Option<pdpb::RegionHeartbeatResponse> {
+        self.cluster
+            .wl()
+            .stores
+            .get_mut(&store_id)?
+            .receiver
+            .as_mut()?
+            .try_recv()
+            .ok()
+    }
+
     pub fn enable_default_operator(&self) {
         self.cluster.wl().enable_peer_count_check = true;
     }

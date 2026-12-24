@@ -849,9 +849,10 @@ impl PeerStorage {
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, ctx: &mut RaftContext) {
-        if entries.is_empty() {
+        let Some(last_entry) = entries.last() else {
+            debug_assert!(false, "empty Ready must bypass append");
             return;
-        }
+        };
         for e in &entries {
             if super::peer::independent_maintenance_entry(
                 e,
@@ -881,7 +882,6 @@ impl PeerStorage {
                 );
             }
         }
-        let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();
         self.last_term = last_entry.get_term();
     }

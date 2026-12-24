@@ -286,6 +286,8 @@ pub(crate) fn check_wal_header(
 }
 
 pub(crate) struct WalWriter {
+    #[cfg(feature = "testexport")]
+    pub(crate) waiting_for_rotation: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) dir: PathBuf,
     pub(crate) version: Version,
     pub(crate) epoch_id: u32,
@@ -324,6 +326,8 @@ impl WalWriter {
         let epoch_rotate_len = cfg.epoch_rotate_len;
         let max_batch_size = cfg.max_batch_size.0 as usize;
         Self {
+            #[cfg(feature = "testexport")]
+            waiting_for_rotation: Default::default(),
             dir: dir.to_path_buf(),
             version,
             epoch_id: 0,
@@ -427,12 +431,16 @@ impl WalWriter {
         let mut throttle_sleep = Duration::ZERO;
         if self.should_rotate(request_rotate) {
             while !self.safe_to_rotate() {
+                #[cfg(feature = "testexport")]
+                self.waiting_for_rotation.store(true, Ordering::Release);
                 let throttle_once_duration = Duration::from_secs(1);
                 std::thread::sleep(throttle_once_duration);
                 throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
             }
             if !throttle_sleep.is_zero() {
+                #[cfg(feature = "testexport")]
+                self.waiting_for_rotation.store(false, Ordering::Release);
                 RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(throttle_sleep.as_secs_f64());
             }
             self.rotate()?;
@@ -450,6 +458,12 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
+        #[cfg(feature = "failpoints")]
+        if self.writer_type == WriterType::Sync {
+            fail::fail_point!("rfengine::sync_write_error", |_| Err(
+                std::io::Error::other("injected synchronous WAL write failure").into()
+            ));
+        }
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
@@ -744,7 +758,11 @@ impl DoubleWriter {
                 .truncate(false)
                 .write(true)
                 .open(slower_file_path)?;
+            fail::fail_point!("rfengine::before_repair_write");
             slower_file.write_all_at(&delta_buf, slower_file_off)?;
+            fail::fail_point!("rfengine::before_repair_sync", |_| Err(
+                std::io::Error::other("injected WAL repair sync failure").into()
+            ));
             slower_file.sync_data()?;
         }
         Ok(())
@@ -961,15 +979,17 @@ mod tests {
             vec![sync_wal_path.as_path(), wal_secondary_path.as_path()]
         );
         prepare_rfengine(&engine);
-        // Drain pending compaction before stopping the worker so `compacted_epoch`
-        // starts at `epoch - 1` and subsequent uncompacted writes stay below
-        // `epoch_rotate_len`, avoiding a rotation deadlock while still covering
-        // two writers across different epochs.
+        // Drain the sealed setup epochs before freezing compaction. Otherwise
+        // the tail can exhaust the WAL ring while waiting for the stopped worker.
+        let (setup_epoch, _) = get_epoch_file_off(&engine);
         engine.stop_worker(false);
-        let mut rnd = rand::thread_rng();
-        prepare_rfengine_with_idx(&engine, 261, 261 + rnd.gen_range(0..60));
-        let (epoch, file_off) = get_epoch_file_off(&engine);
         let manifest_epoch = engine.compacted_epoch.load(SeqCst);
+        assert_eq!(manifest_epoch + 1, setup_epoch);
+        // Retain several uncompacted epochs so a stale copy can lag across a rotation.
+        prepare_rfengine_with_idx(&engine, 261, 340);
+        let (epoch, file_off) = get_epoch_file_off(&engine);
+        assert!(epoch > setup_epoch);
+        let mut rnd = rand::thread_rng();
         info!(
             "manifest_epoch: {}, current_epoch: {}, file_off: {}",
             manifest_epoch, epoch, file_off
@@ -1035,6 +1055,41 @@ mod tests {
             let new_stats = engine.get_engine_stats();
             assert_eq!(new_stats.total_num_logs, engine_stats.total_num_logs);
         }
+    }
+
+    #[test]
+    fn test_persist_write_error_preserves_durable_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config::new(512 * 1024);
+        let open = || RfEngine::open(root.path(), &cfg, None, None).unwrap();
+        let engine = open();
+        let batch = |value: &[u8]| {
+            let mut wb = WriteBatch::new();
+            wb.set_state(10, 100, 42, b"state", value);
+            wb
+        };
+        engine.write(batch(b"acknowledged")).unwrap();
+        let before = engine.get_epoch_offset();
+        {
+            let mut writer = engine.writer.lock().unwrap();
+            let super::WalWriterExt::SingleWriter(w) = &mut *writer else {
+                panic!("expected a single WAL");
+            };
+            // Exercise write_all_at on a real read-only descriptor.
+            let path = wal_file_name(&w.dir, w.epoch_id, w.epoch_rotate_len);
+            w.fd = Some(std::fs::File::open(path).unwrap());
+        }
+        assert!(matches!(
+            engine.persist(batch(b"failed")),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(engine.get_epoch_offset(), before);
+        drop(engine);
+        let reopened = open();
+        assert_eq!(
+            reopened.get_state(10, b"state").unwrap().as_ref(),
+            b"acknowledged"
+        );
     }
 
     #[test]

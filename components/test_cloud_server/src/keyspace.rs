@@ -116,6 +116,17 @@ impl KeyspaceManagerCore {
         self.random.lock().unwrap().zipf_choose(rng)
     }
 
+    /// Remove the name and ID from the mock PD directory after the stores
+    /// have processed DestroyRange. Never recycle a retired numeric ID.
+    pub fn retire_keyspace(&self, keyspace_id: u32) {
+        assert!(self.keyspaces.remove(&keyspace_id).is_some());
+        self.ref_stores.ref_stores.remove(&keyspace_id);
+        let mut random = self.random.lock().unwrap();
+        random.shuffle_keyspace_ids.retain(|id| *id != keyspace_id);
+        let len = random.shuffle_keyspace_ids.len();
+        random.zipf = (len != 0).then(|| zipf::ZipfDistribution::new(len, 1.03).unwrap());
+    }
+
     pub fn new_keyspace_id(&self, delta: u32) -> u32 {
         assert!(delta > 0);
         self.max_keyspace_id
