@@ -1,7 +1,12 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIKV_VERSION
+<<<<<<< HEAD
 ARG TIFLASH_VERSION=release-nextgen-202609
+=======
+ARG TIFLASH_VERSION=master-nextgen
+ARG NEXTGEN_VERSION=master-nextgen
+>>>>>>> f59590465e (random-test: support Next-Gen upgrade and downgrade (#7540))
 
 # https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
 # Based on Rocky Linux 9
@@ -9,6 +14,8 @@ ARG BASE_IMG=ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} AS tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} AS pd
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} AS tidb-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} AS pd-nextgen
 FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:${TIKV_VERSION} AS tikv-server
 FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} AS tiflash
 FROM hub.pingcap.net/kvaas/go-tpc:small-size AS go-tpc
@@ -27,6 +34,8 @@ RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
+COPY --from=tidb-nextgen /tidb-server /tidb-server-nextgen
+COPY --from=pd-nextgen /pd-server /pd-server-nextgen
 COPY --from=tikv-server /tikv-server /tikv-server
 COPY --from=tikv-server /tikv-worker /tikv-worker
 COPY --from=tiflash /tiflash /tiflash
@@ -36,6 +45,8 @@ COPY --from=mc /usr/bin/mc /usr/bin/mc
 
 ENV TIDB_BIN=/tidb-server
 ENV PD_BIN=/pd-server
+ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
+ENV PD_NEXTGEN_BIN=/pd-server-nextgen
 ENV TIKV_SERVER_BIN=/tikv-server
 ENV TIKV_WORKER_BIN=/tikv-worker
 ENV TIFLASH_BIN=/tiflash/tiflash
