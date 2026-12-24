@@ -1794,21 +1794,36 @@ impl Engine {
         runner.run();
     }
 
+    #[cfg(test)]
     pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+        self.compact_inner(shard).await.0
+    }
+
+    async fn compact_inner(
+        &self,
+        shard: Arc<Shard>,
+    ) -> (Option<Result<pb::ChangeSet>>, Option<(i64, u64)>) {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag;
                 "active" => shard.is_active(),
                 "initial_flushed" => shard.get_initial_flushed(),
             );
-            return None;
+            return (None, None);
         }
         fail_point!("before_kvengine_compact");
         shard.set_compacting(true);
-        fail_point!("kvengine_compact", |_| Some(Err(
-            FallbackLocalCompactorDisabled
-        )));
-        match shard.get_compaction_priority() {
+        let priority = shard.get_compaction_priority();
+        let gc_data = matches!(priority, Some(CompactionPriority::ColumnarL2Gc { .. }))
+            .then(|| shard.get_data());
+        let columnar_gc_schema = gc_data
+            .as_ref()
+            .and_then(|data| data.schema_file_id().map(|id| (data.schema_version, id)));
+        fail_point!("kvengine_compact", |_| (
+            Some(Err(FallbackLocalCompactorDisabled)),
+            columnar_gc_schema,
+        ));
+        let result = match priority {
             Some(CompactionPriority::L0 {
                 file_candidate,
                 size_triggered,
@@ -1887,6 +1902,21 @@ impl Engine {
                     .inc();
                 self.trigger_columnar_l1_compaction(&shard).await
             }
+            Some(CompactionPriority::ColumnarL2Gc { schema_version }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L2_GC])
+                    .inc();
+                let mut result = self
+                    .trigger_columnar_major_compaction_from_col(&shard, schema_version, gc_data)
+                    .await;
+                if let Some(Ok(cs)) = &mut result {
+                    // The level-2 worker marks every rewrite as manual. A GC result
+                    // must never acknowledge a concurrent manual request.
+                    cs.mut_columnar_compaction()
+                        .set_is_manual_major_compaction(false);
+                }
+                result
+            }
             Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
@@ -1897,7 +1927,7 @@ impl Engine {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
-                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
+                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version, None)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1968,7 +1998,8 @@ impl Engine {
                 shard.set_compacting(false);
                 None
             }
-        }
+        };
+        (result, columnar_gc_schema)
     }
 
     pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
@@ -4225,13 +4256,15 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) async fn trigger_columnar_major_compaction_from_col(
+    async fn trigger_columnar_major_compaction_from_col(
         &self,
         shard: &Shard,
         schema_version: i64,
+        gc_data: Option<ShardData>,
     ) -> Option<Result<pb::ChangeSet>> {
         let mut req = self.new_compact_request_with_shard(shard);
-        let data = shard.get_data();
+        let l2_only = gc_data.is_some();
+        let data = gc_data.unwrap_or_else(|| shard.get_data());
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
                 "{} trigger_columnar_major_compaction_from_col: disabled or no schema, skip",
@@ -4258,25 +4291,26 @@ impl Engine {
             schema_version
         );
         let mut snap_version = data.col_levels.l2_snap_version;
+        if l2_only && !shard.needs_columnar_l2_gc(&data, req.gc_safe_point) {
+            return None;
+        }
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
-        let vec_index_version = data
-            .vector_indexes
-            .iter()
-            .min_by_key(|v| v.snap_version())
-            .map(|v| v.snap_version())
-            .unwrap_or(SnapVersion::zero());
-        let fts_snap_version = data.fts_levels.l0_snap_version;
+        let (vec_ver, fts_ver) = if l2_only {
+            (SnapVersion::zero(), SnapVersion::zero())
+        } else {
+            data.upper_columnar_selectable_watermarks()
+        };
         for (level, files) in data.col_levels.levels.iter().enumerate() {
+            if l2_only && level != 2 {
+                continue;
+            }
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
-                    // Keep the columnar file if has not converted to vector index.
-                    if vec_index_version > SnapVersion::zero() && vec_index_version < version {
-                        continue;
-                    }
-                    // Keep the columnar file if has not converted to FTS index.
-                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
+                    if !crate::shard::ShardDataCore::is_upper_columnar_file_selectable(
+                        version, vec_ver, fts_ver,
+                    ) {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -4295,16 +4329,22 @@ impl Engine {
             return None;
         }
         let num_col_files = all_columnar_ids.len();
+        let metrics_type = if l2_only {
+            shard.record_max_used_gc_safe_point(req.gc_safe_point.into());
+            COMPACTION_TYPE_COLUMNAR_L2_GC
+        } else {
+            COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL
+        };
         let columnar_compaction = ColumnarCompaction {
             level: 2,
-            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
+            gc_safe_point: req.gc_safe_point,
             snap_version,
             source_row_files: vec![],
             source_columnar_files: all_columnar_ids,
             schema_file_id,
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
-            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL.to_string(),
+            metrics_type: metrics_type.to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
@@ -4315,7 +4355,24 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        Some(self.comp_client.compact(req).await)
+        let result = self.comp_client.compact(req).await;
+        if l2_only {
+            if let Ok(cs) = &result {
+                let cur = shard.get_data();
+                if cur.schema_version != schema_version
+                    || cur.schema_file_id() != Some(schema_file_id)
+                    || cur.columnar_table_ids != data.columnar_table_ids
+                    || !shard.matches_columnar_gc(
+                        None,
+                        cs.get_columnar_compaction(),
+                        self.get_gc_safe_point(shard.keyspace_id).into_inner(),
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+        Some(result)
     }
 
     pub(crate) async fn trigger_columnar_l0_compaction(
@@ -4768,6 +4825,9 @@ pub(crate) enum CompactionPriority {
     ColumnarL1 {
         score: f64,
     },
+    ColumnarL2Gc {
+        schema_version: i64,
+    },
     ColumnarMajor {
         table_ids_to_add: Vec<i64>,
         table_ids_to_clear: Vec<i64>,
@@ -4825,6 +4885,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
+            CompactionPriority::ColumnarL2Gc { .. } => 0.0,
             CompactionPriority::ColumnarMajor { .. } => 1.5,
             CompactionPriority::ColumnarClear => f64::MAX,
             CompactionPriority::UpdateVectorIndex { score, .. } => *score,
@@ -4851,6 +4912,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
+            CompactionPriority::ColumnarL2Gc { .. } => 2,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -4877,6 +4939,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
+            CompactionPriority::ColumnarL2Gc { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -6696,6 +6759,7 @@ const COMPACTION_TYPE_L0_TO_COLUMNAR: &str = "l0_to_columnar";
 const COMPACTION_TYPE_COLUMNAR_L0: &str = "columnar_l0";
 const COMPACTION_TYPE_COLUMNAR_L1: &str = "columnar_l1";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL: &str = "columnar_major_from_col";
+const COMPACTION_TYPE_COLUMNAR_L2_GC: &str = "columnar_l2_gc";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST: &str = "columnar_major_from_sst";
 const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
 const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";
@@ -9206,7 +9270,11 @@ pub(crate) enum CompactMsg {
 
 #[derive(Debug)]
 pub(crate) enum CompactionOutcome {
-    Completed(Option<Result<pb::ChangeSet>>),
+    Completed {
+        result: Option<Result<pb::ChangeSet>>,
+        // The published priority may change while the worker is running.
+        columnar_gc_schema: Option<(i64, u64)>,
+    },
     Aborted,
 }
 
@@ -9236,10 +9304,13 @@ async fn run_compaction_attempt(
     mut finish: FinishGuard,
 ) {
     tikv_util::set_current_region(shard.id);
-    let result = BACKGROUND_COMPACTION
-        .scope(destination, engine.compact(shard))
+    let (result, columnar_gc_schema) = BACKGROUND_COMPACTION
+        .scope(destination, engine.compact_inner(shard))
         .await;
-    finish.outcome = CompactionOutcome::Completed(result);
+    finish.outcome = CompactionOutcome::Completed {
+        result,
+        columnar_gc_schema,
+    };
 }
 
 struct RunningCompaction {
@@ -9471,8 +9542,6 @@ impl CompactRunner {
     }
 
     fn compaction_finished(&mut self, id_ver: IdVer, task_id: u64, outcome: CompactionOutcome) {
-        use CompactionOutcome::{Aborted, Completed};
-
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         let obsolete = match self.running.get(&id_ver) {
             Some(running) if running.task_id == task_id => running.obsolete,
@@ -9501,15 +9570,29 @@ impl CompactRunner {
             return;
         }
 
-        let need_reset_compacting = match outcome {
-            Aborted => {
-                ENGINE_COMPACTION_RESULT_COUNTER
-                    .with_label_values(&["failure"])
-                    .inc();
-                warn!("shard {} compaction worker exited without a result", tag);
-                true
+        let CompactionOutcome::Completed {
+            result,
+            columnar_gc_schema,
+        } = outcome
+        else {
+            ENGINE_COMPACTION_RESULT_COUNTER
+                .with_label_values(&["failure"])
+                .inc();
+            warn!("shard {} compaction worker exited without a result", tag);
+            if let Some(shard) = shard {
+                let mut priority = shard.compaction_priority.wl();
+                if matches!(*priority, Some(CompactionPriority::ColumnarL2Gc { .. })) {
+                    *priority = None;
+                }
+                shard.set_compacting(false);
             }
-            Completed(Some(Ok(resp))) => {
+            self.schedule_pending_compaction();
+            return;
+        };
+        let is_columnar_l2_gc = columnar_gc_schema.is_some();
+        let mut need_refresh = false;
+        let need_reset_compacting = match result {
+            Some(Ok(resp)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
@@ -9524,68 +9607,89 @@ impl CompactRunner {
                     }
                 }
                 self.notified.insert(id_ver);
-                self.engine.handle_compact_response(resp);
+                // A rejection can send Applied as soon as the peer sees the result.
+                if let Some((version, file_id)) = columnar_gc_schema {
+                    let shard = shard.as_ref().unwrap();
+                    shard.set_pending_columnar_gc(Some((task_id, version, file_id)));
+                    self.engine
+                        .meta_change_listener
+                        .on_columnar_gc(resp, task_id);
+                } else {
+                    self.engine.handle_compact_response(resp);
+                }
                 false
             }
-            Completed(Some(Err(RemoteCompactorUnavailable))) => {
+            Some(Err(RemoteCompactorUnavailable)) => {
                 self.enqueue(id_ver);
                 true
             }
-            Completed(Some(Err(FallbackLocalCompactorDisabled))) => {
+            Some(Err(FallbackLocalCompactorDisabled)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["local_compaction_disabled"])
                     .inc();
                 error!("shard {} local compaction fallback is disabled", tag);
+                need_refresh = is_columnar_l2_gc;
                 true
             }
-            Completed(Some(Err(CompactionNotRetryable(e)))) => {
+            Some(Err(CompactionNotRetryable(e))) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["not_retryable"])
                     .inc();
                 error!("shard {} compaction failed {}, not retryable", tag, e);
+                need_refresh = is_columnar_l2_gc;
                 true
             }
-            Completed(Some(Err(TableError(table::Error::SchemaOutOfDate(info))))) => {
+            Some(Err(TableError(table::Error::SchemaOutOfDate(info)))) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["schema_out_of_date"])
                     .inc();
                 error!("shard {} decode row to columnar failed {}", tag, info);
                 if info.schema_ver > 0 {
-                    if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if let Some(shard) = &shard {
                         shard.set_outdated_schema_ver(info.schema_ver);
-                        self.engine.refresh_shard_states(&shard);
                     }
                 }
+                need_refresh = info.schema_ver > 0 || is_columnar_l2_gc;
                 true
             }
-            Completed(Some(Err(e))) => {
+            Some(Err(e)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["failure"])
                     .inc();
-                error!("shard {} compaction failed {}, retrying", tag, e);
-                if self.local_limit.is_some() {
-                    self.enqueue(id_ver);
+                if is_columnar_l2_gc {
+                    warn!(
+                        "shard {} columnar L2 GC failed {}, retry on next GC tick",
+                        tag, e
+                    );
+                    need_refresh = true;
                     true
                 } else {
-                    self.compact(id_ver);
-                    false
+                    error!("shard {} compaction failed {}, retrying", tag, e);
+                    if self.local_limit.is_some() {
+                        self.enqueue(id_ver);
+                        true
+                    } else {
+                        self.compact(id_ver);
+                        false
+                    }
                 }
             }
-            Completed(None) => {
+            None => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["empty"])
                     .inc();
                 info!("shard {} got empty compaction result", tag);
                 // The compaction result can be none under complex situations. To avoid
                 // compaction not making progress, we trigger it actively.
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    self.engine.refresh_shard_states(&shard);
-                }
+                need_refresh = true;
                 true
             }
         };
-        if need_reset_compacting {
-            if let Some(shard) = shard {
+        if let Some(shard) = shard {
+            if need_refresh {
+                self.engine.refresh_shard_states(&shard);
+            }
+            if need_reset_compacting {
                 shard.set_compacting(false);
             }
         }
@@ -9740,7 +9844,7 @@ mod tests {
     use tidb_query_datatype::FieldTypeTp;
     use tikv_util::config::ReadableSize;
 
-    use super::{CompactionOutcome::Completed, *};
+    use super::*;
     use crate::{
         compaction::prefetch::{metrics_test_lock, new_segment_fetcher_for_test, open_inputs},
         dfs::InMemFs,
@@ -9754,6 +9858,13 @@ mod tests {
             },
         },
     };
+
+    fn completed(result: Option<Result<pb::ChangeSet>>) -> CompactionOutcome {
+        CompactionOutcome::Completed {
+            result,
+            columnar_gc_schema: None,
+        }
+    }
 
     fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {
         let mut field = FullTextIndexFieldDef::new();
@@ -10075,11 +10186,11 @@ mod tests {
 
         // The old worker can set this flag after the shard's activity changes.
         shard.set_compacting(true);
-        runner.compaction_finished(id_ver, 1, Completed(None));
+        runner.compaction_finished(id_ver, 1, completed(None));
         assert!(runner.is_full());
         assert!(shard.is_compacting());
 
-        runner.compaction_finished(id_ver, task_id, Completed(Some(Ok(pb::ChangeSet::new()))));
+        runner.compaction_finished(id_ver, task_id, completed(Some(Ok(pb::ChangeSet::new()))));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
@@ -10109,7 +10220,7 @@ mod tests {
         // Like a concurrent flush, publish work independently of Finish.
         // Refreshing the empty shard would erase this file-GC candidate.
         assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
-        runner.compaction_finished(id_ver, 1, Completed(None));
+        runner.compaction_finished(id_ver, 1, completed(None));
         assert!(matches!(
             shard.get_compaction_priority(),
             Some(CompactionPriority::L0 {
@@ -10148,7 +10259,7 @@ mod tests {
         let mut result = pb::ChangeSet::new();
         result.set_shard_id(id_ver.id);
         result.set_shard_ver(id_ver.ver);
-        runner.compaction_finished(id_ver, 1, Completed(Some(Ok(result))));
+        runner.compaction_finished(id_ver, 1, completed(Some(Ok(result))));
 
         assert!(!runner.is_full());
         assert!(!runner.notified.contains(&id_ver));
@@ -10170,6 +10281,8 @@ mod tests {
         let task_id = 1;
 
         shard.set_compacting(true);
+        *shard.compaction_priority.wl() =
+            Some(CompactionPriority::ColumnarL2Gc { schema_version: 1 });
         runner.running.insert(
             id_ver,
             RunningCompaction {
@@ -10218,6 +10331,49 @@ mod tests {
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
         assert_eq!(engine.is_shard_compacting(id_ver.id), Some(false));
+        assert!(!shard.has_compaction_priority());
+    }
+
+    #[rstest]
+    #[case::legacy(None)]
+    #[case::local_first(std::num::NonZeroUsize::new(1))]
+    fn test_columnar_l2_gc_failure_waits_for_next_tick(
+        #[case] local_limit: Option<std::num::NonZeroUsize>,
+    ) {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_local_compactors = local_limit;
+                opts.for_restore = true;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(true);
+        shard.set_compacting(true);
+        *shard.compaction_priority.wl() =
+            Some(CompactionPriority::ColumnarL2Gc { schema_version: 1 });
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+                destination: CompactionDestination::Local,
+            },
+        );
+
+        runner.compaction_finished(
+            id_ver,
+            1,
+            CompactionOutcome::Completed {
+                result: Some(Err(Error::ErrAllocId("allocation timed out".into()))),
+                columnar_gc_schema: Some((1, 1)),
+            },
+        );
+        assert!(!runner.is_compacting(id_ver));
+        assert!(!runner.pending.contains_key(&id_ver));
+        assert!(!shard.is_compacting());
+        assert!(!shard.has_compaction_priority());
     }
 
     #[test]
@@ -10323,7 +10479,7 @@ mod tests {
                 let local_shard = IdVer::new(2, 1);
                 let task_id = runner.running[&local_shard].task_id;
                 runner.clear(local_shard);
-                runner.compaction_finished(local_shard, task_id, Completed(None));
+                runner.compaction_finished(local_shard, task_id, completed(None));
                 let overflow = IdVer::new(6, 1);
                 assert!(matches!(
                     runner.running[&overflow].destination,
@@ -10380,7 +10536,7 @@ mod tests {
             runner.compaction_finished(
                 overflow,
                 task_id,
-                Completed(Some(Err(RemoteCompactorUnavailable))),
+                completed(Some(Err(RemoteCompactorUnavailable))),
             );
             assert!(runner.pending.contains_key(&overflow));
             assert!(!runner.running.contains_key(&overflow));
@@ -10402,7 +10558,7 @@ mod tests {
             runner.compaction_finished(
                 local_shard,
                 task_id,
-                Completed(Some(Ok(pb::ChangeSet::new()))),
+                completed(Some(Ok(pb::ChangeSet::new()))),
             );
             assert!(runner.pending.contains_key(&local_shard));
             assert!(matches!(
@@ -10414,7 +10570,7 @@ mod tests {
             runner.compaction_finished(
                 remote_shard,
                 preparation_id,
-                Completed(Some(Err(Error::ErrAllocId("preparation failure".into())))),
+                completed(Some(Err(Error::ErrAllocId("preparation failure".into())))),
             );
             let remote_id = runner.running[&remote_shard].task_id;
             assert_ne!(preparation_id, remote_id);
@@ -10422,12 +10578,12 @@ mod tests {
             runner.compaction_finished(
                 remote_shard,
                 remote_id,
-                Completed(Some(Err(FallbackLocalCompactorDisabled))),
+                completed(Some(Err(FallbackLocalCompactorDisabled))),
             );
             assert!(!runner.pending.contains_key(&remote_shard));
             assert!(!runner.running.contains_key(&remote_shard));
             assert_ne!(runner.running[&local_shard].task_id, task_id);
-            runner.compaction_finished(local_shard, task_id, Completed(None));
+            runner.compaction_finished(local_shard, task_id, completed(None));
             assert!(runner.is_full());
         }
     }
@@ -10488,7 +10644,7 @@ mod tests {
                         destination: CompactionDestination::Local,
                     },
                 );
-                runner.compaction_finished(id_ver, task_id, Completed(Some(Ok(result.clone()))));
+                runner.compaction_finished(id_ver, task_id, completed(Some(Ok(result.clone()))));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
                 });
@@ -10673,7 +10829,7 @@ mod tests {
             // The runner retains the destination until it handles the matching finish.
             runner.publish_metrics();
             assert_eq!(snapshot(), (0, (0, 1)));
-            runner.compaction_finished(id, 1, Completed(None));
+            runner.compaction_finished(id, 1, completed(None));
             runner.publish_metrics();
             assert_eq!(snapshot(), (0, (0, 0)));
             worker.abort();
