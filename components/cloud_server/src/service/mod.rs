@@ -8,7 +8,7 @@ mod sst_service;
 
 pub use kv::Service as KvService;
 #[cfg(feature = "goruntime-trial")]
-pub(crate) use kv::trial::Trial;
+pub(crate) use kv::trial::{Trial, Wire as TrialWire, Worker as TrialWorker};
 pub use sst_service::ImportSstService;
 
 pub use self::diagnostics::Service as DiagnosticsService;

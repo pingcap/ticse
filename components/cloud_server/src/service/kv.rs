@@ -975,6 +975,39 @@ macro_rules! set_total_time {
 #[cfg(feature = "goruntime-trial")]
 pub(crate) mod trial;
 
+fn receive_batch_raft<T: RaftStoreRouter>(
+    ch: &T,
+    store_id: u64,
+    mut batch: BatchRaftMessage,
+) -> Result<(), RaftStoreError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let elapsed = nanos_to_secs(now.saturating_sub(batch.last_observed_time));
+    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+    let len = batch.get_msgs().len();
+    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+    for msg in batch.take_msgs().into_iter() {
+        let to_store_id = msg.get_to_peer().get_store_id();
+        if to_store_id != store_id {
+            return Err(RaftStoreError::StoreNotMatch {
+                to_store_id,
+                my_store_id: store_id,
+            });
+        }
+        if msg.get_message().get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
+            && msg.get_message().get_reject()
+        {
+            RAFT_APPEND_REJECTS.inc();
+        }
+        ch.send_raft_msg(msg);
+    }
+    Ok(())
+}
+
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
     handle_request!(kv_get, future_get, GetRequest, GetResponse, has_time_detail);
     handle_request!(kv_scan, future_scan, ScanRequest, ScanResponse);
@@ -1232,37 +1265,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let store_id = self.store_id;
         let ch = self.ch.clone();
         ctx.spawn(async move {
-            let res = stream
-                .map_err(Error::from)
-                .try_for_each(move |mut batch_msg| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
-                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
-
-                    let len = batch_msg.get_msgs().len();
-                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                    for msg in batch_msg.take_msgs().into_iter() {
-                        let to_store_id = msg.get_to_peer().get_store_id();
-                        if to_store_id != store_id {
-                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                                to_store_id,
-                                my_store_id: store_id,
-                            }));
-                        }
-                        if msg.get_message().get_msg_type()
-                            == raft::eraftpb::MessageType::MsgAppendResponse
-                            && msg.get_message().get_reject()
-                        {
-                            RAFT_APPEND_REJECTS.inc();
-                        }
-                        ch.send_raft_msg(msg);
-                    }
-                    future::ok(())
-                });
+            let res = stream.map_err(Error::from).try_for_each(move |batch| {
+                future::ready(receive_batch_raft(&ch, store_id, batch).map_err(Error::from))
+            });
             let status = match res.await {
                 Err(e) => {
                     let msg = format!("{:?}", e);

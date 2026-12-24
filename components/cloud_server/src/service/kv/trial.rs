@@ -39,7 +39,8 @@ use kvproto::{
         MvccGetByKeyResponse, SplitRegionRequest, SplitRegionResponse, StoreSafeTsRequest,
         StoreSafeTsResponse, UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse,
     },
-    tikvpb::{BatchCommandsRequest, BatchCommandsResponse},
+    raft_serverpb::Done,
+    tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchRaftMessage},
 };
 use protobuf::Message;
 use tidb_goruntime::proc;
@@ -70,9 +71,10 @@ use super::{
     GRPC_RESP_BATCH_COMMANDS_SIZE, HealthController, HealthFeedbackAttacher, MeasuredBatchResponse,
     RaftStoreRouter, ThreadLoadPool, WakePolicy, batch_commands_request, future_batch_get,
     future_get, future_mvcc_get_by_key, future_split_region, future_unsafe_destroy_range,
-    handle_batch_commands_request, handle_measures_for_batch_commands, unbounded,
+    handle_batch_commands_request, handle_measures_for_batch_commands, receive_batch_raft,
+    unbounded,
 };
-use crate::RaftKv;
+use crate::{RaftKv, raft_client::trial::RaftTrial};
 
 lazy_static::lazy_static! {
     static ref TRIAL_REQUESTS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
@@ -207,8 +209,32 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
     }
 }
 
+struct Raft<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(Arc<Reads<T, L, F>>);
+
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
+    tonic::server::ClientStreamingService<BatchRaftMessage> for Raft<T, L, F>
+{
+    type Response = Done;
+    type Future = BoxFuture<'static, Result<tonic::Response<Done>, Status>>;
+    fn call(&mut self, req: tonic::Request<tonic::Streaming<BatchRaftMessage>>) -> Self::Future {
+        let extra = self.0.extra.lock().unwrap();
+        let (router, store) = (extra.router.clone(), extra.store);
+        drop(extra);
+        let mut input = req.into_inner();
+        Box::pin(async move {
+            while let Some(batch) = input.message().await? {
+                if let Err(e) = receive_batch_raft(&router, store, batch) {
+                    error!("dispatch raft msg from the trial to raftstore fail"; "err" => ?e);
+                    return Err(Status::unknown(format!("{e:?}")));
+                }
+            }
+            Ok(tonic::Response::new(Done::default()))
+        })
+    }
+}
+
 // Use TiCSE's generated rust-protobuf messages, including transaction metadata.
-struct Wire<I, O>(PhantomData<(I, O)>);
+pub(crate) struct Wire<I, O>(pub(crate) PhantomData<(I, O)>);
 
 impl<I: Message, O: Message> Codec for Wire<I, O> {
     type Encode = O;
@@ -452,6 +478,15 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             .streaming(Batch(reads), req)
             .await
         }
+        "/tikvpb.Tikv/BatchRaft" => {
+            TRIAL_REQUESTS
+                .with_label_values(&[reads.listener, "raft_stream"])
+                .inc();
+            Grpc::new(Wire::<BatchRaftMessage, Done>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
+                .client_streaming(Raft(reads), req)
+                .await
+        }
         "/tikvpb.Tikv/KvGet" => {
             TRIAL_REQUESTS
                 .with_label_values(&[reads.listener, "unary_get"])
@@ -480,10 +515,16 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
 }
 
 #[derive(Clone)]
-struct Worker {
+pub(crate) struct Worker {
     go: bool,
     handle: Handle,
     stop: watch::Receiver<bool>,
+}
+
+impl Worker {
+    pub(crate) fn is_goruntime(&self) -> bool {
+        self.go
+    }
 }
 
 impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
@@ -592,6 +633,7 @@ impl Trial {
     pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
         window: u32,
+        raft: Arc<RaftTrial>,
     ) -> io::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
             return Ok(None);
@@ -626,6 +668,17 @@ impl Trial {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "CSE_READ_TRIAL_POOL must be both, tokio or goruntime",
+                ));
+            }
+        };
+        let raft_pool = match std::env::var("CSE_RAFT_TRIAL").as_deref() {
+            Err(_) => None,
+            Ok("tokio") if use_tokio => Some(false),
+            Ok("goruntime") if use_go => Some(true),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "CSE_RAFT_TRIAL must name a running pool, tokio or goruntime",
                 ));
             }
         };
@@ -681,6 +734,7 @@ impl Trial {
                         go: true,
                         ..tokio.clone()
                     };
+                    let worker = tokio.clone();
                     let mut listeners = vec![];
                     for (socket, worker) in [(control, tokio), (trial, go)] {
                         if let Some(socket) = socket {
@@ -695,10 +749,18 @@ impl Trial {
                         }
                     }
                     eprintln!("trial listening {port} {workers}");
+                    if let Some(go) = raft_pool {
+                        raft.send_with(Some(Worker {
+                            go,
+                            ..worker.clone()
+                        }));
+                    }
                     tokio::select! {
                         _ = futures::future::join_all(listeners) => {},
                         _ = exit => {},
                     }
+                    raft.send_with(None);
+                    drop(worker);
                     cancel.send_replace(true);
                     cancel.closed().await;
                 });

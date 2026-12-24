@@ -16,6 +16,7 @@
 //! need nextest, or a `goruntime_trial` filter with one test thread.
 
 use std::{
+    collections::HashMap,
     convert::TryInto,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -30,11 +31,11 @@ use kvproto::{
     kvrpcpb::{SplitRegionRequest, UnsafeDestroyRangeRequest},
     tikvpb::TikvClient,
 };
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, try_wait};
 use tikv::config::TikvConfig;
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 
-use crate::{alloc_node_id, i_to_val, new_destroy_range_req};
+use crate::{alloc_node_id, alloc_node_id_vec, i_to_val, new_destroy_range_req};
 
 fn trial_key(i: usize) -> Vec<u8> {
     format!("x123key_{:03}", i).into_bytes()
@@ -78,13 +79,22 @@ fn connect(addr: &str) -> Channel {
 }
 
 fn free_port_pair() -> u16 {
-    loop {
+    free_port_pairs(1)[0]
+}
+
+/// The first ports of `n` pairs that don't overlap.
+fn free_port_pairs(n: usize) -> Vec<u16> {
+    let mut held = vec![];
+    while held.len() < n {
         let first = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = first.local_addr().unwrap().port();
-        if port < 65535 && TcpListener::bind(("127.0.0.1", port + 1)).is_ok() {
-            return port;
+        if port < 65535 {
+            if let Ok(second) = TcpListener::bind(("127.0.0.1", port + 1)) {
+                held.push((port, first, second));
+            }
         }
     }
+    held.iter().map(|(port, ..)| *port).collect()
 }
 
 #[test]
@@ -253,4 +263,70 @@ fn test_trial_unsafe_destroy_range() {
         assert!(has_data("x123key_40"));
     }
     trial.cluster.stop();
+}
+
+fn raft_streams(listener: &str) -> u64 {
+    prometheus::gather()
+        .iter()
+        .filter(|family| family.get_name() == "cse_trial_commands_total")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            let has = |value| metric.get_label().iter().any(|l| l.get_value() == value);
+            has(listener) && has("raft_stream")
+        })
+        .map(|metric| metric.get_counter().get_value() as u64)
+        .sum()
+}
+
+#[test]
+fn test_trial_raft_messages() {
+    test_util::init_log_for_test();
+    for pool in ["tokio", "goruntime"] {
+        let nodes = alloc_node_id_vec(3);
+        let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_port_pairs(3)).collect();
+        // `ServerCluster` gives node N the port 21000 + N.
+        let peers: Vec<_> = ports
+            .iter()
+            .map(|(id, port)| format!("{}:{}", id + 21000, port))
+            .collect();
+        std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
+        std::env::set_var("CSE_RAFT_TRIAL", pool);
+        let start = |id: u16, _: &mut TikvConfig| {
+            std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string())
+        };
+        let mut cluster = ServerCluster::new(nodes.clone(), start);
+        cluster.wait_region_replicated(&[], 3);
+        let mut client = cluster.new_client();
+        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+        let replicated = |cluster: &ServerCluster, i: usize| {
+            let key = encode_bytes(&trial_key(i));
+            let everywhere = || {
+                nodes.iter().all(|id| {
+                    let snap = cluster.get_snap(*id, &key);
+                    snap.has_data_in_prefix(&trial_key(i)).unwrap()
+                })
+            };
+            assert!(try_wait(everywhere, 20), "{pool} {i}");
+        };
+        client.put_kv(100..200, trial_key, i_to_val);
+        replicated(&cluster, 199);
+        // The leader sends to two followers, and each of them answers it.
+        let streams = raft_streams(pool);
+        assert!(streams >= 4, "{pool} {streams}");
+
+        // A store that comes back has a stream in each direction again.
+        cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
+        client.put_kv(200..300, trial_key, i_to_val);
+        replicated(&cluster, 299);
+        let streams = raft_streams(pool) - streams;
+        assert!(streams >= 2, "{pool} {streams}");
+        cluster.stop();
+    }
+    for name in [
+        "CSE_READ_TRIAL_PORT",
+        "CSE_RAFT_TRIAL",
+        "CSE_RAFT_TRIAL_PEERS",
+    ] {
+        std::env::remove_var(name);
+    }
 }

@@ -240,9 +240,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         );
 
         #[cfg(feature = "goruntime-trial")]
+        let raft_trial = crate::raft_client::trial::RaftTrial::from_env()?;
+        #[cfg(feature = "goruntime-trial")]
         let trial = crate::service::Trial::prepare(
             &kv_service,
             cfg.value().grpc_stream_initial_window_size.0 as u32,
+            raft_trial.clone(),
         )?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         let ip = format!("{}", addr.ip());
@@ -296,6 +299,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             raft_router.clone(),
             grpc_thread_load.clone(),
         );
+        #[cfg(feature = "goruntime-trial")]
+        let conn_builder = conn_builder.with_trial(trial.is_some().then_some(raft_trial));
         let raft_client = RaftClient::new(conn_builder);
         let trans = ServerTransport::new(raft_client);
 
