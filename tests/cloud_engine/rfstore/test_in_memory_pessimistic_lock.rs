@@ -20,7 +20,7 @@ fn test_merge_pessimistic_locks_when_gap_is_too_large() {
     let mut cluster = new_node_cluster(0, 2);
     configure_for_merge(&mut cluster);
     cluster.cfg.pessimistic_txn.pipelined = true;
-    cluster.cfg.pessimistic_txn.in_memory = true;
+    cluster.cfg.pessimistic_txn.in_memory = Some(true);
     // Set raft_entry_max_size to 64 KiB. We will try to make the gap larger than
     // the limit later.
     cluster.cfg.raft_store.raft_entry_max_size = ReadableSize::kb(64);
@@ -113,7 +113,7 @@ fn test_merge_pessimistic_locks_repeated_merge() {
     let mut cluster = new_node_cluster(0, 2);
     configure_for_merge(&mut cluster);
     cluster.cfg.pessimistic_txn.pipelined = true;
-    cluster.cfg.pessimistic_txn.in_memory = true;
+    cluster.cfg.pessimistic_txn.in_memory = Some(true);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 

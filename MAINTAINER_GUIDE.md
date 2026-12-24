@@ -684,6 +684,11 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
 Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
 route, and only the worker merges. For a full-sampling request that asks for
 merged results while a remote worker is active, each batch task keeps one store
@@ -1145,6 +1150,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

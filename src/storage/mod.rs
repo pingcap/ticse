@@ -79,7 +79,7 @@ use std::{
 use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CfName, DATA_CFS};
+use engine_traits::DATA_CFS;
 use futures::prelude::*;
 use hex;
 use kvproto::{
@@ -116,9 +116,8 @@ use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
-        BTreeEngine, CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics,
-        FlowStatsReporter, Iterator, ScanMode, Snapshot, StageLatencyStats, Statistics,
-        TestEngineBuilder,
+        BTreeEngine, CfStatistics, Engine, FlowStatistics, FlowStatsReporter, Snapshot,
+        StageLatencyStats, Statistics, TestEngineBuilder,
     },
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
@@ -128,7 +127,10 @@ pub use self::{
     },
 };
 use self::{
-    kv::SnapContext, metrics::tls_maybe_take_sync_read_stats, test_util::latest_feature_gate,
+    kv::SnapContext,
+    metrics::tls_maybe_take_sync_read_stats,
+    test_util::latest_feature_gate,
+    txn::{AtomicInMemoryPessimisticLockSetting, InMemoryPessimisticLockSetting},
 };
 use crate::{
     read_pool::{
@@ -747,7 +749,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let mut statistics = Statistics::default();
                 let result = {
                     let snap_store = CloudStore::new(
-                        snapshot,
+                        snapshot.get_kvengine_snap().unwrap().clone(),
                         start_ts.into_inner(),
                         bypass_locks,
                         access_locks,
@@ -1056,10 +1058,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     set_tls_tracker_token(tracker);
                     match snap_res {
                         Ok(snapshot) => {
-                            if snapshot.get_kvengine_snap().is_some() {
+                            if let Some(snap) = snapshot.get_kvengine_snap() {
                                 let buckets = snapshot.ext().get_buckets();
                                 let cloud_store = CloudStore::new(
-                                    snapshot,
+                                    snap.clone(),
                                     start_ts.into_inner(),
                                     bypass_locks,
                                     access_locks,
@@ -1217,7 +1219,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let buckets = snapshot.ext().get_buckets();
                     let (result, stats) = {
                         let snap_store = CloudStore::new(
-                            snapshot,
+                            snapshot.get_kvengine_snap().unwrap().clone(),
                             start_ts.into_inner(),
                             bypass_locks,
                             access_locks,
@@ -1476,7 +1478,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let buckets = snapshot.ext().get_buckets();
 
                     let mut snap_store = CloudStore::new(
-                        snapshot,
+                        snapshot.get_kvengine_snap().unwrap().clone(),
                         start_ts.into_inner(),
                         bypass_locks,
                         access_locks,
@@ -1936,7 +1938,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
 pub struct DynamicConfigs {
     pub pipelined_pessimistic_lock: Arc<AtomicBool>,
-    pub in_memory_pessimistic_lock: Arc<AtomicBool>,
+    pub in_memory_pessimistic_lock: Arc<AtomicInMemoryPessimisticLockSetting>,
     pub wake_up_delay_duration_ms: Arc<AtomicU64>,
     pub in_memory_peer_size_limit: Arc<AtomicU64>,
     pub in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -2134,7 +2136,7 @@ pub struct TestStorageBuilder<E: Engine, L: LockManager, F: KvFormat> {
     engine: E,
     config: Config,
     pipelined_pessimistic_lock: Arc<AtomicBool>,
-    in_memory_pessimistic_lock: Arc<AtomicBool>,
+    in_memory_pessimistic_lock: Arc<AtomicInMemoryPessimisticLockSetting>,
     wake_up_delay_duration_ms: Arc<AtomicU64>,
     in_memory_peer_size_limit: Arc<AtomicU64>,
     in_memory_instance_size_limit: Arc<AtomicU64>,
@@ -2212,36 +2214,10 @@ pub struct TxnTestSnapshot<S: Snapshot> {
 }
 
 impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
-    type Iter = S::Iter;
     type Ext<'a>
         = TxnTestSnapshotExt<'a>
     where
         S: 'a;
-
-    fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get(key)
-    }
-
-    fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get_cf(cf, key)
-    }
-
-    fn get_cf_opt(
-        &self,
-        opts: engine_traits::ReadOptions,
-        cf: CfName,
-        key: &Key,
-    ) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get_cf_opt(opts, cf, key)
-    }
-
-    fn iter(
-        &self,
-        cf: CfName,
-        iter_opt: engine_traits::IterOptions,
-    ) -> tikv_kv::Result<Self::Iter> {
-        self.snapshot.iter(cf, iter_opt)
-    }
 
     fn ext(&self) -> Self::Ext<'_> {
         TxnTestSnapshotExt(&self.txn_ext)
@@ -2276,7 +2252,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             engine,
             config,
             pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-            in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+            in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                InMemoryPessimisticLockSetting::Disabled,
+            )),
             // Make it very large to avoid tests being affected by the delayed-waking-up behavior.
             wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100000)),
             in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
@@ -2307,8 +2285,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
     }
 
     pub fn in_memory_pessimistic_lock(self, enabled: bool) -> Self {
-        self.in_memory_pessimistic_lock
-            .store(enabled, atomic::Ordering::Relaxed);
+        self.in_memory_pessimistic_lock.store(Some(enabled).into());
         self
     }
 
@@ -3164,48 +3141,18 @@ mod tests {
     }
 
     impl<S: Snapshot> Snapshot for GetThreadRecorderSnapshot<S> {
-        type Iter = S::Iter;
         type Ext<'a>
             = S::Ext<'a>
         where
             S: 'a;
-
-        fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get(key)
-        }
-
-        fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get_cf(cf, key)
-        }
-
-        fn get_cf_opt(
-            &self,
-            opts: engine_traits::ReadOptions,
-            cf: CfName,
-            key: &Key,
-        ) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get_cf_opt(opts, cf, key)
-        }
-
-        fn iter(
-            &self,
-            cf: CfName,
-            iter_opt: engine_traits::IterOptions,
-        ) -> tikv_kv::Result<Self::Iter> {
-            self.record_thread();
-            self.snapshot.iter(cf, iter_opt)
-        }
 
         fn ext(&self) -> Self::Ext<'_> {
             self.snapshot.ext()
         }
 
         fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
-            // `CloudStore::new` calls this immediately before executing the
-            // point read, so it observes the executor selected by `Storage::get`.
+            // Storage extracts the snapshot immediately before the point read,
+            // so this observes the executor selected by `Storage::get`.
             self.record_thread();
             Some(&self.snap_access)
         }
@@ -3258,7 +3205,9 @@ mod tests {
             ConcurrencyManager::new(1.into()),
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(100_000)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),

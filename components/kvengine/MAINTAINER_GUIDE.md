@@ -157,8 +157,10 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
-- Range end keys are exclusive; keyspace-boundary end keys need special
-  handling.
+- Ranges are half-open in byte order. Handle keyspace ends before decoding
+  row keys. Columnar conversion and scans must [round both integer bounds](src/table/columnar/mod.rs)
+  to the first row at or after each key. A split at `row(h) + 0x00` leaves
+  `h` with the left shard, even when both shards share an SST.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
   v2 that means the outer key, including the keyspace prefix when one exists.
   Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
@@ -211,7 +213,9 @@ Why:
 - `Shard` contains range, version, and in-memory state.
 - `ShardData` holds memtables, L0 tables, L1+ tables, columnar levels,
   vector indexes, FTS levels, and blob table mapping.
-- `ShardMeta` is persisted metadata used at startup and recovery.
+- `ShardMeta` is persisted metadata used at startup and recovery. Backup
+  coverage shares its metadata image, so snapshot replacement and recovery
+  cannot combine it with another image's progress.
 
 Why separate ShardData and ShardMeta:
 
@@ -744,6 +748,21 @@ Each SSTable contains:
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
 
+[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs) encodes
+and sizes layouts chosen by the builder. Column offsets are cumulative. Keys
+and raw values use checkpointed lengths, with no stream for fixed key suffixes.
+One, two or three states among value, NULL and missing require zero, one or two
+bitmaps respectively. Only value bitmaps carry `u16` ranks, omitting checkpoint
+zero. Row ranks remain `u32`.
+
+[`SplitColumnsBlockView`](src/table/sstable/split_columns_block_codec.rs) shares
+one immutable directory per block. Row summaries supply logical lengths and
+field counts without reading cells. To reconstruct RowV2, merge inline and
+column fields by ID, omitting missing fields and preserving NULL and empty
+values. Each reader owns its scratch buffer. Only the immediate successor of
+a successfully prepared row can reuse its cursors. Invalidate the buffer on
+decode failure or block replacement, even when the row number stays the same.
+
 Why:
 
 - Separating old-version blocks reduces read amplification for latest reads;
@@ -1005,6 +1024,10 @@ Why:
 
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
+- `kvengine.enable-l0-lz4-compression` defaults to false and requires restart.
+  It enables LZ4 for all CFs in newly flushed L0s, including split WRITE_CF
+  files and initial flushes. Each SST footer records its compression type.
+  Compaction keeps its own compression policy.
 - Flush emits a ChangeSet with L0Create entries and properties.
 - For CMEK/keyspace-aware shards, builders may run only after the task resolves
   to a Ready key or Disabled state. Pending state must not be treated as
@@ -1100,10 +1123,11 @@ Why:
 
 Fallback behavior:
 
-- `dfs.remote-compactor-addr` and periodic worker registrations independently
-  supply endpoints. Clearing the configured URL or deregistering a worker
-  removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints.
+- The configured URL and periodic worker registrations supply endpoints to
+  both routing modes. Clearing the URL or deregistering a worker removes only
+  that source, even when both use the same URL. The client picks a worker when
+  it sends the first request. An empty pool at dispatch sends legacy work to
+  the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
   selects an eligible endpoint after its delay; changing the route does not
@@ -1111,8 +1135,18 @@ Fallback behavior:
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+  compaction. `Clear` marks a result obsolete. The worker's finish guard
+  reports completion even if the future is dropped before polling, allowing
+  the runner to release the slot exactly once. On discarded completion, the
+  runner clears the compacting flag for the same shard version and retries its
+  published priority if the shard is ready. Reusing that priority preserves
+  work published by a concurrent flush.
+- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
+  total limit. Overflow waits for capacity or an eligible endpoint. The task
+  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
+  the configured local fallback policy after remote errors and retain the
+  remote slot through inline fallback. Restore compaction runs locally. Other
+  unscoped calls use legacy routing.
 
 Why:
 
@@ -1527,14 +1561,11 @@ Invariants:
   inside that reader's indexed/fallback chain deliberately share the same
   lazily prepared BM25 statistics. Queries and prepared BM25 statistics must
   not be shared across table readers or shard snapshots.
-- Whole-table fallback builds the complete query from the tracked index's
-  physical layout even when columnar reads are disabled or the indexed reader
-  cannot be constructed. Legacy and match-expression queries both require a
-  resolved tracked layout; an unresolved layout is an error and must never be
-  inferred from the number of fields in the current schema. The legacy layout
-  is exactly one text `"body"` field using a standard or multilingual analyzer.
-  Ordinal layout supports one or more physical fields and is required for
-  multi-field definitions.
+- FTS queries require columnar reads, a resolved tracked layout, and a matching
+  index definition in the current table schema. A dropped index can remain
+  tracked until its `FtsDropIndex` update applies. Reject reads for that index as
+  soon as the definition disappears because incremental indexing uses the
+  active index definitions to advance the shared L0 watermark.
 - Brute-force readers materialize a Tantivy document from every source column
   referenced by the resolved query. One source column may populate multiple
   physical fields when the index defines multiple analyzers for that column.
@@ -1555,8 +1586,8 @@ Invariants:
   are deliberately excluded. Query evaluators and BM25 state remain reader-local.
   Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
   estimate without copying terms or positions. Charges survive eviction until the
-  last reader releases the entry; pressure bypasses retention without preparing
-  twice. Whole-table fallback does not populate this cache. See
+  last reader releases the entry. Under pressure, entries bypass retention and
+  reuse the prepared document for the current evaluation. See
   [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
@@ -1783,8 +1814,80 @@ Why:
   ratio, with a one-segment minimum so it always makes progress. Repeated
   reports converge to the latest target and each intermediate live-cap change
   bounds the work submitted by the existing full trim.
-- The ratio-derived main queue target is rounded down to a `1 GiB` boundary
-  before the existing segment-count floor and disk-cap ceiling are applied.
+- `keyspace-isolation` (restart-only, default off; takes effect only with
+  `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
+  gives each keyspace its own main queue; the small queue stays shared and is
+  sized from the keyspaces' IA data and the global ratio, so one keyspace's
+  ratio never resizes it. A keyspace with local IA data wants
+  `ia_size * ratio` with no floor, so its cache never exceeds what its ratio pays for, where `ia_size` counts IA-class row data
+  plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
+  PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
+  which keyspace isolation starts itself; TiKV panics if PD does not support
+  it) or the global ratio. An instance and its branches read the same files,
+  so cloud_server groups them by the cluster IDs in keyspace meta and they
+  share one main queue: its `ia_size` counts each shared file once, and it
+  uses the ratio of the queue keyspace (the instance while it exists), since
+  branches must not set their own. A group is keyed by the instance's cluster
+  ID, so when its queue keyspace leaves, the queue and its cap move to the
+  group's new queue; an admission applies group changes before it picks a
+  queue. Each round reads groups and ratios from one PD snapshot. A missing
+  shard or changed shard version invalidates that round's isolation sample,
+  since a partial count could transfer a share permanently.
+  The node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  `min(wanted, current cap)`; the rest of the node target goes to keyspaces
+  below their wanted capacity in proportion to their shortfall, so a ratio
+  raise, IA data growth or a new keyspace never shrinks another keyspace and
+  waits for the control plane to expand the disk instead. Only when the node
+  target drops below the kept total (non-cache data growth, a lower
+  disk-cap) do all keyspaces shrink in proportion. The FIFO thread moves each queue toward its
+  target: each round shrinking queues release what per-queue steps of
+  `cache-capacity-shrink-step` would, split by excess so they keep their
+  proportions and finish together, and growth only uses room under
+  `max(target total, current total)`,
+  so no keyspace grows past its target while another is still shrinking. The
+  live main cap is the sum of the keyspace caps. New queues start at the lesser
+  of 256 segments, their last target, and room under the node target; after
+  reconciliation, a keyspace without a target admits no disk-cache segments.
+  Each queue evicts only its own segments. A new segment competes with
+  resident segments before the cache schedules a disk write, even when
+  the node is full. Regular trimming counts toward the round's additional
+  eviction allowance.
+  A segment belongs to
+  the keyspace whose `IaFile` first admits it; later hits from other keyspaces
+  do not move it. Local filenames carry no keyspace, so startup only indexes
+  restored segments, and `Engine::open` attributes them from shard file lists
+  after `load_shards` (orphans are removed) before restore finishes.
+  When the first keyspace referencing an SST would exceed its saved cap,
+  a segment can instead go to another referencing keyspace with enough
+  room for the whole segment. This preserves FIFO order and does not
+  persist segment ownership. Saved branch groups cannot receive overflow
+  because their full usage is unknown until reconciliation.
+  Reconciliation waits for that restore and the first full keyspace list.
+  The IA manifest persists the keyspace caps and each group queue's cluster
+  ID, so a group whose queue keyspace left while the store was down still
+  takes its queue and cap. From manifest load until the first split after a
+  restart, a keyspace with a persisted cap admits up to it and others admit no
+  disk-cache segments. The first split resets each keyspace queue to its
+  remapped persisted cap. Missing entries start at zero and compete for spare
+  capacity by unmet demand. Only legacy manifests without isolation data use
+  restored bytes as the initial share. Neither the 256-segment startup floor
+  nor reads before the first split grant a share.
+- Keep the v1 IA manifest prefix stable. The 9-byte header (version and
+  main capacity) can stand alone. With isolation, it is followed by the small
+  capacity, queue count and exactly that many 20-byte records (queue ID,
+  capacity, group key). All integers are little-endian. Append optional
+  fields only after the complete list, including the count for an empty list.
+  Readers can ignore unknown trailing bytes and writers can drop them on
+  rewrite. Never rely on those bytes for correctness after a downgrade.
+- Restored bytes count against the disk budget and remain readable. Only an
+  isolated queue with restored bytes above its remapped cap needs protection.
+  A queue within that cap can replace entries during normal shrink.
+  Reconciliation drains restored bytes above both the cap and target
+  within the existing shrink allowance.
+  A stale manifest can delay a share increase, so the queue keeps bytes it
+  needs for its target while other shares shrink.
+- With isolation off, the ratio-derived main queue target is rounded down to a
+  `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.
@@ -1796,8 +1899,10 @@ Why:
 - With the small queue enabled, a larger new remote segment is rejected before
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
-  live cap. Existing and restart-restored main-store segments remain readable
-  and are governed by normal main-queue trimming.
+  live cap. Existing main-store segments remain readable until eviction.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1853,7 +1958,7 @@ Why:
   before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
-- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+- Memory-store prefetch reserves the missing batch before IO. Prefetch, handles
   and mmap slices keep backing discoverable until release, despite FIFO eviction.
   Eviction still invalidates mmap cache guards. Source/copy space and backing use the
   shared counter; protected prefetch is capped at half its capacity by a separate
@@ -1899,6 +2004,15 @@ Why:
   across accounts. Copy-source routes must prove equivalence to ordinary reads
   before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
   cgroup limits, and `TIKV_CPU_CORES_QUOTA` constrain the calculation.
@@ -1943,7 +2057,9 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Local directories can be multiple; files are distributed by hash.
+- File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
+  [critical config check](../../src/config.rs) preserves both membership and
+  order across restarts. Changing either would remap existing files.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
@@ -2000,8 +2116,8 @@ Temporary writers and independent IA eviction need separate protection. See
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
 - Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
-  Each snapshot binds its remote-read policy when constructing the `IaFile`
-  handle from the cached metadata.
+  Each snapshot binds its remote-read policy and keyspace when constructing
+  the `IaFile` handle from the cached metadata.
 
 Why:
 
@@ -2081,7 +2197,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Block-cache lookup and miss counters cover data blocks, filters, and indexes.
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve

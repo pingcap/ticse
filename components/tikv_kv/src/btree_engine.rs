@@ -18,7 +18,7 @@ use std::{
 };
 
 use collections::HashMap;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions, ReadOptions};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, IterOptions};
 use futures::{Future, Stream, stream};
 use kvproto::kvrpcpb::{ApiVersion, Context};
 #[cfg(any(test, feature = "testexport"))]
@@ -27,8 +27,8 @@ use txn_types::{Key, TimeStamp, Value, WriteRef, WriteType};
 
 use super::SnapContext;
 use crate::{
-    DummySnapshotExt, Engine, Error as EngineError, ErrorInner as EngineErrorInner, Iterator,
-    Modify, OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
+    DummySnapshotExt, Engine, Error as EngineError, ErrorInner as EngineErrorInner, Modify,
+    OnAppliedCb, Result as EngineResult, Snapshot, TrackerToken, WriteData, WriteEvent,
     assert_unversioned_key,
 };
 
@@ -262,6 +262,7 @@ impl Debug for BTreeEngine {
     }
 }
 
+/// Iterates over the encoded entries of an in-memory test snapshot.
 pub struct BTreeEngineIterator {
     tree: Arc<Tree>,
     cur_key: Option<Key>,
@@ -314,79 +315,55 @@ impl BTreeEngineIterator {
         }
         self.valid().unwrap()
     }
-}
 
-impl Iterator for BTreeEngineIterator {
-    fn next(&mut self) -> EngineResult<bool> {
+    pub fn next(&mut self) -> EngineResult<bool> {
         let range = (Excluded(self.cur_key.clone().unwrap()), Unbounded);
         Ok(self.seek_to_range_endpoint(range, true))
     }
 
-    fn prev(&mut self) -> EngineResult<bool> {
+    pub fn prev(&mut self) -> EngineResult<bool> {
         let range = (Unbounded, Excluded(self.cur_key.clone().unwrap()));
         Ok(self.seek_to_range_endpoint(range, false))
     }
 
-    fn seek(&mut self, key: &Key) -> EngineResult<bool> {
+    pub fn seek(&mut self, key: &Key) -> EngineResult<bool> {
         let range = (Included(key.clone()), Unbounded);
         Ok(self.seek_to_range_endpoint(range, true))
     }
 
-    fn seek_for_prev(&mut self, key: &Key) -> EngineResult<bool> {
+    pub fn seek_for_prev(&mut self, key: &Key) -> EngineResult<bool> {
         let range = (Unbounded, Included(key.clone()));
         Ok(self.seek_to_range_endpoint(range, false))
     }
 
-    fn seek_to_first(&mut self) -> EngineResult<bool> {
+    pub fn seek_to_first(&mut self) -> EngineResult<bool> {
         let range = (self.bounds.0.clone(), self.bounds.1.clone());
         Ok(self.seek_to_range_endpoint(range, true))
     }
 
-    fn seek_to_last(&mut self) -> EngineResult<bool> {
+    pub fn seek_to_last(&mut self) -> EngineResult<bool> {
         let range = (self.bounds.0.clone(), self.bounds.1.clone());
         Ok(self.seek_to_range_endpoint(range, false))
     }
 
     #[inline]
-    fn valid(&self) -> EngineResult<bool> {
+    pub fn valid(&self) -> EngineResult<bool> {
         Ok(self.valid)
     }
 
-    fn key(&self) -> &[u8] {
+    pub fn key(&self) -> &[u8] {
         assert!(self.valid().unwrap());
         self.cur_key.as_ref().unwrap().as_encoded()
     }
 
-    fn value(&self) -> &[u8] {
+    pub fn value(&self) -> &[u8] {
         assert!(self.valid().unwrap());
         self.cur_value.as_ref().unwrap().as_slice()
     }
 }
 
 impl Snapshot for BTreeEngineSnapshot {
-    type Iter = BTreeEngineIterator;
     type Ext<'a> = DummySnapshotExt;
-
-    fn get(&self, key: &Key) -> EngineResult<Option<Value>> {
-        self.get_cf(CF_DEFAULT, key)
-    }
-
-    fn get_cf(&self, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
-        let tree_cf = self.inner_engine.get_cf(cf);
-        let tree = tree_cf.read().unwrap();
-        Ok(tree.data.get(key).cloned())
-    }
-
-    fn get_cf_opt(&self, _: ReadOptions, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
-        self.get_cf(cf, key)
-    }
-
-    #[inline]
-    fn iter(&self, cf: CfName, iter_opt: IterOptions) -> EngineResult<Self::Iter> {
-        let tree = self.inner_engine.get_cf(cf);
-        let entries = tree.read().unwrap().encoded_entries();
-        Ok(BTreeEngineIterator::new(entries, iter_opt))
-    }
 
     fn ext(&self) -> DummySnapshotExt {
         DummySnapshotExt
@@ -445,6 +422,30 @@ impl BTreeEngineSnapshot {
             #[cfg(any(test, feature = "testexport"))]
             kvengine: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Reads an unversioned entry from the default test column family.
+    pub fn get(&self, key: &Key) -> EngineResult<Option<Value>> {
+        self.get_cf(CF_DEFAULT, key)
+    }
+
+    /// Reads an unversioned entry from a test column family.
+    pub fn get_cf(&self, cf: CfName, key: &Key) -> EngineResult<Option<Value>> {
+        let tree_cf = self.inner_engine.get_cf(cf);
+        let tree = tree_cf.read().unwrap();
+        Ok(tree.data.get(key).cloned())
+    }
+
+    /// Iterates over the encoded keys used by the BTree tests.
+    #[inline]
+    pub(crate) fn iter(
+        &self,
+        cf: CfName,
+        iter_opt: IterOptions,
+    ) -> EngineResult<BTreeEngineIterator> {
+        let tree = self.inner_engine.get_cf(cf);
+        let entries = tree.read().unwrap().encoded_entries();
+        Ok(BTreeEngineIterator::new(entries, iter_opt))
     }
 
     /// Returns the exact stored MVCC record, including rollback and lock
@@ -638,7 +639,7 @@ pub mod tests {
         super::{CfStatistics, TEST_ENGINE_CFS, tests::*},
         *,
     };
-    use crate::{Cursor, ScanMode};
+    use crate::cursor::{Cursor, ScanMode};
 
     #[test]
     fn test_btree_engine() {

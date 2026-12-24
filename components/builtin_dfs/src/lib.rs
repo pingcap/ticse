@@ -610,6 +610,16 @@ impl Dfs for BuiltinDfs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
+        // Builtin DFS writes to the KVEngine local file store, which has no
+        // path for Raft-log archive files.
+        if matches!(
+            opts.file_type,
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment
+        ) {
+            return Err(dfs::Error::Other(
+                "Raft-log archives are unsupported by Builtin DFS".to_owned(),
+            ));
+        }
         self.create_file_inner(file_id, data, opts).await
     }
 

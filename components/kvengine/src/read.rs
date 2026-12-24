@@ -30,7 +30,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_table_id},
     },
 };
 use tikv_util::{
@@ -64,12 +64,12 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
-            filter::TableScanCtx, is_version_column,
+            HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
+            is_version_column,
         },
         fts::{
-            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
-            FtsPreparedDocCache, FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
+            FtsBruteForceCondReader, FtsDeltaCache, FtsJoinReader, FtsPreparedDocCache,
+            FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -209,7 +209,13 @@ pub struct SnapAccess {
 impl SnapAccess {
     /// Captures the shard read view and resolves its encryption key.
     pub fn new(shard: &Shard) -> Result<Self> {
-        let core = Arc::new(SnapAccessCore::new(shard)?);
+        Self::new_with_value_cache(shard, None)
+    }
+
+    /// Captures a local read view with the owning engine's optional value
+    /// cache.
+    pub fn new_with_value_cache(shard: &Shard, value_cache: Option<ValueCache>) -> Result<Self> {
+        let core = Arc::new(SnapAccessCore::new(shard, value_cache)?);
         Ok(Self { core })
     }
 
@@ -217,7 +223,7 @@ impl SnapAccess {
     /// snapshot.
     #[cfg(test)]
     pub fn new_with_fts_delta_cache(shard: &Shard, fts_delta_cache: FtsDeltaCache) -> Self {
-        let mut core = SnapAccessCore::new(shard).unwrap();
+        let mut core = SnapAccessCore::new(shard, None).unwrap();
         core.fts_delta_cache = fts_delta_cache;
         Self {
             core: Arc::new(core),
@@ -231,7 +237,7 @@ impl SnapAccess {
         delta_cache: FtsDeltaCache,
         prepared_cache: FtsPreparedDocCache,
     ) -> Self {
-        let mut core = SnapAccessCore::new(shard).unwrap();
+        let mut core = SnapAccessCore::new(shard, None).unwrap();
         core.fts_delta_cache = delta_cache;
         core.fts_prepared_doc_cache = prepared_cache;
         Self {
@@ -632,6 +638,7 @@ pub struct SnapAccessCore {
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
     storage_class_spec: StorageClassSpec,
+    value_cache: Option<ValueCache>,
     fts_delta_cache: FtsDeltaCache,
     fts_prepared_doc_cache: FtsPreparedDocCache,
     is_sync: bool,
@@ -639,7 +646,7 @@ pub struct SnapAccessCore {
 }
 
 impl SnapAccessCore {
-    fn new(shard: &Shard) -> Result<Self> {
+    fn new(shard: &Shard, value_cache: Option<ValueCache>) -> Result<Self> {
         let base_version = shard.get_base_version();
         let (meta_seq, write_sequence, data) = loop {
             let meta_seq = shard.get_meta_sequence();
@@ -671,6 +678,7 @@ impl SnapAccessCore {
             encryption_key: shard.try_get_encryption_key()?,
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             storage_class_spec,
+            value_cache,
             fts_delta_cache: FtsDeltaCache::disabled(),
             fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             is_sync,
@@ -686,10 +694,16 @@ impl SnapAccessCore {
         write_cf_only: bool,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
-        let mut ret = Self::new(&shard)?;
+        let mut ret = Self::new(&shard, None)?;
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         ret.fts_prepared_doc_cache = ctx.fts_prepared_doc_cache.clone();
         Ok(ret)
+    }
+
+    /// Returns the shared value cache for local transactional reads, if
+    /// enabled.
+    pub fn value_cache(&self) -> Option<&ValueCache> {
+        self.value_cache.as_ref()
     }
 
     /// Builds an unpositioned row iterator that leaves blob references
@@ -2664,20 +2678,25 @@ impl SnapAccessCore {
         table_id: i64,
         index_id: i64,
         tracked_index_layout: &TrackedIndexLayout,
-    ) -> Result<Option<Schema>> {
-        let Some(schema_file) = self.data.schema_file.as_ref() else {
-            return Ok(None);
-        };
-        let Some(table_schema) = schema_file.get_table(table_id) else {
-            return Ok(None);
-        };
-        let Some(index_def) = table_schema
+    ) -> Result<Schema> {
+        let table_schema = self
+            .data
+            .schema_file
+            .as_ref()
+            .and_then(|file| file.get_table(table_id))
+            .ok_or_else(|| {
+                Error::Other(format!("fts query: missing schema for table {table_id}").into())
+            })?;
+        let index_def = table_schema
             .fulltext_indexes
             .iter()
             .find(|index_def| index_def.get_index_id() == index_id)
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| {
+                Error::Other(
+                    format!("fts query: index {index_id} is missing from table {table_id} schema")
+                        .into(),
+                )
+            })?;
 
         let tracked_index_fields =
             crate::table::fts::tracked_index_fields_from_layout_or_index_def(
@@ -2685,11 +2704,6 @@ impl SnapAccessCore {
                 index_def,
             )
             .map_err(|e| Error::Other(e.into()))?;
-        if tracked_index_fields.is_empty()
-            || tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len()
-        {
-            return Ok(None);
-        }
 
         let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
         let mut columns = Vec::with_capacity(tracked_index_fields.len());
@@ -2698,13 +2712,16 @@ impl SnapAccessCore {
             if !seen_col_ids.insert(col_id) {
                 continue;
             }
-            let Some(col) = table_schema.find_column_by_id(col_id) else {
-                return Ok(None);
-            };
-            columns.push(col.clone());
+            let column = table_schema.find_column_by_id(col_id).ok_or_else(|| {
+                Error::Other(
+                    format!("fts query: source column {col_id} for index {index_id} is missing from table {table_id} schema")
+                        .into(),
+                )
+            })?;
+            columns.push(column.clone());
         }
 
-        Ok(Some(Schema::new(SchemaBuf::new(
+        Ok(Schema::new(SchemaBuf::new(
             table_id,
             table_schema.handle_column.clone(),
             table_schema.version_column.clone(),
@@ -2715,67 +2732,7 @@ impl SnapAccessCore {
             table_schema.fulltext_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),
-        ))))
-    }
-
-    /// Construct a FTS reader for fallback purpose: It will always fulfill the
-    /// FTS query request but the performance is not optimal. This function
-    /// is used when:
-    /// - Columnar storage is disabled.
-    /// - No FTS index is found for the given query.
-    ///
-    /// IMPORTANT: schema and query must be first validated before calling this
-    /// function.
-    fn new_fts_reader_fallback(
-        &self,
-        query: &Query,
-        output_schema: Schema,
-        read_ts: u64,
-    ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
-        let table_schema = self
-            .data
-            .schema_file
-            .as_ref()
-            .and_then(|schema_file| schema_file.get_table(output_schema.table_id))
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing table schema in schema_file for FTS fallback: table_id {}",
-                        output_schema.table_id
-                    )
-                    .into(),
-                )
-            })?;
-        let schema_row =
-            FtsBruteForceReader::build_inner_schema(&output_schema, table_schema, query)?;
-        let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    schema_row.clone(),
-                    None,
-                    self.encryption_key.clone(),
-                );
-                r_row.push(Box::new(concat_reader));
-            } else {
-                for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema_row.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        col_file,
-                        schema_row.clone(),
-                        None,
-                        self.encryption_key.clone(),
-                    )?;
-                    r_row.push(Box::new(col_reader));
-                }
-            }
-        }
-        let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
-        let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
-        Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
+        )))
     }
 
     fn new_fts_prepared_doc_scope(
@@ -2843,11 +2800,20 @@ impl SnapAccessCore {
         ))
     }
 
-    fn new_fts_reader_inner(
+    /// Creates an FTS reader after building a fresh execution query against
+    /// this shard snapshot's physical index layout for `table_id`.
+    ///
+    /// Columnar reads must be enabled and the index definition must match the
+    /// tracked layout.
+    ///
+    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
+    /// the resulting [`Query`] and its lazily prepared BM25 state
+    /// are scoped to this reader construction.
+    pub fn new_fts_reader(
         &self,
+        _runtime: &Handle,
         table_id: i64,
-        query: Query,
-        tracked_index_layout: TrackedIndexLayout,
+        query_info: &tipb::FtsQueryInfo,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2857,18 +2823,39 @@ impl SnapAccessCore {
         // Common handles are raw bytes.
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
-    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
+    ) -> Result<Box<dyn ColumnarFilterReader>> {
         if !self.read_columnar {
-            return Ok(None);
+            return Err(Error::Other(
+                format!("fts query: columnar reads are disabled for table {table_id}").into(),
+            ));
         }
-        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
-            table_id,
-            query.info().get_index_id(),
-            &tracked_index_layout,
-        )?
-        else {
-            return Ok(None);
-        };
+        let index_id = query_info.get_index_id();
+        let tracked_index_layout = self
+            .data
+            .fts_levels
+            .tracked_index_layout(table_id, index_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let query = Query::new_with_index_layout(
+            query_info.clone(),
+            &tracked_index_layout.index_fields,
+            &tracked_index_layout.index_layout,
+        )
+        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
+        validate_schema(&output_schema, &query).map_err(|e| {
+            Error::Other(format!("fts query: output schema validation failed: {e}").into())
+        })?;
+        let delta_index_schema =
+            self.new_fts_delta_index_schema(table_id, index_id, &tracked_index_layout)?;
+
         // FTS reader chain overview (handles are int/common depending on schema):
         //
         //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
@@ -2939,73 +2926,7 @@ impl SnapAccessCore {
             self.encryption_key.clone(),
         )?;
 
-        Ok(Some(Box::new(join)))
-    }
-
-    /// Creates an FTS reader after building a fresh execution query against
-    /// this shard snapshot's physical index layout for `table_id`.
-    ///
-    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
-    /// the resulting [`Query`] and its lazily prepared BM25 state
-    /// are scoped to this reader construction.
-    pub fn new_fts_reader(
-        &self,
-        _runtime: &Handle,
-        table_id: i64,
-        query_info: &tipb::FtsQueryInfo,
-        schema: Schema,
-        read_ts: u64,
-        // Optional handle bounds for pruning FTS index search.
-        //
-        // NOTE: int handles are encoded in TiDB row-key format (memcomparable i64,
-        // i.e. `IntPk::encode`), NOT the columnar in-block format (i64 little-endian).
-        // Common handles are raw bytes.
-        start_handle: Option<Bytes>,
-        end_handle: Option<Bytes>,
-    ) -> Result<Box<dyn ColumnarFilterReader>> {
-        let index_id = query_info.get_index_id();
-        let tracked_index_layout = self
-            .data
-            .fts_levels
-            .tracked_index_layout(table_id, index_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
-                        table_id, index_id
-                    )
-                    .into(),
-                )
-            })?;
-        let query = Query::new_with_index_layout(
-            query_info.clone(),
-            &tracked_index_layout.index_fields,
-            &tracked_index_layout.index_layout,
-        )
-        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
-        validate_schema(&schema, &query).map_err(|e| {
-            Error::Other(format!("fts query: output schema validation failed: {e}").into())
-        })?;
-        if let Some(fts_reader) = self.new_fts_reader_inner(
-            table_id,
-            query.clone(),
-            tracked_index_layout,
-            schema.clone(),
-            read_ts,
-            start_handle,
-            end_handle,
-        )? {
-            Ok(fts_reader)
-        } else {
-            warn!(
-                "{} fallback to brute-force FTS reader for table_id {}",
-                self.tag, table_id
-            );
-            Ok(Box::new(
-                self.new_fts_reader_fallback(&query, schema, read_ts)?,
-            ))
-        }
+        Ok(Box::new(join))
     }
 
     pub fn new_vector_index_reader(
@@ -5237,9 +5158,10 @@ impl CloudColumnarReader {
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             reader.set_handle_range(start, end).await?;
         } else {
-            let start =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end = decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
             reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
@@ -5287,13 +5209,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle =
-                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
+            self.reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
     }

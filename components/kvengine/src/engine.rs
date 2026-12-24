@@ -48,7 +48,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{CompactionMetrics, ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -195,8 +195,10 @@ impl Engine {
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
+            l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -247,6 +249,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.restore_ia_segment_keyspaces()?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -593,8 +596,11 @@ pub struct EngineCore {
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
+    /// SST compression type for memtable flushes, independent of compaction.
+    pub(crate) l0_flush_compression: u8,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -824,6 +830,8 @@ impl EngineCore {
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
+        // A collector can observe the new version as soon as it is published.
+        shard.refresh_states();
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         let shards = self.shards.pin();
         shards.update_or_insert(shard.id, |old| {
@@ -849,7 +857,8 @@ impl EngineCore {
                 old.clone()
             }
         }, shard.clone());
-        self.refresh_shard_states(&shard);
+        fail_point!("after_ingest_shard_publish");
+        self.schedule_shard_compactions(&shard);
         Ok(())
     }
 
@@ -868,13 +877,28 @@ impl EngineCore {
     /// This try API returns encryption-key readiness failures to the caller
     /// instead of panicking.
     pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, Some(ver), None)
+    }
+
+    /// Captures a local read snapshot with the engine's value cache. CDC has
+    /// already checked the region epoch and passes no shard version.
+    pub fn try_get_read_snapshot(&self, id: u64, ver: Option<u64>) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, ver, self.value_cache.as_ref())
+    }
+
+    fn try_get_snap_access_inner(
+        &self,
+        id: u64,
+        ver: Option<u64>,
+        value_cache: Option<&ValueCache>,
+    ) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);
         };
-        if shard.ver != ver {
+        if ver.is_some_and(|ver| shard.ver != ver) {
             return Ok(None);
         }
-        Ok(Some(shard.try_new_snap_access()?))
+        SnapAccess::new_with_value_cache(&shard, value_cache.cloned()).map(Some)
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -1350,6 +1374,31 @@ impl EngineCore {
         Ok(cs)
     }
 
+    /// Attribute restored IA segments to the keyspaces of the loaded shards.
+    /// Preserve all references so shared files can use spare capacity on
+    /// restart.
+    fn restore_ia_segment_keyspaces(&self) -> Result<()> {
+        let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
+            return Ok(());
+        };
+        if !mgr.keyspace_isolation_enabled() {
+            return Ok(());
+        }
+        let files = self
+            .get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id))
+            .flat_map(|shard| {
+                let keyspace_id = shard.keyspace_id;
+                shard
+                    .get_all_files()
+                    .into_iter()
+                    .map(move |id| (id, keyspace_id))
+            });
+        mgr.restore_segment_keyspaces(files)?;
+        Ok(())
+    }
+
     // get_all_shard_id_vers collects all the id and vers of the engine.
     // To prevent the shard change during the iteration, we iterate twice and make
     // sure there is no change during the iteration.
@@ -1556,7 +1605,7 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
@@ -1571,7 +1620,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -1586,11 +1635,17 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_shard_compactions(shard);
+    }
+
+    // Publish the shard before scheduling work that looks it up by ID.
+    pub(crate) fn schedule_shard_compactions(&self, shard: &Shard) {
         self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
+    /// Queue eligible work using the priority already published by the shard.
+    pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
@@ -1624,8 +1679,7 @@ impl EngineCore {
     /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
-        self.get_shard(shard_id)
-            .map(|shard| load_bool(&shard.compacting))
+        self.get_shard(shard_id).map(|shard| shard.is_compacting())
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
@@ -1756,10 +1810,6 @@ impl EngineCore {
 
     pub fn remove_schema_file(&self, file_id: u64) {
         self.schema_files.remove(&file_id);
-    }
-
-    pub fn get_value_cache(&self) -> Option<&ValueCache> {
-        self.value_cache.as_ref()
     }
 
     fn add_worker_handle(&self, handle: thread::JoinHandle<()>) {

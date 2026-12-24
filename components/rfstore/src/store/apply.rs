@@ -1318,6 +1318,8 @@ impl Applier {
                 let parameter = cl.get_trigger_trim_over_bound();
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
+            // Export state is installed by committed-entry preprocessing.
+            CustomRaftLogType::UpdateRaftLogBackupRegionState => {}
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
@@ -2828,17 +2830,14 @@ impl Applier {
             true,  // include_region
         )
         .and_then(|_| {
-            let shard = ctx
-                .engine
-                .get_shard(region_id)
-                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.try_new_snap_access().map_err(Error::from)
+            ctx.engine
+                .try_get_read_snapshot(region_id, None)?
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),
                 snapshot: Some(RegionSnapshot::from_snapshot(
                     s,
-                    ctx.engine.get_value_cache(),
                     Some(Arc::new(self.region.clone())),
                 )),
                 txn_extra_op: TxnExtraOp::Noop,
@@ -3879,7 +3878,8 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
         CustomRaftLogType::TriggerTrimOverBound => {
             PEER_WRITE_CMD_COUNTER.trigger_trim_over_bound.inc();
         }
-        CustomRaftLogType::SharedLockModifies
+        CustomRaftLogType::UpdateRaftLogBackupRegionState
+        | CustomRaftLogType::SharedLockModifies
         | CustomRaftLogType::SharedLockWritePut
         | CustomRaftLogType::SharedLockLockPut
         | CustomRaftLogType::SharedLockLockDelete => {}

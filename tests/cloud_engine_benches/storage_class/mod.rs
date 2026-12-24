@@ -20,7 +20,6 @@ use criterion::{Bencher, Criterion, black_box};
 use futures::executor::block_on;
 use kvengine::{SnapAccess, WRITE_CF};
 use pd_client::PdClient;
-use rfstore::store::RegionSnapshot;
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
 use tikv::storage::{CloudStore, Scanner, Store as _, config::StorageRuntimeConfig};
 use tikv_util::{config::ReadableSize, info};
@@ -119,9 +118,8 @@ fn cloud_store_async_get(b: &mut Bencher<'_>, options: &(usize, bool, SnapAccess
     let (data_count, use_async, snap, read_ts) = (options.0, options.1, &options.2, options.3);
 
     b.iter(|| {
-        let snapshot = RegionSnapshot::from_snapshot(snap.clone(), None, None);
         let mut store = CloudStore::new(
-            snapshot,
+            snap.clone(),
             read_ts,
             TsSet::Empty,
             TsSet::Empty,

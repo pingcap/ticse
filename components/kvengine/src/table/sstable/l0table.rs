@@ -383,10 +383,30 @@ pub struct L0Builder {
 }
 
 impl L0Builder {
+    /// Builds an uncompressed L0 table.
     pub fn new(
         fid: u64,
         block_size: usize,
         version: SnapVersion,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        Self::new_with_compression(
+            fid,
+            block_size,
+            version,
+            NO_COMPRESSION,
+            checksum_type,
+            encryption_key,
+        )
+    }
+
+    /// Applies the same data block compression to every CF in the L0 file.
+    pub(crate) fn new_with_compression(
+        fid: u64,
+        block_size: usize,
+        version: SnapVersion,
+        compression_type: u8,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
@@ -395,7 +415,7 @@ impl L0Builder {
             let builder = Builder::new(
                 fid,
                 block_size,
-                NO_COMPRESSION,
+                compression_type,
                 0,
                 checksum_type,
                 encryption_key.clone(),
@@ -491,7 +511,33 @@ impl L0Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::file::InMemFile;
+    use crate::table::{Iterator, LZ4_COMPRESSION, file::InMemFile};
+
+    #[test]
+    fn test_l0_lz4_round_trip() {
+        let mut builder = L0Builder::new_with_compression(
+            1,
+            1024,
+            1.into(),
+            LZ4_COMPRESSION,
+            ChecksumType::Crc32c,
+            None,
+        );
+        let key = InnerKey::from_inner_buf(b"key");
+        let value = Value::new_with_version(b"value", 1);
+        builder.add(WRITE_CF, key, &value, None).unwrap();
+        let (meta, bytes) = builder.finish().unwrap();
+        let file = Arc::new(InMemFile::new(meta.id, bytes));
+        let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+            .unwrap()
+            .unwrap();
+        let sst = l0.get_cf(WRITE_CF).as_ref().unwrap();
+        assert_eq!(sst.compression_type(), LZ4_COMPRESSION);
+        let mut it = sst.new_iterator(false, false);
+        it.seek(key).unwrap();
+        assert!(it.valid());
+        assert_eq!(it.value().get_value(), b"value");
+    }
 
     fn build_multi_cf_l0() -> Vec<u8> {
         let mut builder = L0Builder::new(1, 64, 1.into(), ChecksumType::Crc32c, None);
