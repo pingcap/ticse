@@ -80,6 +80,15 @@ changes a module without a registered manager still records the change. Every
 subsequent reload of a valid file with the expected digest then returns
 `runtime_state_uncertain` until restart, even if the file matches the snapshot.
 
+A change of `raftstore.pd-store-heartbeat-tick-interval` through reload always
+returns `restart_required`, because some of its consumers read it only at
+startup. POST still changes it at runtime: heartbeats follow the new interval,
+but heartbeat delay detection, store statistics collection, and the store write
+throttling rate keep the startup interval until a restart. After such a POST, a
+file with the same value returns `unchanged` although these consumers still use
+the startup interval, and a file with the earlier value returns
+`restart_required`.
+
 A persisting POST rewrites the file and can change its digest. Republish the
 desired bytes before reloading them. Avoid POST on a read-only ConfigMap mount
 because it can apply a change before the file write fails. A manager failure

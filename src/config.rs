@@ -3912,18 +3912,24 @@ pub enum Module {
 }
 
 impl Module {
-    /// Whether the manager only queues a change to this top-level `field` for
-    /// a worker, so a successful dispatch does not prove it was applied.
-    fn queues_change(&self, field: &str) -> bool {
+    /// Whether a change to this top-level `field` may not have taken full
+    /// effect after a successful dispatch, so a reload must not report it as
+    /// applied. Either the manager only queues the change for a worker, or
+    /// some consumers read the value only at startup.
+    fn reload_requires_restart(&self, field: &str) -> bool {
         match self {
             Module::Readpool | Module::Cdc | Module::ResourceMetering | Module::ResourceControl => {
                 true
             }
             Module::PessimisticTxn => field == "wait_for_lock_timeout",
-            // The IO worker applies these when it handles its next task.
-            Module::Raftstore => {
-                field == "raft_worker_max_batch_size" || field == "io_worker_min_write_duration"
-            }
+            Module::Raftstore => matches!(
+                field,
+                // The IO worker applies these when it handles its next task.
+                "raft_worker_max_batch_size" | "io_worker_min_write_duration"
+                // Heartbeats follow a change, but delay detection, store
+                // statistics and write throttling keep the startup interval.
+                | "pd_store_heartbeat_tick_interval"
+            ),
             _ => false,
         }
     }
@@ -4223,12 +4229,12 @@ impl UpdateGuard<'_> {
         let mut accepted = controller
             .dry_run(candidate)
             .map_err(|_| ReloadError::Invalid)?;
-        // A reload reports changes as applied, which a queued change is not
-        // yet, so queued changes are left to require a restart.
+        // A reload reports changes as applied, so changes that dispatch does
+        // not fully apply are left to require a restart.
         accepted.retain(|name, change| {
             let module = Module::from(name.as_str());
             if let ConfigValue::Module(change) = change {
-                change.retain(|field, _| !module.queues_change(field));
+                change.retain(|field, _| !module.reload_requires_restart(field));
                 !change.is_empty()
             } else {
                 true
@@ -5325,6 +5331,14 @@ mod tests {
                 restart(&["raftstore.io-worker-min-write-duration"]),
             ),
             case(
+                "accepted change mixed with one that some consumers read only at startup",
+                |cfg| {
+                    cfg.split.qps_threshold += 1;
+                    cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(73);
+                },
+                restart(&["raftstore.pd-store-heartbeat-tick-interval"]),
+            ),
+            case(
                 "resource metering change that its manager only queues",
                 |cfg| cfg.resource_metering.max_resource_groups += 1,
                 restart(&["resource-metering.max-resource-groups"]),
@@ -5469,27 +5483,36 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_remains_available_after_queued_online_updates() {
+    fn test_reload_after_online_updates_that_reload_cannot_apply() {
         let (cfg_controller, _, _dir) = reload_fixture(RecordingCfgMgr::default());
         for (name, value) in [
             ("cdc.incremental-scan-speed-limit", "73MB"),
             ("raftstore.io-worker-min-write-duration", "73ms"),
+            ("raftstore.pd-store-heartbeat-tick-interval", "73s"),
             ("resource-metering.max-resource-groups", "73"),
             ("resource-control.debug", "true"),
         ] {
             let current = cfg_controller.get_current();
             cfg_controller.update_config(name, value).unwrap();
-            assert_ne!(cfg_controller.get_current(), current, "{}", name);
-            assert_eq!(
-                cfg_controller
-                    .lock_updates()
-                    .reload(&cfg_controller.get_current(), vec![]),
-                Ok(vec![]),
-                "{}",
-                name
-            );
+            let updated = cfg_controller.get_current();
+            assert_ne!(updated, current, "{}", name);
+            // A file with the updated value matches the live config, and one
+            // with the earlier value cannot revert the update.
+            for (candidate, expected) in [
+                (&updated, Ok(vec![])),
+                (&current, Err(ReloadError::RestartRequired(names(&[name])))),
+            ] {
+                assert_eq!(
+                    cfg_controller.lock_updates().reload(candidate, vec![]),
+                    expected,
+                    "{}",
+                    name
+                );
+            }
+            assert_eq!(cfg_controller.get_current(), updated, "{}", name);
         }
 
+        // Reload remains available for changes it can apply.
         let mut candidate = cfg_controller.get_current();
         candidate.split.qps_threshold += 1;
         assert_eq!(

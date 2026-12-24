@@ -260,10 +260,13 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
         assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
         assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
 
-        // At the valid lower bound, the queued interval and restart-only raft
-        // setting go through normal admission. Neither can be applied by reload.
+        // At the valid lower bound, the queued interval goes through normal
+        // admission, like the restart-only raft setting and the store heartbeat
+        // interval, which some consumers read only at startup. Reload can apply
+        // none of them.
         mixed.resource_control.stats_interval = ReadableDuration::millis(1);
         mixed.raft_store.raft_log_gc_threshold += 1;
+        mixed.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(73);
         let mixed_digest = publish_config(&config_path, &mixed);
         let (status, body) =
             put_config_reload(&http_client, &status_addr, reload_request(&mixed_digest)).await;
@@ -272,7 +275,11 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
             body,
             serde_json::json!({
                 "code": "restart_required",
-                "fields": ["raftstore.raft-log-gc-threshold", "resource-control.stats-interval"],
+                "fields": [
+                    "raftstore.pd-store-heartbeat-tick-interval",
+                    "raftstore.raft-log-gc-threshold",
+                    "resource-control.stats-interval",
+                ],
             })
         );
         assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
