@@ -100,10 +100,6 @@ impl HttpClientOptions {
         if let Some(max_idle) = self.pool_max_idle_per_host {
             builder.pool_max_idle_per_host(max_idle);
         }
-        if self.connect_timeout.is_none() && self.tcp_keepalive.is_none() {
-            // Enables TCP keepalive for pooled clients by itself.
-            return builder.build_http();
-        }
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(self.connect_timeout);
         connector.set_keepalive(self.tcp_keepalive);
@@ -1544,40 +1540,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_timeout_bounds_only_tcp_connect() {
+    async fn test_connect_timeout_and_cancel_stop_only_unconnected_requests() {
         let dir = tempfile::tempdir().unwrap();
         for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
-            let timeout = Duration::from_secs(1);
             let client = mgr
                 .http_client_with_options(
                     HttpClientOptions::default()
                         .pool_max_idle_per_host(0)
-                        .connect_timeout(timeout),
+                        .connect_timeout(Duration::from_secs(1)),
                 )
-                .unwrap();
-            let get = |port| {
-                let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
-                tokio::time::timeout(Duration::from_secs(10), client.get(uri))
-            };
-
-            // The TCP connect never completes.
-            let (listener, _queued) = stalled_listener().await;
-            let port = listener.local_addr().unwrap().port();
-            get(port).await.unwrap().unwrap_err();
-
-            // A connected peer may respond later than the timeout.
-            let addr = spawn_slow_server(&mgr, timeout * 2);
-            let response = get(addr.port()).await.unwrap().unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_cancel_stops_only_unconnected_requests() {
-        let dir = tempfile::tempdir().unwrap();
-        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
-            let client = mgr
-                .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
                 .unwrap();
             let get = |port, cancel_after| {
                 let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
@@ -1595,6 +1566,10 @@ mod tests {
                 get(port, cancel_after).await.unwrap().unwrap_err();
             }
 
+            // Without a cancellation, the connect timeout ends the request.
+            let result = get(port, Duration::from_secs(5)).await.unwrap();
+            result.unwrap().unwrap_err();
+
             // TCP connects, but the peer never answers the TLS handshake.
             if matches!(client, HttpClient::Https(_)) {
                 let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1603,7 +1578,7 @@ mod tests {
                 result.unwrap_err();
             }
 
-            // A cancellation while the server prepares its response is ignored.
+            // Neither ends a request while the server prepares its response.
             let addr = spawn_slow_server(&mgr, Duration::from_secs(2));
             let response = get(addr.port(), Duration::from_secs(1)).await.unwrap();
             assert_eq!(response.unwrap().unwrap().status(), StatusCode::OK);

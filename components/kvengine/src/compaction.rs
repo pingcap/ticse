@@ -526,10 +526,6 @@ impl CompactionClient {
                             remote_compactor = next;
                             continue;
                         }
-                        if self.allow_fallback_local {
-                            break local_compact(&ctx).await;
-                        }
-                        break Err(FallbackLocalCompactorDisabled);
                     }
                     Err(e) => {
                         if matches!(e, TableError(table::Error::SchemaOutOfDate(_))) {
@@ -574,13 +570,13 @@ impl CompactionClient {
                                 continue;
                             }
                         }
-                        if self.allow_fallback_local {
-                            break local_compact(&ctx).await;
-                        }
-                        warn!("{} no remote compactor available", tag);
-                        break Err(FallbackLocalCompactorDisabled);
                     }
                 }
+                if self.allow_fallback_local {
+                    break local_compact(&ctx).await;
+                }
+                warn!("{} no remote compactor available", tag);
+                break Err(FallbackLocalCompactorDisabled);
             }
         }
     }
@@ -600,14 +596,10 @@ impl CompactionClient {
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
         let cancelled = async {
-            tokio::select! {
-                biased;
-                _ = self.wait_compactor_removed(remote_url) => {
-                    RemoteCompactorRemoved(remote_url.to_owned())
-                }
-                _ = tokio::time::sleep(REMOTE_COMPACTOR_CONNECT_TIMEOUT) => {
-                    RemoteCompaction(format!("connecting to {remote_url} timed out"))
-                }
+            let removed = self.wait_compactor_removed(remote_url);
+            match tokio::time::timeout(REMOTE_COMPACTOR_CONNECT_TIMEOUT, removed).await {
+                Ok(()) => RemoteCompactorRemoved(remote_url.to_owned()),
+                Err(_) => RemoteCompaction(format!("connecting to {remote_url} timed out")),
             }
         };
         let response = self
@@ -10993,10 +10985,7 @@ mod tests {
         #[values(false, true)] registered: bool,
         #[values(false, true)] allow_fallback_local: bool,
     ) {
-        use hyper::{
-            Body, Response, Server,
-            service::{make_service_fn, service_fn},
-        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Shorter than both the first retry backoff and the connect timeout.
         const PROMPT: Duration = Duration::from_millis(900);
@@ -11035,28 +11024,8 @@ mod tests {
             let (stalled, _queued) = stalled_listener().await;
             let stalled_url = format!("http://{}/compact", stalled.local_addr().unwrap());
 
-            // The worker reports each request and replies when told to.
-            let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel();
-            let server =
-                Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(make_service_fn(move |_| {
-                    let arrived_tx = arrived_tx.clone();
-                    async move {
-                        Ok::<_, hyper::Error>(service_fn(move |_| {
-                            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
-                            arrived_tx.send(reply_tx).unwrap();
-                            async move {
-                                reply_rx.await.unwrap();
-                                let mut cs = pb::ChangeSet::new();
-                                cs.set_shard_id(42);
-                                Ok::<_, hyper::Error>(Response::new(Body::from(
-                                    cs.write_to_bytes().unwrap(),
-                                )))
-                            }
-                        }))
-                    }
-                }));
-            let worker_url = format!("http://{}/compact", server.local_addr());
-            let worker = runtime.spawn(server);
+            let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker_url = format!("http://{}/compact", worker.local_addr().unwrap());
 
             // Removing another address leaves the pending connect alone.
             add(&stalled_url);
@@ -11093,9 +11062,14 @@ mod tests {
             tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
             remove(&stalled_url);
             add(&worker_url);
-            let reply = tokio::time::timeout(PROMPT, async {
+            let receive = async {
+                let (mut peer, _) = worker.accept().await.unwrap();
+                assert!(peer.read(&mut [0; 512]).await.unwrap() > 0);
+                peer
+            };
+            let mut peer = tokio::time::timeout(PROMPT, async {
                 tokio::select! {
-                    reply = arrived_rx.recv() => reply.unwrap(),
+                    peer = receive => peer,
                     result = &mut task => panic!("finished without the worker: {:?}", result),
                 }
             })
@@ -11105,10 +11079,14 @@ mod tests {
             // Removing the address of a connected request lets the worker finish.
             remove(&worker_url);
             tokio::time::timeout(PENDING, &mut task).await.unwrap_err();
-            reply.send(()).unwrap();
+            let mut cs = pb::ChangeSet::new();
+            cs.set_shard_id(42);
+            let body = cs.write_to_bytes().unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            peer.write_all(head.as_bytes()).await.unwrap();
+            peer.write_all(&body).await.unwrap();
             let cs = tokio::time::timeout(PROMPT, task).await.unwrap().unwrap();
             assert_eq!(cs.shard_id, 42);
-            worker.abort();
         });
     }
 
