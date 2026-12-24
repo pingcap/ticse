@@ -1,6 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashSet,
     error::Error,
     fmt::{self, Write},
     fs,
@@ -37,6 +38,22 @@ pub enum ConfigError {
     Value(String),
     #[error("config fs: {0}")]
     FileSystem(String),
+}
+
+/// Serializes a hash set as a sequence sorted by element order, without cloning
+/// elements or changing the set. Use with `#[serde(serialize_with = "...")]`;
+/// deserialization remains unchanged.
+pub fn serialize_hash_set_sorted<T, H, S>(
+    set: &HashSet<T, H>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    T: Ord + Serialize,
+    S: Serializer,
+{
+    let mut elements: Vec<_> = set.iter().collect();
+    elements.sort();
+    serializer.collect_seq(elements)
 }
 
 const UNIT: u64 = 1;
@@ -1748,6 +1765,47 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_serialize_hash_set_sorted_preserves_membership() {
+        #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+        struct Sets {
+            #[serde(serialize_with = "serialize_hash_set_sorted")]
+            standard: HashSet<i32>,
+            #[serde(serialize_with = "serialize_hash_set_sorted")]
+            custom: collections::HashSet<i32>,
+        }
+
+        for (elements, expected) in [
+            (&[][..], serde_json::json!({"standard": [], "custom": []})),
+            (
+                &[3, 1, 2][..],
+                serde_json::json!({"standard": [1, 2, 3], "custom": [1, 2, 3]}),
+            ),
+        ] {
+            let mut current = Sets::default();
+            current.standard.extend(elements.iter().copied());
+            current.custom.extend(elements.iter().copied());
+            let mut candidate = Sets {
+                standard: HashSet::with_capacity(64),
+                custom: collections::HashSet::with_capacity_and_hasher(64, Default::default()),
+            };
+            candidate.standard.extend(elements.iter().rev().copied());
+            candidate.custom.extend(elements.iter().rev().copied());
+            assert_eq!(current, candidate);
+            for sets in [&current, &candidate] {
+                let json = serde_json::to_value(sets).unwrap();
+                assert_eq!(json, expected);
+                assert_eq!(serde_json::from_value::<Sets>(json).unwrap(), *sets);
+                let toml = toml::to_string(sets).unwrap();
+                assert_eq!(toml::from_str::<Sets>(&toml).unwrap(), *sets);
+            }
+            assert_eq!(
+                toml::to_string(&current).unwrap(),
+                toml::to_string(&candidate).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn test_readable_size() {
