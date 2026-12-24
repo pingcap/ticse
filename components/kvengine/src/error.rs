@@ -48,6 +48,8 @@ pub enum Error {
     IncompatibleRemoteCompactor { url: String, msg: String },
     #[error("remote compactor is busy: {0}")]
     RemoteCompactorIsBusy(String),
+    #[error("no remote compactor available for local-first overflow")]
+    RemoteCompactorUnavailable,
     #[error("fallback to local compactor disabled")]
     FallbackLocalCompactorDisabled,
     #[error("not retryable compaction error {0}")]

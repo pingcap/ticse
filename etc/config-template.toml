@@ -601,12 +601,21 @@
 # report-store-size-with-keyspace-name = false
 
 [kvengine]
+## Opt in to local-first compaction. The startup-only limit is capped by
+## rocksdb.max-background-jobs. Remote jobs that fall back locally keep their
+## original slot and can run alongside the configured number of local jobs.
+# num-local-compactors = 1
+
 ## Additional KV data directories in file hash order, after storage.data-dir/db.
 ## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
 ## value clears it. Paths and order are immutable after the first startup.
 ## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
 ## separate volume for each directory, including storage.data-dir.
 # extra-dirs = []
+
+## Compress data blocks with LZ4 when flushing memtables to L0, including split
+## L0 files. Applies to new flushes after restart.
+# enable-l0-lz4-compression = false
 
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.

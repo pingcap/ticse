@@ -7534,6 +7534,74 @@ def KvEngineCompaction() -> RowPanel:
             ),
         ]
     )
+    compaction_selectors = [
+        'workload_type="compaction"',
+        r'instance=~"${instance:regex}"',
+    ]
+    layout.row(
+        [
+            graph_panel(
+                title="Pending Compaction Tasks",
+                description="Number of shards in the compaction scheduler pending queue, "
+                "including work waiting for available capacity or a remote worker.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                legend=graph_legend(hide_zero=False),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_server_pending_tasks",
+                            label_selectors=compaction_selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="pending",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Oldest Pending Compaction Age",
+                description="Age of the oldest queued compaction, measured at scrape time. "
+                "Zero when the queue is empty.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                legend=graph_legend(hide_zero=False),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_server_pending_tasks_oldest_age_seconds",
+                            label_selectors=compaction_selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="oldest",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Running Compaction Tasks",
+                description="Occupied compaction scheduler slots by assigned destination (local or remote). "
+                "Remote assignments retain their label during retry backoff and local fallback.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                legend=graph_legend(hide_zero=False),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_server_running_tasks",
+                            label_selectors=compaction_selectors,
+                            by_labels=["location"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{location}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 

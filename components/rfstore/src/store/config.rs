@@ -1001,6 +1001,13 @@ impl Config {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
     }
 
+    /// Returns the heartbeat interval, or `None` if the tick count does not fit
+    /// in `u32` or multiplying it by the base tick interval overflows.
+    pub fn checked_raft_heartbeat_interval(&self) -> Option<Duration> {
+        let ticks = u32::try_from(self.raft_heartbeat_ticks).ok()?;
+        self.raft_base_tick_interval.0.checked_mul(ticks)
+    }
+
     pub fn raft_election_timeout(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_election_timeout_ticks as u32
     }

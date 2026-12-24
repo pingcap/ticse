@@ -19,6 +19,7 @@ extern crate tikv_alloc;
 
 #[macro_use]
 pub mod setup;
+pub mod config_reload;
 mod node;
 pub use node::Node;
 mod raftkv;

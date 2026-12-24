@@ -582,7 +582,7 @@ impl Config {
             .0
     }
 
-    /// Validates the configuration and returns an error if it is misconfigured.
+    /// Validates and normalizes the configuration without publishing metrics.
     pub fn validate(&mut self) -> Result<()> {
         if self.rpc_worker.heavy_codec_threshold < ReadableSize::kb(1) {
             return Err(box_err!(
@@ -726,10 +726,14 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
+        Ok(())
+    }
+
+    /// Publishes compression metrics from the active configuration, never a
+    /// candidate or historical configuration.
+    pub fn record_compression_metrics(&self) {
         GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
         GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
-
-        Ok(())
     }
 
     /// Gets configured grpc compression algorithm.
