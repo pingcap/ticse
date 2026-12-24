@@ -408,15 +408,15 @@ impl super::Engine {
                 store_stats.ready_destroy_range_shards.push(shard.id_ver());
             }
 
-            if let Some(region_huge_mem_table_bytes) = region_huge_mem_table_bytes.as_ref()
-                && mem_table_size > max_mem_table_size * 2
-            {
-                region_huge_mem_table_bytes.observe(mem_table_size as f64);
+            if let Some(region_huge_mem_table_bytes) = region_huge_mem_table_bytes.as_ref() {
+                if mem_table_size > max_mem_table_size * 2 {
+                    region_huge_mem_table_bytes.observe(mem_table_size as f64);
+                }
             }
-            if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes.as_ref()
-                && cached_stats.l0_table_size > max_mem_table_size * 2
-            {
-                region_huge_l0_table_bytes.observe(cached_stats.l0_table_size as f64);
+            if let Some(region_huge_l0_table_bytes) = region_huge_l0_table_bytes.as_ref() {
+                if cached_stats.l0_table_size > max_mem_table_size * 2 {
+                    region_huge_l0_table_bytes.observe(cached_stats.l0_table_size as f64);
+                }
             }
         }
 

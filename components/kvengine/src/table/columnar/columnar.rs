@@ -959,11 +959,10 @@ impl ColumnBuffer {
     }
 
     pub fn length(&self) -> usize {
-        if self.fixed_size > 0 {
-            self.data_buf.len() / self.fixed_size
-        } else {
-            self.offsets.len() - 1
-        }
+        self.data_buf
+            .len()
+            .checked_div(self.fixed_size)
+            .unwrap_or_else(|| self.offsets.len() - 1)
     }
 
     pub fn data_size(&self) -> usize {

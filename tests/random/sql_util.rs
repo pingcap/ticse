@@ -255,11 +255,7 @@ mod tests {
 
     #[test]
     fn test_is_error_retryable() {
-        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::new(
-            io::ErrorKind::Other,
-            "test",
-        )))
-        .context("io");
+        let res: anyhow::Result<()> = Err(sqlx::Error::Io(io::Error::other("test"))).context("io");
         let Err(err) = res else { panic!("unexpected") };
         assert!(is_error_retryable(&err));
     }

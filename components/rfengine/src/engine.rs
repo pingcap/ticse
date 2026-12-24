@@ -1356,8 +1356,8 @@ fn now_unix_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
-        os::unix::prelude::FileExt, time::Duration,
+        assert_matches, collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt,
+        time::Duration,
     };
 
     use ::test_util::eventually;

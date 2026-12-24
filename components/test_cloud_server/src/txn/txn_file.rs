@@ -1,6 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::slice::SlicePattern;
 use std::{error::Error, fmt, mem, sync::Arc};
 
 use api_version::ApiV2;
@@ -106,7 +105,7 @@ impl TxnFileHelper {
         keyspace_id: u32,
         mut buf: BytesMut,
     ) -> Result<u64 /* chunk_id */> {
-        let checksum = crc32fast::hash(buf.as_slice());
+        let checksum = crc32fast::hash(&buf[..]);
         buf.put_u32_le(checksum);
 
         let path = format!("txn_chunk?keyspace_id={keyspace_id}");

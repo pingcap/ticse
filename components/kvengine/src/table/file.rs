@@ -209,7 +209,7 @@ impl Deref for MmapData {
 impl MmapData {
     pub fn to_aligned(self) -> MmapData {
         match self {
-            MmapData::InMem(data) if data.as_ptr() as usize % 8 != 0 => {
+            MmapData::InMem(data) if !(data.as_ptr() as usize).is_multiple_of(8) => {
                 let mut avec = AVec::<u8, ConstAlign<8>>::with_capacity(8, data.len());
                 avec.extend_from_slice(&data);
                 MmapData::AlignedInMem(avec)
@@ -685,13 +685,13 @@ mod tests {
                 base_vec.push(i as u8);
             }
             base_bytes = Bytes::from(base_vec);
-            if base_bytes.as_ptr() as usize % 8 == 0 {
+            if (base_bytes.as_ptr() as usize).is_multiple_of(8) {
                 break;
             }
         }
         let aligned_bytes = base_bytes.slice(0..8);
 
-        assert_eq!(aligned_bytes.as_ptr() as usize % 8, 0);
+        assert!((aligned_bytes.as_ptr() as usize).is_multiple_of(8));
 
         let mmap_data = MmapData::InMem(aligned_bytes);
         let result = mmap_data.to_aligned();
@@ -710,7 +710,7 @@ mod tests {
         // position
 
         let unaligned_bytes = base_bytes.slice(1..9); // Start from index 1 to make it likely unaligned
-        assert!(unaligned_bytes.as_ptr() as usize % 8 != 0);
+        assert!(!(unaligned_bytes.as_ptr() as usize).is_multiple_of(8));
 
         // Verify the data is not 8-byte aligned (this might not always be true, but
         // we'll test the behavior)

@@ -284,6 +284,12 @@ struct CallbackLeakDetector {
     called: bool,
 }
 
+impl CallbackLeakDetector {
+    fn mark_called(&mut self) {
+        self.called = true;
+    }
+}
+
 impl Drop for CallbackLeakDetector {
     fn drop(&mut self) {
         if self.called {
@@ -314,13 +320,13 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback, mpsc::Receiver<RaftCmdRespons
     let mut detector = CallbackLeakDetector::default();
     let cb = if is_read {
         Callback::read(Box::new(move |resp: ReadResponse| {
-            detector.called = true;
+            detector.mark_called();
             // we don't care error actually.
             let _ = tx.send(resp.response);
         }))
     } else {
         Callback::write(Box::new(move |resp: WriteResponse| {
-            detector.called = true;
+            detector.mark_called();
             // we don't care error actually.
             let _ = tx.send(resp.response);
         }))
