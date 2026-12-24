@@ -640,6 +640,7 @@ impl Default for PdScheduleConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct PdConfigFromApi {
     pub schedule: PdScheduleConfig,
+    pub cluster_version: String,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]

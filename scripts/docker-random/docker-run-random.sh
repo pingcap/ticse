@@ -40,6 +40,7 @@ show_help() {
 	print_help_option "--test <all/with_tidb/upgrade/replication/cdc>" "Set the name of test case to run"
 	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
 	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
+	print_help_option "--tidb-next-gen" "Use Next-Gen TiDB and PD binaries"
 	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
 	print_help_option "--ticdc-version <tag>" "Set the TiCDC version for cdc/replication image build"
 	print_help_option "--no-rebuild-image" "Omit --pull when building the testing Docker image"
