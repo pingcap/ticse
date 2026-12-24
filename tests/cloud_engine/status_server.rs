@@ -464,22 +464,22 @@ fn test_config_reload_rejects_store_heartbeat_interval_below_one_millisecond() {
             assert_eq!(kvengine.block_cache_capacity(), Some(startup_capacity));
         }
 
-        // The lower bound is applied together with the other changes.
+        // The lower bound is valid, but some consumers read the interval only at
+        // startup, so reload requires a restart and applies none of the changes.
         config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(1);
         let digest = publish_config(&config_path, &config);
         let (status, body) =
             put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["code"], "reloaded");
+        assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
-            body["changed_fields"],
-            serde_json::json!([
-                "raftstore.pd-store-heartbeat-tick-interval",
-                "raftstore.raft-log-gc-tick-interval",
-                "storage.block-cache.capacity",
-            ])
+            body,
+            serde_json::json!({
+                "code": "restart_required",
+                "fields": ["raftstore.pd-store-heartbeat-tick-interval"],
+            })
         );
-        assert!(kvengine.block_cache_capacity().unwrap() < startup_capacity);
+        assert_eq!(get_config(&http_client, &config_url).await, startup_config);
+        assert_eq!(kvengine.block_cache_capacity(), Some(startup_capacity));
     });
     cluster.stop();
 }

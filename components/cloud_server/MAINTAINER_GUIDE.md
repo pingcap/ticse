@@ -340,9 +340,10 @@ their old spelling; effective config resolution still applies compatibility.
 reads the startup file, and holds it until the reload is applied; otherwise a
 persisting POST could land between hashing and applying. It compares the digest
 of the exact bytes before parsing and resolves those bytes. `UpdateGuard::reload`
-compares the candidate with the live config, dispatches only changes accepted by
-the manager dry runs (in module name order), and rejects the whole file before
-applying anything if any other field changed. Reload never writes the file, so a
+compares the candidate with the live config, dispatches only changes that the
+manager dry runs accept and `Module::reload_requires_restart` does not list (in
+module name order), and rejects the whole file before applying anything if any
+other field changed. Reload never writes the file, so a
 later persisting `POST /config` makes the mounted file differ from its published
 digest. Once the controller can no longer prove what the managers run, no later
 reload reports `reloaded` or `unchanged` until restart: see
