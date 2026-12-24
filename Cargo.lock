@@ -10741,6 +10741,7 @@ dependencies = [
  "grpcio",
  "kvproto",
  "log",
+ "openssl",
  "rand 0.8.5",
  "rand_isaac",
  "security",
