@@ -681,6 +681,14 @@ mod tests {
             cfg.ia.max_disk_usage = valid;
             cfg.validate().unwrap();
         }
+
+        // Legacy config without `max-disk-usage` defaults to 0.85; explicit
+        // field round-trips.
+        let legacy: Config = serde_json::from_str(r#"{"ia":{"disk-cap":"70%"}}"#).unwrap();
+        assert_eq!(legacy.ia.max_disk_usage, 0.85);
+        let explicit: Config =
+            serde_json::from_str(r#"{"ia":{"disk-cap":"70%","max-disk-usage":0.9}}"#).unwrap();
+        assert_eq!(explicit.ia.max_disk_usage, 0.9);
     }
 
     #[test]

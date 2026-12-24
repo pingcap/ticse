@@ -1094,19 +1094,57 @@ mod tests {
 
     #[test]
     fn test_dispatch_and_dry_run_ia_max_disk_usage() {
+        let dir = tempfile::tempdir().unwrap();
         let mut cfg = KvEngineConfig::default();
         cfg.ia.segment_size = 1;
         cfg.ia.mem_cap = 64_u64.into();
-        cfg.ia.disk_cap = 100_u64.into();
-        let (track, mut manager, _ia_mgr) = new_enabled_manager(cfg.clone(), 64, 100);
+        cfg.ia.disk_cap = AbsoluteOrPercentSize::Percent(70.0);
+        cfg.ia.dynamic_capacity = true;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                64_u64.into(),
+                vec![dir.path().to_path_buf()],
+                AbsoluteOrPercentSize::Percent(70.0),
+            ))
+            .segment_size(1)
+            .dynamic_capacity(true)
+            .cache_capacity_shrink_step(ReadableSize(10_000))
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let track = Arc::new(VersionTrack::new(cfg.clone()));
+        let mut manager = KvEngineConfigManager::new(
+            track.clone(),
+            IaCtx::Enabled(ia_mgr.clone(), Arc::new(Vec::new())),
+            Arc::new(Options::default()),
+        );
+        // Default max-disk-usage = 0.85: on a 10,000-byte disk with 86% non-cache
+        // (available = 1400), headroom is 0.
+        for _ in 0..3 {
+            ia_mgr
+                .notify_total_data_size(100 * GIB, 10_000, 1_400)
+                .unwrap();
+        }
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 0));
 
-        // Valid max-disk-usage passes dry_run and updates VersionTrack on dispatch.
+        // Valid max-disk-usage passes dry_run, updates VersionTrack, AND takes
+        // effect in the live IaManager on the next disk report (headroom = 400).
         let mut updated = cfg.clone();
         updated.ia.max_disk_usage = 0.90;
         let change = cfg.diff(&updated);
         assert_eq!(manager.dry_run(&change), change);
         manager.dispatch(change).unwrap();
         assert_eq!(track.value().ia.max_disk_usage, 0.90);
+        ia_mgr
+            .notify_total_data_size(100 * GIB, 10_000, 1_400)
+            .unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 400));
 
         // Invalid max-disk-usage is rejected by both dry_run and dispatch.
         for invalid in [0.0, -0.1, 1.05, f64::NAN] {

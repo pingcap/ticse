@@ -1805,17 +1805,22 @@ Why:
   storage-stats task passes physical total, available bytes, and IA data size
   into one reconciliation call. Failed sampling or invalid percentage-budget
   calculation leaves live capacities unchanged; no old sample is retained.
-- Percentage disk caps initially use `ratio * total`. Queue restoration runs
-  in the background. Only dynamic managers with a restored queue subtract
-  estimated non-IA usage, using
-  `max(0, ratio * total - max(0, total - available - cache))`. Cache size comes
-  from the main queue's shared byte counter. Before restoration, and whenever
-  dynamic capacity is disabled, reports keep using `ratio * total`. Absolute
-  caps remain IA-only byte limits and require no startup disk sample.
-  Asynchronous file IO and gradual shrink make the dynamic percentage limit a
-  best-effort watermark. Zero disk budget preserves the memory queue for remote
-  reads. Promotion skips writes for in-memory segments larger than the live
-  main-queue capacity; already-stored segments still enter the queue for trimming.
+- Disk caps (`disk-cap`) define the IA main-queue cache ceiling (percentage of
+  filesystem total or absolute bytes). Queue restoration runs in the
+  background. Only dynamic managers with a restored queue and a real filesystem
+  sample (`total > 0`) additionally enforce the total-disk usage watermark
+  `max-disk-usage` (default `0.85`, above the 80% auto-scale disk expansion
+  line and below 90% critical disk alerts), using
+  `min(disk-cap, max(0, total * max-disk-usage - max(0, total - available - cache)))`.
+  `disk-cap` and `max-disk-usage` are published and read atomically as one pair.
+  Cache size comes from the main queue's shared byte counter. Before
+  restoration, and whenever dynamic capacity is disabled (such as workers),
+  reports keep using raw `disk-cap`. Asynchronous file IO and gradual shrink
+  make the dynamic disk watermark best-effort. Zero disk budget preserves the
+  memory queue for remote reads; `kv_engine_ia_main_queue_disk_pressure_ratio`
+  and rate-limited warnings expose suppression (`>= 50%` or `0`). Promotion
+  skips writes for in-memory segments larger than the live main-queue capacity;
+  already-stored segments still enter the queue for trimming.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small

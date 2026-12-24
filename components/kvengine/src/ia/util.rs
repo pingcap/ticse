@@ -41,7 +41,7 @@ use crate::{
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
         manager::{
-            IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
+            DiskBudgetConfig, IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
             validate_cache_capacity_shrink_step, validate_max_disk_usage,
         },
         types::SegmentHandle,
@@ -605,8 +605,10 @@ impl IaManagerOptionsBuilder {
             bounded_memory_store: false,
             memory_limiter: None,
             mem_cap: mem_cap.into(),
-            disk_cap: disk_cap.into(),
-            max_disk_usage: max_disk_usage.into(),
+            disk_budget: std::sync::Mutex::new(DiskBudgetConfig {
+                disk_cap,
+                max_disk_usage,
+            }),
             main_store_paths,
             segment_size,
             freq_update_interval,
@@ -962,7 +964,7 @@ mod tests {
         let total = AbsoluteOrPercentSize::Percent(20.0).as_memory_size() as i64;
         assert_eq!(options.mem_cap.load(), total / MAIN_QUEUE_CAPACITY_FACTOR);
         assert_eq!(
-            options.disk_cap.load(),
+            options.disk_budget_config().disk_cap,
             ((total - options.mem_cap.load()) as u64).into()
         );
         assert!(options.main_store_paths.is_empty());
@@ -982,7 +984,7 @@ mod tests {
             AbsoluteOrPercentSize::Percent(10.0).as_memory_size() as i64
         );
         assert_eq!(
-            options.disk_cap.load(),
+            options.disk_budget_config().disk_cap,
             AbsoluteOrPercentSize::Percent(50.0)
         );
         assert_eq!(options.main_store_paths, vec![segment_path.clone()]);
