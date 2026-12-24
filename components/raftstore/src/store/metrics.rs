@@ -284,6 +284,8 @@ make_static_metric! {
         cpu_fallback_unified_not_busy,
         // CPU fallback is skipped because the region CPU is not hot enough.
         cpu_fallback_region_not_busy,
+        // CPU fallback is suppressed by the cooldown for the same Region and range.
+        cpu_top_fallback_suppressed_repeat,
         // CPU fallback is blocked because gRPC poll threads are busy.
         cpu_fallback_grpc_busy,
         // Load-base split admin command succeeds.
