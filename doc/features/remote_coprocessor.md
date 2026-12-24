@@ -115,6 +115,17 @@ time of each request that got a reason and ran locally, including remote
 requests that fell back to local. Remote runs are not recorded, because their
 process time on TiKV excludes the wait for the cop-worker.
 
+### ANALYZE and SQL CHECKSUM routing
+
+For new ANALYZE and SQL CHECKSUM requests, TiKV uses the dedicated worker at
+`kvengine.remote-worker-addr` when it is set. When that address is empty, TiKV
+uses `kvengine.remote-coprocessor-addr` regardless of scan size. If both
+addresses are empty, TiKV executes these requests locally.
+
+Both addresses can be changed online. New requests use the updated addresses.
+In-flight requests, including retries and all items of an ANALYZE batch, keep
+the worker selected when the request entered TiKV.
+
 ### tikv-worker side
 
 The tikv-worker using `/coprocessor` endpoint to handle the offload request.

@@ -40,6 +40,7 @@ pub struct SecurityConfig {
     // Test purpose only.
     #[serde(skip)]
     pub override_ssl_target: String,
+    #[serde(serialize_with = "tikv_util::config::serialize_hash_set_sorted")]
     pub cert_allowed_cn: HashSet<String>,
     pub redact_info_log: Option<bool>,
     pub encryption: EncryptionConfig,
@@ -334,6 +335,25 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_cert_allowed_cn_serializes_sorted_and_round_trips() {
+        let cfg: SecurityConfig = serde_json::from_value(serde_json::json!({
+            "cert-allowed-cn": ["z-cn", "a-cn", "m-cn", "a-cn"],
+        }))
+        .unwrap();
+        let original = cfg.clone();
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized["cert-allowed-cn"],
+            serde_json::json!(["a-cn", "m-cn", "z-cn"])
+        );
+        assert_eq!(
+            serde_json::from_value::<SecurityConfig>(serialized).unwrap(),
+            cfg
+        );
+        assert_eq!(cfg, original);
+    }
 
     #[test]
     fn test_security() {

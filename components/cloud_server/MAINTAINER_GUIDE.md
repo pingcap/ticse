@@ -228,7 +228,8 @@ Key steps.
 - Initialize logging (`setup::initial_logger`).
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
-- Build `SecurityManager` for TLS and certificate validation.
+- Apply environment overrides before building `SecurityManager`, so TLS consumers
+  and the effective security config use the same certificate paths.
 - Build gRPC environment with thread count from CPU quota.
 - Connect to PD and fetch the cluster id.
 - Choose DFS implementation based on config.
@@ -311,6 +312,24 @@ Important invariant.
 ## Config controller and online config
 cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
+
+Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
+overrides, and validation, never `prepare` or `init_config` (which initialize and
+persist). File-based reload requires an original startup config path; never adopt
+validation's generated `last_tikv.toml` fallback. Retain parsed CLI defaults and
+the pre-validation memory throttling threshold alongside the validated config.
+TLS uses the environment-overridden security config and is compared through the
+validated config.
+Validation never publishes compression metrics; startup publishes the active
+settings after the persisted-config compatibility check, not while validating
+candidates or historical settings. Serde-visible comparison
+(`tikv::config::reload`) must precede the partial online diff. Serde alone controls
+field visibility and precision: omitted fields, even runtime-affecting ones, are
+not compared, and no round-trip or typed-equality coverage check is performed.
+Candidate validation remains separate; diagnostics expose field paths, never
+comparison values. Override diagnostics match names literally rather than
+duplicating compatibility migrations, so legacy names may be missing or retain
+their old spelling; effective config resolution still applies compatibility.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
@@ -476,13 +495,13 @@ IO metrics flusher.
   Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
-### Kubernetes disk capacity check
-On Kubernetes, startup checks disk capacity for the data dir.
-If capacity is too low, startup fails fast.
-
-Why this exists.
-- Prevents booting a pod before volumes are properly mounted.
-- Avoids silent data loss from running on ephemeral filesystem.
+### Kubernetes data volumes
+Before persisting the immutable directory layout, [startup](src/setup.rs)
+checks that extra directories use distinct disks, separate from the primary
+data directory, KV database and container root. The local device resolver
+groups partitions by parent disk when Linux sysfs exposes that mapping and
+otherwise uses the filesystem device number. The primary data directory
+retains its minimum capacity check before engine initialization.
 
 ### Panic regions and blacklist escalation
 cloud_server uses panic region files to build a blacklist.

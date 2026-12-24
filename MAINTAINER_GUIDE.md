@@ -301,7 +301,7 @@ Many bugs come from moving work earlier or later in the lifecycle.
 ### 5.1 cloud_server lifecycle
 
 High-level sequence (simplified):
-1) Parse config and create server context.
+1) Parse config and retain its CLI overrides and early-consumer settings with the server context.
 2) Initialize engines (kvengine and rfengine) and supporting IO.
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
@@ -652,6 +652,11 @@ Why remote cop exists:
 - It isolates heavy compute from core TiKV server threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
+
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
 
 ## 9. Background IO, ChangeSets, and determinism
 
@@ -1058,6 +1063,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.
