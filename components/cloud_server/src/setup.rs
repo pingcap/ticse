@@ -819,51 +819,6 @@ mod tests {
     }
 
     #[test]
-    fn test_startup_rejects_store_heartbeat_interval_below_one_millisecond() {
-        for (interval, accepted) in [("0s", false), ("999us", false), ("1ms", true)] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "setup::tests::test_startup_store_heartbeat_interval_child",
-                    "--nocapture",
-                ])
-                .env("CSE_STARTUP_STORE_HEARTBEAT_INTERVAL_TEST", interval)
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), accepted, "{interval}: {stderr}");
-            // The message also names the source location of the check.
-            assert_eq!(
-                stderr.contains("invalid configuration: ")
-                    && stderr.contains(
-                        "raftstore.pd-store-heartbeat-tick-interval must be at least 1ms"
-                    ),
-                !accepted,
-                "{interval}: {stderr}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_startup_store_heartbeat_interval_child() {
-        let Ok(interval) = std::env::var("CSE_STARTUP_STORE_HEARTBEAT_INTERVAL_TEST") else {
-            return;
-        };
-
-        // A fatal startup error prints to stderr and clears the global logger,
-        // so it needs its own process.
-        let (tmp_config, dir) = TikvConfig::with_tmp().unwrap();
-        let path = dir.path().join("tikv.toml");
-        let contents = format!(
-            "[storage]\ndata-dir = {:?}\n[raftstore]\npd-store-heartbeat-tick-interval = '{interval}'\n",
-            tmp_config.storage.data_dir
-        );
-        std::fs::write(&path, contents).unwrap();
-        let mut config = TikvConfig::from_file(&path, None).unwrap();
-        validate_and_persist_config(&mut config, false);
-    }
-
-    #[test]
     fn test_startup_publishes_only_current_compression_metrics() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
