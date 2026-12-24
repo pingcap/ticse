@@ -322,24 +322,15 @@ impl DistinctValues {
         }
     }
 
-    fn enable_dictionary(&mut self) -> usize {
+    fn enable_dictionary(&mut self) {
         let Self::Unique(values) = self else {
-            return dictionary_overlap(self.as_repeated());
+            return;
         };
         let mut ordered = BTreeMap::new();
         for (value, slot) in values.drain() {
             ordered.insert(value, slot);
         }
-        let overlap = dictionary_overlap(&ordered);
         *self = Self::Repeated(ordered);
-        overlap
-    }
-
-    fn as_repeated(&self) -> &BTreeMap<Vec<u8>, usize> {
-        match self {
-            Self::Repeated(values) => values,
-            Self::Unique(_) => unreachable!(),
-        }
     }
 }
 
@@ -454,15 +445,10 @@ impl ColumnSizeStats {
         self.mixed_value_widths = projected.mixed_value_widths;
         self.distinct_value_bytes = projected.distinct_value_bytes;
         self.base_overlap = projected.base_overlap;
-        self.dictionary_overlap =
-            if projected.dictionary_enabled && !self.distinct_values.is_repeated() {
-                self.distinct_values.enable_dictionary()
-            } else {
-                projected.dictionary_overlap
-            };
-        if self.dictionary_overlap != projected.dictionary_overlap {
-            return Err(Error::InvalidFileSize);
+        if projected.dictionary_enabled && !self.distinct_values.is_repeated() {
+            self.distinct_values.enable_dictionary();
         }
+        self.dictionary_overlap = projected.dictionary_overlap;
         self.periodic_suffix_len = projected.periodic_suffix_len;
         Ok(())
     }
@@ -1175,7 +1161,7 @@ impl SplitColumnsBlockBuilder {
         assert!(!self.is_empty());
         self.layout = Some(HybridLayout::RowsOnly);
         let mut body = Vec::new();
-        self.finish_body_into(&mut body)?;
+        self.finish_body_into(self.layout, &self.implicit_selected_ids, &mut body)?;
         self.estimated_body_size = body.len();
         self.soft_estimated_size = self.soft_estimated_size.max(body.len());
         Ok(())
@@ -1888,18 +1874,15 @@ impl SplitColumnsBlockBuilder {
     }
 
     fn encode_layout_candidate(
-        &mut self,
+        &self,
         layout: Option<HybridLayout>,
         implicit_ids: &[u32],
         compression_tp: u8,
         compression_lvl: i32,
         max_uncompressed_size: usize,
     ) -> Result<Option<(usize, Vec<u8>)>> {
-        self.layout = layout;
-        self.implicit_selected_ids.clear();
-        self.implicit_selected_ids.extend_from_slice(implicit_ids);
         let mut body = Vec::new();
-        self.finish_body_into(&mut body)?;
+        self.finish_body_into(layout, implicit_ids, &mut body)?;
         if body.len() > max_uncompressed_size {
             return Ok(None);
         }
@@ -1934,6 +1917,8 @@ impl SplitColumnsBlockBuilder {
                     max_uncompressed_size,
                 )?
                 .ok_or(Error::InvalidFileSize)?;
+            self.layout = Some(layout);
+            self.implicit_selected_ids = ids;
             self.estimated_body_size = size;
             self.soft_estimated_size = self.soft_estimated_size.max(size);
             self.prepared_encoded_body = Some(encoded);
@@ -2020,6 +2005,8 @@ impl SplitColumnsBlockBuilder {
         };
         let mut chosen_size = baseline_size;
         let mut chosen_encoded = baseline_encoded;
+        let mut chosen_layout = baseline_layout;
+        let mut chosen_ids = Vec::new();
         if let Some(candidate_layout) = candidate_layout {
             if let Some((candidate_size, candidate_encoded)) = self.encode_layout_candidate(
                 Some(candidate_layout),
@@ -2035,63 +2022,67 @@ impl SplitColumnsBlockBuilder {
                 {
                     chosen_size = candidate_size;
                     chosen_encoded = candidate_encoded;
-                } else {
-                    self.layout = baseline_layout;
-                    self.implicit_selected_ids.clear();
+                    chosen_layout = Some(candidate_layout);
+                    chosen_ids = selected.clone();
                 }
-            } else {
-                self.layout = baseline_layout;
-                self.implicit_selected_ids.clear();
             }
         }
-        if !grouping_choices.is_empty() && self.layout != Some(HybridLayout::ColumnsOnly) {
-            let previous_layout = self.layout;
-            let previous_ids = self.implicit_selected_ids.clone();
-            let mut extended = previous_ids.clone();
+        if !grouping_choices.is_empty() && chosen_layout != Some(HybridLayout::ColumnsOnly) {
+            let mut extended = chosen_ids.clone();
             self.extend_implicit_columns(&mut extended, grouping_choices.into_iter())?;
-            if extended.len() > previous_ids.len() {
+            if extended.len() > chosen_ids.len() {
                 let layout = if extended.len() == column_count {
                     HybridLayout::ColumnsOnly
                 } else {
                     HybridLayout::ImplicitMixed
                 };
-                // Preserve the original selector's compressed winner. An overlap
-                // guess must never discard a compression win already measured.
-                let candidate = self.encode_layout_candidate(
-                    Some(layout),
-                    &extended,
-                    compression_tp,
-                    compression_lvl,
-                    max_uncompressed_size,
-                )?;
-                if let Some((size, encoded)) = candidate.filter(|(_, encoded)| {
-                    encoded
-                        .len()
-                        .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
-                        .is_some_and(|size| size <= chosen_encoded.len())
-                }) {
-                    chosen_size = size;
-                    chosen_encoded = encoded;
-                } else {
-                    self.layout = previous_layout;
-                    self.implicit_selected_ids = previous_ids;
+                // A full-column candidate has the same body as the measured
+                // ColumnsOnly baseline. Do not encode and compress it again.
+                let columns_only_measured = baseline_layout == Some(HybridLayout::ColumnsOnly);
+                if layout != HybridLayout::ColumnsOnly || !columns_only_measured {
+                    // Preserve the original selector's compressed winner. An overlap
+                    // guess must never discard a compression win already measured.
+                    let candidate = self.encode_layout_candidate(
+                        Some(layout),
+                        &extended,
+                        compression_tp,
+                        compression_lvl,
+                        max_uncompressed_size,
+                    )?;
+                    if let Some((size, encoded)) = candidate.filter(|(_, encoded)| {
+                        encoded
+                            .len()
+                            .checked_add(MIN_TRANSFORM_SAVINGS_BYTES)
+                            .is_some_and(|size| size <= chosen_encoded.len())
+                    }) {
+                        chosen_size = size;
+                        chosen_encoded = encoded;
+                        chosen_layout = Some(layout);
+                        chosen_ids = extended;
+                    }
                 }
             }
         }
+        self.layout = chosen_layout;
+        self.implicit_selected_ids = chosen_ids;
         self.estimated_body_size = chosen_size;
         self.soft_estimated_size = self.soft_estimated_size.max(chosen_size);
         self.prepared_encoded_body = Some(chosen_encoded);
         Ok(())
     }
 
-    fn finish_body_into(&self, body: &mut Vec<u8>) -> Result<()> {
+    fn finish_body_into(
+        &self,
+        layout: Option<HybridLayout>,
+        implicit_ids: &[u32],
+        body: &mut Vec<u8>,
+    ) -> Result<()> {
         let row_count = self.row_count();
         if row_count == 0 {
             return Err(Error::Other(
                 "cannot finish an empty Split block".to_owned(),
             ));
         }
-        let layout = self.layout;
         let mode = if layout.is_some() {
             BlockMode::Hybrid
         } else {
@@ -2158,7 +2149,7 @@ impl SplitColumnsBlockBuilder {
             }
             Some(HybridLayout::ImplicitMixed) => self.encode_column_sections(
                 &row_kinds,
-                Some(&self.implicit_selected_ids),
+                Some(implicit_ids),
                 &mut mode_section_1,
                 &mut mode_section_2,
             )?,
@@ -2516,7 +2507,7 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
             return Err(error.clone());
         }
         let body_start = output.len();
-        self.finish_body_into(output)?;
+        self.finish_body_into(self.layout, &self.implicit_selected_ids, output)?;
         let body_len = output.len() - body_start;
         if body_len != self.estimated_body_size {
             return Err(Error::Other(format!(
