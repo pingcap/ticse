@@ -1,6 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use tidb_query_common::{Result, storage::IntervalRange};
@@ -9,7 +9,8 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
     match_template_evaltype,
 };
-use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tidb_query_expr::{ExpressionWorkloadHint, RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_util::{cooperative_safe_points_active, time::Instant};
 use tipb::{Expr, FieldType, Selection};
 
 use crate::interface::*;
@@ -18,7 +19,49 @@ pub struct BatchSelectionExecutor<Src: BatchExecutor> {
     context: EvalContext,
     src: Src,
 
-    conditions: Vec<RpnExpression>,
+    conditions: Vec<Condition>,
+}
+
+struct Condition {
+    expr: RpnExpression,
+    chunk_size: usize,
+}
+
+impl Condition {
+    fn new(expr: RpnExpression, hint: ExpressionWorkloadHint) -> Self {
+        // Budget row-level function calls for the first chunk only. Subsequent
+        // chunks use measured time, even for long chains of cheap comparisons.
+        const INITIAL_CALL_BUDGET: usize = 32 * 1024;
+        let chunk_size = if hint.has_heavy_function {
+            1
+        } else {
+            (INITIAL_CALL_BUDGET / hint.function_count.max(1)).clamp(1, 32)
+        };
+        Self { expr, chunk_size }
+    }
+
+    /// Size the next chunk from synchronous evaluation and filtering time.
+    /// Exclude time waiting to resume after a cooperative checkpoint.
+    fn observe_chunk(&mut self, rows: usize, elapsed: Duration) {
+        const TARGET: Duration = Duration::from_millis(1);
+        const MAX_GROWTH_FACTOR: usize = 4;
+
+        // A short tail may be fast simply because the batch ran out of rows.
+        // Grow only when a full chunk takes less than half the target, leaving
+        // room for at least twice as many rows at the observed rate.
+        let can_grow = rows == self.chunk_size && elapsed < TARGET / 2;
+        // Shrink as soon as any chunk exceeds the target. Even a short tail
+        // has already taken too long between checkpoints. The gap between the
+        // two thresholds avoids resizing back and forth due to timing noise.
+        if elapsed > TARGET || can_grow {
+            // Round sub-microsecond samples up to avoid division by zero.
+            // Cap growth because the next rows may be much more expensive.
+            let estimated_rows =
+                rows * TARGET.as_micros() as usize / elapsed.as_micros().max(1) as usize;
+            self.chunk_size =
+                estimated_rows.clamp(1, (rows * MAX_GROWTH_FACTOR).min(BATCH_MAX_SIZE));
+        }
+    }
 }
 
 // We assign a dummy type `Box<dyn BatchExecutor<StorageStats = ()>>` so that we
@@ -41,7 +84,10 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
         Self {
             context: EvalContext::default(),
             src,
-            conditions,
+            conditions: conditions
+                .into_iter()
+                .map(|expr| Condition::new(expr, ExpressionWorkloadHint::default()))
+                .collect(),
         }
     }
 
@@ -54,11 +100,9 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
         let mut conditions = Vec::with_capacity(conditions_def.len());
         let mut ctx = EvalContext::new(config);
         for def in conditions_def {
-            conditions.push(RpnExpressionBuilder::build_from_expr_tree(
-                def,
-                &mut ctx,
-                src.schema().len(),
-            )?);
+            let (expr, hint) =
+                RpnExpressionBuilder::build_with_workload_hint(def, &mut ctx, src.schema().len())?;
+            conditions.push(Condition::new(expr, hint));
         }
 
         Ok(Self {
@@ -74,100 +118,89 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
     /// When errors are returned, it means there are errors during the
     /// evaluation. Currently we treat this situation as "completely
     /// failed".
-    fn handle_src_result(&mut self, src_result: &mut BatchExecuteResult) -> Result<()> {
-        // We handle errors in next_batch, so we can ingore it here.
+    async fn handle_src_result(&mut self, src_result: &mut BatchExecuteResult) -> Result<()> {
+        let cooperative = cooperative_safe_points_active();
+        let mut input_rows = Vec::with_capacity(src_result.logical_rows.len());
+        let output_rows = &mut src_result.logical_rows;
 
-        // TODO: Avoid allocation.
-        let mut src_logical_rows_copy = Vec::with_capacity(src_result.logical_rows.len());
-        let mut condition_index = 0;
-        while condition_index < self.conditions.len() && !src_result.logical_rows.is_empty() {
-            src_logical_rows_copy.clear();
-            src_logical_rows_copy.extend_from_slice(&src_result.logical_rows);
+        for condition in &mut self.conditions {
+            if output_rows.is_empty() {
+                break;
+            }
 
-            match self.conditions[condition_index].eval(
+            // Lazy columns are decoded once. Decoding only the first chunk
+            // would leave NULL placeholders for rows in later chunks.
+            condition.expr.ensure_columns_decoded(
                 &mut self.context,
                 self.src.schema(),
                 &mut src_result.physical_columns,
-                &src_logical_rows_copy,
-                src_logical_rows_copy.len(),
-            )? {
-                RpnStackNode::Scalar { value, .. } => {
-                    update_logical_rows_by_scalar_value(
-                        &mut src_result.logical_rows,
-                        &mut self.context,
-                        value,
-                    )?;
-                }
-                RpnStackNode::Vector { value, .. } => {
-                    let eval_result_logical_rows = value.logical_rows_struct();
-                    match_template_evaltype! {
-                        TT, match value.as_ref() {
-                            VectorValue::TT(eval_result) => {
-                                update_logical_rows_by_vector_value(
-                                    &mut src_result.logical_rows,
-                                    &mut self.context,
-                                    eval_result,
-                                    eval_result_logical_rows,
-                                )?;
-                            },
-                        }
-                    }
+                output_rows,
+            )?;
+            std::mem::swap(&mut input_rows, output_rows);
+            output_rows.clear();
+
+            // Only a constant root produces a scalar. Convert it to a boolean
+            // once per batch so truncation warnings are not repeated per chunk.
+            let chunked = cooperative && !condition.expr.is_last_constant();
+            let mut remaining = input_rows.as_slice();
+            while !remaining.is_empty() {
+                let count = if chunked {
+                    condition.chunk_size.min(remaining.len())
+                } else {
+                    remaining.len()
+                };
+                let (rows, rest) = remaining.split_at(count);
+                let start = chunked.then(Instant::now);
+                let result = condition.expr.eval_decoded(
+                    &mut self.context,
+                    self.src.schema(),
+                    &src_result.physical_columns,
+                    rows,
+                    count,
+                )?;
+                append_matching_rows(&mut self.context, result, rows, output_rows)?;
+                remaining = rest;
+
+                if let Some(start) = start {
+                    condition.observe_chunk(count, start.saturating_elapsed());
+                    cooperative_checkpoint().await;
                 }
             }
-
-            condition_index += 1;
         }
-
         Ok(())
     }
 }
 
-fn update_logical_rows_by_scalar_value(
-    logical_rows: &mut Vec<usize>,
+/// Append input row IDs in order. A generated vector is dense, while a
+/// column reference carries its own logical-to-physical mapping.
+fn append_matching_rows(
     ctx: &mut EvalContext,
-    value: &ScalarValue,
+    result: RpnStackNode<'_>,
+    rows: &[usize],
+    output: &mut Vec<usize>,
 ) -> Result<()> {
-    let b = value.as_mysql_bool(ctx)?;
-    if !b {
-        // No rows should be preserved
-        logical_rows.clear();
+    match result {
+        RpnStackNode::Scalar { value, .. } => {
+            if value.as_mysql_bool(ctx)? {
+                output.extend_from_slice(rows);
+            }
+        }
+        RpnStackNode::Vector { value, .. } => {
+            let indices = value.logical_rows_struct();
+            match_template_evaltype! {
+                TT, match value.as_ref() {
+                    VectorValue::TT(values) => {
+                        for (i, &row) in rows.iter().enumerate() {
+                            if values.get_option_ref(indices.get_idx(i)).as_mysql_bool(ctx)? {
+                                output.push(row);
+                            }
+                        }
+                    },
+                }
+            }
+        }
     }
     Ok(())
-}
-
-fn update_logical_rows_by_vector_value<'a, TT: EvaluableRef<'a>, T: 'a + ChunkRef<'a, TT>>(
-    logical_rows: &mut Vec<usize>,
-    ctx: &mut EvalContext,
-    eval_result: T,
-    eval_result_logical_rows: LogicalRows<'_>,
-) -> tidb_query_common::error::Result<()>
-where
-    Option<TT>: AsMySqlBool,
-{
-    let mut err_result = Ok(());
-    let mut logical_index = 0;
-    logical_rows.retain(|_| {
-        // We don't care the physical index indicated by `logical_rows`, since what's in
-        // there does not affect the filtering. Instead, the eval result in
-        // corresponding logical index matters.
-
-        let eval_result_physical_index = eval_result_logical_rows.get_idx(logical_index);
-        logical_index += 1;
-
-        match eval_result
-            .get_option_ref(eval_result_physical_index)
-            .as_mysql_bool(ctx)
-        {
-            Err(e) => {
-                if err_result.is_ok() {
-                    err_result = Err(e.into());
-                }
-                false
-            }
-            Ok(b) => b,
-        }
-    });
-    err_result
 }
 
 #[async_trait]
@@ -197,7 +230,7 @@ impl<Src: BatchExecutor> BatchExecutor for BatchSelectionExecutor<Src> {
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         let mut src_result = self.src.next_batch(scan_rows).await;
 
-        if let Err(e) = self.handle_src_result(&mut src_result) {
+        if let Err(e) = self.handle_src_result(&mut src_result).await {
             // TODO: Rows before we meeting an evaluation error are innocent.
             src_result.is_drained = src_result.is_drained.and(Err(e));
             src_result.logical_rows.clear();
@@ -238,12 +271,293 @@ impl<Src: BatchExecutor> BatchExecutor for BatchSelectionExecutor<Src> {
 
 #[cfg(test)]
 mod tests {
-    use futures::executor::block_on;
+    use futures::{executor::block_on, future::poll_fn};
     use tidb_query_codegen::rpn_fn;
     use tidb_query_datatype::{FieldTypeTp, codec::batch::LazyBatchColumnVec, expr::EvalWarnings};
+    use tikv_util::task_reschedule::PollRescheduleContextGuard;
+    use tipb::ScalarFuncSig;
+    use tipb_helper::ExprDefBuilder;
 
     use super::*;
     use crate::util::mock_executor::MockExecutor;
+
+    #[test]
+    fn test_initial_chunk_size_uses_function_count_and_heavy_functions() {
+        for (function_count, has_heavy_function, expected) in [
+            (0, false, 32),
+            (1, false, 32),
+            (1999, false, 16), // 1000 comparisons joined by 999 ORs.
+            (40_000, false, 1),
+            (1, true, 1),
+        ] {
+            let expr = RpnExpressionBuilder::new_for_test()
+                .push_constant_for_test(1i64)
+                .build_for_test();
+            let hint = ExpressionWorkloadHint {
+                function_count,
+                has_heavy_function,
+            };
+            assert_eq!(Condition::new(expr, hint).chunk_size, expected, "{hint:?}");
+        }
+    }
+
+    #[test]
+    fn test_chunk_size_adapts_to_full_chunks_and_short_tails() {
+        let expr = RpnExpressionBuilder::new_for_test()
+            .push_constant_for_test(1i64)
+            .build_for_test();
+        let mut condition = Condition::new(expr, ExpressionWorkloadHint::default());
+        for (size, rows, micros, expected) in [
+            (32, 32, 400, 80), // Proportional growth.
+            (32, 32, 0, 128),  // At most 4x, even below clock resolution.
+            (512, 512, 100, BATCH_MAX_SIZE),
+            (32, 32, 500, 32),
+            (32, 32, 1000, 32),
+            (32, 32, 2000, 16),
+            (32, 8, 100, 32), // A fast tail cannot justify growth.
+            (32, 8, 2000, 4), // A slow tail still requires shrinking.
+            (1, 1, 5000, 1),
+        ] {
+            condition.chunk_size = size;
+            condition.observe_chunk(rows, Duration::from_micros(micros));
+            assert_eq!(
+                condition.chunk_size, expected,
+                "size={size}, rows={rows}, micros={micros}"
+            );
+        }
+    }
+
+    // Exhaust each poll's time slice without sleeping or relying on clock
+    // resolution.
+    fn run_with_checkpoints(
+        exec: &mut BatchSelectionExecutor<MockExecutor>,
+    ) -> (BatchExecuteResult, usize) {
+        let mut batch = exec.next_batch(BATCH_MAX_SIZE);
+        let mut yields = 0;
+        let result = block_on(poll_fn(|cx| {
+            let _guard = PollRescheduleContextGuard::new(std::time::Instant::now(), Duration::ZERO);
+            let poll = batch.as_mut().poll(cx);
+            if poll.is_pending() {
+                yields += 1;
+            }
+            poll
+        }));
+        (result, yields)
+    }
+
+    #[test]
+    fn test_scalar_predicate_warns_once_per_batch() {
+        use tidb_query_datatype::expr::Flag;
+
+        // Both strings trigger a truncation warning during boolean conversion.
+        // Use more rows than the initial chunk size to catch repeated conversion.
+        for (literal, matches) in [("1x", true), ("0x", false)] {
+            let rows: Vec<_> = (0..64).rev().collect();
+            let src = MockExecutor::new(
+                vec![FieldTypeTp::LongLong.into()],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                        vec![Some(1); rows.len()].into(),
+                    )]),
+                    logical_rows: rows.clone(),
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let config = Arc::new(EvalConfig::from_flag(Flag::TRUNCATE_AS_WARNING));
+            let predicate = ExprDefBuilder::constant_bytes(literal.as_bytes().to_vec()).build();
+            let mut exec = BatchSelectionExecutor::new(config, src, vec![predicate]).unwrap();
+
+            let (result, yields) = run_with_checkpoints(&mut exec);
+            assert_eq!(result.warnings.warning_cnt, 1);
+            assert_eq!(result.logical_rows, if matches { rows } else { vec![] });
+            assert!(result.is_drained.unwrap().stop());
+            assert_eq!(yields, 0);
+        }
+    }
+
+    #[test]
+    fn test_like_yields_between_rows_only_with_cooperative_scheduling() {
+        let make_executor = || {
+            let src = MockExecutor::new(
+                vec![FieldTypeTp::VarChar.into()],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Bytes(
+                        vec![Some(b"abc".to_vec()), None].into(),
+                    )]),
+                    logical_rows: vec![1, 0],
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let like = ExprDefBuilder::scalar_func(ScalarFuncSig::LikeSig, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::VarChar))
+                .push_child(ExprDefBuilder::constant_bytes(b"%b%".to_vec()))
+                .push_child(ExprDefBuilder::constant_int(92))
+                .build();
+            BatchSelectionExecutor::new(Arc::default(), src, vec![like]).unwrap()
+        };
+
+        let mut exec = make_executor();
+        assert_eq!(exec.conditions[0].chunk_size, 1);
+        let (result, yields) = run_with_checkpoints(&mut exec);
+        assert_eq!(yields, 2);
+        assert_eq!(result.logical_rows, [0]);
+        assert!(result.is_drained.unwrap().stop());
+
+        let mut exec = make_executor();
+        let result = futures::FutureExt::now_or_never(exec.next_batch(2)).unwrap();
+        assert_eq!(result.logical_rows, [0]);
+        assert!(result.is_drained.unwrap().stop());
+    }
+
+    #[test]
+    fn test_chunked_selection_preserves_lazy_rows_across_predicates() {
+        use tidb_query_datatype::codec::{Datum, batch::LazyBatchColumn, datum::DatumEncoder};
+
+        let mut col = LazyBatchColumn::raw_with_capacity(8);
+        let mut ctx = EvalContext::default();
+        for value in 0..8 {
+            let mut raw = Vec::new();
+            raw.write_datum(&mut ctx, &[Datum::I64(value)], false)
+                .unwrap();
+            col.mut_raw().push(&raw);
+        }
+        let src = MockExecutor::new(
+            vec![FieldTypeTp::LongLong.into()],
+            vec![BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::from(vec![col]),
+                logical_rows: vec![6, 0, 3, 4, 7, 2],
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        // The column reference removes zero. The dense function result must
+        // still map back to the original row IDs after each resume.
+        let column = || RpnExpressionBuilder::new_for_test().push_column_ref_for_test(0);
+        let mut exec = BatchSelectionExecutor::new_for_test(
+            src,
+            vec![
+                column().build_for_test(),
+                column()
+                    .push_fn_call_for_test(is_even_fn_meta(), 1, FieldTypeTp::LongLong)
+                    .build_for_test(),
+            ],
+        );
+        for condition in &mut exec.conditions {
+            condition.chunk_size = 1;
+        }
+        let (result, yields) = run_with_checkpoints(&mut exec);
+        assert!(yields > 2);
+        assert_eq!(result.logical_rows, [6, 4, 2]);
+        assert!(result.is_drained.unwrap().stop());
+    }
+
+    fn compare_int(sig: ScalarFuncSig, value: i64) -> Expr {
+        ExprDefBuilder::scalar_func(sig, FieldTypeTp::LongLong)
+            .push_child(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong))
+            .push_child(ExprDefBuilder::constant_int(value))
+            .build()
+    }
+
+    fn check_selection_in_both_modes(conditions: Vec<Expr>, chunk_size: usize, expected: &[usize]) {
+        use tidb_query_datatype::codec::{Datum, batch::LazyBatchColumn, datum};
+
+        let values = [7, 1, 7, 3, 4, 5, 6, 7];
+        let mut column = LazyBatchColumn::raw_with_capacity(values.len());
+        let mut ctx = EvalContext::default();
+        for &value in &values {
+            column
+                .mut_raw()
+                .push(datum::encode_value(&mut ctx, &[Datum::I64(value)]).unwrap());
+        }
+
+        for cooperative in [false, true] {
+            let src = MockExecutor::new(
+                vec![FieldTypeTp::LongLong.into(); 2],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![
+                        column.clone(),
+                        column.clone(),
+                    ]),
+                    logical_rows: vec![6, 0, 3, 4, 7, 1, 5, 2],
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let mut exec =
+                BatchSelectionExecutor::new(Arc::default(), src, conditions.clone()).unwrap();
+            for condition in &mut exec.conditions {
+                condition.chunk_size = chunk_size;
+            }
+
+            let result = if cooperative {
+                let (result, yields) = run_with_checkpoints(&mut exec);
+                // Only the first chunk size is fixed. Later chunks adapt to runtime.
+                if chunk_size < values.len() {
+                    assert!(yields >= 2);
+                } else {
+                    assert_eq!(yields, 1);
+                }
+                result
+            } else {
+                futures::FutureExt::now_or_never(exec.next_batch(BATCH_MAX_SIZE)).unwrap()
+            };
+            assert_eq!(
+                result.logical_rows, expected,
+                "cooperative={cooperative}, chunk_size={chunk_size}"
+            );
+            let decoded = result.physical_columns[0].decoded().to_int_vec();
+            for &row in expected {
+                assert_eq!(decoded[row], Some(values[row]));
+            }
+            // Only the condition after an empty result references column 1.
+            assert!(result.physical_columns[1].is_raw());
+            assert_eq!(result.warnings.warning_cnt, 0);
+            assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
+        }
+    }
+
+    #[test]
+    fn test_selection_skips_remaining_conditions_when_no_rows_match() {
+        // The second case keeps four rows before the next condition eliminates them.
+        let skipped = ExprDefBuilder::column_ref(1, FieldTypeTp::LongLong).build();
+        for conditions in [
+            vec![compare_int(ScalarFuncSig::EqInt, -1), skipped.clone()],
+            vec![
+                compare_int(ScalarFuncSig::GeInt, 6),
+                compare_int(ScalarFuncSig::EqInt, 3),
+                skipped,
+            ],
+        ] {
+            check_selection_in_both_modes(conditions, 3, &[]);
+        }
+    }
+
+    #[test]
+    fn test_selection_preserves_matches_across_chunk_boundaries() {
+        // Matches include the first and last rows, including a non-divisible tail.
+        for size in [1, 3, 4, 8, 32] {
+            check_selection_in_both_modes(
+                vec![compare_int(ScalarFuncSig::GeInt, 6)],
+                size,
+                &[6, 0, 7, 2],
+            );
+        }
+    }
+
+    #[test]
+    fn test_selection_matches_only_the_last_or_branch() {
+        let eq = |value| compare_int(ScalarFuncSig::EqInt, value);
+        let or = |left: Expr, right: Expr| {
+            ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+                .push_child(left)
+                .push_child(right)
+                .build()
+        };
+        let predicate = or(or(eq(-1), eq(-2)), eq(7));
+        check_selection_in_both_modes(vec![predicate], 3, &[0, 7, 2]);
+    }
 
     #[test]
     fn test_empty_rows() {
@@ -615,8 +929,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_predicate_error() {
+    fn make_executor_with_predicate_error() -> BatchSelectionExecutor<MockExecutor> {
         /// This function returns error when value is None.
         #[rpn_fn(nullable)]
         fn foo(v: Option<&i64>) -> Result<Option<i64>> {
@@ -672,7 +985,24 @@ mod tests {
                     .build_for_test()
             })
             .collect();
-        let mut exec = BatchSelectionExecutor::new_for_test(src_exec, predicates);
+        BatchSelectionExecutor::new_for_test(src_exec, predicates)
+    }
+
+    #[test]
+    fn test_error_after_yield_discards_previously_matched_rows() {
+        let mut exec = make_executor_with_predicate_error();
+        // The first two rows pass both predicates. The third row fails
+        // after the second predicate has already appended a full chunk.
+        exec.conditions[1].chunk_size = 2;
+        let (result, yields) = run_with_checkpoints(&mut exec);
+        assert_eq!(yields, 2);
+        assert!(result.logical_rows.is_empty());
+        assert!(result.is_drained.unwrap_err().to_string().contains("foo"));
+    }
+
+    #[test]
+    fn test_predicate_error() {
+        let mut exec = make_executor_with_predicate_error();
 
         // TODO: A more precise result is that the first two rows are returned and error
         // starts from the third row.
