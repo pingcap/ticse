@@ -434,6 +434,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_failed_credential_refresh_recovers_before_expiry() {
+        let mock = MockProvider::new();
+        let provider = ActiveRefreshingProvider::new(Arc::new(mock.clone()));
+        let original = Utc::now() + chrono::Duration::hours(1);
+        mock.set_credentials(Some(new_mock_credential(original)));
+        provider.credentials().await.unwrap();
+
+        // Make early refresh due without waiting for half of the credential lifetime.
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        provider.state.lock().await.refresh_at = Some(past);
+        mock.set_credentials(None);
+        let before = Utc::now();
+        let cached = provider.credentials().await.unwrap();
+        assert_eq!(*cached.expires_at(), Some(original));
+        let retry_at = provider.state.lock().await.refresh_at.unwrap();
+        let backoff = chrono::Duration::seconds(3);
+        assert!((before + backoff..=Utc::now() + backoff).contains(&retry_at));
+
+        let renewed = original + chrono::Duration::minutes(30);
+        mock.set_credentials(Some(new_mock_credential(renewed)));
+        provider.state.lock().await.refresh_at = Some(past);
+        let refreshed = provider.credentials().await.unwrap();
+        assert_eq!(*refreshed.expires_at(), Some(renewed));
+    }
+
+    #[tokio::test]
     async fn test_active_refreshing_provider() {
         let mock_provider = MockProvider::new();
         let provider = ActiveRefreshingProvider::new(Arc::new(mock_provider.clone()));
