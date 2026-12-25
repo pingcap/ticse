@@ -40,6 +40,8 @@ use tikv_util::{
 mod fair_metrics;
 mod persist;
 #[cfg(test)]
+mod persistence_fairness_properties;
+#[cfg(test)]
 mod persistence_fault_model;
 #[cfg(test)]
 mod persistence_wal_recovery;
@@ -336,17 +338,23 @@ impl RaftWorker {
     }
 
     pub(crate) fn run(&mut self) {
+        // Shutdown joins IO first. A config manager may still own a sender,
+        // so neither a disconnected peer channel nor an unwinding callback
+        // can rely on the IO receiver seeing EOF.
+        let io_sender = self.io_sender.clone();
+        tikv_util::defer!({
+            let _ = io_sender.send(None);
+        });
         let mut inboxes: Inboxes = Inboxes::new();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         let store_id = self.ctx.store_id();
         let max_aux_worker_count = SysQuota::cpu_cores_quota().ceil() as usize;
         for i in 0..max_aux_worker_count {
-            let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
+            let (mut aux_worker, aux_task_tx, aux_result_rx) = RaftAuxWorker::new(
                 self.ctx.global.clone(),
                 self.io_sender.clone(),
                 self.apply_pool.clone(),
             );
-            let aux_task_tx = aux_worker.task_tx.clone();
             self.aux_task_senders.push(aux_task_tx);
             self.aux_res_receivers.push(aux_result_rx);
             self.sent_aux_task.push(false);
@@ -370,13 +378,10 @@ impl RaftWorker {
             STORE_STORE_MSG_DURATION_HISTOGRAM
                 .observe(duration_to_sec(loop_start.saturating_elapsed()));
 
-            if self.store_fsm.stopped {
+            if self.store_fsm.stopped || self.receive_msgs(&mut inboxes).is_err() {
+                self.sync_aux_worker();
                 self.stop();
                 return;
-            }
-
-            if self.receive_msgs(&mut inboxes).is_err() {
-                return; // channel closed, exit loop
             }
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
@@ -481,11 +486,6 @@ impl RaftWorker {
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
-        if !self.ctx.raft_ctx.persist.is_empty() {
-            // The raft_wb is written by handling store messages, do not use aux worker to
-            // avoid race.
-            return;
-        }
         if self.active_aux_count == 0 {
             return;
         }
@@ -494,6 +494,13 @@ impl RaftWorker {
             // When there only one inbox, redirect the task to aux worker doesn't
             // have any benefit but increase the latency.
             return;
+        }
+        match self.ctx.persist.work() {
+            persist::PersistWork::Empty => {}
+            persist::PersistWork::KeepOnMain => return,
+            // Queue the main worker's Ready before an auxiliary worker can
+            // submit the next Ready for the same peer.
+            persist::PersistWork::ReadyOnly => persist_states(&mut self.ctx, &self.io_sender),
         }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
@@ -532,17 +539,14 @@ impl RaftWorker {
         }
     }
 
-    pub(crate) fn stop(&mut self) {
-        let _ = self.io_sender.send(None);
+    fn stop(&mut self) {
         for peer_map in &self.ctx.peers {
             for peer in peer_map.values() {
                 let mut peer_fsm = peer.peer_fsm.lock().unwrap();
                 peer_fsm.peer.pending_reads.clear_all(None);
             }
         }
-        for aux_task_tx in self.aux_task_senders.drain(..) {
-            let _ = aux_task_tx.send(vec![]);
-        }
+        self.aux_task_senders.clear();
         for handle in self.aux_handles.drain(..) {
             let _ = handle.join();
         }
@@ -860,7 +864,6 @@ fn maybe_send_apply(
 
 pub(crate) struct RaftAuxWorker {
     ctx: RaftContext,
-    task_tx: Sender<Vec<PeerInbox>>,
     task_rx: Receiver<Vec<PeerInbox>>,
     result_tx: Sender<Vec<PeerTickScheduleUpdate>>,
     io_sender: Sender<Option<IoWorkerTask>>,
@@ -872,19 +875,25 @@ impl RaftAuxWorker {
         ctx: GlobalContext,
         io_sender: Sender<Option<IoWorkerTask>>,
         apply_pool: FuturePool,
-    ) -> (Self, Receiver<Vec<PeerTickScheduleUpdate>>) {
+    ) -> (
+        Self,
+        Sender<Vec<PeerInbox>>,
+        Receiver<Vec<PeerTickScheduleUpdate>>,
+    ) {
         let ctx = RaftContext::new(ctx);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
         (
             Self {
                 ctx,
-                task_tx,
                 task_rx,
                 result_tx,
                 io_sender,
                 apply_pool,
             },
+            // Only the main worker holds the sender. If it unwinds, auxiliary
+            // workers must not keep their own receive loops alive.
+            task_tx,
             result_rx,
         )
     }
@@ -893,9 +902,6 @@ impl RaftAuxWorker {
         let store_id = self.ctx.store_id();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         while let Ok(inboxes) = self.task_rx.recv() {
-            if inboxes.is_empty() {
-                return;
-            }
             self.ctx.maybe_refresh_raft_config();
             let process_start = Instant::now();
             for mut inbox in inboxes {
@@ -914,9 +920,13 @@ impl RaftAuxWorker {
                 self.ctx.global.trans.flush();
             }
             persist_states(&mut self.ctx, &self.io_sender);
-            self.result_tx
+            if self
+                .result_tx
                 .send(mem::take(&mut self.ctx.peer_tick_schedule_updates))
-                .unwrap();
+                .is_err()
+            {
+                return;
+            }
             batch_end(&mut self.ctx, process_start.saturating_elapsed());
         }
     }
@@ -932,6 +942,8 @@ struct PersistUnit {
     barrier_reason: Option<BarrierReason>,
     keyspace_id: Option<u32>,
     peer_id: Option<u64>,
+    // Populated by the final log-header check for independently scheduled peers.
+    mvcc_entries: u64,
     readies: Vec<PersistReady>,
     raft_wb: WriteBatch,
     remove_dependents: Vec<DependencyRelease>,
@@ -959,6 +971,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         barrier_reason: None,
         keyspace_id: None,
         peer_id: None,
+        mvcc_entries: 0,
         readies: parts.readies,
         raft_wb: parts.raft_wb,
         remove_dependents: parts.remove_dependents,
@@ -1028,6 +1041,7 @@ fn try_split_peer_persist_units(
                     barrier_reason: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
+                    mvcc_entries: 0,
                     readies: Vec::with_capacity(1),
                     raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
@@ -1042,9 +1056,11 @@ fn try_split_peer_persist_units(
     let barrier_reason = peer_batches
         .iter()
         .find_map(|(peer_id, keyspace_id, batch)| {
-            let ready_keyspace = unit_positions
-                .get(peer_id)
-                .and_then(|&position| units[position].keyspace_id);
+            let position = unit_positions.entry(*peer_id);
+            let ready_keyspace = match &position {
+                Entry::Occupied(position) => units[*position.get()].keyspace_id,
+                Entry::Vacant(_) => None,
+            };
             let ownership_matches = match (*keyspace_id, ready_keyspace) {
                 (Some(batch), Some(ready)) => batch == ready,
                 (Some(_), None) | (None, Some(_)) => true,
@@ -1056,50 +1072,58 @@ fn try_split_peer_persist_units(
             // Retain a final header check in addition to the live mutation policy.
             // Raw batches already carry a veto, including when they have no logs.
             // Raw context shape was checked before conversion to RaftLogOp.
-            batch
-                .raft_logs()
-                .any(|log| {
-                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
-                        || !ProposalContext::allows_independent_peer_persist(&[log.context])
-                })
-                .then_some(BarrierReason::UnpermittedEntry)
-        });
-    if barrier_reason.is_none() {
-        for (ready, trackers) in original
-            .readies
-            .into_iter()
-            .zip(original.raft_wb_entry_trackers)
-        {
-            let unit = &mut units[unit_positions[&ready.peer_id]];
-            unit.readies.push(ready);
-            unit.raft_wb_entry_trackers.push(trackers);
-        }
-        // split_by_peer sorts by peer ID. Filtering out peers with Readies retains
-        // that order for the write-only units appended after the Ready units.
-        for (peer_id, keyspace_id, raft_wb) in peer_batches {
-            if let Some(&position) = unit_positions.get(&peer_id) {
-                units[position].raft_wb = raft_wb;
-            } else {
+            let mut mvcc_entries = 0;
+            for log in batch.raft_logs() {
+                if log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8 {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+                let context = [log.context];
+                if ProposalContext::is_independent_mvcc(&context) {
+                    mvcc_entries += 1;
+                } else if !ProposalContext::is_independent_switch(&context) {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+            }
+            // split_by_peer yields sorted peer IDs, so write-only units are
+            // appended in that order after the Ready units.
+            let position = *position.or_insert_with(|| {
+                let position = units.len();
                 units.push(PersistUnit {
                     barrier_reason: None,
-                    keyspace_id,
-                    peer_id: Some(peer_id),
+                    keyspace_id: *keyspace_id,
+                    peer_id: Some(*peer_id),
+                    mvcc_entries: 0,
                     readies: vec![],
-                    raft_wb,
+                    raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: vec![],
                     send_time: original.send_time,
                 });
-            }
-        }
-        Ok(units)
-    } else {
-        original.barrier_reason = barrier_reason;
+                position
+            });
+            units[position].mvcc_entries = mvcc_entries;
+            None
+        });
+    if let Some(reason) = barrier_reason {
+        original.barrier_reason = Some(reason);
         for (_, _, peer_batch) in peer_batches {
             original.raft_wb.merge_write_batch(peer_batch);
         }
-        Err(original)
+        return Err(original);
     }
+    for (ready, trackers) in original
+        .readies
+        .into_iter()
+        .zip(original.raft_wb_entry_trackers)
+    {
+        let unit = &mut units[unit_positions[&ready.peer_id]];
+        unit.readies.push(ready);
+        unit.raft_wb_entry_trackers.push(trackers);
+    }
+    for (peer_id, _, raft_wb) in peer_batches {
+        units[unit_positions[&peer_id]].raft_wb = raft_wb;
+    }
+    Ok(units)
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -1236,6 +1260,9 @@ impl<T> ThroughputFairQueue<T> {
             pending.keyspace_id = new_keyspace_id;
             pending.units += 1;
         }
+        if self.next_sequence == u64::MAX {
+            self.renumber();
+        }
         let task = ScheduledPersist {
             sequence: self.next_sequence,
             peer_id: owner.map(|(peer_id, _)| peer_id),
@@ -1244,7 +1271,7 @@ impl<T> ThroughputFairQueue<T> {
             blocked_since: None,
             barrier_wait: None,
         };
-        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.next_sequence += 1;
         self.len += 1;
         self.pushes_since_cleanup += 1;
 
@@ -1273,6 +1300,23 @@ impl<T> ThroughputFairQueue<T> {
             self.keyspaces.retain(|_, queue| {
                 !queue.tasks.is_empty() || queue.last_active.elapsed() <= IO_FAIR_LEDGER_TTL
             });
+        }
+    }
+
+    // u64::MAX is the no-barrier sentinel. Preserve relative arrival order
+    // across every queue if a long-lived worker ever exhausts the counter.
+    #[cold]
+    fn renumber(&mut self) {
+        let mut pending: Vec<_> = self
+            .keyspaces
+            .values_mut()
+            .flat_map(|queue| queue.tasks.iter_mut())
+            .chain(&mut self.barriers)
+            .collect();
+        pending.sort_unstable_by_key(|task| task.sequence);
+        self.next_sequence = pending.len() as u64;
+        for (seq, task) in pending.into_iter().enumerate() {
+            task.sequence = seq as u64;
         }
     }
 
@@ -1415,6 +1459,8 @@ impl PersistQueue {
     fn finish_barrier(&mut self) {
         if let Self::Fair(queue) = self {
             queue.finish_barrier(StdInstant::now());
+        } else {
+            debug_assert!(false, "FIFO never issues a separate barrier completion");
         }
     }
 
@@ -1543,15 +1589,15 @@ impl IoWorker {
 
     fn run_fifo(&mut self) {
         while let Ok(Some(task)) = self.receiver.recv() {
-            let IoWorkerTask::PersistUnits(units) = task else {
-                if let IoWorkerTask::UpdateConfig {
+            let units = match task {
+                IoWorkerTask::PersistUnits(units) => units,
+                IoWorkerTask::UpdateConfig {
                     max_batch_size,
                     min_write_duration,
-                } = task
-                {
+                } => {
                     self.update_config(max_batch_size, min_write_duration);
+                    continue;
                 }
-                continue;
             };
 
             let mut tasks = Vec::new();
@@ -1590,6 +1636,8 @@ impl IoWorker {
         tasks: &mut Vec<PersistUnit>,
         total_estimated_size: &mut usize,
     ) {
+        // FIFO preserves one complete envelope per message, including Ready-only work.
+        debug_assert_eq!(units.0.len(), 1);
         for unit in units.0 {
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
                 self.handle_tasks(mem::take(tasks), *total_estimated_size, PersistKind::Fifo);
@@ -1609,6 +1657,10 @@ impl IoWorker {
                 }
             }
 
+            #[cfg(feature = "failpoints")]
+            if self.engine.get_engine_id() == 1 {
+                fail_point!("rfstore_before_io_fair_lookahead_on_store_1");
+            }
             let available = self
                 .receiver
                 .len()
@@ -1656,9 +1708,22 @@ impl IoWorker {
                     fair_metrics::observe_barrier(&unit);
                     PersistKind::Barrier
                 } else {
+                    // The fair queue admits only a complete (peer, keyspace) pair.
+                    debug_assert!(unit.peer_id.zip(unit.keyspace_id).is_some());
                     if let Some(keyspace_id) = unit.keyspace_id {
                         self.keyspace_write_metrics
                             .observe_charge(keyspace_id, charged_cost);
+                        #[cfg(feature = "failpoints")]
+                        if charged_cost > IO_FAIR_MAX_REJOIN_LAG as u64 {
+                            let store = self.engine.get_engine_id();
+                            let peer = unit.peer_id.unwrap();
+                            for log in unit.raft_wb.raft_logs() {
+                                fail_point!(&format!(
+                                    "rfstore_fair_charge_over_rejoin_lag_{store}_{keyspace_id}_{peer}_{}",
+                                    log.index
+                                ));
+                            }
+                        }
                     }
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
                     PersistKind::Fair
@@ -1765,7 +1830,20 @@ impl IoWorker {
                 self.engine.get_engine_id() == 1,
                 |_| {}
             );
+            // The process crash test must not stop on heartbeat-only hard state.
+            #[cfg(feature = "failpoints")]
+            let contains_mvcc = wb
+                .raft_logs()
+                .any(|entry| ProposalContext::is_independent_mvcc(&[entry.context]));
+            #[cfg(feature = "failpoints")]
+            if contains_mvcc {
+                fail_point!("rfstore_before_mvcc_persist");
+            }
             let write_size = self.engine.persist(wb).unwrap();
+            #[cfg(feature = "failpoints")]
+            if contains_mvcc {
+                fail_point!("rfstore_after_mvcc_persist_before_notify");
+            }
             fail_point!(
                 "rfstore_after_save_on_store_1",
                 self.engine.get_engine_id() == 1,
@@ -1815,12 +1893,7 @@ impl IoWorker {
 
             for release in task.remove_dependents {
                 let edge = release.edge;
-                if remove_dependent(
-                    &self.engine,
-                    &self.router,
-                    edge.parent.id,
-                    edge.dependent.id,
-                ) {
+                if remove_dependent(&self.engine, &self.router, edge.split_dependency()) {
                     edge.log(
                         self.engine.get_engine_id(),
                         "released_after_persist",
@@ -1975,6 +2048,8 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use kvproto::metapb;
     use tempfile::TempDir;
 
@@ -2006,9 +2081,21 @@ mod tests {
             StoreContext::new(ctx, Arc::new(Mutex::new(StoreMeta::new(0))), startup);
         store_ctx.insert_peer(1, peer.clone());
         let (io_sender, _) = tikv_util::mpsc::unbounded();
+        // A real inbox may enqueue an ApplyFuture even for a notification-
+        // only Ready. Mirror the apply thread lifecycle in StoreFsm.
+        let engine = store_ctx.global.engines.kv.clone();
         let apply_pool =
             tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
                 .name_prefix("test-peer-scheduling")
+                .after_start(move || {
+                    APPLY_CTX_STATE.with_borrow_mut(|slot| {
+                        slot.write(ApplyContext::new(engine.clone(), None, None, None));
+                    });
+                })
+                .before_stop(|| {
+                    // SAFETY: after_start initializes the slot once on this thread.
+                    APPLY_CTX_STATE.with_borrow_mut(|slot| unsafe { slot.assume_init_drop() });
+                })
                 .thread_count(1, 1, 1)
                 .build_future_pool();
         let worker = RaftWorker::new(
@@ -2021,6 +2108,228 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    fn test_inbox(peer: PeerStates) -> PeerInbox {
+        PeerInbox {
+            peer,
+            msgs: vec![Box::new(PeerMsg::ColdReadIndexTimeout)],
+        }
+    }
+
+    #[test]
+    fn test_sequence_exhaustion_keeps_barriers_and_ties_in_order() {
+        let mut queue = ThroughputFairQueue::new(1, 0);
+        queue.next_sequence = u64::MAX - 3;
+        queue.push(Some((1, 20)), 1, 1);
+        queue.push(Some((2, 10)), 1, 2);
+        queue.push(None, 1, 3);
+        queue.push(Some((3, 1)), 1, 4);
+        for expected in 1..=4 {
+            assert_eq!(queue.pop(None).unwrap().0, expected);
+        }
+        assert!(queue.pop(None).is_none());
+    }
+
+    #[test]
+    fn test_aux_disconnect_after_ready_submission() {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let (worker, peer, _dir) = new_test_worker_with_region(&region);
+        let (io, rx) = tikv_util::mpsc::unbounded();
+        let (mut aux, sender, done) =
+            RaftAuxWorker::new(worker.ctx.global.clone(), io, worker.apply_pool.clone());
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.leader_id = 2;
+            fsm.peer.ack_transfer_leader_msg();
+        }
+        sender.send(vec![test_inbox(peer)]).unwrap();
+        drop(done);
+        // Keep sender alive: disconnect on the result channel must end the loop.
+        aux.run();
+        let Some(IoWorkerTask::PersistUnits(units)) = rx.try_recv().unwrap() else {
+            panic!("missing auxiliary Ready");
+        };
+        assert_eq!(units.0.len(), 1);
+        assert_eq!(units.0[0].readies.len(), 1);
+        assert_eq!(units.0[0].readies[0].peer_id, 1);
+        assert!(rx.is_empty());
+        drop(sender);
+    }
+
+    #[test]
+    fn test_aux_partition_delivers_each_inbox_once() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        worker.active_aux_count = 2;
+        let receivers: Vec<_> = (0..2)
+            .map(|_| {
+                let (tx, rx) = tikv_util::mpsc::bounded(1);
+                worker.aux_task_senders.push(tx);
+                worker.sent_aux_task.push(false);
+                rx
+            })
+            .collect();
+        // A large inbox can exceed the target by itself, leaving a partial
+        // group for a second auxiliary worker at the end of the loop.
+        for (last_count, expected) in [(1, [1, 1, 1]), (7, [1, 2, 0])] {
+            let mut inboxes: Vec<_> = (0..3).map(|_| test_inbox(peer.clone())).collect();
+            inboxes[2]
+                .msgs
+                .resize_with(last_count, || Box::new(PeerMsg::ColdReadIndexTimeout));
+            worker.batch_msg_count = last_count + 2;
+            worker.sent_aux_task.fill(false);
+            worker.try_send_aux_task(&mut inboxes);
+            assert_eq!(worker.sent_aux_task, [true, true]);
+            let first = receivers[0].try_recv().unwrap();
+            assert_eq!(first[0].msgs.len(), last_count);
+            assert_eq!(
+                [
+                    first.len(),
+                    receivers[1].try_recv().unwrap().len(),
+                    inboxes.len()
+                ],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_main_worker_exit_signals_io_with_config_sender_alive() {
+        for unwind in [false, true] {
+            let (mut worker, _peer, _dir) = new_test_worker();
+            let (config_sender, io_rx) = tikv_util::mpsc::unbounded();
+            worker.io_sender = config_sender.clone();
+            if unwind {
+                worker.router.send_store(StoreMsg::GetRegionById {
+                    region_id: 1,
+                    callback: Box::new(|_| panic!("test callback unwind")),
+                });
+            } else {
+                worker.receiver = tikv_util::mpsc::unbounded().1;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run()));
+            if unwind {
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"test callback unwind")
+                );
+            } else {
+                result.unwrap();
+            }
+            drop(worker);
+            assert!(matches!(io_rx.try_recv(), Ok(None)));
+            assert!(io_rx.is_empty());
+            drop(config_sender);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fifo(false)]
+    #[case::fair(true)]
+    fn test_aux_handoff_submits_ready_notifications_in_peer_order(#[case] fairness: bool) {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let (mut worker, peer, _dir) = new_test_worker_with_region(&region);
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let (mut io, io_sender) = IoWorker::new(
+            worker.ctx.global.engines.raft.clone(),
+            worker.router.clone(),
+            worker.ctx.global.trans.clone(),
+            usize::MAX,
+            Duration::ZERO,
+            0,
+            false,
+            fairness,
+        );
+        worker.io_sender = io_sender.clone();
+        worker.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        let (mut aux, aux_tx, aux_done) = RaftAuxWorker::new(
+            worker.ctx.global.clone(),
+            io_sender.clone(),
+            worker.apply_pool.clone(),
+        );
+        aux.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        worker.aux_task_senders.push(aux_tx);
+        worker.aux_res_receivers.push(aux_done);
+        worker.sent_aux_task.push(false);
+        worker.batch_msg_count = 2;
+
+        // Two ACKs from the same follower produce consecutive notification-only
+        // Readies.
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.leader_id = 2;
+            fsm.peer.ack_transfer_leader_msg();
+            fsm.peer.handle_raft_ready(&mut worker.ctx, None);
+            assert!(worker.ctx.persist.has_work());
+            assert!(worker.ctx.persist.is_empty());
+            fsm.peer.ack_transfer_leader_msg();
+        }
+        let mut inboxes = vec![test_inbox(other_peer)];
+        worker.active_aux_count = 1;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 1);
+        assert!(worker.ctx.persist.has_work());
+        inboxes.push(test_inbox(peer));
+        worker.active_aux_count = 0;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 2);
+        assert!(worker.ctx.persist.has_work());
+
+        // Run the delegated peer to completion before the main worker ends its round.
+        worker.active_aux_count = 1;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 1);
+        assert_eq!(inboxes[0].peer.peer_fsm.lock().unwrap().region_id(), 2);
+        let props = tikv_util::thread_group::current_properties();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                tikv_util::thread_group::set_properties(props);
+                aux.run();
+            });
+            worker.sync_aux_worker();
+            worker.aux_task_senders.clear();
+        });
+        persist_states(&mut worker.ctx, &io_sender);
+        io_sender.send(None).unwrap();
+        io.run();
+
+        let mut notifications = Vec::new();
+        while let Ok((region_id, msg)) = worker.receiver.try_recv() {
+            if let PeerMsg::Persisted(ready) = *msg {
+                notifications.push((region_id, ready.peer_id, ready.ready_number));
+            }
+        }
+        assert_eq!(notifications, [(1, 1, 1), (1, 1, 2)]);
+    }
+
+    #[test]
+    fn test_aux_handoff_keeps_pending_writes_releases_and_barriers_on_main() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let mut inboxes = vec![test_inbox(peer), test_inbox(other_peer)];
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        worker.aux_task_senders.push(tx);
+        worker.sent_aux_task.push(false);
+        worker.active_aux_count = 1;
+        worker.batch_msg_count = 2;
+
+        let mut writes = PersistBatch::new();
+        writes.append_raft_log(1, 1, 0, &peer_migration_entry(1, false));
+        let mut release = PersistBatch::new();
+        release.defer_remove_dependent(DependencyRelease::test_release(1, 2));
+        let mut barrier = PersistBatch::new();
+        barrier.require_barrier(BarrierReason::Split);
+        for batch in [writes, release, barrier] {
+            worker.ctx.persist = batch;
+            worker.try_send_aux_task(&mut inboxes);
+            assert!(worker.ctx.persist.has_work());
+            assert_eq!(inboxes.len(), 2);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -2401,6 +2710,43 @@ mod tests {
     }
 
     #[test]
+    fn test_throughput_queue_cleanup_preserves_pending_peers_and_reentry() {
+        let mut queue = ThroughputFairQueue::new(1, 10);
+        for id in [1, 2] {
+            queue.push(Some((id, id as u32)), 20, id);
+            assert_eq!(queue.pop(None).unwrap().0, id);
+        }
+        // Keep a backlog in a third keyspace up to the cleanup boundary.
+        let sweep = IO_FAIR_LEDGER_CLEANUP_INTERVAL;
+        for seq in 3..sweep {
+            queue.push(Some((3, 3)), 1, seq);
+        }
+        let expired = StdInstant::now() - IO_FAIR_LEDGER_TTL - Duration::from_secs(1);
+        for keyspace in [1, 3] {
+            queue.keyspaces.get_mut(&keyspace).unwrap().last_active = expired;
+        }
+        // A peer migration triggers cleanup without refreshing its old queue.
+        queue.push(Some((3, 4)), 1, sweep);
+        assert!(!queue.keyspaces.contains_key(&1));
+        assert!(queue.keyspaces.contains_key(&2));
+        assert_eq!(
+            queue.keyspaces.get(&3).map(|q| q.tasks.len()),
+            Some((sweep - 3) as usize)
+        );
+        assert_eq!(queue.pending_peers[&3].units, (sweep - 2) as usize);
+
+        queue.push(Some((1, 1)), 1, sweep + 1);
+        assert_eq!(queue.keyspaces[&1].throughput, queue.max_throughput - 10);
+        for seq in 3..=sweep + 1 {
+            let (value, barrier, ..) = queue.pop(None).unwrap();
+            assert_eq!((value, barrier), (seq, seq == sweep));
+        }
+        assert!(queue.pending_peers.is_empty());
+        assert!(queue.pop(None).is_none());
+        assert_eq!(queue.len, 0);
+    }
+
+    #[test]
     fn test_throughput_queue_fences_repeated_peer_keyspace_changes() {
         let mut queue = ThroughputFairQueue::new(1, 10);
         queue.push(Some((7, 42)), 100, "prime");
@@ -2558,6 +2904,159 @@ mod tests {
         assert!(observed_oversized_unit);
         assert!(observed_exact_fit);
         assert!(observed_independent_reordering);
+    }
+
+    #[test]
+    fn test_memtable_switch_permission_respects_barriers_and_mvcc_accounting() {
+        let mut entry = peer_migration_entry(2, false);
+        entry.context = ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.to_vec().into();
+        for reason in [None, Some(BarrierReason::Flush)] {
+            let mut batch = PersistBatch::new();
+            batch.append_raft_log(10, 100, 1, &entry);
+            if let Some(reason) = reason {
+                batch.require_barrier(reason);
+            }
+            batch.record_ready(
+                PersistReady {
+                    region_id: 100,
+                    peer_id: 10,
+                    keyspace_id: 1,
+                    ready_number: 2,
+                    _commit_idx: 2,
+                    raft_messages: vec![],
+                    check_merge_after_persist: false,
+                },
+                vec![],
+            );
+            let units = build_persist_units(batch, true).0;
+            assert_eq!(units.len(), 1);
+            let switch = &units[0];
+            assert_eq!(switch.barrier_reason, reason);
+            assert_eq!(switch.keyspace_id, reason.is_none().then_some(1));
+            assert_eq!(fair_metrics::marked_ready_keyspaces(switch).count(), 0);
+        }
+    }
+
+    #[test]
+    fn test_check_merge_ready_fences_the_entire_multi_peer_batch() {
+        for check_merge in [false, true] {
+            let mut batch = PersistBatch::new();
+            // Only the first peer writes a log. The second Ready is the
+            // sole possible reason to keep these two peers together.
+            batch.append_raft_log(10, 100, 1, &peer_migration_entry(1, false));
+            for (peer_id, keyspace_id) in [(10, 1), (20, 2)] {
+                batch.record_ready(
+                    PersistReady {
+                        region_id: peer_id * 10,
+                        peer_id,
+                        keyspace_id,
+                        ready_number: 1,
+                        check_merge_after_persist: peer_id == 20 && check_merge,
+                        _commit_idx: 1,
+                        raft_messages: vec![],
+                    },
+                    vec![],
+                );
+            }
+            let units = build_persist_units(batch, true).0;
+            if check_merge {
+                assert_eq!(units.len(), 1);
+                let unit = &units[0];
+                assert_eq!(unit.barrier_reason, Some(BarrierReason::Merge));
+                assert_eq!(unit.keyspace_id, None);
+                assert_eq!(unit.readies.len(), 2);
+                assert_eq!(unit.readies[0].peer_id, 10);
+                assert_eq!(unit.readies[1].peer_id, 20);
+                assert!(unit.readies[1].check_merge_after_persist);
+            } else {
+                assert_eq!(units.len(), 2);
+                assert_eq!(units[0].keyspace_id, Some(1));
+                assert_eq!(units[1].keyspace_id, Some(2));
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::matching_region_and_peer(200, 20, false)]
+    #[case::foreign_region(201, 20, true)]
+    #[case::foreign_sender(200, 21, true)]
+    fn test_ready_message_ownership_fences_entire_batch(
+        #[case] message_region: u64,
+        #[case] message_sender: u64,
+        #[case] expect_barrier: bool,
+    ) {
+        let mut batch = PersistBatch::new();
+        let first = peer_migration_entry(1, false);
+        let second = peer_migration_entry(2, false);
+        batch.append_raft_log(10, 100, 1, &first);
+        batch.append_raft_log(20, 200, 2, &second);
+
+        // Keep both peers otherwise eligible. The message in the second Ready
+        // is the only input that can veto splitting the batch.
+        let mut message = kvproto::raft_serverpb::RaftMessage::default();
+        message.set_region_id(message_region);
+        message.mut_from_peer().set_id(message_sender);
+        for (peer_id, keyspace_id, messages) in [(10, 1, vec![]), (20, 2, vec![message.clone()])] {
+            batch.record_ready(
+                PersistReady {
+                    region_id: peer_id * 10,
+                    peer_id,
+                    keyspace_id,
+                    ready_number: 1,
+                    check_merge_after_persist: false,
+                    _commit_idx: 1,
+                    raft_messages: messages,
+                },
+                vec![TimeTracker::default()],
+            );
+        }
+        let units = build_persist_units(batch, true).0;
+        if expect_barrier {
+            assert_eq!(
+                units.len(),
+                1,
+                "wrong Ready ownership must fence both peers"
+            );
+            assert_eq!(units[0].barrier_reason, Some(BarrierReason::ReadyMismatch));
+            assert_eq!(units[0].keyspace_id, None);
+            assert_eq!(units[0].peer_id, None);
+        } else {
+            assert_eq!(units.len(), 2);
+            assert_eq!(
+                (units[0].peer_id, units[0].keyspace_id),
+                (Some(10), Some(1))
+            );
+            assert_eq!(
+                (units[1].peer_id, units[1].keyspace_id),
+                (Some(20), Some(2))
+            );
+            assert!(units.iter().all(|unit| unit.barrier_reason.is_none()));
+        }
+        let readies: Vec<_> = units.iter().flat_map(|unit| &unit.readies).collect();
+        assert_eq!(
+            readies
+                .iter()
+                .map(|ready| ready.peer_id)
+                .collect::<Vec<_>>(),
+            [10, 20]
+        );
+        assert_eq!(readies[1].raft_messages, [message]);
+        for unit in &units {
+            assert_eq!(unit.raft_wb.len(), unit.readies.len());
+            assert_eq!(unit.raft_wb_entry_trackers.len(), unit.readies.len());
+            for (ready, trackers) in unit.readies.iter().zip(&unit.raft_wb_entry_trackers) {
+                assert_eq!(trackers.len(), 1);
+                let mut stored = None;
+                unit.raft_wb.read_peer_logs(ready.peer_id, |logs| {
+                    assert_eq!(logs.len(), 1);
+                    stored = Some(logs[0].to_entry());
+                });
+                assert_eq!(
+                    stored.as_ref(),
+                    Some(if ready.peer_id == 10 { &first } else { &second })
+                );
+            }
+        }
     }
 
     #[test]
@@ -2953,6 +3452,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies,
                     raft_wb: batch,
                     remove_dependents: vec![],
@@ -3481,6 +3981,33 @@ mod tests {
             false,
             keyspace_fairness,
         );
+        // A config message before the first persist must never consume the
+        // next unit or the stop marker, in either queue mode.
+        worker.max_batch_size = 4096;
+        sender
+            .send(Some(IoWorkerTask::UpdateConfig {
+                max_batch_size: Some(max_batch_size),
+                min_write_duration: None,
+            }))
+            .unwrap();
+        // The second two-peer message crosses the live lookahead limit.
+        worker.pending_limit = 3;
+        #[derive(Clone)]
+        struct FailingTransport(Arc<AtomicU64>);
+        impl Transport for FailingTransport {
+            fn send(&mut self, _: kvproto::raft_serverpb::RaftMessage) -> crate::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(crate::Error::Other("transport unavailable".into()))
+            }
+            fn need_flush(&self) -> bool {
+                false
+            }
+            fn flush(&mut self) {}
+        }
+        let attempts = Arc::new(AtomicU64::new(0));
+        if !send_stop {
+            worker.trans = Box::new(FailingTransport(attempts.clone()));
+        }
         let expected = [
             (10, 100, 1, 1),
             (10, 100, 1, 2),
@@ -3510,7 +4037,14 @@ mod tests {
                         ready_number: index,
                         check_merge_after_persist: false,
                         _commit_idx: index,
-                        raft_messages: vec![],
+                        raft_messages: if send_stop {
+                            vec![]
+                        } else {
+                            let mut msg = kvproto::raft_serverpb::RaftMessage::default();
+                            msg.region_id = region_id;
+                            msg.mut_from_peer().id = peer_id;
+                            vec![msg]
+                        },
                     },
                     vec![],
                 );
@@ -3530,6 +4064,10 @@ mod tests {
         // The real worker must notify every accepted Ready before either shutdown path
         // exits.
         worker.run();
+        assert_eq!(worker.max_batch_size, max_batch_size);
+        if !send_stop {
+            assert_eq!(attempts.load(Ordering::Relaxed), expected.len() as u64);
+        }
         let mut notified = Vec::new();
         while let Ok((region_id, message)) = peer_receiver.try_recv() {
             let PeerMsg::Persisted(ready) = *message else {
@@ -3621,6 +4159,61 @@ mod tests {
 
         persist_states(ctx, &sender);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_io_worker_stale_flush_release_preserves_resplit_self_dependency() {
+        use crate::store::recovery_dependency::RecoveryDependency;
+
+        const REGION: u64 = 100;
+        let flush_release = |parent_version| {
+            let mut meta = kvenginepb::ChangeSet::default();
+            meta.set_shard_id(REGION);
+            meta.set_shard_ver(parent_version + 1);
+            meta.mut_parent().set_shard_id(REGION);
+            meta.mut_parent().set_shard_ver(parent_version);
+            DependencyRelease::new(
+                RecoveryDependency::from_change_set(&meta).unwrap(),
+                "initial_flush",
+            )
+        };
+        let first = flush_release(7);
+        let second = flush_release(8);
+        for fairness in [false, true] {
+            let (mut worker, _peer, _dir) = new_test_worker();
+            let ctx = &mut worker.ctx.raft_ctx;
+            ctx.cfg.io_worker_keyspace_fairness = fairness;
+            let raft = ctx.global.engines.raft.clone();
+            let (mut io, sender) = IoWorker::new(
+                raft.clone(),
+                ctx.global.router.clone(),
+                ctx.global.trans.clone(),
+                usize::MAX,
+                Duration::ZERO,
+                0,
+                false,
+                fairness,
+            );
+            // A stop marker lets the real worker finish exactly the submitted work.
+            let mut drain = || {
+                sender.send(None).unwrap();
+                io.run();
+            };
+
+            // Leave the first flush in the IO channel until the resplit replaces its edge.
+            assert!(raft.add_dependent(first.edge.split_dependency()));
+            ctx.defer_remove_dependent(first);
+            persist_states(ctx, &sender);
+            assert!(raft.add_dependent(second.edge.split_dependency()));
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), Some(8));
+
+            // The matching flush must release that same edge through the same IO path.
+            ctx.defer_remove_dependent(second);
+            persist_states(ctx, &sender);
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), None);
+        }
     }
 
     #[test]
@@ -3725,6 +4318,7 @@ mod tests {
             barrier_reason: None,
             keyspace_id: None,
             peer_id: None,
+            mvcc_entries: 0,
             readies,
             raft_wb,
             remove_dependents: vec![],
@@ -3747,26 +4341,60 @@ mod tests {
     }
 
     #[test]
+    fn test_raft_io_reorder_permissions_survive_wal_round_trip() {
+        use rfengine::{RfEngine, RfEngineConfig};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = RfEngineConfig::default();
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        let mut writes = rfengine::WriteBatch::new();
+        let contexts = std::iter::once(vec![]).chain((0..=u8::MAX).map(|byte| vec![byte]));
+        for (offset, context) in contexts.clone().enumerate() {
+            let entry = raft_proto::eraftpb::Entry {
+                index: offset as u64 + 1,
+                term: 1,
+                context: context.into(),
+                data: b"opaque".to_vec().into(),
+                ..Default::default()
+            };
+            writes.append_raft_log(10, 100, 1, &entry);
+        }
+        engine.write(writes).unwrap();
+        drop(engine);
+
+        // Model a new append on a follower catching up from the reopened WAL.
+        // A zero byte is stored like an empty context. Neither grants permission.
+        let reopened = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+        for (offset, context) in contexts.enumerate() {
+            let entry = reopened.get_raft_entry(10, offset as u64 + 1).unwrap();
+            let expected = if context == [0] { &[][..] } else { &context };
+            assert_eq!(entry.get_context(), expected);
+            let mut batch = PersistBatch::new();
+            batch.append_raft_log(10, 100, 1, &entry);
+            let units = build_persist_units(batch, true).0;
+            assert_eq!(units.len(), 1);
+            assert_eq!(
+                units[0].peer_id.is_some(),
+                matches!(context.as_slice(), [0x20 | 0x30 | 0x40 | 0x50]),
+                "context {context:x?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_build_persist_units_requires_permission_for_every_log() {
+        use raft_proto::eraftpb::EntryType::{EntryConfChange, EntryNormal};
+
         let permitted = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
         for (context, entry_type, permitted_log) in [
-            (
-                permitted.clone(),
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                true,
-            ),
-            (vec![], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (vec![0], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (
-                vec![permitted[0] | 0x80],
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                false,
-            ),
-            (
-                permitted,
-                raft_proto::eraftpb::EntryType::EntryConfChange,
-                false,
-            ),
+            (permitted.clone(), EntryNormal, true),
+            (vec![0x40], EntryNormal, true),
+            (vec![], EntryNormal, false),
+            (vec![0], EntryNormal, false),
+            (vec![permitted[0] | 0x80], EntryNormal, false),
+            (permitted, EntryConfChange, false),
+            (vec![0x08], EntryNormal, false),
+            (vec![0x88], EntryNormal, false),
         ] {
             let mut original = persist_envelope_with_interleaved_readies();
             // A write-only peer, absent from the Readies, must not bypass the
@@ -3790,6 +4418,10 @@ mod tests {
                 assert_eq!(units.len(), 5);
             } else {
                 assert_eq!(units.len(), 1);
+                assert_eq!(
+                    units[0].barrier_reason,
+                    Some(BarrierReason::UnpermittedEntry)
+                );
                 assert_eq!(units[0].peer_id, None);
                 assert_eq!(units[0].keyspace_id, None);
                 assert_eq!(units[0].raft_wb.len(), 4);
@@ -3811,6 +4443,13 @@ mod tests {
         assert_eq!(
             units.iter().map(|unit| unit.peer_id).collect::<Vec<_>>(),
             vec![Some(50), Some(30), Some(90), Some(10), Some(70)]
+        );
+        assert_eq!(
+            units
+                .iter()
+                .map(|unit| unit.mvcc_entries)
+                .collect::<Vec<_>>(),
+            [1, 1, 0, 1, 1]
         );
         assert_eq!(
             units
@@ -3979,6 +4618,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies: vec![],
                 raft_wb: WriteBatch::new(),
                 remove_dependents: vec![],
@@ -4103,6 +4743,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies,
                 raft_wb,
                 remove_dependents: vec![],
@@ -4157,6 +4798,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies: vec![],
                     raft_wb,
                     remove_dependents: remove_dependents.clone(),

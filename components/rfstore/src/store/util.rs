@@ -513,14 +513,14 @@ impl kvengine::IdAllocator for PdIdAllocator {
 pub fn remove_dependent(
     rfengine: &rfengine::RfEngine,
     router: &RaftRouter,
-    parent_id: u64,
-    dependent_id: u64,
+    edge: rfengine::SplitDependency,
 ) -> bool {
-    let (dependent_len, removed) = rfengine.remove_dependent_with_status(parent_id, dependent_id);
+    let parent_id = edge.parent_id;
+    let (dependent_len, removed) = rfengine.release_dependent(edge);
     let mut empty_or_only_self = dependent_len == 0;
     if dependent_len == 1 {
         rfengine.with_dependents(parent_id, |dependents| {
-            empty_or_only_self = dependents.len() == 1 && dependents.contains(&parent_id);
+            empty_or_only_self = dependents.len() == 1 && dependents.contains_key(&parent_id);
         });
     }
     if empty_or_only_self {

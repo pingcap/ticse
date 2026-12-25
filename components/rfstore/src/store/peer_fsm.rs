@@ -86,7 +86,9 @@ use crate::{
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -703,8 +705,12 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let inline_mvcc = cmd.is_inline_mvcc();
-                    self.propose_raft_command_impl(cmd.request, cmd.callback, None, inline_mvcc);
+                    let source = if cmd.is_inline_mvcc() {
+                        ProposalSource::InlineMvcc
+                    } else {
+                        ProposalSource::Other
+                    };
+                    self.propose_raft_command_impl(cmd.request, cmd.callback, None, source);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
@@ -2157,7 +2163,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
-        self.propose_raft_command_impl(msg, cb, store_meta, false);
+        self.propose_raft_command_impl(msg, cb, store_meta, ProposalSource::Other);
     }
 
     fn propose_raft_command_impl(
@@ -2165,7 +2171,7 @@ impl<'a> PeerMsgHandler<'a> {
         msg: RaftCmdRequest,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
@@ -2231,7 +2237,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp, inline_mvcc);
+        self.fsm.peer.propose(self.ctx, cb, msg, resp, source);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.

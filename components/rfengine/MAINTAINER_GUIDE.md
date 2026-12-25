@@ -106,8 +106,8 @@ Invariant:
 
 ### Dependents (split safety)
 
-- `add_dependent(region_id, dependent_id)` registers a dependency edge.
-- `remove_dependent` removes that edge once the dependent is safe.
+- Identify a split edge by its parent ID, dependent ID and historical parent version from `ShardMeta.parent`. Rebuild the same generation on reopen.
+- A deferred release removes only its exact generation under the registry lock. Missing edges are valid. An older release for a retained Region's self-edge quietly leaves the newer generation in place. A release ahead of registration, or either mismatch for a distinct child, keeps the edge, logs both versions at ERROR and triggers a debug assertion.
 - `has_dependents` and `with_dependents` allow callers to gate truncation.
 
 Rationale:
@@ -237,7 +237,12 @@ This keeps the format compact and allows zero-copy slicing during decode.
 Rationale:
 
 - Protobuf encoding is CPU heavy for very small messages.
-- The entry type and context are fixed-size and fit in one byte each.
+- The entry type and context each occupy one byte. Empty and zero contexts
+  are equivalent. Extending proposal flags requires a compatible encoding
+  before relaxing [RaftLogOp::supports_context](src/log_batch.rs).
+- Entry terms must fit u32. The deprecated sync_log flag and protobuf
+  bookkeeping are not stored. The round-trip field test in
+  [log_batch.rs](src/log_batch.rs) makes these normalizations explicit.
 - Custom encoding enables fast, deterministic decode in compaction and load.
 
 ### WAL file format (local, aligned)

@@ -2015,6 +2015,97 @@ mod tests {
     }
 
     #[test]
+    fn test_write_origin_for_each_transaction_encoder() {
+        use rlog::CustomRaftLogType as Log;
+
+        let key = || Key::from_raw(b"row");
+        let put = |kind| {
+            Modify::Put(
+                CF_LOCK,
+                key(),
+                txn_types::Lock::new(
+                    kind,
+                    b"row".to_vec(),
+                    10.into(),
+                    100,
+                    None,
+                    10.into(),
+                    1,
+                    11.into(),
+                )
+                .to_bytes(),
+            )
+        };
+        let version = |kind| {
+            Modify::Put(
+                CF_WRITE,
+                key().append_ts(10.into()),
+                Write::new(kind, 10.into(), None).as_ref().to_bytes(),
+            )
+        };
+        for (kind, change, expected) in [
+            (ReqType::Prewrite, put(LockType::Put), Log::Prewrite),
+            (ReqType::Commit, version(WriteType::Lock), Log::Commit),
+            (
+                ReqType::PessimisticLock,
+                put(LockType::Pessimistic),
+                Log::PessimisticLock,
+            ),
+            (
+                ReqType::PessimisticRollback,
+                Modify::Delete(CF_LOCK, key()),
+                Log::PessimisticRollback,
+            ),
+            (
+                ReqType::CheckTxnStatus,
+                Modify::Delete(CF_LOCK, key()),
+                Log::PessimisticRollback,
+            ),
+            (
+                ReqType::CheckSecondaryLocks,
+                version(WriteType::Rollback),
+                Log::Rollback,
+            ),
+            (
+                ReqType::Rollback,
+                version(WriteType::Rollback),
+                Log::Rollback,
+            ),
+            (
+                ReqType::ResolveLock,
+                Modify::Delete(CF_LOCK, key()),
+                Log::ResolveLock,
+            ),
+            (ReqType::Heartbeat, put(LockType::Put), Log::Prewrite),
+        ] {
+            let mut data = WriteData::from_modifies(vec![change.clone()]);
+            data.set_req_type(kind.clone());
+            let mut flashback = WriteData::from_modifies(vec![change]);
+            flashback.set_req_type(kind.clone());
+            flashback.extra.for_flashback = true;
+            let EncodedWrite::InlineMvcc(req) = encode_write(&mut data) else {
+                panic!("unexpected barrier for {:?}", kind);
+            };
+            let EncodedWrite::Ordered(ordered) = encode_write(&mut flashback) else {
+                panic!("missing flashback barrier for {:?}", kind);
+            };
+            assert_eq!(req, ordered);
+            assert_eq!(
+                rlog::CustomRaftLog::new_from_data(req.get_data()).get_type(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "modifies:")]
+    fn test_noop_cannot_encode_nonempty_write() {
+        let mut data = WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"k"))]);
+        data.set_req_type(ReqType::Noop);
+        let _ = encode_write(&mut data);
+    }
+
+    #[test]
     fn test_normal_commit_uses_legacy_commit_log() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Put(
@@ -2216,6 +2307,24 @@ mod tests {
         assert_eq!(log.get_type(), rlog::CustomRaftLogType::TxnFileRef);
         assert_eq!(log.get_txn_file_ref().unwrap(), txn_file_ref);
         assert!(data.txn_file.is_none());
+    }
+
+    #[test]
+    fn test_flashback_write_keeps_inline_payload_ordered() {
+        let write = |for_flashback| {
+            let mut data =
+                WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
+            data.set_req_type(ReqType::ResolveLock);
+            data.extra.for_flashback = for_flashback;
+            data
+        };
+        let EncodedWrite::InlineMvcc(ordinary) = encode_write(&mut write(false)) else {
+            panic!("ordinary ResolveLock should allow independent persistence");
+        };
+        let EncodedWrite::Ordered(flashback) = encode_write(&mut write(true)) else {
+            panic!("flashback must use ordered persistence");
+        };
+        assert_eq!(flashback, ordinary);
     }
 
     #[test]
