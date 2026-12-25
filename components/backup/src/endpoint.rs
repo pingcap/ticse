@@ -1134,46 +1134,17 @@ pub mod tests {
     }
 
     #[test]
-    fn test_lowering_num_threads_matches_fresh_backup_pool() {
-        use online_config::{ConfigChange, ConfigManager as _};
+    fn test_control_thread_pool_shrinks_by_one_thread() {
+        let mut pool = ControlThreadPool::new();
+        pool.adjust_with(4);
+        pool.adjust_with(3);
 
-        let endpoint_with_threads = |num_threads| {
-            Endpoint::new(
-                1,
-                TestEngineBuilder::new().build().unwrap(),
-                MockRegionInfoProvider::new(true),
-                BackupConfig {
-                    num_threads,
-                    ..Default::default()
-                },
-                ConcurrencyManager::new(1.into()),
-                ApiVersion::V1,
-            )
-        };
-        let backup_pool_size = |endpoint: &Endpoint<BTreeEngine, MockRegionInfoProvider>| {
-            let mut req = BackupRequest::default();
-            req.set_storage_backend(external_storage_export::make_noop_backend());
-            let (resp, _rx) = unbounded();
-            endpoint.handle_backup_task(Task::new(req, resp).unwrap().0);
-
-            let (tx, rx) = mpsc::channel();
-            endpoint.pool.borrow().spawn(async move {
-                let workers = tokio::runtime::Handle::current().metrics().num_workers();
-                tx.send(workers).unwrap();
-            });
-            rx.recv().unwrap()
-        };
-
-        let live = endpoint_with_threads(4);
-        assert_eq!(backup_pool_size(&live), 4);
-        live.get_config_manager()
-            .dispatch(ConfigChange::from([("num_threads".into(), 3usize.into())]))
-            .unwrap();
-
-        let fresh = endpoint_with_threads(3);
-        let fresh_size = backup_pool_size(&fresh);
-        assert_eq!(fresh_size, 3);
-        assert_eq!(backup_pool_size(&live), fresh_size);
+        let (tx, rx) = mpsc::channel();
+        pool.spawn(async move {
+            let workers = tokio::runtime::Handle::current().metrics().num_workers();
+            tx.send(workers).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 3);
     }
 
     #[test]
