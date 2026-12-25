@@ -22,6 +22,8 @@ pub struct DfsConfigManager {
 }
 
 impl DfsConfigManager {
+    const REMOTE_COMPACTOR_ADDR: &str = "remote_compactor_addr";
+
     /// Creates a manager for the running engine.
     pub fn new(engine: Engine) -> Self {
         Self { engine }
@@ -30,10 +32,20 @@ impl DfsConfigManager {
 
 impl ConfigManager for DfsConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
-        if let Some(ConfigValue::String(url)) = change.remove("remote_compactor_addr") {
+        if let Some(ConfigValue::String(url)) = change.remove(Self::REMOTE_COMPACTOR_ADDR) {
             self.engine.set_remote_compactor_addr(url);
         }
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        let mut accepted = ConfigChange::new();
+        if let Some((key, url @ ConfigValue::String(_))) =
+            change.get_key_value(Self::REMOTE_COMPACTOR_ADDR)
+        {
+            accepted.insert(key.clone(), url.clone());
+        }
+        accepted
     }
 }
 
@@ -118,6 +130,19 @@ impl KvEngineConfigManager {
         }))
     }
 
+    /// Returns the config after `change` and its IA side effects, or an error
+    /// if `dispatch` can not apply `change`.
+    fn check_change(
+        &self,
+        change: &ConfigChange,
+    ) -> CfgResult<(KvEngineConfig, Option<IaSideEffects>)> {
+        let mut new_config = self.config.value().clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        let ia_side_effects = Self::collect_ia_side_effects(change)?;
+        Ok((new_config, ia_side_effects))
+    }
+
     fn apply_ia_side_effects(&self, side_effects: IaSideEffects) {
         let transition_limiter = self.ia_ctx.transition_limiter();
         Self::apply_transition_side_effects(&transition_limiter, &side_effects);
@@ -164,7 +189,7 @@ impl ConfigManager for KvEngineConfigManager {
             "change" => ?change,
         );
 
-        let ia_side_effects = Self::collect_ia_side_effects(&change)?;
+        let (new_config, ia_side_effects) = self.check_change(&change)?;
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
         let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
@@ -173,12 +198,9 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
-        self.config.update(|c| {
-            let mut updated = c.clone();
-            updated.update(change)?;
-            updated.validate()?;
-            *c = updated;
-            Ok::<(), Box<dyn std::error::Error>>(())
+        self.config.update(|config| -> CfgResult<()> {
+            *config = new_config;
+            Ok(())
         })?;
         if update_compaction_old_data_opts {
             let cfg = self.config.value();
@@ -215,6 +237,14 @@ impl ConfigManager for KvEngineConfigManager {
             self.apply_ia_side_effects(side_effects);
         }
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
     }
 }
 
@@ -547,5 +577,34 @@ mod tests {
         assert!(err.contains("file-gc-compaction-ratio"));
         assert_eq!(*track.value(), snapshot_before);
         assert_eq!(opts.file_gc_compaction_ratio(), ratio_before);
+    }
+
+    #[test]
+    fn test_dry_run_accepts_what_dispatch_accepts() {
+        let cfg = KvEngineConfig::default();
+        let (_track, _opts, manager) = new_manager(cfg.clone());
+        let mut new_cfg = cfg.clone();
+        new_cfg.compaction_old_data_ratio = 0.5;
+        let compaction_change = cfg.diff(&new_cfg);
+        assert_eq!(manager.dry_run(&compaction_change), compaction_change);
+
+        // A change that `dispatch` would reject is not accepted at all.
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "ia_to_standard_transition_max_regions".to_owned(),
+            ConfigValue::Usize(0),
+        );
+        let mut change = change_ia(ia_change);
+        change.extend(compaction_change);
+        assert!(manager.dry_run(&change).is_empty());
+
+        // `dispatch` rejects IA fields that it can not apply, such as the cache
+        // capacity.
+        let mut ia_change = ConfigChange::new();
+        ia_change.insert(
+            "mem_cap".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
+        assert!(manager.dry_run(&change_ia(ia_change)).is_empty());
     }
 }

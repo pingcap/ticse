@@ -10,14 +10,16 @@ use collections::{HashMap, HashSet};
 use tikv_util::{
     sys::thread::{self, Pid},
     time::Instant,
-    warn,
-    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+    worker::{
+        Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, ScheduleError, Scheduler,
+    },
 };
 
 use self::{collector_reg::CollectorReg, sub_recorder::SubRecorder};
 use crate::{
-    Config, RawRecords, ResourceTagFactory, collector::Collector,
-    config::ENABLE_NETWORK_IO_COLLECTION,
+    Config, RawRecords, ResourceTagFactory,
+    collector::Collector,
+    config::{ENABLE_NETWORK_IO_COLLECTION, PendingConfig},
 };
 mod collector_reg;
 mod localstorage;
@@ -48,7 +50,11 @@ impl Runnable for Recorder {
         match task {
             Task::CollectorReg(reg) => self.handle_collector_registration(reg),
             Task::ThreadReg(lsr) => self.handle_thread_registration(lsr),
-            Task::ConfigChange(cfg) => self.handle_config_change(cfg),
+            Task::ConfigChange(pending) => {
+                if let Some(config) = pending.lock().unwrap().as_ref() {
+                    self.handle_config_change(config);
+                }
+            }
         }
     }
 
@@ -126,7 +132,7 @@ impl Recorder {
         }
     }
 
-    fn handle_config_change(&mut self, config: Config) {
+    fn handle_config_change(&mut self, config: &Config) {
         self.precision_ms = config.precision.as_millis();
         ENABLE_NETWORK_IO_COLLECTION.store(config.enable_network_io_collection, Relaxed);
     }
@@ -211,7 +217,7 @@ impl Recorder {
 pub enum Task {
     CollectorReg(CollectorReg),
     ThreadReg(LocalStorageRef),
-    ConfigChange(Config),
+    ConfigChange(PendingConfig),
 }
 
 impl Display for Task {
@@ -283,14 +289,16 @@ pub struct ConfigChangeNotifier {
 }
 
 impl ConfigChangeNotifier {
-    fn new(scheduler: Scheduler<Task>) -> Self {
+    pub(crate) fn new(scheduler: Scheduler<Task>) -> Self {
         Self { scheduler }
     }
 
-    pub fn notify(&self, config: Config) {
-        if let Err(err) = self.scheduler.schedule(Task::ConfigChange(config)) {
-            warn!("failed to schedule recorder::Task::ConfigChange"; "err" => ?err);
-        }
+    /// Queues a config change that the recorder applies only if `pending`
+    /// holds the committed config when the task runs. Fails if the recorder
+    /// cannot accept the change, so callers never assume that a dropped change
+    /// was applied.
+    pub fn notify(&self, pending: PendingConfig) -> Result<(), ScheduleError<Task>> {
+        self.scheduler.schedule(Task::ConfigChange(pending))
     }
 }
 

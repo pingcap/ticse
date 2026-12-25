@@ -383,6 +383,11 @@ impl ConfigManager for QuotaLimitConfigManager {
         }
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` sets every field on the shared limiter.
+        change.clone()
+    }
 }
 
 #[cfg(test)]

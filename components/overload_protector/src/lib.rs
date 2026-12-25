@@ -290,16 +290,32 @@ impl OverloadConfigManager {
     pub fn new(protector: OverloadProtector, config: OverloadConfig) -> Self {
         Self { protector, config }
     }
+
+    /// Returns the config after `change`, or an error if `dispatch` can not
+    /// apply `change`.
+    fn check_change(&self, change: &ConfigChange) -> online_config::Result<OverloadConfig> {
+        let mut new_config = self.config.clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        Ok(new_config)
+    }
 }
 
 impl ConfigManager for OverloadConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
-        let mut new_config = self.config.clone();
-        new_config.update(change)?;
-        new_config.validate()?;
+        let new_config = self.check_change(&change)?;
         self.protector.update_config(new_config.clone());
         self.config = new_config;
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The worker applies every queued config. Its queue is unbounded and it
+        // stops only when the server stops.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
     }
 }
 
@@ -323,6 +339,24 @@ fn test_overload_config_manager_merges_online_changes() {
         .unwrap();
 
     assert_eq!(manager.config, updated_config);
+}
+
+#[test]
+fn test_overload_dry_run_accepts_what_dispatch_accepts() {
+    let current = OverloadConfig::default();
+    let worker = OverloadProtectorWorker::new(current.clone());
+    let mut manager = OverloadConfigManager::new(worker.get_protector(), current.clone());
+
+    let mut enabled = current.clone();
+    enabled.enable = true;
+    let mut too_few_keys = enabled.clone();
+    too_few_keys.max_keys = 1;
+    for (candidate, accepted) in [(too_few_keys, false), (enabled, true)] {
+        let change = current.diff(&candidate);
+        assert_eq!(manager.dry_run(&change) == change, accepted);
+        assert_eq!(manager.config, current);
+        assert_eq!(manager.dispatch(change).is_ok(), accepted);
+    }
 }
 
 #[test]
