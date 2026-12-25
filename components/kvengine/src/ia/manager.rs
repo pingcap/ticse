@@ -566,6 +566,25 @@ impl IaManager {
         )
     }
 
+    /// Checks a cache capacity update as `update_cache_capacity_config` would,
+    /// without applying it.
+    pub(crate) fn check_cache_capacity_config(
+        &self,
+        mem_cap: Option<AbsoluteOrPercentSize>,
+        disk_cap: Option<AbsoluteOrPercentSize>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
+    ) -> Result<()> {
+        self.core
+            .check_cache_capacity_config(
+                mem_cap,
+                disk_cap,
+                cache_cap_to_total_data_size_ratio,
+                shrink_step,
+            )
+            .map(|_| ())
+    }
+
     #[cfg(test)]
     pub(crate) fn cache_queue_capacities(&self) -> (i64, i64) {
         (
@@ -1314,13 +1333,15 @@ impl IaManagerCore {
         self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
     }
 
-    fn update_cache_capacity_config(
+    /// Checks a cache capacity update without applying it. Returns the new
+    /// small queue capacity, if `mem_cap` changes.
+    fn check_cache_capacity_config(
         &self,
         mem_cap: Option<AbsoluteOrPercentSize>,
         disk_cap: Option<AbsoluteOrPercentSize>,
         cache_cap_to_total_data_size_ratio: Option<f64>,
         shrink_step: Option<ReadableSize>,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         if self.memory_budget.is_some() {
             return Err(Error::IaMgr(
                 "bounded memory store capacities require restart".into(),
@@ -1353,6 +1374,22 @@ impl IaManagerCore {
         if let Some(cap) = disk_cap {
             IaManagerOptions::validate_disk_cap_update(cap)?;
         }
+        Ok(small_queue_max_cap)
+    }
+
+    fn update_cache_capacity_config(
+        &self,
+        mem_cap: Option<AbsoluteOrPercentSize>,
+        disk_cap: Option<AbsoluteOrPercentSize>,
+        cache_cap_to_total_data_size_ratio: Option<f64>,
+        shrink_step: Option<ReadableSize>,
+    ) -> Result<()> {
+        let small_queue_max_cap = self.check_cache_capacity_config(
+            mem_cap,
+            disk_cap,
+            cache_cap_to_total_data_size_ratio,
+            shrink_step,
+        )?;
         if let Some(cap) = small_queue_max_cap {
             self.opts.mem_cap.store(cap);
         }
