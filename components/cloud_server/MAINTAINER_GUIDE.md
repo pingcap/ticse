@@ -1323,7 +1323,9 @@ client sequences match. Using the shard's current memtable is unsafe: a switch
 can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
-Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+`u64::MAX` reads skip timestamp publication. A matching legacy cache version
+still returns 304 for rolling upgrades. Every fresh snapshot must check both
+memory and persisted locks, including 1PC or async commit writes awaiting apply.
 Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
 `DelegateResponse`. Other Raft errors use a non-success status with a bare
 `errorpb::Error` so older clients stop before decoding a snapshot payload.

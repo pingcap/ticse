@@ -715,6 +715,18 @@ fn test_snapshot_fast_commit(
         let (_, included) = dump_snapshot(&format!(
             "{base}&start_ts={read_ts}&start_key={encoded_key}"
         ));
+        // Latest reads need the pending lock even though they publish no timestamp.
+        let published = manager.max_ts();
+        let mut latest = format!("{base}&start_ts={}", u64::MAX);
+        if let Some(cached) = &payload {
+            let version = cache_version(cached);
+            let (status, supported, body) = request_snapshot(&cached_request(&latest, version));
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert!(!supported && body.is_empty());
+            latest = cached_request(&latest, (version.0, version.1 + 1));
+        }
+        let (latest_status, supported, body) = request_snapshot(&latest);
+        assert_eq!(manager.max_ts(), published);
         // A follower must redirect even when the local check fails.
         let routing_responses = {
             let _guard = FailpointGuard::new().cfg("check_leader_peer_is_leader", "return(false)");
@@ -737,6 +749,11 @@ fn test_snapshot_fast_commit(
         );
         assert!(pending.get_snapshot().is_empty() && pending.get_mem_table_data().is_empty());
         assert!(included.has_locked());
+        assert_eq!(latest_status, StatusCode::OK);
+        assert!(!supported);
+        let latest: DelegateResponse = protobuf::parse_from_bytes(&body).unwrap();
+        assert_eq!(latest.get_locked(), pending.get_locked());
+        assert!(latest.get_snapshot().is_empty() && latest.get_mem_table_data().is_empty());
         for (routing_status, supported, body) in routing_responses {
             assert_eq!(routing_status, StatusCode::OK);
             assert!(supported);

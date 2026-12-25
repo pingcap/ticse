@@ -1578,11 +1578,9 @@ impl StatusServer {
         Ok((start, end))
     }
 
-    async fn check_snapshot_memory_locks(
+    async fn publish_snapshot_max_ts(
         ctx: &StatusContextInner,
         read_ts: TimeStamp,
-        start: &[u8],
-        end: &[u8],
     ) -> std::result::Result<(), CopError> {
         // Fast commits need a successor of R below the reserved maximum.
         let max_read_ts = TimeStamp::new(u64::MAX - 2);
@@ -1617,7 +1615,20 @@ impl StatusServer {
                 )
             })?;
         }
-        manager
+        Ok(())
+    }
+
+    async fn check_snapshot_memory_locks(
+        ctx: &StatusContextInner,
+        read_ts: TimeStamp,
+        start: &[u8],
+        end: &[u8],
+    ) -> std::result::Result<(), CopError> {
+        // Latest reads can race with a fast commit awaiting apply.
+        if !read_ts.is_max() {
+            Self::publish_snapshot_max_ts(ctx, read_ts).await?;
+        }
+        ctx.concurrency_manager
             .read_range_check(
                 Some(&Key::from_raw(start)),
                 Some(&Key::from_raw(end)),
@@ -1647,8 +1658,8 @@ impl StatusServer {
     // always contains all MVCC versions in memtable data and carries a capability
     // header so the client can safely reuse it across `start_ts`. In this mode,
     // the server still checks locks with the real `start_ts` before returning a
-    // cache hit. Legacy requests with `start_ts == u64::MAX` keep the old behavior
-    // for rolling upgrade compatibility.
+    // cache hit. For rolling upgrades, a legacy `u64::MAX` cache hit returns
+    // 304 before consuming the lock check result.
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
         ctx: StatusContext,
@@ -1728,9 +1739,6 @@ impl StatusServer {
         // EpochNotMatch take precedence over any provisional local result.
         let inner = &ctx.inner;
         let checked = async {
-            if !for_new_snapshot_cache {
-                return None;
-            }
             let shard = inner
                 .kvengine
                 .get_shard(shard_id)
@@ -1778,23 +1786,19 @@ impl StatusServer {
                     Ok(range) => range,
                     Err(response) => return Ok(response),
                 };
-                let memory_elapsed = if for_new_snapshot_cache {
-                    match checked {
-                        Some((range, result, elapsed)) if range == shard.range => {
-                            if let Err(err) = result {
-                                return Ok(lock_error(err, elapsed));
-                            }
-                            elapsed
+                let memory_elapsed = match checked {
+                    Some((range, result, elapsed)) if range == shard.range => {
+                        if let Err(err) = result {
+                            return Ok(lock_error(err, elapsed));
                         }
-                        _ => {
-                            return Ok(make_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "shard changed during snapshot lock check",
-                            ));
-                        }
+                        elapsed
                     }
-                } else {
-                    Duration::ZERO
+                    _ => {
+                        return Ok(make_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "shard changed during snapshot lock check",
+                        ));
+                    }
                 };
                 let start = Instant::now_coarse();
                 let snap_access = match shard.try_new_snap_access() {
