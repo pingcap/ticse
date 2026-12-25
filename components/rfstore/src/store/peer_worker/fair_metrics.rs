@@ -450,6 +450,8 @@ mod tests {
     #[test]
     fn test_sampled_mixed_unit_attributes_only_readies_with_marked_writes() {
         let mut unit = PersistUnit {
+            trace_id: 0,
+            hints: Default::default(),
             barrier_reason: Some(BarrierReason::Flush),
             keyspace_id: None,
             peer_id: None,
@@ -495,6 +497,8 @@ mod tests {
     #[test]
     fn test_barrier_mvcc_bytes_count_only_retained_marked_payloads() {
         let mut unit = PersistUnit {
+            trace_id: 0,
+            hints: Default::default(),
             barrier_reason: Some(BarrierReason::Flush),
             keyspace_id: None,
             peer_id: None,

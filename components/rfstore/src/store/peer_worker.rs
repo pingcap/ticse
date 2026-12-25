@@ -40,6 +40,7 @@ use tikv_util::{
 };
 
 mod fair_metrics;
+pub(in crate::store) mod io_trace;
 mod persist;
 #[cfg(test)]
 mod persistence_fairness_properties;
@@ -957,6 +958,8 @@ pub(crate) struct PersistUnits(Vec<PersistUnit>);
 
 /// One scheduling unit; a missing owner marks an indivisible ordering barrier.
 struct PersistUnit {
+    trace_id: u64,
+    hints: io_trace::Hints,
     barrier_reason: Option<BarrierReason>,
     keyspace_id: Option<u32>,
     peer_id: Option<u64>,
@@ -986,6 +989,8 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
 fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUnits {
     let parts = batch.into_parts();
     let original = PersistUnit {
+        trace_id: 0,
+        hints: parts.hints,
         barrier_reason: None,
         keyspace_id: None,
         peer_id: None,
@@ -1056,6 +1061,8 @@ fn try_split_peer_persist_units(
             Entry::Vacant(position) => {
                 position.insert(units.len());
                 units.push(PersistUnit {
+                    trace_id: 0,
+                    hints: Default::default(),
                     barrier_reason: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
@@ -1107,6 +1114,8 @@ fn try_split_peer_persist_units(
             let position = *position.or_insert_with(|| {
                 let position = units.len();
                 units.push(PersistUnit {
+                    trace_id: 0,
+                    hints: Default::default(),
                     barrier_reason: None,
                     keyspace_id: *keyspace_id,
                     peer_id: Some(*peer_id),
@@ -1678,11 +1687,13 @@ impl IoWorker {
     ) {
         // FIFO preserves one complete envelope per message, including Ready-only work.
         debug_assert_eq!(units.0.len(), 1);
-        for unit in units.0 {
+        for mut unit in units.0 {
+            io_trace::receive(&mut unit, self.batch_seq);
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
                 self.handle_tasks(mem::take(tasks), *total_estimated_size, PersistKind::Fifo);
                 *total_estimated_size = 0;
             }
+            io_trace::selected(&unit, false, None);
             *total_estimated_size += self.handle_io_task(unit, tasks, PersistKind::Fifo);
         }
     }
@@ -1747,6 +1758,7 @@ impl IoWorker {
                 let Some((unit, barrier, charged_cost, barrier_wait)) = selected else {
                     break;
                 };
+                io_trace::selected(&unit, barrier, barrier_wait);
                 IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
                 let kind = if barrier {
                     IO_FAIR_BARRIERS.inc();
@@ -1795,7 +1807,8 @@ impl IoWorker {
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
-                for unit in units.0 {
+                for mut unit in units.0 {
+                    io_trace::receive(&mut unit, self.batch_seq);
                     self.pending.push(unit);
                 }
             }
@@ -1908,6 +1921,11 @@ impl IoWorker {
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
         }
+        io_trace::persisted(
+            self.batch_seq,
+            after_write.saturating_duration_since(timer),
+            selected,
+        );
         if !self.sampled_readies.is_empty() {
             let persisted = after_write.saturating_duration_since(timer).as_secs_f64();
             for (keyspace_id, queued) in self.sampled_readies.drain(..) {
@@ -3539,6 +3557,8 @@ mod tests {
             let trackers = vec![vec![]; readies.len()];
             let units = build_envelope_units(
                 PersistUnit {
+                    trace_id: 0,
+                    hints: Default::default(),
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
@@ -4414,6 +4434,8 @@ mod tests {
             })
             .collect();
         PersistUnit {
+            trace_id: 0,
+            hints: Default::default(),
             barrier_reason: None,
             keyspace_id: None,
             peer_id: None,
@@ -4714,6 +4736,8 @@ mod tests {
             (Some(7), Some(8), None),
         ] {
             let mut original = PersistUnit {
+                trace_id: 0,
+                hints: Default::default(),
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
@@ -4839,6 +4863,8 @@ mod tests {
         ];
         let units = build_envelope_units(
             PersistUnit {
+                trace_id: 0,
+                hints: Default::default(),
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
@@ -4894,6 +4920,8 @@ mod tests {
             );
             let units = build_envelope_units(
                 PersistUnit {
+                    trace_id: 0,
+                    hints: Default::default(),
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,

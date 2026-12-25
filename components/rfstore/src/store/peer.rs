@@ -2793,6 +2793,15 @@ impl PreprocessRef<'_> {
         entry: &Entry,
     ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
+        if let PreprocessWriteTarget::Online(batch) = &mut ctx.writes.target {
+            batch.hints.observe(
+                self.shard_meta
+                    .as_ref()
+                    .map_or(u32::MAX, |m| m.range.keyspace_id),
+                entry,
+                true,
+            );
+        }
         let barrier_reason = if ctx.cfg.io_worker_keyspace_fairness {
             BarrierReason::for_entry(entry)
         } else {

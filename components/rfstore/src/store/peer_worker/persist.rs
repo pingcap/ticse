@@ -99,6 +99,7 @@ impl BarrierReason {
 /// There is deliberately no mutable dereference or batch-wide permission API.
 #[derive(Default)]
 pub struct PersistBatch {
+    pub(in crate::store) hints: super::io_trace::Hints,
     raft_wb: WriteBatch,
     readies: Vec<PersistReady>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
@@ -115,6 +116,7 @@ pub(super) enum PersistWork {
 
 /// Only the persistence-worker module may consume the payload and its policy.
 pub(super) struct PersistBatchParts {
+    pub(super) hints: super::io_trace::Hints,
     pub(super) raft_wb: WriteBatch,
     pub(super) readies: Vec<PersistReady>,
     pub(super) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
@@ -160,6 +162,7 @@ impl PersistBatch {
     /// disagree when a new post-persist action is added.
     pub(super) fn work(&self) -> PersistWork {
         let Self {
+            hints: _,
             raft_wb,
             readies,
             raft_wb_entry_trackers,
@@ -188,6 +191,7 @@ impl PersistBatch {
         keyspace_id: u32,
         entry: &Entry,
     ) -> i64 {
+        self.hints.observe(keyspace_id, entry, false);
         if let Some(reason) = BarrierReason::for_entry(entry) {
             self.require_barrier(reason);
         } else if ProposalContext::is_independent_switch(&entry.context) {
@@ -265,8 +269,10 @@ impl PersistBatch {
             raft_wb_entry_trackers,
             remove_dependents,
             barrier,
+            hints,
         } = self;
         PersistBatchParts {
+            hints,
             raft_wb,
             readies,
             raft_wb_entry_trackers,

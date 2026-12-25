@@ -827,6 +827,10 @@ impl<'a> PeerMsgHandler<'a> {
                         });
                     }
                     let source = if cmd.is_inline_mvcc() {
+                        crate::store::peer_worker::io_trace::command(
+                            self.peer.get_store().keyspace_id,
+                            propose_time,
+                        );
                         ProposalSource::InlineMvcc
                     } else {
                         ProposalSource::Other
