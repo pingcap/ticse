@@ -266,9 +266,21 @@ impl TikvServer {
         // the effective config used by validation and reload comparison.
         config.override_from_env();
         #[cfg(feature = "goruntime-trial")]
-        if !config.security.ca_path.is_empty() && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
         {
-            fatal!("the plaintext goruntime trial cannot run on a TLS store");
+            let runtime_gate = crate::read_runtime::selected_runtime()
+                .unwrap_or_else(|e| fatal!("invalid CSE_READ_RUNTIME configuration: {}", e));
+            if runtime_gate.is_tonic_gate() && !config.security.ca_path.is_empty() {
+                fatal!("the plaintext goruntime read-runtime gate cannot run on a TLS store");
+            }
+            if runtime_gate.is_tonic_gate() && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
+            {
+                fatal!("CSE_READ_TRIAL_PORT cannot be combined with CSE_READ_RUNTIME");
+            }
+            if !config.security.ca_path.is_empty()
+                && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
+            {
+                fatal!("the plaintext goruntime trial cannot run on a TLS store");
+            }
         }
         // PD and security settings are needed before full config validation to
         // establish the startup connection to PD.

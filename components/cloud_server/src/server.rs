@@ -148,6 +148,8 @@ pub type Result<T> = result::Result<T, Error>;
 pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> {
     #[cfg(feature = "goruntime-trial")]
     trial: Option<crate::service::Trial>,
+    #[cfg(feature = "goruntime-trial")]
+    runtime_gate: Option<crate::read_runtime::ReadRuntime>,
     env: Arc<Environment>,
     /// A GrpcServer builder or a GrpcServer.
     ///
@@ -239,10 +241,27 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             rpc_worker_runtime_config.clone(),
         );
 
-        #[cfg(feature = "goruntime-trial")]
-        let trial = crate::service::Trial::prepare(&kv_service)?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
-        let ip = format!("{}", addr.ip());
+        #[cfg(feature = "goruntime-trial")]
+        let runtime_gate = crate::read_runtime::selected_runtime()?;
+        #[cfg(feature = "goruntime-trial")]
+        let runtime_gate = if runtime_gate.is_tonic_gate() {
+            Some(runtime_gate)
+        } else {
+            None
+        };
+        #[cfg(feature = "goruntime-trial")]
+        let (grpcio_addr, trial) = if let Some(gate) = runtime_gate {
+            let internal = crate::read_runtime::internal_grpcio_addr(addr)?;
+            let trial = crate::service::Trial::prepare_gate(&kv_service, gate, addr)?;
+            (internal, Some(trial))
+        } else {
+            let trial = crate::service::Trial::prepare(&kv_service)?;
+            (addr, trial)
+        };
+        #[cfg(not(feature = "goruntime-trial"))]
+        let grpcio_addr = addr;
+        let ip = format!("{}", grpcio_addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
             .resize_memory(cfg.value().grpc_memory_pool_quota.0 as usize);
 
@@ -281,7 +300,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             sb = kv_service
                 .register_services(sb)
                 .register_service(create_health(health_controller.get_grpc_health_service()));
-            sb = security_mgr.bind(sb, &ip, addr.port());
+            sb = security_mgr.bind(sb, &ip, grpcio_addr.port());
             Either::Left(sb)
         };
 
@@ -300,6 +319,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             env: Arc::clone(&env),
             #[cfg(feature = "goruntime-trial")]
             trial,
+            #[cfg(feature = "goruntime-trial")]
+            runtime_gate,
             builder_or_server: Some(builder),
             grpc_mem_quota: mem_quota,
             local_addr: addr,
@@ -366,6 +387,19 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
     pub fn build_and_bind(&mut self) -> Result<SocketAddr> {
         let sb = self.builder_or_server.take().unwrap().left().unwrap();
         let server = sb.build()?;
+        #[cfg(feature = "goruntime-trial")]
+        if let Some(gate) = self.runtime_gate {
+            // The grpcio server is bound on the internal control port. The
+            // public store port is owned by the selected tonic listener, which
+            // was already reserved in Trial::prepare_gate.
+            self.builder_or_server = Some(Either::Right(server));
+            info!(
+                "CSE read runtime gate bound";
+                "runtime" => gate.as_str(),
+                "public_addr" => %self.local_addr
+            );
+            return Ok(self.local_addr);
+        }
         let (host, port) = server.bind_addrs().next().unwrap();
         let addr = SocketAddr::new(IpAddr::from_str(host)?, port);
         self.local_addr = addr;

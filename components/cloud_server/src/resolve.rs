@@ -106,6 +106,13 @@ where
         if addr.is_empty() {
             return Err(box_err!("invalid empty address for store {}", store_id));
         }
+        #[cfg(feature = "goruntime-trial")]
+        let addr = match crate::read_runtime::selected_runtime() {
+            Ok(runtime) if runtime.is_tonic_gate() => {
+                crate::read_runtime::internal_grpcio_target(&addr)
+            }
+            _ => addr,
+        };
         Ok(addr)
     }
 }
