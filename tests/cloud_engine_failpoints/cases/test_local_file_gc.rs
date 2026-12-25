@@ -45,14 +45,14 @@ fn kvengine_local_dirs(config: &TikvConfig) -> Vec<PathBuf> {
     dirs
 }
 
-pub(crate) fn kvengine_txn_dirs(config: &TikvConfig) -> Vec<PathBuf> {
+fn kvengine_txn_dirs(config: &TikvConfig) -> Vec<PathBuf> {
     kvengine_local_dirs(config)
         .into_iter()
         .map(|dir| dir.join("txn"))
         .collect()
 }
 
-pub(crate) fn list_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> Vec<PathBuf> {
+fn list_files_with_ext_in_dirs(dirs: &[PathBuf], ext: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in dirs {
         let entries = match std::fs::read_dir(dir) {
