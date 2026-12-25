@@ -1578,56 +1578,31 @@ impl StatusServer {
         Ok((start, end))
     }
 
-    async fn publish_snapshot_max_ts(
+    async fn confirm_snapshot_max_ts(
         ctx: &StatusContextInner,
         read_ts: TimeStamp,
     ) -> std::result::Result<(), CopError> {
-        // Fast commits need a successor of R below the reserved maximum.
-        let max_read_ts = TimeStamp::new(u64::MAX - 2);
-        if read_ts > max_read_ts {
-            return Err(InvalidMaxTsUpdate {
-                attempted_ts: read_ts,
-                limit: max_read_ts,
-            }
-            .into());
-        }
-
-        // Publish R before scanning. A fast commit must either observe R when
-        // choosing its minimum or be visible via its lock or the later snapshot.
-        let manager = &ctx.concurrency_manager;
-        let publish = |now| manager.update_max_ts_with_clock(read_ts, now, "kvengine_snapshot");
-        // Cloud stores can have no cached limit. Confirm outliers with PD in
-        // case the local clock lags behind the store's timestamp oracle.
-        if read_ts > manager.max_ts() && publish(TimeStamp::now()).is_err() {
-            let tso = tokio::time::timeout(SNAPSHOT_TSO_TIMEOUT, ctx.pd_client.get_tso())
-                .await
-                .map_err(|_| {
-                    CopError::RemoteServiceUnavailable("snapshot TSO check timed out".into())
-                })?
-                .map_err(|_| {
-                    CopError::RemoteServiceUnavailable("snapshot TSO unavailable".into())
-                })?;
-            // get_tso() samples group 0. A different keyspace group may
-            // already have issued R, so a second miss is retryable.
-            publish(tso).map_err(|_| {
+        let tso = tokio::time::timeout(SNAPSHOT_TSO_TIMEOUT, ctx.pd_client.get_tso())
+            .await
+            .map_err(|_| CopError::RemoteServiceUnavailable("snapshot TSO check timed out".into()))?
+            .map_err(|_| CopError::RemoteServiceUnavailable("snapshot TSO unavailable".into()))?;
+        // get_tso() samples group 0. A different keyspace group may
+        // already have issued R, so a second miss is retryable.
+        ctx.concurrency_manager
+            .update_max_ts_with_clock(read_ts, tso, "kvengine_snapshot")
+            .map_err(|_| {
                 CopError::RemoteServiceUnavailable(
                     "default TSO cannot confirm snapshot timestamp".into(),
                 )
-            })?;
-        }
-        Ok(())
+            })
     }
 
-    async fn check_snapshot_memory_locks(
+    fn check_snapshot_memory_locks(
         ctx: &StatusContextInner,
         read_ts: TimeStamp,
         start: &[u8],
         end: &[u8],
     ) -> std::result::Result<(), CopError> {
-        // Latest reads can race with a fast commit awaiting apply.
-        if !read_ts.is_max() {
-            Self::publish_snapshot_max_ts(ctx, read_ts).await?;
-        }
         ctx.concurrency_manager
             .read_range_check(
                 Some(&Key::from_raw(start)),
@@ -1735,29 +1710,61 @@ impl StatusServer {
             }
         };
 
-        // Check memory before the leader barrier, but let NotLeader and
-        // EpochNotMatch take precedence over any provisional local result.
-        let inner = &ctx.inner;
-        let checked = async {
-            let shard = inner
-                .kvengine
-                .get_shard(shard_id)
-                .filter(|s| s.ver == shard_ver)?;
-            let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
-            let begin = Instant::now_coarse();
-            let result =
-                Self::check_snapshot_memory_locks(inner, start_ts.into(), &start, &end).await;
-            Some((shard.range.clone(), result, begin.saturating_elapsed()))
-        }
-        .await;
-        if let Err(response) =
-            Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
-        {
-            return Ok(if response.status().is_success() {
-                with_snapshot_cache_capability(response)
-            } else {
-                response
+        let check_leader = |ctx| {
+            Self::check_kvengine_shard_leader(ctx, shard_id, shard_ver).map_err(|response| {
+                if response.status().is_success() {
+                    with_snapshot_cache_capability(response)
+                } else {
+                    response
+                }
+            })
+        };
+        let range = ctx
+            .kvengine
+            .get_shard(shard_id)
+            .filter(|s| s.ver == shard_ver)
+            .and_then(|shard| {
+                let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
+                Some((shard.range.clone(), start, end))
             });
+        let checked = if let Some((range, start, end)) = range {
+            let begin = Instant::now_coarse();
+            let read_ts = TimeStamp::new(start_ts);
+            let manager = &ctx.concurrency_manager;
+            // Publish R before scanning so a subsequent fast commit chooses
+            // a timestamp above R. Leave room for it below the reserved MAX.
+            let max_read_ts = TimeStamp::new(u64::MAX - 2);
+            let published = if read_ts.is_max() {
+                Ok(())
+            } else if read_ts > max_read_ts {
+                Err(InvalidMaxTsUpdate {
+                    attempted_ts: read_ts,
+                    limit: max_read_ts,
+                }
+                .into())
+            } else if read_ts > manager.max_ts()
+                && manager
+                    .update_max_ts_with_clock(read_ts, TimeStamp::now(), "kvengine_snapshot")
+                    .is_err()
+            {
+                // Redirect a follower before waiting for a potentially slow TSO.
+                if let Err(response) = check_leader(ctx.clone()).await {
+                    return Ok(response);
+                }
+                Self::confirm_snapshot_max_ts(&ctx, read_ts).await
+            } else {
+                Ok(())
+            };
+            let result = published
+                .and_then(|()| Self::check_snapshot_memory_locks(&ctx, read_ts, &start, &end));
+            Some((range, result, begin.saturating_elapsed()))
+        } else {
+            None
+        };
+        // Leadership can change during PD confirmation or the memory scan.
+        // Routing errors take precedence over provisional local results.
+        if let Err(response) = check_leader(ctx.clone()).await {
+            return Ok(response);
         }
         let mut delegate_resp = DelegateResponse::default();
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {

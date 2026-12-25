@@ -4,7 +4,7 @@
 use std::{
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use api_version::ApiV2;
@@ -28,8 +28,8 @@ use kvproto::{
 };
 use protobuf::Message;
 use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, alloc_node_id, client::TxnMutations, must_wait,
-    util::Mutation,
+    ServerCluster, ServerClusterBuilder, alloc_node_id, alloc_node_id_vec, client::TxnMutations,
+    must_wait, util::Mutation,
 };
 use tikv_util::{
     config::ReadableDuration,
@@ -524,6 +524,65 @@ fn test_snapshot_checks_timestamp_before_publication_and_cache_hit() {
     assert_eq!(dump_snapshot(&cached).0, StatusCode::NOT_MODIFIED);
     assert_eq!(manager.max_ts(), read_ts);
     assert_eq!(dump_snapshot(&future).0, StatusCode::OK);
+}
+
+#[test]
+fn test_snapshot_redirects_before_tso_and_rechecks_after_memory_scan() {
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    let pd = cluster.get_pd_client();
+    pd.disable_default_operator();
+    let mut client = cluster.new_client();
+    client.split_keyspace(42);
+    let key = ApiV2::get_txn_keyspace_prefix(42);
+    cluster.wait_region_replicated(&key, 3);
+    let region = client.get_region_id(&key);
+    let leader = cluster.leader_of_region(region).unwrap();
+    let follower = cluster.get_other_peer(region).unwrap();
+    let now = TimeStamp::physical_now();
+    let read_ts = TimeStamp::compose(now + 90_000, 0);
+    let uri = |store_id| {
+        let node = cluster.get_server_node_id(store_id).unwrap();
+        let shard = cluster.get_kvengine(node).get_shard(region).unwrap();
+        format!(
+            "http://{}/kvengine/snapshot/{region}?shard_ver={}&start_ts={read_ts}",
+            cluster.status_addr(node),
+            shard.ver
+        )
+    };
+    let assert_redirect = |(status, supported, body): (StatusCode, bool, hyper::body::Bytes)| {
+        assert_eq!(status, StatusCode::OK);
+        assert!(supported);
+        let response: DelegateResponse = protobuf::parse_from_bytes(&body).unwrap();
+        assert!(
+            response.get_region_error().has_not_leader(),
+            "{:?}",
+            response
+        );
+    };
+
+    // A follower must redirect before the five-second TSO timeout.
+    {
+        let _guard = FailpointGuard::new().cfg("test_raftstore_get_tso", "return(30000)");
+        let start = Instant::now();
+        assert_redirect(request_snapshot(&uri(follower.get_store_id())));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "redirect took {:?}",
+            elapsed
+        );
+    }
+
+    // PD can confirm R, but leadership changes after the memory scan.
+    pd.set_tso(TimeStamp::compose(now + 45_000, 0));
+    let request = uri(leader.get_store_id());
+    let (paused, resume, _guard) = pause_once("cm_after_read_range_check");
+    let worker = thread::spawn(move || request_snapshot(&request));
+    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    cluster.transfer_leader(region, follower);
+    resume.send(()).unwrap();
+    assert_redirect(worker.join().unwrap());
 }
 
 #[rstest::rstest]
