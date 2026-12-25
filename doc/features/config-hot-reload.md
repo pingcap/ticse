@@ -87,8 +87,7 @@ delay detection, store statistics collection, and the store write throttling
 rate keep the startup interval until a restart. After such a POST, reload
 returns `unchanged` if the whole resolved file matches the live config, although
 these consumers still use the startup interval. A file with a different interval
-returns `restart_required`. POST records whole milliseconds, so after a POST of
-`1500us` the live value is `1ms`, and a file with `1500us` is different.
+returns `restart_required`.
 
 A persisting POST rewrites the file and can change its digest. Republish the
 desired bytes before reloading them. Avoid POST on a read-only ConfigMap mount

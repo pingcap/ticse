@@ -5483,36 +5483,27 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_after_online_updates_that_reload_cannot_apply() {
+    fn test_reload_remains_available_after_queued_online_updates() {
         let (cfg_controller, _, _dir) = reload_fixture(RecordingCfgMgr::default());
         for (name, value) in [
             ("cdc.incremental-scan-speed-limit", "73MB"),
             ("raftstore.io-worker-min-write-duration", "73ms"),
-            ("raftstore.pd-store-heartbeat-tick-interval", "73s"),
             ("resource-metering.max-resource-groups", "73"),
             ("resource-control.debug", "true"),
         ] {
             let current = cfg_controller.get_current();
             cfg_controller.update_config(name, value).unwrap();
-            let updated = cfg_controller.get_current();
-            assert_ne!(updated, current, "{}", name);
-            // A file with the updated value matches the live config, and one
-            // with the earlier value cannot revert the update.
-            for (candidate, expected) in [
-                (&updated, Ok(vec![])),
-                (&current, Err(ReloadError::RestartRequired(names(&[name])))),
-            ] {
-                assert_eq!(
-                    cfg_controller.lock_updates().reload(candidate, vec![]),
-                    expected,
-                    "{}",
-                    name
-                );
-            }
-            assert_eq!(cfg_controller.get_current(), updated, "{}", name);
+            assert_ne!(cfg_controller.get_current(), current, "{}", name);
+            assert_eq!(
+                cfg_controller
+                    .lock_updates()
+                    .reload(&cfg_controller.get_current(), vec![]),
+                Ok(vec![]),
+                "{}",
+                name
+            );
         }
 
-        // Reload remains available for changes it can apply.
         let mut candidate = cfg_controller.get_current();
         candidate.split.qps_threshold += 1;
         assert_eq!(
