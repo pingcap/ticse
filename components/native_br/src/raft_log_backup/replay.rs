@@ -16,7 +16,7 @@ use super::{
     source::{BlockRef, CompressedBlock, RegionSource, read_preprocess_batch},
 };
 use crate::{
-    error::{Error, Result},
+    error::{Error, RaftLogBackupError, Result},
     restore_keyspace::{BackupShard, load_kv_engine_shards},
 };
 
@@ -164,6 +164,18 @@ impl Replay {
         }
         entries.sort_unstable_by_key(|entry| entry.index);
         entries.dedup_by_key(|entry| entry.index);
+        // Corrupt payload bounds can hide entries despite continuous block coverage.
+        // read_entries confines both block classes to (persisted, target].
+        // After deduplication each index occurs at most once, so the only way
+        // to have target - persisted entries is to cover every index in the range.
+        if entries.len() as u64 != target - persisted {
+            return Err(RaftLogBackupError::IncompleteBackup(format!(
+                "Region {} decoded {} Raft entries for range {start}..={target}",
+                source.region_id,
+                entries.len()
+            ))
+            .into());
+        }
         Ok(pre.finish(entries))
     }
 
