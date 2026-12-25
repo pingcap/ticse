@@ -1,0 +1,62 @@
+# Local mechanism bench only. The injected waits do not access KVEngine,
+# cloud storage, an object store, or a block device.
+duration = "60s"
+warmup-duration = "10s"
+stats-print-interval = "1s"
+random-seed = 20260825
+drain-on-stop = true
+cooldown-duration = "2s"
+report-path = "target/yatp-sim/readpool-lab/io-delay-isolation.html"
+summary-path = "target/yatp-sim/readpool-lab/io-delay-isolation.json"
+
+[read-pool]
+workers = 4
+
+# The checked-in posture is double-OFF. Enable both switches together for the
+# combined-ON arm after calibrating the offered load on the local machine.
+[read-pool.keyspace-fairness]
+enabled = false
+use-wall-time = false
+max-time-slice-us = 1000
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+max-cpu-cores = 3.2
+refill-interval = "1ms"
+admit-interval-us = 1000
+
+[[keyspace-groups]]
+name = "victim"
+
+[[keyspace-groups.tasks]]
+name = "latency-sensitive"
+arrival-mode = "open-loop"
+qps = 2000
+concurrency = 16384
+slow-threshold = "20ms"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 100
+cpu-quantum-us = 50
+
+[[keyspace-groups]]
+name = "offender"
+
+[[keyspace-groups.tasks]]
+name = "io-delay"
+arrival-mode = "open-loop"
+qps = 1200
+concurrency = 16384
+start-time = "20s"
+duration = "25s"
+slow-threshold = "50ms"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 2000
+cpu-quantum-us = 100
+# Default arm: asynchronous Pending/timer wake. Override these two fields to
+# zero before enabling sync-wait-* for a worker-blocking delay arm.
+async-wait-us = 1000
+async-wait-every-quanta = 4

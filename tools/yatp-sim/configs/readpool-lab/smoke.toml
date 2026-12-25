@@ -1,0 +1,50 @@
+duration = "2s"
+stats-print-interval = "500ms"
+random-seed = 20260810
+drain-on-stop = true
+cooldown-duration = "0s"
+report-path = "target/yatp-sim/readpool-lab/smoke.html"
+summary-path = "target/yatp-sim/readpool-lab/smoke.json"
+
+[read-pool]
+workers = 2
+
+[read-pool.keyspace-fairness]
+enabled = true
+use-wall-time = false
+max-time-slice-us = 1000
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+
+[[keyspace-groups]]
+name = "victim"
+
+[[keyspace-groups.tasks]]
+name = "short"
+arrival-mode = "open-loop"
+qps = 500
+concurrency = 256
+slow-threshold = "10ms"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 100
+cpu-quantum-us = 50
+
+[[keyspace-groups]]
+name = "offender"
+
+[[keyspace-groups.tasks]]
+name = "long"
+arrival-mode = "open-loop"
+qps = 60
+concurrency = 256
+slow-threshold = "20ms"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 20000
+cpu-quantum-us = 100
+async-wait-us = 100
+async-wait-every-quanta = 20

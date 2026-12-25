@@ -5,6 +5,7 @@ mod metrics;
 mod pool;
 mod report;
 mod slow_task;
+mod task_model;
 mod workload;
 
 use std::{path::PathBuf, thread};

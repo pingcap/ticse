@@ -1,0 +1,31 @@
+duration = "20s"
+warmup-duration = "5s"
+stats-print-interval = "1s"
+random-seed = 20260810
+drain-on-stop = true
+cooldown-duration = "1s"
+report-path = "target/yatp-sim/readpool-lab/e1.html"
+summary-path = "target/yatp-sim/readpool-lab/e1.json"
+
+[read-pool]
+workers = 4
+
+[read-pool.keyspace-fairness]
+enabled = false
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+
+[[keyspace-groups]]
+name = "load"
+
+[[keyspace-groups.tasks]]
+name = "fixed-cost"
+arrival-mode = "open-loop"
+qps = 800
+concurrency = 16384
+
+[keyspace-groups.tasks.model]
+kind = "explicit-slice"
+task-cpu-us = 1000
+slice-cpu-us = 100

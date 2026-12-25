@@ -801,6 +801,8 @@
     .legend-swatch { width: 10px; height: 3px; border-radius: 2px; }
     .muted { color: var(--muted); }
     .empty { margin: 10px 0 0; color: var(--muted); font-style: italic; }
+    .warning-list { margin: 0; padding-left: 22px; color: var(--warning); }
+    .warning-list li + li { margin-top: 6px; }
 
     footer {
       width: min(1440px, calc(100% - 40px));
@@ -842,6 +844,11 @@
       </details>
     </section>
 
+    <section id="experiment-warnings" hidden>
+      <h2>Experiment warnings</h2>
+      <ul id="experiment-warning-list" class="warning-list"></ul>
+    </section>
+
     <section id="workload-summary">
       <h2>SUMMARY</h2>
       <p class="section-description">One phase per active workload combination, with QPS, CPU, and latency grouped under each workload.</p>
@@ -859,6 +866,18 @@
         <div class="chart-card">
           <h3>Task latency p99</h3>
           <div id="task-latency-p99-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Arrival-to-complete latency p99</h3>
+          <div id="arrival-latency-p99-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Max poll wall p99</h3>
+          <div id="max-poll-wall-p99-chart"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Outstanding max</h3>
+          <div id="outstanding-max-chart"></div>
         </div>
         <div class="chart-card">
           <h3>Task-slice wait p99</h3>
@@ -1093,6 +1112,11 @@
         addBadge(`${report.config["read-pool"].workers} workers`);
         addBadge(`warmup ${report.config["warmup-duration"]}`);
         addBadge(`duration ${report.config.duration}`);
+        const manifest = report.run_manifest || {};
+        addBadge(`checkpoint ${manifest.checkpoint_path || "unknown"}`);
+        if (isNumber(manifest.effective_max_time_slice_seconds)) {
+          addBadge(`time slice ${formatLatency(manifest.effective_max_time_slice_seconds)}`);
+        }
         addBadge(`${slowTasks.length} slow ${slowTasks.length === 1 ? "task" : "tasks"}`);
       }
 
@@ -1103,6 +1127,12 @@
       function renderSummary() {
         document.getElementById("configuration-json").textContent =
           JSON.stringify(report.config, null, 2);
+        const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+        const warningSection = document.getElementById("experiment-warnings");
+        const warningList = document.getElementById("experiment-warning-list");
+        warningList.replaceChildren();
+        warnings.forEach((warning) => appendText(warningList, "li", warning));
+        warningSection.hidden = warnings.length === 0;
         const container = document.getElementById("workload-phase-summary");
         container.replaceChildren();
         const workerCapacity = report.config["read-pool"].workers;
@@ -1143,7 +1173,7 @@
             appendText(
               workload,
               "div",
-              `Latency: avg=${formatLatency(task.task_latency_seconds.average)}, p50=${formatLatency(task.task_latency_seconds.p50)}, p80=${formatLatency(task.task_latency_seconds.p80)}, p95=${formatLatency(task.task_latency_seconds.p95)}, p99=${formatLatency(task.task_latency_seconds.p99)}`,
+              `Latency: avg=${formatLatency(task.task_latency_seconds.average)}, p50=${formatLatency(task.task_latency_seconds.p50)}, p80=${formatLatency(task.task_latency_seconds.p80)}, p95=${formatLatency(task.task_latency_seconds.p95)}, p99=${formatLatency(task.task_latency_seconds.p99)}, p99.9=${formatLatency(task.task_latency_seconds.p999)}`,
               "phase-workload-latency"
             );
             body.appendChild(workload);
@@ -2103,6 +2133,41 @@
           }
         );
         renderLineChart(
+          document.getElementById("arrival-latency-p99-chart"),
+          {
+            series: taskRuntimeSeries(taskLabels, "arrival-latency-p99", (row) =>
+              row.arrival_to_complete_latency_seconds && isNumber(row.arrival_to_complete_latency_seconds.p99)
+                ? row.arrival_to_complete_latency_seconds.p99
+                : null
+            ),
+            yLabel: "arrival-to-complete p99",
+            timeValues: true,
+            unavailableMessage: "N/A: closed-loop tasks have no independent intended-arrival timestamp."
+          }
+        );
+        renderLineChart(
+          document.getElementById("max-poll-wall-p99-chart"),
+          {
+            series: taskRuntimeSeries(taskLabels, "max-poll-wall-p99", (row) =>
+              row.max_poll_wall_seconds && isNumber(row.max_poll_wall_seconds.p99)
+                ? row.max_poll_wall_seconds.p99
+                : null
+            ),
+            yLabel: "max poll wall p99",
+            timeValues: true,
+            unavailableMessage: "N/A: no completed request-level poll samples were recorded."
+          }
+        );
+        renderLineChart(
+          document.getElementById("outstanding-max-chart"),
+          {
+            series: taskRuntimeSeries(taskLabels, "outstanding-max", (row) => row.outstanding_max),
+            yLabel: "outstanding max-to-date",
+            unit: "tasks",
+            unavailableMessage: "N/A: no task runtime samples were recorded."
+          }
+        );
+        renderLineChart(
           document.getElementById("slice-wait-p99-chart"),
           {
             series: taskRuntimeSeries(taskLabels, "slice-wait-p99", (row) =>
@@ -2204,6 +2269,7 @@
           { label: "Suppressed", value: (row) => formatInteger(row.suppressed) },
           { label: "Cancelled", value: (row) => formatInteger(row.cancelled) },
           { label: "Outstanding", value: (row) => formatInteger(row.outstanding_at_end) },
+          { label: "Outstanding max", value: (row) => formatInteger(row.outstanding_max) },
           { label: "QPS", value: (row) => formatNumber(row.throughput_qps) },
           { label: "Poll CPU s", value: (row) => formatNumber(row.task_poll_cpu_seconds) },
           { label: "Poll wall s", value: (row) => formatNumber(row.task_poll_wall_seconds) },
@@ -2213,7 +2279,16 @@
           { label: "Slice waits p99", value: (row) => distributionValue(row.task_slice_waits, "p99", 1) },
           { label: "Latency avg ms", value: (row) => distributionValue(row.task_latency_seconds, "average", 1000) },
           { label: "Latency p95 ms", value: (row) => distributionValue(row.task_latency_seconds, "p95", 1000) },
-          { label: "Latency p99 ms", value: (row) => distributionValue(row.task_latency_seconds, "p99", 1000) }
+          { label: "Latency p99 ms", value: (row) => distributionValue(row.task_latency_seconds, "p99", 1000) },
+          { label: "Latency p99.9 ms", value: (row) => distributionValue(row.task_latency_seconds, "p999", 1000) },
+          { label: "Arrival latency p99 ms", value: (row) => distributionValue(row.arrival_to_complete_latency_seconds, "p99", 1000) },
+          { label: "Generator lag p99 ms", value: (row) => distributionValue(row.generator_lag_seconds, "p99", 1000) },
+          { label: "Queue/task p99 ms", value: (row) => distributionValue(row.total_queue_wait_seconds, "p99", 1000) },
+          { label: "Other inter-poll/task p99 ms", value: (row) => distributionValue(row.total_non_queue_interpoll_wait_seconds, "p99", 1000) },
+          { label: "Max poll wall p99 ms", value: (row) => distributionValue(row.max_poll_wall_seconds, "p99", 1000) },
+          { label: "Max poll CPU p99 ms", value: (row) => distributionValue(row.max_poll_cpu_seconds, "p99", 1000) },
+          { label: "Poll count p99", value: (row) => distributionValue(row.poll_count, "p99", 1) },
+          { label: "Dispatch count p99", value: (row) => distributionValue(row.dispatch_count, "p99", 1) }
         ];
         renderTable(
           document.getElementById("windows-table"),

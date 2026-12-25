@@ -12,6 +12,10 @@ It supports:
 - open-loop and closed-loop arrivals;
 - independent concurrency for every keyspace and task class;
 - CPU work and synchronous blocking inside each task slice;
+- production-cooperative tasks whose CPU quantum controls only safe-point
+  cadence and whose poll boundary comes from the real TiKV checkpoint path;
+- prefix and periodic asynchronous waits that return `Pending`, release the
+  worker, and wake/requeue through YATP;
 - deterministic jitter for task, slice, and blocking durations;
 - draining or cooperative cancellation when generation stops;
 - a configurable idle cooldown before the read pool shuts down;
@@ -19,9 +23,12 @@ It supports:
   keyspace queue-length report;
 - separate simulator-owned per-task-runtime metrics collected from YATP poll
   events for all other report measurements;
-- periodic terminal statistics plus standalone HTML and JSON reports; and
+- periodic terminal statistics plus standalone HTML and JSON reports;
 - optional per-task slow thresholds with per-poll scheduling and execution
-  timelines in file reports.
+  timelines in file reports;
+- a standard-library sweep runner that executes one parameter point per
+  process, preserves paired repeat seeds and compound fixed overrides, and
+  records resumable manifests, checksums, and optional identity/arrival gates.
 
 ## Quick start
 
@@ -96,6 +103,137 @@ being printed to stdout.
 The commands above produce separate output files under `target/yatp-sim/`, so
 running one does not overwrite the other. The example enables detailed tracing
 only for the `other/normal` workload through its `slow-threshold` setting.
+
+For the read-pool mechanism lab, build once and run the short fidelity smoke:
+
+```bash
+cargo build -p yatp-sim --release
+target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/smoke.toml
+```
+
+The smoke uses the real fair queue and production cooperative checkpoint. Its
+time slice is configured through the same `max-time-slice-us` field carried by
+the production keyspace-fairness configuration.
+
+### Local I/O-delay isolation mechanism bench
+
+`configs/readpool-lab/io-delay-isolation.toml` keeps a victim workload active,
+adds an offender from 20s through 45s, then leaves a recovery phase. The
+checked-in delay is asynchronous: it returns `Pending`, releases the worker,
+and later follows the timer wake/requeue path. A synchronous arm instead sleeps
+inside `Future::poll()` and occupies the worker:
+
+```bash
+cargo build -p yatp-sim --release
+
+# No injected delay, double-OFF control arm.
+target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/io-delay-isolation.toml \
+  --set-task offender io-delay model.async-wait-us=0 \
+  --set-task offender io-delay model.async-wait-every-quanta=0 \
+  --set report-path=target/yatp-sim/readpool-lab/io-delay-none-off.html \
+  --set summary-path=target/yatp-sim/readpool-lab/io-delay-none-off.json
+
+# Synthetic async delay, double-OFF posture from the config.
+target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/io-delay-isolation.toml \
+  --set report-path=target/yatp-sim/readpool-lab/io-delay-async-off.html \
+  --set summary-path=target/yatp-sim/readpool-lab/io-delay-async-off.json
+
+# Same workload and delay duration, but block the YATP worker synchronously.
+target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/io-delay-isolation.toml \
+  --set-task offender io-delay model.async-wait-us=0 \
+  --set-task offender io-delay model.async-wait-every-quanta=0 \
+  --set-task offender io-delay model.sync-wait-us=1000 \
+  --set-task offender io-delay model.sync-wait-every-quanta=4 \
+  --set report-path=target/yatp-sim/readpool-lab/io-delay-sync-off.html \
+  --set summary-path=target/yatp-sim/readpool-lab/io-delay-sync-off.json
+```
+
+For a combined-ON arm, append both posture overrides to the same workload
+command:
+
+```bash
+--set read-pool.keyspace-fairness.enabled=true \
+--set read-pool.fair-global-cpu-admission.enabled=true
+```
+
+Calibrate the rates on the target Linux machine before treating a comparison
+as evidence. These waits are synthetic scheduling fingerprints: this tool does
+not call KVEngine, cloud readers, object storage, or a block device, so it
+cannot establish actual CSE I/O latency or reproduce a production deployment.
+
+### Frozen Plaud-like local study profiles
+
+Two configs preserve the workload definitions used by the 2026-08-26 local
+study after calibration on its Linux host:
+
+- `plaud-fanout-io-delay.toml` keeps two victims active, adds a three-class
+  offender for 40 seconds, and splits its table stream into 99% HIT requests
+  and a controlled 1% synthetic-miss stream. The miss fraction is an experiment
+  control, not a production cache-miss estimate.
+- `no-io-capacity-knee.toml` is the separate three-worker, one-keyspace,
+  fixed-1000us-CPU control with no injected wait.
+
+The accepted delay study used the following matrix. Its 32-point HIT and
+qualification sequence was globally randomized with sequence seed `20260826`;
+repeats with the same index used the same simulator seed across paired
+postures. The 12 critical repeats were later run as individually selected
+one-point sequences against the same frozen source and simulator seed.
+
+| Profile | Postures | Delay per miss | Repeats per point |
+| --- | --- | --- | --- |
+| HIT | double-OFF, combined-ON | 0 | 2 |
+| sync qualification | double-OFF, combined-ON | 250us, 1ms, 5ms, 20ms, 50ms, 100ms, 250ms | 1 |
+| async qualification | double-OFF, combined-ON | 250us, 1ms, 5ms, 20ms, 50ms, 100ms, 250ms | 1 |
+| sync critical repeats | double-OFF, combined-ON | 50ms, 100ms, 250ms | 2 additional |
+
+For example, this runs the seven double-OFF synchronous qualification points
+with the same compound wait shape and execution gates. Replace `<commit>` with
+the clean commit being tested; rates must be recalibrated before using this on
+another host.
+
+```bash
+cargo build -p yatp-sim --release
+python3 tools/yatp-sim/scripts/sweep.py \
+  --binary target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/plaud-fanout-io-delay.toml \
+  --set-task offender table-miss model.sync-wait-every-quanta=11 \
+  --axis offender/table-miss:model.sync-wait-us=250,1000,5000,20000,50000,100000,250000 \
+  --repeat 1 \
+  --repeat-seed-base 20260826 \
+  --random-seed 20260826 \
+  --cpuset 0,2,4,6 \
+  --require-clean-source \
+  --expected-source-commit <commit> \
+  --require-zero-suppression \
+  --output target/yatp-sim/readpool-lab/plaud-sync-double-off
+```
+
+For the combined-ON partner, add both fixed posture overrides:
+
+```bash
+--set read-pool.keyspace-fairness.enabled=true \
+--set read-pool.fair-global-cpu-admission.enabled=true
+```
+
+For an async profile, replace the two sync options with
+`model.async-wait-every-quanta=11` and an axis on
+`model.async-wait-us`. The HIT anchor omits all wait overrides and axes. The
+no-I/O study used QPS `1500,2100,2550,2700,2820,2880,2940,3000,3150`, followed
+by a refinement at `2960,2970,2980,2990`; every point had two repeats. These
+configs and commands reproduce the synthetic workload contract, not the
+published host's exact capacity or latency.
+
+### Production-like coprocessor task model (follow-up)
+
+A future `kind = "coprocessor-dag"` model can prepare a shared dataset, build a
+fresh `DagHandlerBuilder` per request, and await `handle_request()` inside the
+YATP task. It is a separate follow-up: the published study used synthetic
+read-pool futures, and the new model would still exclude Endpoint/RPC/Raft and
+real cloud I/O.
 
 ## Configuration
 
@@ -262,6 +400,7 @@ Fields that are omitted from the second task use the defaults below.
 | `keyspace-fairness.enabled` | `false` | Uses the keyspace-fair queue when true and the regular multilevel queue when false. |
 | `keyspace-fairness.use-wall-time` | `true` | Charges time spent inside each `Future::poll()` when true; otherwise charges thread CPU time. |
 | `keyspace-fairness.slice-precharge-us` | `0` | Virtual time charged at poll start and reconciled after the poll. Maximum: `1_000_000`. |
+| `keyspace-fairness.max-time-slice-us` | `1000` | Wall-time slice for production cooperative checkpoints. Valid range: `100`–`100_000`. It is inert when fairness is disabled. |
 | `fair-global-cpu-admission.enabled` | `false` | Enables the production fair-queue global CPU admission controller. Requires `keyspace-fairness.enabled = true`. |
 | `fair-global-cpu-admission.max-cpu-cores` | `4.0` | Maximum aggregate task CPU. The token capacity is this value multiplied by `refill-interval`. |
 | `fair-global-cpu-admission.refill-interval` | `100ms` | Global CPU token-bucket refill interval. Minimum: `1ms`. |
@@ -275,8 +414,8 @@ When fair global CPU admission is enabled, the simulator constructs the real
 `CpuThrottleManager`, `ReadLimiter`, and `FairGlobalCpuAdmissionController`.
 Before the fair queue pops a task, the controller waits until the global bucket
 has positive tokens. A popped task receives a permit unless its
-`request-timeout` has expired. While a poll slice runs, the simulator calls the
-production `fair_cpu_checkpoint()` function after each
+`request-timeout` has expired. In the explicit-slice model, while a poll slice
+runs, the simulator calls the production `fair_cpu_checkpoint()` function after each
 `admit-interval-us` deadline and after the final remainder. For example, a
 `120us` slice with a `50us` interval has checkpoint deadlines at approximately
 `50us`, `100us`, and `120us` of actual task thread CPU. `Continue` keeps running
@@ -287,6 +426,13 @@ charged by the actual thread CPU consumed by the poll, including simulator
 control and checkpoint code. A bypassed task has no permit, so its checkpoints
 continue without throttling. Synchronous `blocking-wall-us` runs once before
 the slice's CPU work and is not charged to the global CPU bucket.
+
+The cooperative model instead calls the combined production
+`cooperative_checkpoint()` once per CPU quantum. That function preserves the
+production fair-CPU-first ordering and the production one-millisecond
+fair-checkpoint rate limit before checking the wall-time slice.
+`admit-interval-us` therefore controls only explicit-slice tasks; it does not
+replace the cooperative safe-point cadence or the production rate limiter.
 
 The simulator creates unregistered Prometheus collectors for both production
 `KeyspaceMetrics` and its task-runtime report metrics. `KeyspaceMetrics` is
@@ -336,9 +482,10 @@ shared by all keyspaces in a group.
 | `arrival-mode` | required | `open-loop` or `closed-loop`. |
 | `qps` | required for open-loop | Offered arrivals per second for each keyspace. It is rejected in closed-loop mode. |
 | `concurrency` | required | Maximum outstanding tasks of this class for each keyspace. |
-| `task-cpu-us` | required | Total actual task thread CPU target. The caller caps each poll's slice target by the task CPU still remaining. |
+| `model` | legacy explicit model when omitted | Nested tagged task program. `kind` is `explicit-slice` or `cooperative`; it cannot be mixed with legacy flat CPU/blocking fields. |
+| `task-cpu-us` | required only for legacy explicit input | Total actual task thread CPU target. Legacy flat fields are normalized to a nested `explicit-slice` model in effective JSON. |
 | `task-cpu-jitter-us` | `0` | Maximum random deviation applied once to a task's total CPU target. |
-| `slice-cpu-us` | required | Actual task thread CPU target for one logical slice. Reaching it reschedules the task. |
+| `slice-cpu-us` | required only for legacy explicit input | Actual task thread CPU target for one logical slice. Reaching it reschedules the task. |
 | `slice-cpu-jitter-us` | `0` | Maximum random deviation sampled independently for every logical slice. |
 | `blocking-wall-us` | `0` | Synchronous non-CPU work assigned to every logical slice. |
 | `blocking-wall-jitter-us` | `0` | Maximum random deviation sampled for each logical slice's blocking time. |
@@ -361,6 +508,66 @@ The generation window is the half-open interval:
 
 Tasks already submitted at the end of this window continue running. The window
 only controls new arrivals and closed-loop replacement tasks.
+
+#### Task models
+
+Existing flat task fields remain accepted without modification. After CLI
+overrides, they are normalized to this effective model:
+
+```toml
+[keyspace-groups.tasks.model]
+kind = "explicit-slice"
+task-cpu-us = 10000
+task-cpu-jitter-us = 0
+slice-cpu-us = 500
+slice-cpu-jitter-us = 0
+blocking-wall-us = 0
+blocking-wall-jitter-us = 0
+```
+
+The read-pool mechanism model is:
+
+```toml
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 20000
+payload-cpu-jitter-us = 0
+cpu-quantum-us = 100
+cpu-quantum-jitter-us = 0
+prefix-async-wait-us = 0
+prefix-async-wait-jitter-us = 0
+sync-wait-us = 0
+sync-wait-jitter-us = 0
+sync-wait-every-quanta = 0
+async-wait-us = 500
+async-wait-jitter-us = 0
+async-wait-every-quanta = 10
+```
+
+`payload-cpu-us` is useful simulated CPU. Each sampled quantum burns that much
+thread CPU and then calls `tikv_util::cooperative_checkpoint()`. Quantum
+completion never explicitly calls YATP `reschedule()`: it controls only the
+production safe-point cadence. The final quantum also checkpoints. Checkpoint,
+dispatch, and simulator-control CPU remain visible in observed poll CPU but do
+not reduce the useful payload target.
+
+Prefix async wait runs once before payload CPU. A periodic wait runs after each
+matching one-based quantum; periodic async wait is skipped after the final
+quantum. A synchronous wait sleeps inside the current `Future::poll()` and
+occupies a read worker. An asynchronous wait polls `futures_timer::Delay`,
+returns `Pending`, releases the worker, then follows the real timer wake and
+YATP requeue/repoll path. For periodic waits, duration and `every-quanta` must
+either both be zero or both be positive.
+
+Cooperative cancellation is checked before and after CPU quanta, checkpoints,
+and async waits. A synchronous sleep or CPU burn already in progress is not
+forcibly interrupted. Nested model fields use dotted task overrides:
+
+```bash
+--set-task offender cpu-heavy model.payload-cpu-us=50000 \
+--set-task offender cpu-heavy model.cpu-quantum-us=250 \
+--set-task offender cpu-heavy model.async-wait-us=750
+```
 
 #### Slow-task tracing
 
@@ -412,9 +619,13 @@ arrival as `offered`, every accepted arrival as `submitted`, and the rest as
 offered = submitted + suppressed
 ```
 
-If the controller reaches the generation boundary before it has processed all
-earlier deadlines, those remaining arrivals are also recorded as suppressed
-rather than silently dropped.
+If the controller wakes after a task's generation boundary, it still reconciles
+all configured deadlines inside the half-open window. Remaining arrivals are
+submitted with their original intended timestamps when concurrency is
+available, so generator lag and intended-arrival latency expose the late
+controller wake. Only arrivals that exceed the task's concurrency limit are
+suppressed. This prevents normal timer overshoot at the final deadline from
+being misclassified as workload suppression.
 
 #### Closed-loop arrivals
 
@@ -426,7 +637,7 @@ For example, a group with `count = 10` and a closed-loop task with
 `concurrency = 4` maintains up to four outstanding tasks for each keyspace, or
 40 tasks in total.
 
-#### Task slices
+#### Explicit-slice execution
 
 A task samples its total `task-cpu-us` once, then consumes that actual thread CPU
 target in logical slices. Each slice samples `slice-cpu-us` and
@@ -467,18 +678,21 @@ short-window scheduling.
 
 ### Jitter and `random-seed`
 
-The three jitter fields sample uniformly from an inclusive range:
+Every CPU/wait jitter field samples uniformly from an inclusive range:
 
 ```text
 sampled = uniform(max(minimum, base - jitter), base + jitter)
 ```
 
-The minimum is `1us` for task and slice CPU and `0us` for blocking wall time. A
+The minimum is `1us` for explicit task/slice CPU and cooperative
+payload/quantum CPU; it is `0us` for synchronous and asynchronous waits. A
 jitter value of zero uses the base value exactly.
 
 - `task-cpu-jitter-us` is sampled once when an offered task is submitted.
 - `slice-cpu-jitter-us` is sampled independently for every logical slice.
 - `blocking-wall-jitter-us` is sampled independently for every logical slice.
+- Cooperative payload jitter is sampled once per request. Quantum and wait
+  jitter are sampled from the stable one-based quantum/operation index.
 
 Samples are derived from `random-seed`, the task-runtime identity, its offered
 sequence number, the logical-slice index, and the sample kind. A
@@ -495,8 +709,13 @@ frequency, host load, and OS scheduling remain real-time effects.
 At the global `duration`, the simulator stops producing open-loop arrivals and
 closed-loop replacements.
 
+Before drain or cancellation starts, the controller reconciles any open-loop
+deadlines that belong to the configured half-open generation windows but were
+not processed before their boundary. Their intended timestamps do not change;
+late handling remains visible as generator lag.
+
 - `drain-on-stop = true` waits for every submitted task to finish all remaining
-  slices before destroying the pool.
+  explicit slices or cooperative quanta before destroying the pool.
 - `drain-on-stop = false` sets a shared cancellation flag. Submitted tasks exit
   at their next cooperative check between CPU chunks or slice work, and the
   simulator waits for those cooperative exits before destroying the pool.
@@ -543,6 +762,8 @@ fairness-accounting path.
 | queued task slices before enqueue | production `KeyspaceMetrics` | keyspace | unavailable |
 | offered, submitted, suppressed, completed, cancelled | simulator controller | keyspace and task class | available |
 | whole-task latency | simulator completion path | keyspace and task class | available |
+| intended-arrival latency and generator lag | simulator controller/completion path | keyspace and task class | available |
+| request-aligned queue, inter-poll, poll, max-poll, and dispatch scalars | simulator YATP poll observer, aggregated on completion | keyspace and task class | available |
 | slow-task poll timeline | YATP poll tracker observer | individual completed task and poll | available |
 
 Fair-queue wait counts are empty and displayed as `N/A` when fairness is
@@ -611,7 +832,7 @@ Both output files contain the same `ReportData` model:
 - `slow_tasks`: completed tasks whose whole-task latency strictly exceeded
   their non-zero threshold, including their ordered poll timelines.
 
-The top-level `schema_version` is `1`. Prefer the JSON file for scripts, AI
+The top-level `schema_version` is `2`. Prefer the JSON file for scripts, AI
 analysis, and comparisons between fairness-on and fairness-off runs. The HTML
 file is standalone and focuses on warmup and measurement; it does not render
 the drain summary or drain interval points. The embedded JSON keeps drain data
@@ -669,17 +890,20 @@ approximately four significant digits. Very short top-level poll items receive
 a minimum display width, while the selected poll's inner parts remain strictly
 proportional to their measured durations.
 
-The time-series charts appear in this order:
+The time-series charts include:
 
 1. `Task latency avg`;
 2. `Task latency p99`;
-3. `Task-slice wait p99`;
-4. `Task QPS`;
-5. `CPU consume`;
-6. `Fair-queue task-slice waits p99`; and
-7. `Keyspace queue length p99`.
+3. `Arrival-to-complete latency p99`;
+4. `Max poll wall p99`;
+5. `Outstanding max`;
+6. `Task-slice wait p99`;
+7. `Task QPS`;
+8. `CPU consume`;
+9. `Fair-queue task-slice waits p99`; and
+10. `Keyspace queue length p99`.
 
-The first six charts use `{keyspace}-{task}` series from `window.tasks`. `CPU
+The first nine charts use `{keyspace}-{task}` series from `window.tasks`. `CPU
 consume` additionally shows a `total` series read directly from the YATP
 worker thread CPU clocks. The last chart uses one series per keyspace from
 `window.keyspaces` and reads the production queue-length metric. Histogram p99
@@ -756,6 +980,68 @@ drain, and the final summary is captured before the read pool is shut down.
 Terminal interval output is emitted once per keyspace and task class rather
 than as one run-wide aggregate.
 
+Every v2 report also contains a `run_manifest` with the exact Git commit,
+dirty-state hash, Rust/Cargo versions, build profile, command, host/kernel/CPU,
+effective affinity, cgroup `cpu.max`, and checkpoint path. The report never
+copies the source diff. `warnings` calls out an inert cooperative wall slice
+(fairness off) or a combined global-token experiment.
+
+Request-aligned distributions include submit-to-complete and, for completed
+open-loop requests, intended-arrival-to-complete latency. Generator lag covers
+all submitted open-loop requests. Completed requests also include total queue
+wait, non-queue inter-poll wait, poll CPU/wall and wall-minus-CPU, max poll
+CPU/wall, poll/dispatch/immediate-repoll counts, fair waited slices, payload
+target, and injected sync/async target/count. Histograms include P99.9 and raw
+cumulative buckets. Do not add component quantiles: a P99 total is not the sum
+of P99 queue, async, and poll values from potentially different requests.
+
+## Parameter sweeps
+
+`scripts/sweep.py` requires a prebuilt binary and never runs points in
+parallel. It constructs the full matrix, randomizes point order with a fixed
+seed, starts a new process for every point and repeat, and writes stdout,
+stderr, HTML, JSON, per-point manifest, SHA-256 checksums, `aggregate.json`, and
+`aggregate.csv`:
+
+```bash
+cargo build -p yatp-sim --release
+python3 tools/yatp-sim/scripts/sweep.py \
+  --binary target/release/yatp-sim \
+  --config tools/yatp-sim/configs/readpool-lab/e2-time-slice.toml \
+  --axis read-pool.keyspace-fairness.max-time-slice-us=1000,3000,5000 \
+  --axis offender/cpu-heavy:model.cpu-quantum-us=50,250,1000 \
+  --repeat 3 \
+  --random-seed 20260810 \
+  --output target/yatp-sim/readpool-lab/e2-sweep
+```
+
+Use `--set`, `--set-keyspace`, and `--set-task` for compound settings that stay
+fixed across every point; axis overrides are applied afterward. This is useful
+when a valid wait model needs both a duration axis and a fixed non-zero cadence,
+or when fairness and global admission must move together. `--repeat-seed-base`
+sets each point's simulator `random-seed` to `BASE + repeat - 1`, so paired
+sweeps can use matching seeds without giving every repeat the same input seed.
+
+On Linux, `--cpuset` runs every point through `taskset -c` and verifies the
+schema-v2 report's effective affinity. `--require-clean-source`,
+`--expected-source-commit`, and `--require-zero-suppression` turn the
+corresponding report fields into point blockers. The fixed overrides, repeat
+seed, and normalized CPU set participate in the point key, so resuming one
+profile cannot silently reuse another profile's output. Add `--dry-run` to
+inspect the randomized commands without creating output or starting a point.
+
+Global axes use `FIELD=values`, keyspace axes use `GROUP:FIELD=values`, and task
+axes use `GROUP/TASK:FIELD=values`. A successful point is skipped on resume only
+when its manifest, binary/config hashes, and JSON checksum agree. Timeout or
+invalid partial output is kept but excluded from successful aggregate rows.
+Hostname, cpuset, or cgroup quota drift marks later points non-comparable
+instead of silently merging them.
+
+The configs under `configs/readpool-lab/` provide smoke, I/O-delay isolation,
+and E0–E6 starting points. Rates are hypotheses for calibration, not universal
+capacity targets; use open-loop suppression, outstanding, worker CPU, and
+generator lag to reject a point whose harness boundary arrives first.
+
 ## Usage notes
 
 - This is a real-time workload runner, not a deterministic discrete-event
@@ -775,6 +1061,8 @@ Before changing scheduling behavior, check:
 
 - [`src/read_pool.rs`](../../src/read_pool.rs), which wraps read-pool tasks and
   accounts each poll;
+- [`components/tikv_util/src/task_reschedule.rs`](../../components/tikv_util/src/task_reschedule.rs),
+  which owns the production poll-scoped wall-time slice;
 - [`components/tikv_util/src/yatp_pool/mod.rs`](../../components/tikv_util/src/yatp_pool/mod.rs),
   which constructs YATP pools and implements the keyspace-fair queue;
 - [`components/tikv_util/src/fairness.rs`](../../components/tikv_util/src/fairness.rs),

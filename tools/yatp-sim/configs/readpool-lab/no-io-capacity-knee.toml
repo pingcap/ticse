@@ -1,0 +1,44 @@
+# Synthetic local YATP/read-pool capacity bench only.
+# No KVEngine, block cache, SST, device, IA, DFS, or object-store I/O occurs.
+#
+# This is the frozen workload used by the 2026-08-26 three-worker capacity
+# study. Offered QPS must be calibrated again on a different host.
+duration = "60s"
+warmup-duration = "10s"
+stats-print-interval = "1s"
+random-seed = 20260826
+drain-on-stop = true
+cooldown-duration = "2s"
+report-path = "target/yatp-sim/readpool-lab/no-io-capacity.html"
+summary-path = "target/yatp-sim/readpool-lab/no-io-capacity.json"
+
+[read-pool]
+workers = 3
+
+[read-pool.keyspace-fairness]
+enabled = false
+
+[read-pool.fair-global-cpu-admission]
+enabled = false
+
+[[keyspace-groups]]
+name = "load"
+count = 1
+
+[[keyspace-groups.tasks]]
+name = "fixed-cpu"
+arrival-mode = "open-loop"
+qps = 1500
+concurrency = 65536
+start-time = "0s"
+duration = "60s"
+slow-threshold = "0s"
+
+[keyspace-groups.tasks.model]
+kind = "cooperative"
+payload-cpu-us = 1000
+cpu-quantum-us = 50
+sync-wait-us = 0
+sync-wait-every-quanta = 0
+async-wait-us = 0
+async-wait-every-quanta = 0
