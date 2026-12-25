@@ -1520,6 +1520,14 @@ impl Applier {
                     deferred_at: now,
                 });
             } else {
+                crate::store::peer_worker::io_trace::progress(
+                    "callback",
+                    self.region_id(),
+                    ctx.exec_log_term,
+                    ctx.exec_log_index,
+                    ctx.exec_log_index,
+                    self.id(),
+                );
                 cmd_cb.invoke_with_response(response);
             }
         }
@@ -2043,6 +2051,14 @@ impl Applier {
                     results.push_back(res);
                 }
             }
+            crate::store::peer_worker::io_trace::progress(
+                "apply",
+                self.region_id(),
+                entry.term,
+                entry.index,
+                entry.index,
+                self.id(),
+            );
             applied_count = pos + 1;
         }
 

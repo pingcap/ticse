@@ -54,7 +54,7 @@ static OUTPUT: LazyLock<Option<Sender<String>>> = LazyLock::new(|| {
         .spawn_wrapper(move || {
             let mut out = BufWriter::with_capacity(128 * 1024, file);
             let mut bytes = 0;
-            while bytes < 256 * 1024 * 1024 {
+            while bytes < 1536 * 1024 * 1024 {
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(line) => {
                         if writeln!(out, "{line}\t{}", LOST.load(Ordering::Relaxed)).is_err() {
@@ -104,6 +104,8 @@ pub(in crate::store) fn command(keyspace: u32, wait: Duration) {
 pub(in crate::store) struct Hints {
     owner: Option<u32>,
     flags: u8,
+    // Metadata advance, GC truncate and obsolete version cleanup, respectively.
+    pub(in crate::store) gc: u8,
 }
 
 impl Hints {
@@ -178,11 +180,31 @@ pub(super) fn receive(unit: &mut PersistUnit, turn: u64) {
         unit.mvcc_entries,
         unit.raft_wb.raft_logs().count()
     );
+    let mut indexes = format!(
+        "L\t{id}\t{}\t{}\t{}",
+        unit.hints.gc,
+        unit.readies.len(),
+        unit.readies
+            .iter()
+            .map(|r| r.raft_messages.len())
+            .sum::<usize>()
+    );
     for ready in &unit.readies {
         let mut count = 0;
         let mut bytes = 0;
         unit.raft_wb.read_peer_logs(ready.peer_id, |logs| {
             for log in logs {
+                let _ = write!(
+                    indexes,
+                    "\t{}:{}:{}:{}:{}:{}:{}",
+                    ready.region_id,
+                    ready.peer_id,
+                    ready.keyspace_id,
+                    log.term,
+                    log.index,
+                    log.data.len(),
+                    log.context
+                );
                 if log.e_type == EntryType::EntryNormal as u8
                     && ProposalContext::is_independent_mvcc(&[log.context])
                 {
@@ -198,6 +220,7 @@ pub(super) fn receive(unit: &mut PersistUnit, turn: u64) {
         );
     }
     emit(line);
+    emit(indexes);
 }
 
 pub(super) fn selected(unit: &PersistUnit, barrier: bool, wait: Option<Duration>) {
@@ -220,6 +243,82 @@ pub(super) fn persisted(turn: u64, elapsed: Duration, selected: usize) {
             elapsed.as_micros()
         ));
     }
+}
+
+/// Capture the transport boundary, router ingress and Raft step separately.
+/// ACK indexes are cumulative. A reject or a different term is never an ACK.
+pub(crate) fn message(stage: &str, region: u64, m: &raft_proto::eraftpb::Message) {
+    use raft_proto::eraftpb::MessageType;
+    if !enabled() {
+        return;
+    }
+    let kind = match m.get_msg_type() {
+        MessageType::MsgAppend if !m.entries.is_empty() => "rep",
+        MessageType::MsgAppendResponse => "ack",
+        _ => return,
+    };
+    let entries = m.get_entries();
+    let last = entries.last().map_or(m.index, |e| e.index);
+    let first = entries.first().map_or(m.index, |e| e.index);
+    let bytes: usize = entries.iter().map(|e| e.data.len()).sum();
+    emit(format!(
+        "M\t{}\t{stage}\t{kind}\t{region}\t{}\t{}\t{}\t{first}\t{last}\t{bytes}\t{}\t{}",
+        now(),
+        m.from,
+        m.to,
+        m.term,
+        u8::from(m.reject),
+        m.commit
+    ));
+}
+
+/// Publish a local monotonic index transition and the peer that triggered it.
+pub(in crate::store) fn progress(
+    stage: &str,
+    region: u64,
+    term: u64,
+    first: u64,
+    last: u64,
+    from: u64,
+) {
+    if first <= last && enabled() {
+        emit(format!(
+            "I\t{}\t{stage}\t{region}\t{term}\t{first}\t{last}\t{from}",
+            now()
+        ));
+    }
+}
+
+pub(super) fn nonfit(turn: u64, prefix: usize, next: u64) {
+    if enabled() {
+        emit(format!("N\t{}\t{turn}\t{prefix}\t{next}", now()));
+    }
+}
+
+pub(super) fn physical(turn: u64, merged: usize, merge: Duration) {
+    let w = rfengine::finish_sync_write_observation().unwrap_or_default();
+    emit(format!(
+        "W\t{}\t{turn}\t{merged}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        now(),
+        merge.as_micros(),
+        w.bytes,
+        w.write.as_micros(),
+        w.throttle.as_micros(),
+        w.rotation_wait.as_micros(),
+        w.epoch,
+        w.compacted,
+        u8::from(w.rotated)
+    ));
+}
+
+pub(super) fn finished(turn: u64, work: Duration, requested: Duration, pause: Duration) {
+    emit(format!(
+        "F\t{}\t{turn}\t{}\t{}\t{}",
+        now(),
+        work.as_micros(),
+        requested.as_micros(),
+        pause.as_micros()
+    ));
 }
 
 #[cfg(test)]

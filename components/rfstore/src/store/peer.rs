@@ -1495,6 +1495,7 @@ impl Peer {
                 "msg_index" => msg.get_message().get_index(),
             );
 
+            crate::store::peer_worker::io_trace::message("send", self.region_id, msg.get_message());
             if let Err(e) = trans.send(msg) {
                 // We use metrics to observe failure on production.
                 debug!(
@@ -1675,7 +1676,17 @@ impl Peer {
             }
         }
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
+        let source = m.from;
+        crate::store::peer_worker::io_trace::message("step", self.region_id, &m);
         self.raft_group.step(m)?;
+        crate::store::peer_worker::io_trace::progress(
+            "step",
+            self.region_id,
+            self.term(),
+            pre_commit_index.saturating_add(1),
+            self.raft_group.raft.raft_log.committed,
+            source,
+        );
         self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
     }
@@ -2553,6 +2564,22 @@ impl Peer {
             let pre_persist_index = self.raft_group.raft.raft_log.persisted;
             let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            crate::store::peer_worker::io_trace::progress(
+                "local",
+                self.region_id,
+                self.term(),
+                pre_persist_index.saturating_add(1),
+                self.raft_group.raft.raft_log.persisted,
+                ready_number,
+            );
+            crate::store::peer_worker::io_trace::progress(
+                "persist",
+                self.region_id,
+                self.term(),
+                pre_commit_index.saturating_add(1),
+                self.raft_group.raft.raft_log.committed,
+                self.peer_id(),
+            );
             if ready.check_merge_after_persist {
                 ctx.global
                     .router
@@ -2593,6 +2620,16 @@ impl Peer {
         committed_entries: Vec<Entry>,
         new_role: Option<raft::StateRole>,
     ) {
+        if let (Some(first), Some(last)) = (committed_entries.first(), committed_entries.last()) {
+            crate::store::peer_worker::io_trace::progress(
+                "ready",
+                self.region_id,
+                last.term,
+                first.index,
+                last.index,
+                self.peer_id(),
+            );
+        }
         if committed_entries.is_empty() && new_role.is_none() {
             return;
         }
@@ -3759,6 +3796,14 @@ impl Peer {
             applied_index,
         );
         self.raft_group.advance_apply_to(applied_index);
+        crate::store::peer_worker::io_trace::progress(
+            "post",
+            self.region_id,
+            applied_index_term,
+            applied_index,
+            applied_index,
+            self.peer_id(),
+        );
 
         if let Some(pending_idx) = self.pending_encryption_meta_change {
             if applied_index >= pending_idx {

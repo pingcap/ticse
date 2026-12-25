@@ -29,6 +29,33 @@ use tikv_util::{
 
 use crate::{config::Config, load::wal_exists, write_batch::PeerBatch, *};
 
+/// Per-thread diagnostic for a synchronous writer running on the IO worker.
+/// Other threads, including the async WAL writer, never populate this slot.
+#[derive(Default, Clone, Copy)]
+pub struct SyncWriteObservation {
+    pub bytes: usize,
+    pub write: Duration,
+    pub throttle: Duration,
+    pub rotation_wait: Duration,
+    pub epoch: u32,
+    pub compacted: u32,
+    pub rotated: bool,
+}
+
+thread_local! {
+    static OBSERVATION: std::cell::Cell<Option<SyncWriteObservation>> = const { std::cell::Cell::new(None) };
+}
+
+/// Enable observation for this IO thread until the matching finish call.
+pub fn begin_sync_write_observation() {
+    OBSERVATION.set(Some(SyncWriteObservation::default()));
+}
+
+/// Return None if no synchronous write occurred on this thread.
+pub fn finish_sync_write_observation() -> Option<SyncWriteObservation> {
+    OBSERVATION.take().filter(|o| o.bytes != 0)
+}
+
 pub(crate) const EPOCH_SNAPSHOT_LEN: u32 = 8;
 
 pub const BATCH_HEADER_SIZE: usize = 4 /* epoch_id */ + 4 /* checksum */ + 4 /* batch_len */;
@@ -428,13 +455,20 @@ impl WalWriter {
         let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
+        let observing = self.writer_type == WriterType::Sync && OBSERVATION.get().is_some();
+        let mut rotation_wait = Duration::ZERO;
+        let mut throttle = Duration::ZERO;
         let mut throttle_sleep = Duration::ZERO;
         if self.should_rotate(request_rotate) {
             while !self.safe_to_rotate() {
                 #[cfg(feature = "testexport")]
                 self.waiting_for_rotation.store(true, Ordering::Release);
                 let throttle_once_duration = Duration::from_secs(1);
+                let sleep_start = observing.then(std::time::Instant::now);
                 std::thread::sleep(throttle_once_duration);
+                if let Some(t) = sleep_start {
+                    rotation_wait += t.elapsed();
+                }
                 throttle_sleep += throttle_once_duration;
                 warn!("epoch {} is not safe to rotate", self.epoch_id);
             }
@@ -450,7 +484,11 @@ impl WalWriter {
         }
         if let Some(duration) = self.need_throttle() {
             RFENGINE_WRITE_THROTTLE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+            let sleep_start = observing.then(std::time::Instant::now);
             std::thread::sleep(duration);
+            if let Some(t) = sleep_start {
+                throttle += t.elapsed();
+            }
             throttle_sleep += duration;
         }
         if throttle_sleep > Duration::ZERO {
@@ -464,8 +502,20 @@ impl WalWriter {
                 std::io::Error::other("injected synchronous WAL write failure").into()
             ));
         }
+        let write_start = observing.then(std::time::Instant::now);
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         let write_duration = timer.saturating_elapsed();
+        if let Some(t) = write_start {
+            OBSERVATION.set(Some(SyncWriteObservation {
+                write: t.elapsed(),
+                bytes: self.buf.len(),
+                throttle,
+                rotation_wait,
+                epoch: self.epoch_id,
+                compacted: self.compacted_epoch.load(Ordering::Relaxed),
+                rotated,
+            }));
+        }
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
         self.file_off += aligned_len as u64;
@@ -1055,6 +1105,25 @@ mod tests {
             let new_stats = engine.get_engine_stats();
             assert_eq!(new_stats.total_num_logs, engine_stats.total_num_logs);
         }
+    }
+
+    #[test]
+    fn test_sync_write_observation_is_scoped_to_one_local_persist() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(512 * 1024);
+        cfg.wal_sync_dir = root.path().join("sync").to_str().unwrap().to_owned();
+        let engine = RfEngine::open(root.path(), &cfg, None, None).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.set_state(10, 100, 42, b"state", b"value");
+        super::begin_sync_write_observation();
+        let size = engine.persist(wb).unwrap();
+        let obs = super::finish_sync_write_observation().unwrap();
+        assert!(obs.bytes >= size && size > 0);
+        assert!(!obs.rotated);
+        assert!(obs.throttle.is_zero() && obs.rotation_wait.is_zero());
+        // A notification-only turn must not reuse the last write.
+        super::begin_sync_write_observation();
+        assert!(super::finish_sync_write_observation().is_none());
     }
 
     #[test]

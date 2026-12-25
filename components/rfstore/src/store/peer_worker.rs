@@ -40,7 +40,7 @@ use tikv_util::{
 };
 
 mod fair_metrics;
-pub(in crate::store) mod io_trace;
+pub(crate) mod io_trace;
 mod persist;
 #[cfg(test)]
 mod persistence_fairness_properties;
@@ -1748,8 +1748,10 @@ impl IoWorker {
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
                 let remaining_bytes = (!tasks.is_empty())
                     .then(|| (self.max_batch_size - total_estimated_size) as u64);
+                let turn = self.batch_seq.wrapping_add(1);
                 let selected = self.pending.pop_if(|size| {
                     if remaining_bytes.is_some_and(|remaining| size > remaining) {
+                        io_trace::nonfit(turn, total_estimated_size, size);
                         nonfitting_batches.observe(total_estimated_size as f64);
                         return false;
                     }
@@ -1879,6 +1881,13 @@ impl IoWorker {
             self.persist_sizes
                 .observe_batch(kind, selected, self.wb.estimated_size());
         }
+        let trace = io_trace::enabled();
+        let merged = if trace {
+            rfengine::begin_sync_write_observation();
+            self.wb.estimated_size()
+        } else {
+            0
+        };
         let timer = StdInstant::now();
         let mut after_write = timer;
         if !self.wb.is_empty() {
@@ -1926,6 +1935,9 @@ impl IoWorker {
             after_write.saturating_duration_since(timer),
             selected,
         );
+        if trace {
+            io_trace::physical(self.batch_seq, merged, timer.saturating_duration_since(now));
+        }
         if !self.sampled_readies.is_empty() {
             let persisted = after_write.saturating_duration_since(timer).as_secs_f64();
             for (keyspace_id, queued) in self.sampled_readies.drain(..) {
@@ -1949,6 +1961,7 @@ impl IoWorker {
                         "from_peer_id" => msg.get_from_peer().get_id(),
                         "to_peer_id" => msg.get_to_peer().get_id(),
                     );
+                    io_trace::message("send", msg.get_region_id(), msg.get_message());
                     if let Err(err) = self.trans.send(msg) {
                         error!("failed to send persist raft message {:?}", err);
                     }
@@ -1977,6 +1990,20 @@ impl IoWorker {
             let duration = self.min_write_duration - handle_time;
             std::thread::sleep(duration);
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+        }
+        if trace {
+            let requested = self.min_write_duration.saturating_sub(handle_time);
+            let pause = if requested.is_zero() {
+                Duration::ZERO
+            } else {
+                end_time.elapsed()
+            };
+            io_trace::finished(
+                self.batch_seq,
+                end_time.saturating_duration_since(after_write),
+                requested,
+                pause,
+            );
         }
         let send_time = duration_to_sec(end_time.saturating_duration_since(after_write));
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);

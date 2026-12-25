@@ -3813,6 +3813,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut shard_meta = store.shard_meta.take().unwrap();
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
+                    self.ctx.persist.hints.gc |= 1;
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
                         write_engine_meta_diff(
                             &self.ctx.global.engines.raft,
@@ -3853,6 +3854,7 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
+            self.ctx.persist.hints.gc |= 2;
             let mut raft_wb = std::mem::take(self.ctx.persist.unclassified_writes());
             self.peer.mut_store().truncate_raft_log(
                 &mut raft_wb,
@@ -3985,6 +3987,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        self.ctx.persist.hints.gc |= 4;
         for &version in &versions {
             for key in [
                 rfengine::raft_state_key(version),

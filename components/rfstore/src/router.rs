@@ -236,6 +236,7 @@ impl RaftRouter {
 
     pub(crate) fn force_send_raft_msg(&self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
+        crate::store::peer_worker::io_trace::message("in", region_id, msg.get_message());
         let raft_msg = PeerMsg::RaftMessage(msg);
         self.send(region_id, raft_msg);
     }
@@ -273,6 +274,7 @@ pub(crate) fn region_missing_response(region_id: u64, reason: &str) -> RaftCmdRe
 impl RaftStoreRouter for RaftRouter {
     fn send_raft_msg(&self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
+        crate::store::peer_worker::io_trace::message("in", region_id, msg.get_message());
         let raft_msg = PeerMsg::RaftMessage(msg);
         match self.peer_sender.try_send((region_id, Box::new(raft_msg))) {
             Ok(()) => {}
