@@ -733,10 +733,11 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   across all Regions. Each Region holds its decoded tail through synchronous
   recovery, which must finish before the engine can close.
 - Restore expects the archive and its file dependencies in the restore worker's
-  DFS namespace. Log discovery starts at the earliest snapshot meta ID among
-  Regions with a replay tail. A Region's snapshot meta contains its original tail,
-  and later extensions have higher meta IDs. An inline snapshot with a tail
-  requires a full scan. Snapshot-only Regions read their referenced metadata directly.
+  DFS namespace. Each snapshot and its original tail share a segment. Later
+  extensions have higher IDs, so discovery starts at the earliest snapshot with
+  a tail (from the beginning for inline snapshots). A PD TSO taken after capture
+  bounds the scan independently of `backup_ts`, which can precede publication.
+  Older manifests lack this bound. Snapshot-only Regions use direct reads.
 - Replay validates source metadata through shared preprocessing while preserving
   flush inputs and properties for restoration. Accepted ingest changes come from
   the initial snapshot. Replay loads the resulting snapshot before passing

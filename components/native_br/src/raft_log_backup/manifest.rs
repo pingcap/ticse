@@ -77,7 +77,9 @@ impl ResolvedBackupMeta {
         concurrency: usize,
     ) -> Result<Self> {
         let mut plan = ResolutionPlan::new(meta.regions.into_vec())?;
-        let ids = plan.segment_ids(dfs).await?;
+        let ids = plan
+            .segment_ids(dfs, meta.segment_meta_id_upper_bound)
+            .await?;
         let mut segments = stream::iter(ids)
             .map(|id| async move {
                 SegmentMeta::read(dfs, id)
@@ -171,7 +173,7 @@ impl ResolutionPlan {
         (index < target).then(|| index + 1..=target)
     }
 
-    async fn segment_ids(&self, dfs: &dyn Dfs) -> Result<Vec<u64>> {
+    async fn segment_ids(&self, dfs: &dyn Dfs, upper_bound: u64) -> Result<Vec<u64>> {
         let tails = self
             .regions
             .values()
@@ -188,10 +190,16 @@ impl ResolutionPlan {
             // The listing includes first and all later snapshots.
             ids.extend(self.pending_snapshots.range(..first).map(|(&id, _)| id));
         } else {
-            warn!("scanning all raft-log segment metadata for an inline snapshot with a tail");
+            warn!(
+                "scanning raft-log segment metadata from the beginning for an inline snapshot with a tail"
+            );
         }
         let mut listing = dfs.enumerate(FileType::RaftLogSegmentMeta, EnumerateOptions { min_id });
         while let Some(id) = listing.try_next().await? {
+            // DFS yields ascending IDs. Older manifests have no upper bound.
+            if upper_bound != 0 && id >= upper_bound {
+                break;
+            }
             ids.push(id);
         }
         Ok(ids)

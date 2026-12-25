@@ -462,6 +462,31 @@ mod tests {
     }
 
     #[test]
+    fn test_historical_restore_skips_corrupt_metadata_at_upper_bound() {
+        let mut archive = Archive::new();
+        archive.publish_region_logs(
+            10,
+            11,
+            0,
+            1,
+            vec![Entry {
+                index: 6,
+                ..Default::default()
+            }],
+        );
+        let mut meta = backup([region_backup(1, 5, &[]).replay_to(6)]);
+        meta.segment_meta_id_upper_bound = 12;
+        archive.file(RaftLogSegmentMeta, 12, Bytes::from_static(b"corrupt"));
+
+        archive
+            .dfs
+            .get_runtime()
+            .block_on(ResolvedBackupMeta::resolve(archive.dfs.as_ref(), meta, 2))
+            .unwrap();
+        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 12), 0);
+    }
+
+    #[test]
     fn test_complete_archived_snapshot_reads_only_its_selected_segment() {
         let mut archive = Archive::new();
         let snapshot = initial_snapshot(11, 2, 5, &[]);

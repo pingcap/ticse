@@ -135,6 +135,9 @@ message RaftLogBackupMeta {
     repeated RegionMeta regions = 3;
     // Earliest MVCC timestamp retained throughout Region capture.
     uint64 safe_ts = 4;
+    // Exclusive upper bound on segment metadata IDs, allocated by PD after
+    // all Regions were captured. Zero means an older manifest with no bound.
+    uint64 segment_meta_id_upper_bound = 5;
 }
 
 // Store RPC response. Every requested Region has a result, including failures.

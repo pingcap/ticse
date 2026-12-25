@@ -3231,6 +3231,7 @@ pub struct RaftLogBackupMeta {
     pub backup_ts: u64,
     pub regions: ::protobuf::RepeatedField<RegionMeta>,
     pub safe_ts: u64,
+    pub segment_meta_id_upper_bound: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3316,6 +3317,21 @@ impl RaftLogBackupMeta {
     pub fn set_safe_ts(&mut self, v: u64) {
         self.safe_ts = v;
     }
+
+    // uint64 segment_meta_id_upper_bound = 5;
+
+
+    pub fn get_segment_meta_id_upper_bound(&self) -> u64 {
+        self.segment_meta_id_upper_bound
+    }
+    pub fn clear_segment_meta_id_upper_bound(&mut self) {
+        self.segment_meta_id_upper_bound = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_segment_meta_id_upper_bound(&mut self, v: u64) {
+        self.segment_meta_id_upper_bound = v;
+    }
 }
 
 impl ::protobuf::Message for RaftLogBackupMeta {
@@ -3356,6 +3372,13 @@ impl ::protobuf::Message for RaftLogBackupMeta {
                     let tmp = is.read_uint64()?;
                     self.safe_ts = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.segment_meta_id_upper_bound = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -3381,6 +3404,9 @@ impl ::protobuf::Message for RaftLogBackupMeta {
         if self.safe_ts != 0 {
             my_size += ::protobuf::rt::value_size(4, self.safe_ts, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.segment_meta_id_upper_bound != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.segment_meta_id_upper_bound, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -3400,6 +3426,9 @@ impl ::protobuf::Message for RaftLogBackupMeta {
         };
         if self.safe_ts != 0 {
             os.write_uint64(4, self.safe_ts)?;
+        }
+        if self.segment_meta_id_upper_bound != 0 {
+            os.write_uint64(5, self.segment_meta_id_upper_bound)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -3463,6 +3492,11 @@ impl ::protobuf::Message for RaftLogBackupMeta {
                     |m: &RaftLogBackupMeta| { &m.safe_ts },
                     |m: &mut RaftLogBackupMeta| { &mut m.safe_ts },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "segment_meta_id_upper_bound",
+                    |m: &RaftLogBackupMeta| { &m.segment_meta_id_upper_bound },
+                    |m: &mut RaftLogBackupMeta| { &mut m.segment_meta_id_upper_bound },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupMeta>(
                     "RaftLogBackupMeta",
                     fields,
@@ -3489,6 +3523,7 @@ impl ::protobuf::Clear for RaftLogBackupMeta {
         self.backup_ts = 0;
         self.regions.clear();
         self.safe_ts = 0;
+        self.segment_meta_id_upper_bound = 0;
         self.unknown_fields.clear();
     }
 }
@@ -3502,6 +3537,7 @@ impl ::protobuf::PbPrint for RaftLogBackupMeta {
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", buf);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", buf);
         ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", buf);
+        ::protobuf::PbPrint::fmt(&self.segment_meta_id_upper_bound, "segment_meta_id_upper_bound", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3516,6 +3552,7 @@ impl ::std::fmt::Debug for RaftLogBackupMeta {
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.regions, "regions", &mut s);
         ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", &mut s);
+        ::protobuf::PbPrint::fmt(&self.segment_meta_id_upper_bound, "segment_meta_id_upper_bound", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -4500,19 +4537,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x02\x20\x01(\x04B\0\x12/\n\x0csegment_refs\x18\x03\x20\x03(\x0b2\x17.rf\
     pb.RaftLogSegmentRefB\0\x12\x12\n\x08store_id\x18\x04\x20\x01(\x04B\0\
     \x122\n\x11initial_snapshots\x18\x05\x20\x03(\x0b2\x15.rfpb.InitialSnaps\
-    hotB\0:\0\"x\n\x11RaftLogBackupMeta\x12\x14\n\ncluster_id\x18\x01\x20\
-    \x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\x12#\n\x07regi\
-    ons\x18\x03\x20\x03(\x0b2\x10.rfpb.RegionMetaB\0\x12\x11\n\x07safe_ts\
-    \x18\x04\x20\x01(\x04B\0:\0\"D\n\x15RaftLogBackupResponse\x12)\n\x07resu\
-    lts\x18\x01\x20\x03(\x0b2\x16.rfpb.RegionMetaResultB\0:\0\"q\n\x10Region\
-    MetaResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12)\n\x0bregion\
-    _meta\x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\0B\0\x12\x11\n\x05error\
-    \x18\x03\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\xba\x01\n\nRegionMeta\
-    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\
-    \x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
-    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12/\n\x05state\x18\x05\
-    \x20\x01(\x0b2\x1e.rfpb.RaftLogBackupRegionStateB\0\x12#\n\x19has_missin\
-    g_commit_record\x18\x06\x20\x01(\x08B\0:\0B\0b\x06proto3\
+    hotB\0:\0\"\x9f\x01\n\x11RaftLogBackupMeta\x12\x14\n\ncluster_id\x18\x01\
+    \x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\x12#\n\x07\
+    regions\x18\x03\x20\x03(\x0b2\x10.rfpb.RegionMetaB\0\x12\x11\n\x07safe_t\
+    s\x18\x04\x20\x01(\x04B\0\x12%\n\x1bsegment_meta_id_upper_bound\x18\x05\
+    \x20\x01(\x04B\0:\0\"D\n\x15RaftLogBackupResponse\x12)\n\x07results\x18\
+    \x01\x20\x03(\x0b2\x16.rfpb.RegionMetaResultB\0:\0\"q\n\x10RegionMetaRes\
+    ult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12)\n\x0bregion_meta\
+    \x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\0B\0\x12\x11\n\x05error\x18\
+    \x03\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\xba\x01\n\nRegionMeta\x12\
+    \x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\
+    \x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\
+    \x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12/\n\x05state\x18\x05\x20\
+    \x01(\x0b2\x1e.rfpb.RaftLogBackupRegionStateB\0\x12#\n\x19has_missing_co\
+    mmit_record\x18\x06\x20\x01(\x08B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
