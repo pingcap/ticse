@@ -125,6 +125,10 @@ pub struct ServerCluster {
     before_run_server: Option<Box<dyn FnMut(u16, &mut TikvServer)>>,
 }
 
+#[cfg(test)]
+#[path = "raft_io_upgrade.rs"]
+mod raft_io_upgrade;
+
 impl ServerCluster {
     pub fn new<F>(nodes: Vec<u16>, update_conf: F) -> ServerCluster
     where
@@ -734,6 +738,46 @@ impl ServerCluster {
             }
         }
         None
+    }
+
+    /// Bootstrap externally started voters one at a time under mock PD.
+    /// Disable automatic operators before starting the first process.
+    pub fn add_external_voter(&self, addr: &str, voters: usize) {
+        let pd = self.get_pd_client();
+        assert!(
+            try_wait(
+                || pd
+                    .get_all_stores(false)
+                    .is_ok_and(|stores| stores.iter().any(|s| s.address == addr)),
+                30
+            ),
+            "store did not register at {}",
+            addr
+        );
+        if voters > 1 {
+            let store = pd
+                .get_all_stores(false)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.address == addr)
+                .unwrap();
+            let region = pd.get_region(b"").unwrap();
+            pd.must_add_peer(
+                region.id,
+                tikv_util::store::new_peer(store.id, pd.alloc_id().unwrap()),
+            );
+        }
+        self.wait_region_replicated(&[], voters);
+    }
+
+    /// Connect the test client to TiKV processes started outside this harness.
+    pub fn connect_external_stores(&mut self, stores: &[Store]) {
+        for store in stores {
+            self.channels.insert(
+                store.id,
+                ChannelBuilder::new(self.env.clone()).connect(&store.address),
+            );
+        }
     }
 
     pub fn new_client(&self) -> ClusterClient {

@@ -207,6 +207,8 @@ pub struct RfEngineCore {
     pub(crate) dfs_statistics: Arc<DfsMeter>,
 
     /// Unix timestamp milliseconds of last rotation.
+    #[cfg(feature = "testexport")]
+    rotation_waiters: Vec<Arc<AtomicBool>>,
     pub(crate) last_rotate_time: Arc<AtomicI64>,
     pub(crate) force_rotation_interval: Option<Duration>,
 
@@ -293,6 +295,8 @@ impl RfEngineCore {
             WriterType::Sync
         };
         let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        #[cfg(feature = "testexport")]
+        let mut rotation_waiters = vec![writer.waiting_for_rotation.clone()];
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
@@ -303,6 +307,8 @@ impl RfEngineCore {
                 compacted_epoch.clone(),
                 writer_type,
             );
+            #[cfg(feature = "testexport")]
+            rotation_waiters.push(secondary_writer.waiting_for_rotation.clone());
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
                 secondary_writer,
@@ -335,6 +341,8 @@ impl RfEngineCore {
             async_wal_sync_success_at_millis: Arc::new(AtomicU64::new(0)),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             dfs_statistics: Arc::default(),
+            #[cfg(feature = "testexport")]
+            rotation_waiters,
             last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
             force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
             _lock: lock,
@@ -479,6 +487,23 @@ impl RfEngineCore {
             file_off.saturating_sub(old_file_off)
         } as usize;
         Ok(write_size)
+    }
+
+    /// Observe the actual sync writers without acquiring the blocked writer
+    /// lock.
+    #[cfg(feature = "testexport")]
+    pub fn waiting_wal_writers(&self) -> usize {
+        self.rotation_waiters
+            .iter()
+            .filter(|v| v.load(Ordering::Acquire))
+            .count()
+    }
+
+    /// Expire the interval without changing the system clock or delaying other
+    /// tests.
+    #[cfg(feature = "testexport")]
+    pub fn expire_rotation_interval(&self) {
+        self.last_rotate_time.store(0, Ordering::SeqCst);
     }
 
     pub fn stop_worker(&self, force: bool) {
@@ -1875,6 +1900,7 @@ mod tests {
             parent_version: 8,
             ..first
         };
+        assert_eq!(engine.force_remove_dependent(1, 1), 0);
         assert_eq!(engine.release_dependent(first), (0, false));
         assert!(engine.add_dependent(first));
         assert!(!engine.add_dependent(first));

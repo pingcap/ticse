@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp::Ordering, collections::VecDeque};
+use std::{cmp::Ordering, collections::VecDeque, convert::TryFrom};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes};
@@ -9,8 +9,9 @@ use protobuf::ProtobufEnum;
 use raft_proto::eraftpb;
 use slog_global::info;
 
-/// `RaftLogOp` is identical to `eraftpb::Entry`. It implements custom
-/// serialization/deserialization for better performance than protobuf.
+/// Compact WAL representation of an Entry. Terms must fit u32 and contexts
+/// must fit one byte. Zero context is canonicalized to empty on readback.
+/// The deprecated sync_log field and protobuf bookkeeping are not retained.
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct RaftLogOp {
     pub index: u64,
@@ -22,11 +23,29 @@ pub struct RaftLogOp {
 }
 
 impl RaftLogOp {
+    /// The WAL stores proposal flags in one byte. An empty context encodes as
+    /// zero.
+    #[inline]
+    pub fn supports_context(context: &[u8]) -> bool {
+        context.len() <= 1
+    }
+
+    #[inline]
+    pub fn supports_entry(entry: &eraftpb::Entry) -> bool {
+        Self::supports_context(&entry.context) && u32::try_from(entry.term).is_ok()
+    }
+
     pub fn new(entry: &eraftpb::Entry) -> Self {
+        // Peer::step rejects unrepresentable remote entries. Local producers
+        // must never silently persist a different term or permission either.
+        assert!(
+            Self::supports_context(&entry.context),
+            "proposal context exceeds the WAL field"
+        );
         let context = *entry.context.last().unwrap_or(&0);
         Self {
             index: entry.index,
-            term: entry.term as u32,
+            term: u32::try_from(entry.term).expect("Raft term exceeds the WAL field"),
             e_type: entry.entry_type.value() as u8,
             context,
             data: entry.data.clone(),
@@ -333,6 +352,89 @@ mod tests {
         assert_eq!(buf.len(), log.encoded_len());
         let decoded = RaftLogOp::decode(&buf);
         assert_eq!(decoded, log);
+    }
+
+    #[test]
+    fn test_entry_round_trip_covers_every_field_and_term_boundary() {
+        use protobuf::Message;
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(0x7426);
+        for entry_type in [
+            EntryType::EntryNormal,
+            EntryType::EntryConfChange,
+            EntryType::EntryConfChangeV2,
+        ] {
+            for term in [0, 1, u64::from(u32::MAX)] {
+                for context in std::iter::once(vec![]).chain((0..=u8::MAX).map(|b| vec![b])) {
+                    for sync_log in [false, true] {
+                        let mut entry = Entry {
+                            entry_type,
+                            term,
+                            index: rng.r#gen(),
+                            data: (0..rng.gen_range(0..128))
+                                .map(|_| rng.r#gen::<u8>())
+                                .collect::<Vec<_>>()
+                                .into(),
+                            context: context.clone().into(),
+                            sync_log,
+                            ..Default::default()
+                        };
+                        entry.mut_unknown_fields().add_varint(99, 7);
+                        // Exhaustive field matching makes new protobuf fields
+                        // require an explicit preservation or normalization rule.
+                        let Entry {
+                            entry_type,
+                            term,
+                            index,
+                            data,
+                            context,
+                            sync_log: _,
+                            unknown_fields: _,
+                            cached_size: _,
+                        } = &entry;
+                        assert!(*term <= u64::from(u32::MAX));
+                        let expected = Entry {
+                            entry_type: *entry_type,
+                            term: *term,
+                            index: *index,
+                            data: data.clone(),
+                            context: if context.as_ref() == [0] {
+                                Default::default()
+                            } else {
+                                context.clone()
+                            },
+                            ..Default::default()
+                        };
+                        let op = RaftLogOp::new(&entry);
+                        let mut encoded = vec![];
+                        op.encode_to(&mut encoded);
+                        let decoded = RaftLogOp::decode(&encoded).to_entry();
+                        assert_eq!(decoded, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wal_rejects_lossy_entries() {
+        for entry in [
+            Entry {
+                term: u64::from(u32::MAX) + 1,
+                ..Entry::default()
+            },
+            Entry {
+                term: u64::MAX,
+                ..Entry::default()
+            },
+            Entry {
+                context: vec![0, 0x20].into(),
+                ..Entry::default()
+            },
+        ] {
+            assert!(!RaftLogOp::supports_entry(&entry));
+            std::panic::catch_unwind(|| RaftLogOp::new(&entry)).unwrap_err();
+        }
     }
 
     fn bench_encode_and_decode_raft_log_op(b: &mut test::Bencher, entry: &Entry) {

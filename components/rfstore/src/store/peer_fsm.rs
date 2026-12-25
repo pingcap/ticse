@@ -3501,11 +3501,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
-        let source = if cs.has_initial_flush() || (!cs.has_flush() && !cs.has_compaction()) {
-            ProposalSource::IneligibleChangeSet
-        } else {
-            ProposalSource::Other
-        };
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
@@ -3531,7 +3526,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command_impl(req, TraceContext::default(), propose_cb, None, source);
+        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
