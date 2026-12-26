@@ -1011,7 +1011,7 @@ mod tests {
         let title = Field::from_field_id(0);
         let body = Field::from_field_id(1);
         let documents = [
-            ("recovery of database", "other"),
+            ("recovery of database recovered recovery", "other"),
             ("database", "recovery"),
             ("other", "database recovery"),
             ("databases recovery", "other"),
@@ -1022,47 +1022,78 @@ mod tests {
         }
         let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
 
-        // Each row specifies the expected hits and number of scored exact terms.
-        for (text, options, expected, bm25_terms) in [
+        // Check constant scores independently of the shared index and fallback query.
+        for (text, options, expected, bm25_terms, constant_score) in [
             (
                 "database recovery",
                 json!({"operator":"AND"}),
                 vec![0, 2],
                 4,
+                None,
             ),
             (
                 "database recovery",
                 json!({"operator":"OR"}),
                 vec![0, 1, 2, 3],
                 4,
+                None,
             ),
             (
                 "database rec!!!",
                 json!({"operator":"AND","last_as_prefix":true}),
                 vec![0, 2],
                 2,
+                None,
             ),
             (
                 "databse revov",
                 json!({"operator":"AND","distance":1,"last_as_prefix":true}),
                 vec![0, 2],
                 0,
+                Some(2.0),
             ),
-            ("revovery", json!({"distance":1}), vec![0, 1, 2, 3], 0),
-            ("recoveryx", json!({"distance":1}), vec![0, 1, 2, 3], 0),
-            ("reocvery", json!({"distance":1}), vec![], 0),
-            ("reocvery", json!({"distance":2}), vec![0, 1, 2, 3], 0),
+            (
+                "rec",
+                json!({"last_as_prefix":true}),
+                vec![0, 1, 2, 3, 4],
+                0,
+                Some(1.0),
+            ),
+            (
+                "revovery",
+                json!({"distance":1}),
+                vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
+            (
+                "recoveryx",
+                json!({"distance":1}),
+                vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
+            ("reocvery", json!({"distance":1}), vec![], 0, None),
+            (
+                "reocvery",
+                json!({"distance":2}),
+                vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
             (
                 "rec rec",
                 json!({"operator":"AND","last_as_prefix":true}),
                 vec![4],
                 2,
+                None,
             ),
             (
                 "!!!",
                 json!({"operator":"AND","last_as_prefix":true}),
                 vec![],
                 0,
+                None,
             ),
         ] {
             let info = word_info(
@@ -1080,6 +1111,11 @@ mod tests {
             let mut ids = doc_ids(&hits);
             ids.sort_unstable();
             assert_eq!(ids, expected, "{text}");
+            if let Some(expected_score) = constant_score {
+                for hit in &hits {
+                    assert_eq!(hit.score, expected_score, "{text} in doc {}", hit.doc_id);
+                }
+            }
 
             let mut brute = crate::BruteScoredSearcher::new(&query)?;
             for (id, (a, b)) in documents.iter().enumerate() {
