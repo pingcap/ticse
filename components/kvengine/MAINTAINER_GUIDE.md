@@ -1587,7 +1587,10 @@ Invariants:
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the
   source text independently. Both read paths must apply the same positional
-  constraints for phrases regardless of posting order or score mode.
+  constraints for phrases regardless of posting order or score mode. Phrase
+  prefixes preserve analyzer gaps and cannot truncate expansions per segment
+  or document. Only the fixed phrase supplies BM25 statistics when it has at
+  least two terms. See [prefix filter](../clara_fts/src/query/phrase_prefix.rs).
 - Conditional fallback can reuse bounded, process-local prepared documents
   through the optional cache in SnapCtx. Lookup occurs after MVCC and only for
   NULL-score rows. Keys include keyspace/shard incarnation, table/index,

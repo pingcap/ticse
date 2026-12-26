@@ -366,12 +366,11 @@ fn parse_match_predicate(
             }
         }
         FtsMatchType::Phrase => {
-            if options.operator.is_some()
-                || options.distance != 0
-                || options.transpositions
-                || options.last_as_prefix
-            {
-                bail!("FtsMatchPhrase only supports slop in match_options");
+            if options.operator.is_some() || options.distance != 0 || options.transpositions {
+                bail!("operator, distance and transpositions require FtsMatchWord");
+            }
+            if options.slop > 0 && options.last_as_prefix {
+                bail!("FtsMatchPhrase does not support positive slop with last_as_prefix");
             }
         }
         FtsMatchType::Prefix => {
@@ -906,8 +905,16 @@ mod tests {
         .to_string();
         assert!(err.contains("unknown field `boost`"));
 
-        let err = parse_match_exprs(&[make_expression(r#"{"version":1,"slop":1}"#)]).unwrap_err();
-        assert!(err.to_string().contains("unknown field `slop`"));
+        for metadata in [
+            r#"{"version":1,"slop":1}"#,
+            r#"{"version":1,"last_as_prefix":true}"#,
+        ] {
+            let err = parse_match_exprs(&[make_expression(metadata)]).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{metadata}: {err}"
+            );
+        }
 
         let err = parse_match_exprs(&[make_expression(
             r#"{"version":1,"word_options":{"distance":1}}"#,

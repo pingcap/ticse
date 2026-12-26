@@ -42,7 +42,9 @@ fn test_validates_match_options_by_value() -> Result<()> {
         (FtsMatchPhrase, json!({"slop": -1})),
         (FtsMatchPhrase, json!({"slop": 1.5})),
         (FtsMatchPhrase, json!({"slop": 4294967296_u64})),
-        (FtsMatchPhrase, json!({"last_as_prefix": true})),
+        (FtsMatchPhrase, json!({"last_as_prefix": 1})),
+        (FtsMatchPhrase, json!({"slop": 1, "last_as_prefix": true})),
+        (FtsMatchPrefix, json!({"last_as_prefix": true})),
         (FtsMatchPhrase, json!({"operator": "AND"})),
         (FtsMatchPhrase, json!({"distance": 1})),
         (FtsMatchPhrase, json!({"transpositions": true})),
@@ -191,6 +193,196 @@ fn test_phrase_slop_budget_across_read_paths_and_score_modes() -> Result<()> {
             assert_eq!(fallback, expected, "fallback {text} {slop} {mode:?}");
         }
     }
+    Ok(())
+}
+
+fn phrase_query(text: &str, last_as_prefix: bool, mode: tipb::FtsQueryType) -> Result<Query> {
+    let mut info = match_info_with_options(
+        tipb::ScalarFuncSig::FtsMatchPhrase,
+        text,
+        vec![field_ref(101, "STANDARD_V1")],
+        serde_json::json!({"last_as_prefix": last_as_prefix}),
+    );
+    info.set_query_type(mode);
+    Query::new_with_index_layout(
+        info,
+        &[standard_index_field(101, true)],
+        &crate::IndexLayout::from_field_names(["0"]),
+    )
+}
+
+#[test]
+fn test_phrase_prefix_ignores_expansion_boundary_and_scores_only_fixed_terms() -> Result<()> {
+    use tipb::FtsQueryType::{FtsQueryTypeNoScore, FtsQueryTypeWithScore};
+
+    let field = Field::from_field_id(0);
+    let filler = (0..60).map(|i| format!("tok{i:02} ")).collect::<String>();
+    let target = "quick guard tokzz quick guard stop";
+    let wide = format!("{filler}quick guard tokzz");
+    let docs = [
+        target,
+        wide.as_str(),
+        "quick guard wrong tokzz",
+        "guard tok00 guard tok01",
+    ];
+    // Index the same target with and without the lexicographically earlier
+    // completions. Its score must use statistics from both segments.
+    let mut readers = Vec::new();
+    for segment in [&docs[..], &docs[..1]] {
+        let mut writer = crate::TantivyIndexWriter::new_in_memory_with_index_fields(
+            &[standard_index_field(101, true)],
+            &crate::IndexLayout::from_field_names(["0"]),
+        )?;
+        for text in segment {
+            writer.add_document_fields([(field, *text)])?;
+        }
+        readers.push(crate::IndexReader::from_tantivy_index(writer.finalize()?)?);
+    }
+    for mode in [FtsQueryTypeWithScore, FtsQueryTypeNoScore] {
+        let mut baseline = vec![0.0; docs.len()];
+        for (text, prefix, expected, term_count) in [
+            ("quick guard", false, &[0, 1, 2][..], 2),
+            ("quick guard tok", true, &[0, 1], 2),
+            ("guard tok", true, &[0, 1, 3], 0),
+            ("tok!", true, &[0, 1, 2, 3], 0),
+            ("guard snow", true, &[], 0),
+            ("missing tok", true, &[], 0),
+            ("!", true, &[], 0),
+        ] {
+            let query = phrase_query(text, prefix, mode)?;
+            let scored = mode == FtsQueryTypeWithScore;
+            assert_eq!(
+                query.bm25_terms().len(),
+                if scored { term_count } else { 0 }
+            );
+            if scored {
+                let mut stats = Bm25Stats::empty(&query);
+                for reader in &readers {
+                    reader.accumulate_bm25_stats(&query, &mut stats)?;
+                }
+                query.prepare_bm25_once(stats)?;
+            }
+            let mut hits = Vec::new();
+            readers[0].search(&query, &mut hits)?;
+            hits.sort_by_key(|hit| hit.doc_id);
+            assert_eq!(doc_ids(&hits), expected, "{text} {mode:?}");
+            let mut other = Vec::new();
+            readers[1].search(&query, &mut other)?;
+            assert_eq!(other.len(), usize::from(expected.contains(&0)));
+            if scored && !other.is_empty() {
+                assert_eq!(other[0].score, hits[0].score);
+            }
+            let mut fallback = crate::BruteScoredSearcher::new(&query)?;
+            for (id, doc) in docs.iter().enumerate() {
+                let mut document = tantivy::TantivyDocument::new();
+                document.add_text(field, *doc);
+                let result = fallback.evaluate_document(&document)?;
+                if let Some(hit) = hits.iter().find(|hit| hit.doc_id == id as u32) {
+                    let DocumentEvaluation::Match(score) = result else {
+                        panic!("fallback missed {text} in doc {id}");
+                    };
+                    if scored {
+                        let expected_score = if !prefix {
+                            baseline[id] = hit.score;
+                            hit.score
+                        } else if term_count == 0 {
+                            1.0
+                        } else {
+                            baseline[id]
+                        };
+                        assert_eq!(hit.score, expected_score);
+                        assert_eq!(score, expected_score);
+                    }
+                } else {
+                    assert_eq!(result, DocumentEvaluation::NoMatch);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_phrase_prefix_preserves_filtered_positions_and_repetitions() -> Result<()> {
+    let field = Field::from_field_id(0);
+    let docs = [
+        "quick guard token",
+        "quick guard other token",
+        "echo echo",
+        "echo echo echo",
+        "quick slow guard token",
+        "guard",
+        "guard",
+        "quick",
+    ];
+    let mut writer = crate::TantivyIndexWriter::new_in_memory_with_index_fields(
+        &[standard_index_field(101, true)],
+        &crate::IndexLayout::from_field_names(["0"]),
+    )?;
+    for text in docs {
+        writer.add_document_fields([(field, text)])?;
+    }
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+    for (text, id) in [
+        (
+            "quick guard 0123456789012345678901234567890123456789 tok",
+            1,
+        ),
+        (
+            "quick 0123456789012345678901234567890123456789 guard tok",
+            4,
+        ),
+        ("echo echo echo", 3),
+    ] {
+        let query = phrase_query(text, true, tipb::FtsQueryType::FtsQueryTypeNoScore)?;
+        let mut hits = Vec::new();
+        reader.search(&query, &mut hits)?;
+        assert_eq!(doc_ids(&hits), [id], "{text}");
+        let mut fallback = crate::BruteScoredSearcher::new(&query)?;
+        for (i, doc) in docs.iter().enumerate() {
+            let mut document = tantivy::TantivyDocument::new();
+            document.add_text(field, *doc);
+            assert_eq!(
+                matches!(
+                    fallback.evaluate_document(&document)?,
+                    DocumentEvaluation::Match(_)
+                ),
+                i == id as usize,
+                "{text} in {doc}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_phrase_prefix_seeks_across_posting_blocks() -> Result<()> {
+    let mut writer = crate::TantivyIndexWriter::new_in_memory_with_index_fields(
+        &[standard_index_field(101, true)],
+        &crate::IndexLayout::from_field_names(["0"]),
+    )?;
+    // The last fixed term is rare. Both other postings must skip whole
+    // blocks to reach the next candidate and stop when it is exhausted.
+    let expected = [131, 400, 801];
+    for id in 0..1024 {
+        let text = if expected.contains(&id) {
+            "quick guard token"
+        } else if id == 650 {
+            "quick guard other token"
+        } else {
+            "quick token"
+        };
+        writer.add_document_fields([(Field::from_field_id(0), text)])?;
+    }
+    let query = phrase_query(
+        "quick guard tok",
+        true,
+        tipb::FtsQueryType::FtsQueryTypeNoScore,
+    )?;
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+    let mut hits = Vec::new();
+    reader.search(&query, &mut hits)?;
+    assert_eq!(doc_ids(&hits), expected);
     Ok(())
 }
 
