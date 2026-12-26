@@ -37,7 +37,8 @@ When a tonic runtime is selected:
   (get/batch-get/scan/prewrite/pessimistic-lock/commit/cleanup/rollback/
   txn-heartbeat/check-txn-status/check-secondary-locks/scan-lock/resolve-lock/
   delete-range/MVCC lookup), plus health check, `SplitRegion`,
-  `GetStoreSafeTS`, `Coprocessor`, `DelegateCoprocessor` and `CheckLeader`.
+  `UnsafeDestroyRange`, `GetStoreSafeTS`, `Coprocessor`,
+  `DelegateCoprocessor` and `CheckLeader`.
 - `CSE_READ_RUNTIME_THREADS` sets the tonic worker thread count on the
   selected listener (falling back to `CSE_READ_TRIAL_THREADS`, default two).
 - `cse_trial_commands_total{listener="tokio|goruntime"}` counts accepted
@@ -75,8 +76,12 @@ TIDB_GOROUTINE_IDLE_SPIN_US=0 target/release/tikv-server "$@"
 pod-network testbeds it can be set to `0.0.0.0` or a specific interface IP;
 because the trial endpoints have no authentication, do not expose them to
 shared or untrusted networks. The base port must be in 1024–65534. Without
-`CSE_READ_TRIAL_PORT` there are no extra listeners. The thread count applies
-to **each** trial pool and defaults to two. Restart the process to change it.
+the variable there are no extra listeners. The thread count applies to
+**each** trial pool and defaults to two. Set `CSE_READ_TRIAL_POOL` to `tokio`
+or `goruntime` to open only that endpoint and start only its pool. The default,
+`both`, suits comparing them in one process. Use a single pool to compare
+against grpcio, so that the other pool's idle threads don't count. Restart the
+process to change either setting.
 The feature also instruments native BatchCommands for comparison. Ordinary
 builds exclude the runtime, the listeners and the counters.
 
@@ -102,33 +107,47 @@ the client's store connection to one port at a time. PD advertises only
 the original port. Compare equal rates and worker counts first and check
 the per-listener counts before attributing a result to an executor.
 
+With grpcio-health-checking installed too, the standard health client works on
+the same ports and must report the status the original port reports.
+
 ## What runs where
 
-Tokio accepts both connections. On the goroutine port the accepted socket
-is removed from Tokio and registered with the scheduler's network poller.
-Hyper connection and stream futures run via `proc::spawn_io`. A Tokio
-handle supplies runtime context while polling. The other port uses the
-same tonic codec and dispatch on Tokio. Comparing those ports isolates
-executor and socket handling changes. Comparing against grpcio also
-changes the RPC implementation.
+Tokio accepts both connections. If only the goroutine endpoint is open, a
+single-threaded Tokio runtime on the control thread does that. On the
+goroutine port the accepted socket is removed from Tokio and registered with
+the scheduler's network poller. Hyper connection and stream futures run via
+`proc::spawn_io`. A Tokio handle supplies runtime context while polling. The
+other port uses the same tonic codec and dispatch on Tokio. Comparing those
+ports isolates executor and socket handling changes. Comparing against grpcio
+also changes the RPC implementation.
 
 Both trial ports support KvGet, KvBatchGet, MvccGetByKey, GetStoreSafeTS,
-SplitRegion, the gRPC health check (`/grpc.health.v1.Health/Check`) and
-BatchCommands. The normal-port gate additionally supports the standalone
-transaction RPCs, Coprocessor, DelegateCoprocessor and CheckLeader listed
-above. The health check replies `SERVING` because TiDB client-go probes store
-addresses and treats UNIMPLEMENTED as an unreachable store; SplitRegion is
-needed during TiDB startup/bootstrap table splitting. BatchCommands reuses
-TiCSE's request handlers, batcher, response IDs and health feedback. The
-trial endpoints still omit grpcio's codec offload, proxy forwarding and the
-rest of the full RPC surface; other methods return UNIMPLEMENTED. Storage
-workers and Raft keep their existing execution model.
+SplitRegion, UnsafeDestroyRange and BatchCommands. The normal-port gate
+additionally serves the standalone transaction RPCs, MvccGetByStartTs,
+Coprocessor, DelegateCoprocessor and CheckLeader listed above. The last reuses
+TiCSE's request handlers, batcher, response IDs and health feedback.
+SplitRegion and UnsafeDestroyRange share their code with the grpcio handlers.
+The ports also answer `/grpc.health.v1.Health/Check` from the store's own
+health state. TiDB's client needs that to use a store again after an RPC
+timeout. Health Watch is not implemented. The HTTP/2 stream and connection
+receive windows come from `server.grpc-stream-initial-window-size`.
+
+The trial does not implement grpcio's codec offload, proxy or full RPC
+surface. Unsupported methods return UNIMPLEMENTED. With its default batching,
+TiDB still sends GetLockWaitInfo, for `information_schema.data_lock_waits`, to a
+TiKV store; it remains unsupported. With `tikv-client.max-batch-size = 0` it
+sends every KV request as a unary RPC, and methods outside the list above fail
+here. Other services on the store address, such as ImportSST, backup and
+diagnostics, exist only on the original port. Storage workers and Raft keep
+their existing execution model.
 
 The scheduler subset under `vendor/tidb-goruntime` comes from
 [ngaut/tidb at 856e5be868](https://github.com/ngaut/tidb/tree/856e5be868ccc3ab78d20502bfb36317565f7d20/rust/crates/tidb-goruntime).
 The local changes provide the standalone manifest, select only scheduler
 dependencies, omit a spin helper for the excluded lock module, and add
-accepted-socket registration and a loopback test. Run the focused test with
+accepted-socket registration and loopback tests. They also watch a socket for
+write space only while a write is blocked, because macOS otherwise wakes an
+idle worker for every acknowledged response. Run the focused test with
 
 ```sh
 cargo test --manifest-path vendor/tidb-goruntime/Cargo.toml --lib accepted_socket_round_trips

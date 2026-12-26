@@ -32,6 +32,8 @@ mod delta_scanner;
 mod encryption_meta;
 mod engine_basic;
 mod gc;
+#[cfg(feature = "goruntime-trial")]
+mod goruntime_trial;
 mod ia_file;
 mod ingest;
 mod kvengine_online_config;

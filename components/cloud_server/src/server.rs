@@ -243,6 +243,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         #[cfg(feature = "goruntime-trial")]
+        let window = cfg.value().grpc_stream_initial_window_size.0 as u32;
+        #[cfg(feature = "goruntime-trial")]
         let runtime_gate = crate::read_runtime::selected_runtime()?;
         #[cfg(feature = "goruntime-trial")]
         let runtime_gate = if runtime_gate.is_tonic_gate() {
@@ -253,10 +255,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         #[cfg(feature = "goruntime-trial")]
         let (grpcio_addr, trial) = if let Some(gate) = runtime_gate {
             let internal = crate::read_runtime::internal_grpcio_addr(addr)?;
-            let trial = crate::service::Trial::prepare_gate(&kv_service, gate, addr)?;
+            let trial = crate::service::Trial::prepare_gate(&kv_service, gate, addr, window)?;
             (internal, Some(trial))
         } else {
-            let trial = crate::service::Trial::prepare(&kv_service)?;
+            let trial = crate::service::Trial::prepare(&kv_service, window)?;
             (addr, trial)
         };
         #[cfg(not(feature = "goruntime-trial"))]
@@ -381,6 +383,11 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             }
             None => Some(svc),
         }
+    }
+
+    #[cfg(feature = "testexport")]
+    pub fn health_controller(&self) -> &HealthController {
+        &self.health_controller
     }
 
     /// Build gRPC server and bind to address.
