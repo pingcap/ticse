@@ -134,6 +134,8 @@ pub enum FtsMatchType {
     Phrase {
         /// Maximum positional deviation accepted by Tantivy.
         slop: u32,
+        /// Match the final token as a prefix. Requires zero slop.
+        last_as_prefix: bool,
     },
 }
 
@@ -356,14 +358,17 @@ fn parse_match_type(
         }
         tipb::ScalarFuncSig::FtsMatchPhrase => {
             let options = match_options.unwrap_or_default();
-            if options.operator.is_some()
-                || options.distance.is_some()
-                || options.last_as_prefix.is_some()
-            {
-                bail!("FtsMatchPhrase only supports slop in match_options");
+            if options.operator.is_some() || options.distance.is_some() {
+                bail!("operator and distance require FtsMatchWord");
+            }
+            let slop = options.slop.unwrap_or_default();
+            let last_as_prefix = options.last_as_prefix.unwrap_or_default();
+            if slop > 0 && last_as_prefix {
+                bail!("FtsMatchPhrase does not support positive slop with last_as_prefix");
             }
             Ok(FtsMatchType::Phrase {
-                slop: options.slop.unwrap_or_default(),
+                slop,
+                last_as_prefix,
             })
         }
         tipb::ScalarFuncSig::FtsMatchPrefix => {
@@ -874,21 +879,28 @@ mod tests {
         assert_eq!(
             parse_match_exprs(&[expr]).unwrap(),
             predicate(
-                FtsMatchType::Phrase { slop: 0 },
+                FtsMatchType::Phrase {
+                    slop: 0,
+                    last_as_prefix: false
+                },
                 "rust language",
                 vec![TITLE_COL_ID],
             )
         );
-        let leaf = with_metadata(
-            match_expr(FtsMatchPhrase, "rust", &[TITLE_COL_ID]),
+        for metadata in [
             r#"{"version":1,"slop":1}"#,
-        );
-        assert!(
-            parse_match_exprs(&[leaf])
-                .unwrap_err()
-                .to_string()
-                .contains("unknown field `slop`")
-        );
+            r#"{"version":1,"last_as_prefix":true}"#,
+        ] {
+            let leaf = with_metadata(
+                match_expr(FtsMatchPhrase, "rust", &[TITLE_COL_ID]),
+                metadata,
+            );
+            let err = parse_match_exprs(&[leaf]).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{metadata}: {err}"
+            );
+        }
 
         for (sig, options) in [
             (FtsMatchPhrase, serde_json::json!({"slop": null})),
@@ -896,7 +908,15 @@ mod tests {
             (FtsMatchPhrase, serde_json::json!({"slop": -1})),
             (FtsMatchPhrase, serde_json::json!({"slop": 1.5})),
             (FtsMatchPhrase, serde_json::json!({"slop": 4294967296_u64})),
-            (FtsMatchPhrase, serde_json::json!({"last_as_prefix": true})),
+            (FtsMatchPhrase, serde_json::json!({"last_as_prefix": 1})),
+            (
+                FtsMatchPhrase,
+                serde_json::json!({"slop": 1, "last_as_prefix": true}),
+            ),
+            (
+                tipb::ScalarFuncSig::FtsMatchPrefix,
+                serde_json::json!({"last_as_prefix": true}),
+            ),
             (FtsMatchPhrase, serde_json::json!({"operator": "AND"})),
             (FtsMatchPhrase, serde_json::json!({"distance": 0})),
             (FtsMatchWord, serde_json::json!({"slop": 0})),
