@@ -692,6 +692,35 @@ impl ShardMeta {
         false
     }
 
+    pub fn matches_columnar_l2_gc(&self, comp: &pb::ColumnarCompaction) -> bool {
+        if !self.schema.is_valid()
+            || self.columnar_table_ids.is_empty()
+            || self.columnar_l2_snap_version.into_inner() != comp.snap_version
+        {
+            return false;
+        }
+        let deletes = comp.get_columnar_change().get_columnar_deletes();
+        deletes.iter().all(|f| f.level == 2)
+            && self.matches_columnar_l2_files(deletes.iter().map(|f| f.id))
+    }
+
+    /// Match the entire preprocessed columnar L2, rejecting repeated inputs.
+    pub(crate) fn matches_columnar_l2_files(
+        &self,
+        mut ids: impl ExactSizeIterator<Item = u64>,
+    ) -> bool {
+        let l2 = self
+            .files
+            .values()
+            .filter(|fm| fm.is_columnar_file() && fm.level == 2);
+        let count = l2.count();
+        if count == 0 || count != ids.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(count);
+        ids.all(|id| seen.insert(id) && self.has_file_at_level(id, 2, FileType::Columnar))
+    }
+
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
         match comp.get_target_level() {
             0 => {
@@ -2664,6 +2693,17 @@ pub fn is_move_down(comp: &pb::Compaction) -> bool {
     !comp.top_deletes.is_empty()
         && comp.top_deletes.len() == comp.table_creates.len()
         && comp.top_deletes[0] == comp.table_creates[0].id
+}
+
+pub fn is_columnar_l2_gc(comp: &pb::ColumnarCompaction) -> bool {
+    let inputs = comp.get_columnar_change().get_columnar_deletes();
+    comp.target_level == 2
+        && comp.snap_version != 0
+        && !comp.is_manual_major_compaction
+        && comp.columnar_table_ids.is_empty()
+        && comp.columnar_table_ids_to_clear.is_empty()
+        && !inputs.is_empty()
+        && inputs.iter().all(|file| file.level == 2)
 }
 
 pub fn new_change_set(shard_id: u64, shard_ver: u64) -> pb::ChangeSet {

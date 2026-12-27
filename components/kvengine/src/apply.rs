@@ -1382,6 +1382,7 @@ impl EngineCore {
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        shard.set_pending_columnar_gc(None);
         if self.opts.ignore_columnar_table_load {
             return;
         }

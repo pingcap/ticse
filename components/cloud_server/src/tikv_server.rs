@@ -115,6 +115,7 @@ use tokio::runtime::Builder;
 
 use crate::{
     config_reload,
+    ia_cache_ratio::IaKeyspaceCacheConfigs,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -404,9 +405,24 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
+        // Raft log backup and IA share one PD watch. Isolated IA queues
+        // need the watch even when it is not explicitly enabled.
         let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
-        if config.pd.watch_keyspace_config {
+        let ia_mgr_with_keyspace_isolation = match raw_engines.kv.ia_ctx() {
+            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {
+                Some(ia_mgr)
+            }
+            _ => None,
+        };
+        if config.pd.watch_keyspace_config || ia_mgr_with_keyspace_isolation.is_some() {
             background_worker.spawn_async_task(keyspace_config.clone().run(pd_client.clone()));
+            if let Some(ia_mgr) = ia_mgr_with_keyspace_isolation {
+                let configs = Arc::new(IaKeyspaceCacheConfigs::new(keyspace_config.clone()));
+                background_worker.spawn_async_task(configs.clone().run());
+                if let Err(err) = ia_mgr.set_keyspace_cache_configs(configs) {
+                    warn!("set IA keyspace cache configs failed"; "err" => ?err);
+                }
+            }
         }
 
         let resolver =
@@ -1598,6 +1614,7 @@ impl TikvServer {
             });
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
+        kv_opts.set_enable_columnar_gc(conf.kvengine.enable_columnar_gc);
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.enable_columnar_sync_keyspace_metrics =
             conf.kvengine.enable_columnar_sync_keyspace_metrics;

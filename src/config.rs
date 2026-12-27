@@ -2669,7 +2669,6 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub gc: GcConfig,
 
-    // TODO: load-based split is not supported in next-gen yet.
     #[online_config(submodule)]
     pub split: SplitConfig,
 
@@ -6577,6 +6576,7 @@ mod tests {
             config::AbsoluteOrPercentSize::Percent(90.0)
         );
         assert!(!default_ia.dynamic_capacity);
+        assert_eq!(default_ia.cache_cap_to_total_data_size_ratio, 0.33);
 
         for content in ["", "[kvengine]", "[kvengine.ia]"] {
             let cfg: TikvConfig = toml::from_str(content).unwrap();

@@ -476,14 +476,17 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 20).unwrap() // 50us ~ 26s
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounter = register_int_counter!(
+    // `keyspace_id` is empty without IA keyspace isolation.
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_hit",
         "Counter of IA remote segment cache hit",
+        &["keyspace_id"]
     )
     .unwrap();
-    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounterVec = register_int_counter_vec!(
         "kv_engine_ia_remote_read_segment_cache_miss",
         "Counter of IA remote segment cache miss",
+        &["keyspace_id"]
     )
     .unwrap();
     pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
@@ -814,6 +817,23 @@ lazy_static! {
         "WRITE_CF obsolete files meeting the reclaim threshold, bucketed by overlapping lower-level bytes per candidate byte. Above file_gc_compaction_max_overlap_ratio, L1 candidates can still qualify by entry count.",
         &["overlap_bucket"]
     ).unwrap();
+}
+
+// Keep IA keyspace queue metrics in their own `lazy_static!` block.
+// A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_capacity",
+        "Capacity of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_ia_keyspace_main_queue_size",
+        "Size of the IA main queue of each keyspace",
+        &["keyspace_id"]
+    )
+    .unwrap();
 }
 
 // Keep columnar meta cache metrics in their own `lazy_static!` block.

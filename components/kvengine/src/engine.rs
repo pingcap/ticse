@@ -195,6 +195,7 @@ impl Engine {
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
+            l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
             compact_tx,
             compaction_metrics: Default::default(),
@@ -248,6 +249,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.restore_ia_segment_keyspaces()?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -594,6 +596,8 @@ pub struct EngineCore {
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
+    /// SST compression type for memtable flushes, independent of compaction.
+    pub(crate) l0_flush_compression: u8,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
     pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
@@ -826,6 +830,8 @@ impl EngineCore {
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
+        // A collector can observe the new version as soon as it is published.
+        shard.refresh_states();
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         let shards = self.shards.pin();
         shards.update_or_insert(shard.id, |old| {
@@ -851,7 +857,8 @@ impl EngineCore {
                 old.clone()
             }
         }, shard.clone());
-        self.refresh_shard_states(&shard);
+        fail_point!("after_ingest_shard_publish");
+        self.schedule_shard_compactions(&shard);
         Ok(())
     }
 
@@ -1369,6 +1376,31 @@ impl EngineCore {
         Ok(cs)
     }
 
+    /// Attribute restored IA segments to the keyspaces of the loaded shards.
+    /// Preserve all references so shared files can use spare capacity on
+    /// restart.
+    fn restore_ia_segment_keyspaces(&self) -> Result<()> {
+        let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
+            return Ok(());
+        };
+        if !mgr.keyspace_isolation_enabled() {
+            return Ok(());
+        }
+        let files = self
+            .get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id))
+            .flat_map(|shard| {
+                let keyspace_id = shard.keyspace_id;
+                shard
+                    .get_all_files()
+                    .into_iter()
+                    .map(move |id| (id, keyspace_id))
+            });
+        mgr.restore_segment_keyspaces(files)?;
+        Ok(())
+    }
+
     // get_all_shard_id_vers collects all the id and vers of the engine.
     // To prevent the shard change during the iteration, we iterate twice and make
     // sure there is no change during the iteration.
@@ -1563,6 +1595,10 @@ impl EngineCore {
             }
         }
         if rejected && is_compaction_change_set(cs) {
+            // Only the proposal callback knows which local GC attempt was rejected.
+            if crate::meta::is_columnar_l2_gc(cs.get_columnar_compaction()) {
+                return Some(());
+            }
             let shard = self.get_shard(cs.shard_id);
             if let Some(shard) = &shard {
                 self.refresh_cached_shard_states(shard);
@@ -1571,6 +1607,22 @@ impl EngineCore {
             shard?;
         }
         Some(())
+    }
+
+    /// Release only the matching attempt and proposal phase. Fence failures
+    /// schedule a refresh on the apply thread.
+    pub fn reject_pending_columnar_gc(&self, id_ver: IdVer, task_id: u64, proposed: bool) -> bool {
+        let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+            return false;
+        };
+        let released = shard.take_pending_columnar_gc(task_id, proposed, || {
+            shard.set_compacting(false);
+            self.send_compact_msg(CompactMsg::Applied(id_ver));
+        });
+        if released && proposed {
+            self.refresh_shard_states(&shard);
+        }
+        released
     }
 
     /// Updates leadership for the currently registered shard.
@@ -1593,6 +1645,7 @@ impl EngineCore {
                 pause_until,
             });
         }
+        shard.set_pending_columnar_gc(None);
         shard.set_active(active);
         self.send_flush_msg(FlushMsg::Clear(shard.id));
         if active {
@@ -1616,6 +1669,17 @@ impl EngineCore {
     pub(crate) fn refresh_cached_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
         self.schedule_blob_inline_compaction(shard);
+    }
+
+    // Publish the shard before scheduling work that looks it up by ID.
+    pub(crate) fn schedule_shard_compactions(&self, shard: &Shard) {
+        self.schedule_blob_inline_compaction(shard);
+        self.try_trigger_compact(shard);
+    }
+
+    /// Queue eligible work using the priority already published by the shard.
+    pub fn try_trigger_compact(&self, shard: &Shard) {
+        self.notify_compaction_runner(shard, false);
     }
 
     fn notify_compaction_runner(&self, shard: &Shard, had_priority: bool) {

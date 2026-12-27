@@ -1703,13 +1703,14 @@ impl Engine {
         }
         let priority = shard.get_compaction_priority()?;
         shard.set_compacting(true);
-        self.compact_operation(&shard, priority).await
+        self.compact_operation(&shard, priority, &mut None).await
     }
 
     async fn compact_operation(
         &self,
         shard: &Shard,
         priority: CompactionPriority,
+        columnar_gc_schema: &mut Option<(i64, u64)>,
     ) -> Option<Result<pb::ChangeSet>> {
         fail_point!("before_kvengine_compact");
         fail_point!("kvengine_compact", |_| Some(Err(
@@ -1794,6 +1795,23 @@ impl Engine {
                     .inc();
                 self.trigger_columnar_l1_compaction(shard).await
             }
+            CompactionPriority::ColumnarL2Gc { schema_version } => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L2_GC])
+                    .inc();
+                let data = shard.get_data();
+                *columnar_gc_schema = data.schema_file_id().map(|id| (data.schema_version, id));
+                let mut result = self
+                    .trigger_columnar_major_compaction_from_col(shard, schema_version, Some(data))
+                    .await;
+                if let Some(Ok(cs)) = &mut result {
+                    // The level-2 worker marks every rewrite as manual. A GC result
+                    // must never acknowledge a concurrent manual request.
+                    cs.mut_columnar_compaction()
+                        .set_is_manual_major_compaction(false);
+                }
+                result
+            }
             CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
@@ -1804,7 +1822,7 @@ impl Engine {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
-                    self.trigger_columnar_major_compaction_from_col(shard, schema_version)
+                    self.trigger_columnar_major_compaction_from_col(shard, schema_version, None)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -4127,13 +4145,15 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) async fn trigger_columnar_major_compaction_from_col(
+    async fn trigger_columnar_major_compaction_from_col(
         &self,
         shard: &Shard,
         schema_version: i64,
+        gc_data: Option<ShardData>,
     ) -> Option<Result<pb::ChangeSet>> {
         let mut req = self.new_compact_request_with_shard(shard);
-        let data = shard.get_data();
+        let l2_only = gc_data.is_some();
+        let data = gc_data.unwrap_or_else(|| shard.get_data());
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
                 "{} trigger_columnar_major_compaction_from_col: disabled or no schema, skip",
@@ -4160,25 +4180,26 @@ impl Engine {
             schema_version
         );
         let mut snap_version = data.col_levels.l2_snap_version;
+        if l2_only && !shard.needs_columnar_l2_gc(&data, req.gc_safe_point) {
+            return None;
+        }
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
-        let vec_index_version = data
-            .vector_indexes
-            .iter()
-            .min_by_key(|v| v.snap_version())
-            .map(|v| v.snap_version())
-            .unwrap_or(SnapVersion::zero());
-        let fts_snap_version = data.fts_levels.l0_snap_version;
+        let (vec_ver, fts_ver) = if l2_only {
+            (SnapVersion::zero(), SnapVersion::zero())
+        } else {
+            data.upper_columnar_selectable_watermarks()
+        };
         for (level, files) in data.col_levels.levels.iter().enumerate() {
+            if l2_only && level != 2 {
+                continue;
+            }
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
-                    // Keep the columnar file if has not converted to vector index.
-                    if vec_index_version > SnapVersion::zero() && vec_index_version < version {
-                        continue;
-                    }
-                    // Keep the columnar file if has not converted to FTS index.
-                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
+                    if !crate::shard::ShardDataCore::is_upper_columnar_file_selectable(
+                        version, vec_ver, fts_ver,
+                    ) {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -4197,16 +4218,22 @@ impl Engine {
             return None;
         }
         let num_col_files = all_columnar_ids.len();
+        let metrics_type = if l2_only {
+            shard.record_max_used_gc_safe_point(req.gc_safe_point.into());
+            COMPACTION_TYPE_COLUMNAR_L2_GC
+        } else {
+            COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL
+        };
         let columnar_compaction = ColumnarCompaction {
             level: 2,
-            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
+            gc_safe_point: req.gc_safe_point,
             snap_version,
             source_row_files: vec![],
             source_columnar_files: all_columnar_ids,
             schema_file_id,
             columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
-            metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL.to_string(),
+            metrics_type: metrics_type.to_string(),
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
@@ -4217,7 +4244,24 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        Some(self.comp_client.compact(req).await)
+        let result = self.comp_client.compact(req).await;
+        if l2_only {
+            if let Ok(cs) = &result {
+                let cur = shard.get_data();
+                if cur.schema_version != schema_version
+                    || cur.schema_file_id() != Some(schema_file_id)
+                    || cur.columnar_table_ids != data.columnar_table_ids
+                    || !shard.matches_columnar_gc(
+                        None,
+                        cs.get_columnar_compaction(),
+                        self.get_gc_safe_point(shard.keyspace_id).into_inner(),
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+        Some(result)
     }
 
     pub(crate) async fn trigger_columnar_l0_compaction(
@@ -4670,6 +4714,9 @@ pub(crate) enum CompactionPriority {
     ColumnarL1 {
         score: f64,
     },
+    ColumnarL2Gc {
+        schema_version: i64,
+    },
     ColumnarMajor {
         table_ids_to_add: Vec<i64>,
         table_ids_to_clear: Vec<i64>,
@@ -4746,6 +4793,8 @@ impl CompactionPriority {
             L0ToColumnar => matches!(other, L0ToColumnar),
             ColumnarL0 { .. } => matches!(other, ColumnarL0 { .. }),
             ColumnarL1 { .. } => matches!(other, ColumnarL1 { .. }),
+            ColumnarL2Gc { schema_version } => matches!(other,
+                ColumnarL2Gc { schema_version: other_version } if schema_version == other_version),
             ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
@@ -4820,6 +4869,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
+            CompactionPriority::ColumnarL2Gc { .. } => 0.0,
             CompactionPriority::ColumnarMajor { .. } => 1.5,
             CompactionPriority::ColumnarClear => f64::MAX,
             CompactionPriority::UpdateVectorIndex { score, .. } => *score,
@@ -4846,6 +4896,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
+            CompactionPriority::ColumnarL2Gc { .. } => 2,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -4872,6 +4923,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
+            CompactionPriority::ColumnarL2Gc { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -6669,6 +6721,7 @@ const COMPACTION_TYPE_L0_TO_COLUMNAR: &str = "l0_to_columnar";
 const COMPACTION_TYPE_COLUMNAR_L0: &str = "columnar_l0";
 const COMPACTION_TYPE_COLUMNAR_L1: &str = "columnar_l1";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL: &str = "columnar_major_from_col";
+const COMPACTION_TYPE_COLUMNAR_L2_GC: &str = "columnar_l2_gc";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST: &str = "columnar_major_from_sst";
 const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
 const COMPACTION_TYPE_DESTROY_RANGE: &str = "destroy_range";

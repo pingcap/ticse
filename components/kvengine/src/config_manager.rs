@@ -279,6 +279,7 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_enable_columnar_gc = change.contains_key("enable_columnar_gc");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -312,6 +313,10 @@ impl ConfigManager for KvEngineConfigManager {
             let cfg = self.config.value();
             self.opts
                 .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
+        }
+        if update_enable_columnar_gc {
+            let cfg = self.config.value();
+            self.opts.set_enable_columnar_gc(cfg.enable_columnar_gc);
         }
         if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
             self.opts
@@ -474,6 +479,7 @@ mod tests {
                     .get_segment_handle(
                         FileSegmentIdent::new(1, 0, 65),
                         FileType::Sst,
+                        0,
                         None,
                         true,
                         true,

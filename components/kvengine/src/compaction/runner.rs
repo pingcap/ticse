@@ -133,6 +133,10 @@ impl ShardEntry {
             .and_then(|shard| {
                 shard
                     .get_compaction_priority()
+                    .filter(|priority| {
+                        !matches!(priority, CompactionPriority::ColumnarMajor { .. })
+                            || shard.opt.build_columnar()
+                    })
                     .map(|priority| (shard, priority))
             });
         match (&mut self.phase, demand) {
@@ -482,6 +486,7 @@ pub(crate) struct AttemptFinish {
     destination: Option<RemoteCompactor>,
     remote_failed: bool,
     schema_version: i64,
+    columnar_gc_schema: Option<(i64, u64)>,
     finished_at: Instant,
 }
 
@@ -994,6 +999,7 @@ impl CompactRunner {
             attempts.push(AttemptFinish {
                 id,
                 schema_version: current_schema_version(&shard),
+                columnar_gc_schema: None,
                 finished_at: Instant::now(),
                 shard,
                 outcome: AttemptOutcome::Aborted,
@@ -1013,6 +1019,7 @@ impl CompactRunner {
             destination: None,
             remote_failed: false,
             schema_version: 0,
+            columnar_gc_schema: None,
             finished_at: Instant::now(),
         };
         let mut guard = FinishGuard::new(finish, {
@@ -1030,6 +1037,7 @@ impl CompactRunner {
                         &finish.shard,
                         &priority,
                         &mut finish.schema_version,
+                        &mut finish.columnar_gc_schema,
                     )
                     .await;
                 },
@@ -1082,7 +1090,7 @@ impl CompactRunner {
                             };
                             entry.phase = Phase::AwaitApply;
                             self.entries.insert(id_ver, entry);
-                            self.publish_result(&finish.shard, result);
+                            self.publish_result(&finish, result);
                             return true;
                         }
                     }
@@ -1153,6 +1161,20 @@ impl CompactRunner {
                 .with_label_values(&[label])
                 .inc();
         }
+        // L2 GC is selected by the periodic collector. Drop failed demand
+        // until the next tick without clearing a newer priority.
+        if let Some(job) = entry
+            .pending()
+            .filter(|job| matches!(job.priority, CompactionPriority::ColumnarL2Gc { .. }))
+        {
+            let mut priority = shard.compaction_priority.write().unwrap();
+            if priority
+                .as_ref()
+                .is_some_and(|current| job.priority.same_operation(current))
+            {
+                *priority = None;
+            }
+        }
         if entry.reconcile(Some(shard)) == DemandChange::NewOperation {
             return;
         }
@@ -1168,7 +1190,8 @@ impl CompactRunner {
         }
     }
 
-    fn publish_result(&self, shard: &Shard, result: pb::ChangeSet) {
+    fn publish_result(&self, finish: &AttemptFinish, result: pb::ChangeSet) {
+        let shard = &finish.shard;
         ENGINE_COMPACTION_RESULT_COUNTER
             .with_label_values(&["success"])
             .inc();
@@ -1181,7 +1204,15 @@ impl CompactRunner {
                     .inc_by(bytes);
             }
         }
-        self.engine.handle_compact_response(result);
+        if let Some((version, file_id)) = finish.columnar_gc_schema {
+            // A proposal rejection may arrive as soon as the listener sees the result.
+            shard.set_pending_columnar_gc(Some((finish.id, version, file_id)));
+            self.engine
+                .meta_change_listener
+                .on_columnar_gc(result, finish.id);
+        } else {
+            self.engine.handle_compact_response(result);
+        }
     }
 }
 
@@ -1204,6 +1235,7 @@ async fn execute_attempt(
     shard: &Arc<Shard>,
     selected: &CompactionPriority,
     schema_version: &mut i64,
+    columnar_gc_schema: &mut Option<(i64, u64)>,
 ) -> AttemptOutcome {
     let id_ver = shard.id_ver();
     if !engine
@@ -1221,7 +1253,11 @@ async fn execute_attempt(
         return AttemptOutcome::Stale;
     };
     *schema_version = current_schema_version(shard);
-    AttemptOutcome::Executed(engine.compact_operation(shard, priority).await)
+    AttemptOutcome::Executed(
+        engine
+            .compact_operation(shard, priority, columnar_gc_schema)
+            .await,
+    )
 }
 
 #[cfg(test)]

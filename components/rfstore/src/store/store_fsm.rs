@@ -797,11 +797,8 @@ impl RaftBatchSystem {
             // Sample their physical total, without the store capacity limit.
             match disk::get_disks_stats(mgr.main_store_paths()) {
                 Ok((total, available)) => {
-                    if let Err(err) = mgr.notify_total_data_size(
-                        kv_store_usage_stats.ia.data_size,
-                        total,
-                        available,
-                    ) {
+                    if let Err(err) = mgr.notify_data_sizes(&kv_store_usage_stats, total, available)
+                    {
                         warn!("refresh IA disk cache capacity failed"; "err" => ?err);
                     }
                 }
@@ -1834,6 +1831,12 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
                 self.on_generate_engine_meta_change(cs, cb);
+            }
+            StoreMsg::ColumnarGcFinished(cs, task_id) => {
+                self.ctx
+                    .global
+                    .router
+                    .send(cs.shard_id, PeerMsg::ColumnarGcFinished(cs, task_id));
             }
             StoreMsg::ProposeEngineChangeSet {
                 region_id,

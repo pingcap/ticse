@@ -217,6 +217,7 @@ fn test_finish_guard_reports_once_on_worker_exit(#[case] exit: WorkerExit) {
             destination: None,
             remote_failed: false,
             schema_version: 0,
+            columnar_gc_schema: None,
             finished_at: Instant::now(),
         },
         |finish| completed.push(finish),
@@ -1201,4 +1202,26 @@ fn test_aborted_attempt_releases_slot_and_retries() {
     runner.schedule_if_needed(false, Some(deadline), deadline);
     assert_slots(&runner, 1);
     assert_eq!(starts(&mut runner).len(), 1);
+}
+
+#[test]
+fn test_columnar_l2_gc_failure_waits_for_next_tick() {
+    let (engine, mut runner, now) = setup(1, false);
+    let shard = engine.get_shard(1).unwrap();
+    let id_ver = shard.id_ver();
+    store_bool(&shard.initial_flushed, true);
+    *shard.compaction_priority.wl() = Some(CompactionPriority::ColumnarL2Gc { schema_version: 1 });
+    assert!(runner.trigger(id_ver));
+    runner.schedule_if_needed(true, None, now);
+    let attempt = starts(&mut runner).pop().unwrap();
+    complete(
+        &mut runner,
+        attempt,
+        AttemptOutcome::Executed(Some(Err(Error::ErrAllocId("allocation timed out".into())))),
+        now,
+    );
+    assert_slots(&runner, 0);
+    assert!(!runner.entries.contains_key(&id_ver));
+    assert!(!shard.is_compacting());
+    assert!(!shard.has_compaction_priority());
 }
