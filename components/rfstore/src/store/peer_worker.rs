@@ -16,6 +16,7 @@ use std::{
 
 use crossbeam::channel::{RecvTimeoutError, TryRecvError};
 use fail::fail_point;
+use futures::channel::oneshot;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use raftstore::store::{
@@ -65,6 +66,9 @@ use crate::{
 // If an `ApplyFuture`'s running time exceeds this threshold, it should
 // call `reschedule` to release the thread for other tasks.
 const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
+/// How long a part of the store may keep a borrowed thread before the thread's
+/// other tasks get a turn.
+pub(super) const LODGED_SLICE: Duration = Duration::from_millis(1);
 const COLD_READ_INDEX_TIMEOUT_MAX_PER_TICK: usize = 64;
 const COLD_DEADLINE_HEAP_REBUILD_SLACK: usize = 1024;
 const COLD_REGION_SEGMENTS: usize = 4096;
@@ -275,6 +279,8 @@ pub(crate) struct RaftWorker {
     aux_res_receivers: Vec<Receiver<Vec<PeerTickScheduleUpdate>>>,
     sent_aux_task: Vec<bool>,
     aux_handles: Vec<std::thread::JoinHandle<()>>,
+    /// Set while the loop runs on borrowed threads.
+    lodged: Option<LodgedAux>,
     // The cpu usage percent for sum of raft worker thread and aux threads.
     // It is updated by background threads and checked in raft thread to update active aux
     // worker count.
@@ -289,6 +295,68 @@ pub(crate) struct RaftWorker {
     cold_leader_probe_heap: BinaryHeap<Reverse<(StdInstant, u64)>>,
 }
 
+/// The auxiliary workers of a loop that runs on borrowed threads: each share
+/// of a turn is a task beside the loop, and no thread waits for it.
+struct LodgedAux {
+    spawn: StoreTaskSpawner,
+    spare: Vec<RaftAuxWorker>,
+    running: Vec<oneshot::Receiver<AuxTurn>>,
+    load: LoopLoad,
+}
+
+impl LodgedAux {
+    fn new(spawn: StoreTaskSpawner) -> Self {
+        Self {
+            spawn,
+            spare: vec![],
+            running: vec![],
+            load: LoopLoad::new(StdInstant::now()),
+        }
+    }
+}
+
+/// An auxiliary worker that comes back from its share of a turn.
+struct AuxTurn {
+    worker: RaftAuxWorker,
+    updates: Vec<PeerTickScheduleUpdate>,
+    busy: Duration,
+}
+
+/// How busy the loop and its auxiliary tasks are together, in percent of one
+/// CPU. The CPU time of borrowed threads says nothing about the loop, because
+/// they run other tasks too.
+struct LoopLoad {
+    since: StdInstant,
+    busy: Duration,
+    percent: usize,
+}
+
+impl LoopLoad {
+    const WINDOW: Duration = Duration::from_secs(1);
+
+    fn new(now: StdInstant) -> Self {
+        Self {
+            since: now,
+            busy: Duration::ZERO,
+            percent: 0,
+        }
+    }
+
+    fn add(&mut self, busy: Duration) {
+        self.busy += busy;
+    }
+
+    fn percent(&mut self, now: StdInstant) -> usize {
+        let window = now.saturating_duration_since(self.since);
+        if window >= Self::WINDOW {
+            self.percent = (self.busy.as_secs_f64() * 100.0 / window.as_secs_f64()) as usize;
+            self.since = now;
+            self.busy = Duration::ZERO;
+        }
+        self.percent
+    }
+}
+
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(10);
 
@@ -298,15 +366,56 @@ type FirstMsg = std::result::Result<(u64, Box<PeerMsg>), RecvTimeoutError>;
 /// Buffers that the loop's turns reuse.
 struct Turn {
     inboxes: Inboxes,
-    inbox_peer_stats: Vec<InboxPeerStat>,
 }
 
 impl Turn {
     fn new() -> Self {
         Self {
             inboxes: Inboxes::new(),
-            inbox_peer_stats: vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT],
         }
+    }
+}
+
+/// The peers that one worker handles in a turn.
+struct Share {
+    inboxes: std::vec::IntoIter<PeerInbox>,
+    slowest: [InboxPeerStat; PEER_INBOX_STATISTIC_COUNT],
+    /// Time spent on them so far.
+    elapsed: Duration,
+}
+
+impl Share {
+    fn new(inboxes: Vec<PeerInbox>) -> Self {
+        Self {
+            inboxes: inboxes.into_iter(),
+            slowest: Default::default(),
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// Handles the peers, at least one of them, and stops after `slice` if
+    /// there is one. Returns whether all are done.
+    fn process(
+        &mut self,
+        ctx: &mut RaftContext,
+        apply_pool: &FuturePool,
+        slice: Option<Duration>,
+    ) -> bool {
+        let start = StdInstant::now();
+        for mut inbox in self.inboxes.by_ref() {
+            inbox.process(ctx, apply_pool, &mut self.slowest);
+            if slice.is_some_and(|slice| start.elapsed() >= slice) {
+                break;
+            }
+        }
+        self.elapsed += start.elapsed();
+        self.inboxes.len() == 0
+    }
+
+    fn slowest(&self) -> [InboxPeerStat; PEER_INBOX_STATISTIC_COUNT] {
+        let mut slowest = self.slowest;
+        slowest.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        slowest
     }
 }
 
@@ -349,6 +458,7 @@ impl RaftWorker {
             aux_res_receivers: vec![],
             sent_aux_task: vec![],
             aux_handles: vec![],
+            lodged: None,
             cpu_util,
             active_aux_count: 0,
             apply_pool,
@@ -367,13 +477,20 @@ impl RaftWorker {
         let mut turn = Turn::new();
         while self.begin_turn() {
             let first = self.receiver.recv_timeout(RECEIVE_TIMEOUT);
-            if !self.finish_turn(&mut turn, first) {
+            if self.receive_msgs(&mut turn.inboxes, first).is_err() {
                 return; // channel closed, exit loop
             }
+            // If store msg is empty, we can sync aux_worker after receive latest messages.
+            self.sync_aux_worker();
+            self.finish_turn(&mut turn);
             if let Some(spawn) = self.router.lodging.raft_leaves() {
+                self.sync_aux_worker();
+                self.lodged = Some(LodgedAux::new(StoreTaskSpawner::clone(&spawn)));
+                let on = spawn.clone();
                 let (back, returned) = std::sync::mpsc::sync_channel(1);
                 spawn(Box::pin(tikv_util::init_task_local(async move {
-                    self.run_lodged(&mut turn).await;
+                    self.run_lodged(&mut turn, &on).await;
+                    self.lodged = None;
                     let _ = back.send((self, turn));
                 })));
                 (self, turn) = returned.recv().unwrap();
@@ -384,15 +501,31 @@ impl RaftWorker {
     }
 
     /// The same loop as a task that waits without holding its thread. Ends
-    /// when the store stops lodging or must stop.
-    async fn run_lodged(&mut self, turn: &mut Turn) {
+    /// when it no longer belongs on these threads or the store must stop.
+    async fn run_lodged(&mut self, turn: &mut Turn, on: &Arc<StoreTaskSpawner>) {
         let mut ticks = tokio::time::interval(RECEIVE_TIMEOUT);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        while self.router.lodging.raft_lodged() && self.begin_turn() {
-            let first = std::future::poll_fn(|cx| self.poll_receive(&mut ticks, cx)).await;
-            if !self.finish_turn(turn, first) {
+        while self.router.lodging.raft_stays(on) && self.begin_turn() {
+            let first = std::future::poll_fn(|cx| self.poll_receive(&mut ticks, on, cx)).await;
+            let start = StdInstant::now();
+            if self.receive_msgs(&mut turn.inboxes, first).is_err() {
                 return;
             }
+            let mut share = self.share_turn(turn);
+            self.lodged.as_mut().unwrap().load.add(start.elapsed());
+            loop {
+                let start = StdInstant::now();
+                let done = share.process(&mut self.ctx, &self.apply_pool, Some(LODGED_SLICE));
+                if done {
+                    self.end_turn(&share);
+                }
+                self.lodged.as_mut().unwrap().load.add(start.elapsed());
+                if done {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            self.join_aux_tasks().await;
             // Let the thread's other tasks run; they also fill the next batch.
             tokio::task::yield_now().await;
         }
@@ -401,6 +534,7 @@ impl RaftWorker {
     fn poll_receive(
         &mut self,
         ticks: &mut tokio::time::Interval,
+        on: &Arc<StoreTaskSpawner>,
         cx: &mut Context<'_>,
     ) -> Poll<FirstMsg> {
         let receive = || match self.receiver.try_recv() {
@@ -415,7 +549,7 @@ impl RaftWorker {
         if let Some(first) = receive() {
             return Poll::Ready(first);
         }
-        if !self.router.lodging.raft_lodged() {
+        if !self.router.lodging.raft_stays(on) {
             return Poll::Ready(Err(RecvTimeoutError::Timeout));
         }
         ticks.poll_tick(cx).map(|_| Err(RecvTimeoutError::Timeout))
@@ -458,48 +592,47 @@ impl RaftWorker {
         !self.store_fsm.stopped
     }
 
-    /// Everything after the wait. Returns false once the channel is closed.
-    fn finish_turn(&mut self, turn: &mut Turn, first: FirstMsg) -> bool {
-        let Turn {
-            inboxes,
-            inbox_peer_stats,
-        } = turn;
-        let store_id = self.ctx.store_id();
-        if self.receive_msgs(inboxes, first).is_err() {
-            return false;
-        }
-        // If store msg is empty, we can sync aux_worker after receive latest messages.
-        self.sync_aux_worker();
+    /// Handles what a turn received.
+    fn finish_turn(&mut self, turn: &mut Turn) {
+        let mut share = self.share_turn(turn);
+        share.process(&mut self.ctx, &self.apply_pool, None);
+        self.end_turn(&share);
+    }
 
+    /// Hands a part of what a turn received to the helpers, if there are any.
+    /// Returns the rest.
+    fn share_turn(&mut self, turn: &mut Turn) -> Share {
         let send_start = Instant::now_coarse();
-        let mut inboxes_vec: Vec<PeerInbox> =
-            inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
-        self.try_send_aux_task(&mut inboxes_vec);
+        let mut inboxes: Vec<PeerInbox> = turn
+            .inboxes
+            .inboxes
+            .drain()
+            .map(|(_, inbox)| inbox)
+            .collect();
+        self.try_send_aux_task(&mut inboxes);
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM
             .observe(duration_to_sec(send_start.saturating_elapsed()));
+        Share::new(inboxes)
+    }
 
-        let process_start = Instant::now_coarse();
-        inboxes_vec.into_iter().for_each(|mut inbox| {
-            inbox.process(&mut self.ctx, &self.apply_pool, inbox_peer_stats);
-        });
+    fn end_turn(&mut self, share: &Share) {
         self.apply_peer_tick_schedule_updates();
-        let process_inbox_duration = process_start.saturating_elapsed();
-        STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(process_inbox_duration));
-        if process_inbox_duration > SLOW_LOG_DURATION {
-            inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        STORE_PROC_MSGS_DURATION_HISTOGRAM.observe(duration_to_sec(share.elapsed));
+        if share.elapsed > SLOW_LOG_DURATION {
             warn!(
                 "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
-                store_id, process_inbox_duration, PEER_INBOX_STATISTIC_COUNT, inbox_peer_stats
+                self.ctx.store_id(),
+                share.elapsed,
+                PEER_INBOX_STATISTIC_COUNT,
+                share.slowest()
             );
         }
-        inbox_peer_stats.fill(InboxPeerStat::default());
         if self.ctx.global.trans.need_flush() {
             self.ctx.global.trans.flush();
         }
         persist_states(&mut self.ctx, &self.io_sender);
         batch_end(&mut self.ctx, self.turn_start.saturating_elapsed());
         self.update_active_aux_count();
-        true
     }
 
     fn maybe_update_cfg(&mut self) {
@@ -596,10 +729,7 @@ impl RaftWorker {
             aux_msg_count += inbox.msgs.len();
             aux_inboxes.push(inbox);
             if aux_msg_count >= target_aux_msg_count {
-                self.aux_task_senders[aux_worker_idx]
-                    .send(mem::take(&mut aux_inboxes))
-                    .unwrap();
-                self.sent_aux_task[aux_worker_idx] = true;
+                self.send_aux_task(aux_worker_idx, mem::take(&mut aux_inboxes));
                 aux_msg_count = 0;
                 aux_worker_idx += 1;
                 if aux_worker_idx == self.active_aux_count {
@@ -608,11 +738,64 @@ impl RaftWorker {
             }
         }
         if !aux_inboxes.is_empty() {
-            self.aux_task_senders[aux_worker_idx]
-                .send(mem::take(&mut aux_inboxes))
-                .unwrap();
-            self.sent_aux_task[aux_worker_idx] = true;
+            self.send_aux_task(aux_worker_idx, aux_inboxes);
         }
+    }
+
+    fn send_aux_task(&mut self, aux_worker_idx: usize, inboxes: Vec<PeerInbox>) {
+        let Some(lodged) = &mut self.lodged else {
+            self.aux_task_senders[aux_worker_idx].send(inboxes).unwrap();
+            self.sent_aux_task[aux_worker_idx] = true;
+            return;
+        };
+        let mut worker = match lodged.spare.pop() {
+            Some(worker) => worker,
+            None => {
+                RaftAuxWorker::new(
+                    self.ctx.global.clone(),
+                    self.io_sender.clone(),
+                    self.apply_pool.clone(),
+                )
+                .0
+            }
+        };
+        let (done, result) = oneshot::channel();
+        (lodged.spawn)(Box::pin(tikv_util::init_task_local(async move {
+            worker.ctx.maybe_refresh_raft_config();
+            let mut share = Share::new(inboxes);
+            while !share.process(&mut worker.ctx, &worker.apply_pool, Some(LODGED_SLICE)) {
+                tokio::task::yield_now().await;
+            }
+            let busy = share.elapsed;
+            let start = StdInstant::now();
+            let updates = worker.finish(&share);
+            let busy = busy + start.elapsed();
+            worker.end_batch(busy);
+            let _ = done.send(AuxTurn {
+                worker,
+                updates,
+                busy,
+            });
+        })));
+        lodged.running.push(result);
+    }
+
+    /// Waits for the auxiliary tasks of this turn, as `sync_aux_worker` does
+    /// for the threads. No peer may be handled in two places, and store
+    /// messages need all of them, so the next turn starts after this.
+    async fn join_aux_tasks(&mut self) {
+        let lodged = self.lodged.as_mut().unwrap();
+        if lodged.running.is_empty() {
+            return;
+        }
+        let start = Instant::now_coarse();
+        for result in mem::take(&mut lodged.running) {
+            let turn = result.await.expect("an auxiliary raft task was dropped");
+            self.ctx.peer_tick_schedule_updates.extend(turn.updates);
+            lodged.load.add(turn.busy);
+            lodged.spare.push(turn.worker);
+        }
+        STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());
     }
 
     fn sync_aux_worker(&mut self) {
@@ -905,7 +1088,10 @@ impl RaftWorker {
         if cfg.aux_worker_count == 0 {
             return;
         }
-        let cpu_usage = self.cpu_util.get_cpu_util();
+        let cpu_usage = match &mut self.lodged {
+            Some(lodged) => lodged.load.percent(StdInstant::now()),
+            None => self.cpu_util.get_cpu_util(),
+        };
         let origin_active_aux_count = self.active_aux_count;
         if cpu_usage < cfg.main_worker_max_util {
             self.active_aux_count = 0;
@@ -1011,35 +1197,40 @@ impl RaftAuxWorker {
     }
 
     fn run(&mut self) {
-        let store_id = self.ctx.store_id();
-        let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         while let Ok(inboxes) = self.task_rx.recv() {
             if inboxes.is_empty() {
                 return;
             }
+            let start = Instant::now();
             self.ctx.maybe_refresh_raft_config();
-            let process_start = Instant::now();
-            for mut inbox in inboxes {
-                inbox.process(&mut self.ctx, &self.apply_pool, &mut inbox_peer_stats);
-            }
-            let process_inbox_duration = process_start.saturating_elapsed();
-            if process_inbox_duration > Duration::from_millis(50) {
-                inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
-                warn!(
-                    "store_id: {} raft aux worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
-                    store_id, process_inbox_duration, PEER_INBOX_STATISTIC_COUNT, inbox_peer_stats
-                );
-            }
-            inbox_peer_stats.fill(InboxPeerStat::default());
-            if self.ctx.global.trans.need_flush() {
-                self.ctx.global.trans.flush();
-            }
-            persist_states(&mut self.ctx, &self.io_sender);
-            self.result_tx
-                .send(mem::take(&mut self.ctx.peer_tick_schedule_updates))
-                .unwrap();
-            batch_end(&mut self.ctx, process_start.saturating_elapsed());
+            let mut share = Share::new(inboxes);
+            share.process(&mut self.ctx, &self.apply_pool, None);
+            let updates = self.finish(&share);
+            self.result_tx.send(updates).unwrap();
+            self.end_batch(start.saturating_elapsed());
         }
+    }
+
+    /// Hands over what a share of a turn left to send and to write.
+    fn finish(&mut self, share: &Share) -> Vec<PeerTickScheduleUpdate> {
+        if share.elapsed > Duration::from_millis(50) {
+            warn!(
+                "store_id: {} raft aux worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
+                self.ctx.store_id(),
+                share.elapsed,
+                PEER_INBOX_STATISTIC_COUNT,
+                share.slowest()
+            );
+        }
+        if self.ctx.global.trans.need_flush() {
+            self.ctx.global.trans.flush();
+        }
+        persist_states(&mut self.ctx, &self.io_sender);
+        mem::take(&mut self.ctx.peer_tick_schedule_updates)
+    }
+
+    fn end_batch(&mut self, elapsed: Duration) {
+        batch_end(&mut self.ctx, elapsed);
     }
 }
 
@@ -2145,6 +2336,9 @@ fn rebuild_cold_deadline_heap_if_needed(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use futures::future::BoxFuture;
     use kvproto::metapb;
     use tempfile::TempDir;
 
@@ -2280,6 +2474,119 @@ mod tests {
             }
         }
         assert_eq!(notifications, [(1, 1, 1), (1, 1, 2)]);
+    }
+
+    /// On borrowed threads the shares of a turn are tasks. The loop waits for
+    /// all of them, takes their results and uses the same workers again.
+    #[test]
+    fn test_lodged_aux_tasks() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        let others: Vec<_> = (2..=3)
+            .map(|id| {
+                // With a second peer it stays a follower.
+                let mut region = initial_region(1, id, id);
+                region
+                    .mut_peers()
+                    .push(tikv_util::store::new_peer(2, id + 10));
+                new_test_worker_with_region(&region)
+            })
+            .collect();
+        let pool = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (io_sender, _io_receiver) = tikv_util::mpsc::unbounded();
+        worker.io_sender = io_sender;
+        let handle = pool.handle().clone();
+        worker.lodged = Some(LodgedAux::new(Arc::new(move |task| {
+            handle.spawn(task);
+        })));
+        worker.active_aux_count = 2;
+        for _ in 0..2 {
+            let mut inboxes = vec![test_inbox(peer.clone())];
+            inboxes.extend(others.iter().map(|(_, other, _)| test_inbox(other.clone())));
+            worker.batch_msg_count = 3;
+            worker.try_send_aux_task(&mut inboxes);
+            assert_eq!(inboxes.len(), 1);
+            assert_eq!(worker.lodged.as_ref().unwrap().running.len(), 2);
+            assert!(worker.sent_aux_task.is_empty());
+
+            pool.block_on(worker.join_aux_tasks());
+            let lodged = worker.lodged.as_ref().unwrap();
+            assert!(lodged.running.is_empty());
+            assert_eq!(lodged.spare.len(), 2);
+            assert!(lodged.load.busy > Duration::ZERO);
+            for (_, other, _) in &others {
+                assert_eq!(Arc::strong_count(&other.peer_fsm), 2, "an inbox is left");
+            }
+        }
+    }
+
+    #[test]
+    fn test_loop_moves_between_borrowed_threads() {
+        let (worker, _peer, _dir) = new_test_worker();
+        let router = worker.router.clone();
+        let pools = [(); 2].map(|_| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_time()
+                .build()
+                .unwrap()
+        });
+        // Counts the arrivals and departures of the loop at each pool.
+        let moves = [(); 2].map(|_| Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))));
+        let spawner = |i: usize| {
+            let (handle, moves) = (pools[i].handle().clone(), moves[i].clone());
+            Some(Arc::new(move |task: BoxFuture<'static, ()>| {
+                let moves = moves.clone();
+                handle.spawn(async move {
+                    moves.0.fetch_add(1, Ordering::SeqCst);
+                    task.await;
+                    moves.1.fetch_add(1, Ordering::SeqCst);
+                });
+            }) as StoreTaskSpawner)
+        };
+        let seen = |i: usize| {
+            (
+                moves[i].0.load(Ordering::SeqCst),
+                moves[i].1.load(Ordering::SeqCst),
+            )
+        };
+        let wait = |i: usize, want| {
+            let start = StdInstant::now();
+            while seen(i) != want {
+                assert!(start.elapsed() < Duration::from_secs(10), "{:?}", seen(i));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let store = std::thread::spawn(move || worker.run());
+
+        router.lodging.lodge_raft(spawner(0));
+        wait(0, (1, 0));
+        // Straight from one pool to the other.
+        router.lodging.lodge_raft(spawner(1));
+        wait(1, (1, 0));
+        wait(0, (1, 1));
+        router.lodging.lodge_raft(None);
+        wait(1, (1, 1));
+        router.lodging.lodge_raft(spawner(0));
+        wait(0, (2, 1));
+        // The store can stop while its loop is away.
+        router.store_sender.send(StoreMsg::Stop).unwrap();
+        store.join().unwrap();
+        wait(0, (2, 2));
+    }
+
+    #[test]
+    fn test_loop_load() {
+        let start = StdInstant::now();
+        let mut load = LoopLoad::new(start);
+        load.add(LoopLoad::WINDOW * 3 / 2);
+        assert_eq!(load.percent(start + LoopLoad::WINDOW / 2), 0);
+        assert_eq!(load.percent(start + LoopLoad::WINDOW), 150);
+        // Known until the next window ends, then measured again.
+        assert_eq!(load.percent(start + LoopLoad::WINDOW * 3 / 2), 150);
+        assert_eq!(load.percent(start + LoopLoad::WINDOW * 2), 0);
     }
 
     #[test]
@@ -4638,18 +4945,20 @@ impl std::future::Future for ApplyFuture {
             let apply_ctx = unsafe { c.assume_init_mut() };
             // TODO: shall we support both tokio and yatp automically?
             // let mut reschedule_fut = tokio::task::yield_now();
+            let start = Instant::now_coarse();
             self.run(apply_ctx, || {
-                std::pin::pin!(yatp::task::future::reschedule())
-                    .poll(cx)
-                    .is_pending()
+                start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
+                    && std::pin::pin!(yatp::task::future::reschedule())
+                        .poll(cx)
+                        .is_pending()
             })
         })
     }
 }
 
 impl ApplyFuture {
-    /// Applies what waits. Pending when messages are left and `reschedule`
-    /// gave up the thread.
+    /// Applies what waits. Pending when messages are left and `reschedule`,
+    /// asked before each message but the first, wants the thread back.
     pub(crate) fn run(
         &self,
         apply_ctx: &mut ApplyContext,
@@ -4666,15 +4975,11 @@ impl ApplyFuture {
                     Some(t) => {
                         // explicitly reschedule if this task runs for too long and there are
                         // still pending tasks.
-                        if count > 0
-                            && start.saturating_elapsed() > APPLY_FUTURE_RESCHEDURE_DURATION
-                        {
-                            if reschedule() {
-                                pending_state.pending_msgs.push_front(t);
-                                drop(pending_state);
-                                res = Poll::Pending;
-                                break;
-                            }
+                        if count > 0 && reschedule() {
+                            pending_state.pending_msgs.push_front(t);
+                            drop(pending_state);
+                            res = Poll::Pending;
+                            break;
                         }
                         t
                     }

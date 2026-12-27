@@ -8,13 +8,16 @@ use std::{
     future::poll_fn,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwapOption;
 use futures::{future::BoxFuture, task::AtomicWaker};
 
-use super::{ApplyContext, peer_worker::ApplyFuture};
+use super::{
+    ApplyContext,
+    peer_worker::{ApplyFuture, LODGED_SLICE},
+};
 
 /// Starts a task on threads that belong to someone else.
 pub type StoreTaskSpawner = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
@@ -33,8 +36,8 @@ pub struct StoreLodging {
 
 #[derive(Default)]
 struct Guests {
-    /// The Raft loop is on a borrowed thread.
-    raft: bool,
+    /// The borrowed threads the Raft loop is on.
+    raft: Option<Arc<StoreTaskSpawner>>,
     /// Apply tasks on borrowed threads.
     apply: usize,
     create: Option<NewApplyContext>,
@@ -50,12 +53,15 @@ impl StoreLodging {
     }
 
     /// Moves the Raft loop to other threads, or back with `None`. Returns
-    /// once the loop has left the threads given back.
+    /// once the loop has left the threads it was on.
     pub fn lodge_raft(&self, spawner: Option<StoreTaskSpawner>) {
-        let back = spawner.is_none();
         self.raft.store(spawner.map(Arc::new));
         self.raft_waker.wake();
-        while back && self.guests.lock().unwrap().raft {
+        loop {
+            let on = self.guests.lock().unwrap().raft.clone();
+            if on.is_none_or(|on| self.raft_stays(&on)) {
+                return;
+            }
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -77,20 +83,24 @@ impl StoreLodging {
     }
 
     /// Checks the Raft loop out to borrowed threads, if there are any.
-    pub(crate) fn raft_leaves(&self) -> Option<StoreTaskSpawner> {
-        // Under the lock, so that `lodge_raft(None)` can't miss the loop.
+    pub(crate) fn raft_leaves(&self) -> Option<Arc<StoreTaskSpawner>> {
+        // Under the lock, so that `lodge_raft` can't miss the loop.
         let mut guests = self.guests.lock().unwrap();
-        let spawner = self.raft.load().as_deref().cloned();
-        guests.raft = spawner.is_some();
-        spawner
+        guests.raft = self.raft.load_full();
+        guests.raft.clone()
     }
 
     pub(crate) fn raft_returned(&self) {
-        self.guests.lock().unwrap().raft = false;
+        self.guests.lock().unwrap().raft = None;
     }
 
-    pub(crate) fn raft_lodged(&self) -> bool {
-        self.raft.load().is_some()
+    /// Whether the Raft loop, now on the threads of `on`, still belongs
+    /// there.
+    pub(crate) fn raft_stays(&self, on: &Arc<StoreTaskSpawner>) -> bool {
+        self.raft
+            .load()
+            .as_ref()
+            .is_some_and(|to| Arc::ptr_eq(to, on))
     }
 
     pub(crate) fn raft_waker(&self) -> &AtomicWaker {
@@ -114,7 +124,8 @@ impl StoreLodging {
             let task = task;
             poll_fn(|cx| {
                 let mut ctx = task.0.context();
-                let res = apply.run(&mut ctx, || true);
+                let start = Instant::now();
+                let res = apply.run(&mut ctx, || start.elapsed() >= LODGED_SLICE);
                 task.0.guests.lock().unwrap().idle.push(ctx);
                 if res.is_pending() {
                     // More messages wait; let the thread's other tasks run.
