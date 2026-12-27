@@ -56,6 +56,9 @@ type Spawner = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 pub struct Turns {
     /// Turns that nobody has.
     free: AtomicUsize,
+    /// Whether keyspaces share the turns fairly. Tasks then always go through
+    /// the queue, which counts and describes every dispatch.
+    fair: bool,
     queue: YatpKeyspaceFairQueue<Waiter>,
     level_time: [Duration; LEVEL_NUM - 1],
     running_times: Mutex<RunningTimes>,
@@ -75,6 +78,7 @@ impl Turns {
         };
         Arc::new(Self {
             free: AtomicUsize::new(count),
+            fair: like.is_some(),
             queue,
             level_time: multilevel::Config::default().get_level_time_threshold(),
             running_times: Mutex::default(),
@@ -144,7 +148,7 @@ impl Turns {
 
     /// Takes a turn at once if nobody waits for one.
     fn take_uncontended(&self) -> bool {
-        self.queue.admission_controller.is_none() && self.queue.inner.is_empty() && self.take_free()
+        !self.fair && self.queue.inner.is_empty() && self.take_free()
     }
 
     fn give_back(self: &Arc<Self>) {
@@ -176,7 +180,10 @@ impl Turns {
                 return;
             }
             let popped = self.queue.pop_slice();
-            if let PoppedSlice::Ready(waiter, dispatch) = popped {
+            if let PoppedSlice::Ready(waiter, mut dispatch) = popped {
+                if !self.fair {
+                    dispatch.context = Default::default();
+                }
                 if !waiter.slot.grant(waiter.queued_at, dispatch) {
                     // The task is gone.
                     self.free.fetch_add(1, Ordering::SeqCst);
@@ -668,27 +675,38 @@ mod tests {
 
     #[test]
     fn test_tasks_see_their_dispatch() {
-        let started = Started::default();
-        let turns = Turns::new(1, Some(&fair_queue(None)), started.spawner());
-        let seen = Arc::new(Mutex::new(vec![]));
-        let log = seen.clone();
-        let look = move || {
-            YatpDispatchContext::with_tls(|context| {
-                let context = context.unwrap();
-                log.lock().push((
-                    context.schedule_time().is_some(),
-                    context.fair_queue_group(),
-                ));
-            })
+        // The group and the number of tasks that went ahead, of a task that got a
+        // turn at once and of one that waited.
+        let seen = |like: Option<&YatpKeyspaceFairQueue>| {
+            let started = Started::default();
+            let turns = Turns::new(1, like, started.spawner());
+            let seen = Arc::new(Mutex::new(vec![]));
+            let log = seen.clone();
+            let look = move || {
+                YatpDispatchContext::with_tls(|context| {
+                    let context = context.unwrap();
+                    assert!(context.schedule_time().is_some());
+                    log.lock().push((
+                        context.fair_queue_group(),
+                        context.fair_queue_waited_task_slices(),
+                    ));
+                })
+            };
+            turns.spawn(keyspace(6), 0, None, polls(1, look.clone()));
+            turns.spawn(keyspace(7), 0, None, polls(1, look));
+            poll_once(&mut started.take()[0]);
+            poll_once(&mut started.take()[0]);
+            YatpDispatchContext::with_tls(|context| assert!(context.is_none()));
+            let seen = seen.lock().clone();
+            seen
         };
-        turns.spawn(keyspace(6), 0, None, polls(1, look.clone()));
-        // This one has to wait.
-        turns.spawn(keyspace(7), 0, None, polls(1, look));
-        poll_once(&mut started.take()[0]);
-        poll_once(&mut started.take()[0]);
-        let waited = KeyspaceGroupKey::Keyspace(7);
-        assert_eq!(*seen.lock(), [(true, None), (true, Some(waited))]);
-        YatpDispatchContext::with_tls(|context| assert!(context.is_none()));
+        let group = |keyspace_id| Some(KeyspaceGroupKey::Keyspace(keyspace_id));
+        // The first task yields, and its next poll also goes ahead of the second.
+        assert_eq!(
+            seen(Some(&fair_queue(None))),
+            [(group(6), Some(0)), (group(7), Some(1))]
+        );
+        assert_eq!(seen(None), [(None, None), (None, None)]);
     }
 
     #[test]
