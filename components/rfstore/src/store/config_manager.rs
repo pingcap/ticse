@@ -304,7 +304,7 @@ mod tests {
         let mut change = ConfigChange::new();
         change.insert(
             "file_gc_compaction_check_tick_interval".to_owned(),
-            ConfigValue::Duration(500),
+            ConfigValue::Duration(std::time::Duration::from_millis(500)),
         );
 
         let err = manager.dispatch(change).unwrap_err().to_string();
@@ -392,7 +392,7 @@ mod tests {
             let mut change = ConfigChange::new();
             change.insert(
                 "local_file_gc_timeout".to_owned(),
-                ConfigValue::Duration(ReadableDuration::minutes(minutes).as_millis()),
+                ConfigValue::Duration(ReadableDuration::minutes(minutes).0),
             );
             change
         };
@@ -501,7 +501,7 @@ mod tests {
 
         let split_check_change = [(
             "split_region_check_tick_interval".to_owned(),
-            ConfigValue::Duration(0),
+            ConfigValue::Duration(std::time::Duration::ZERO),
         )]
         .into();
         let err = manager
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn test_dry_run_accepts_what_dispatch_accepts() {
         let (manager, _limiter, apply_pool) = build_manager(1);
-        let gc_tick = ConfigValue::Duration(20_000);
+        let gc_tick = ConfigValue::Duration(std::time::Duration::from_millis(20_000));
 
         // A change that `dispatch` would reject is not accepted at all.
         let mut cold_region_change = ConfigChange::new();
@@ -644,7 +644,7 @@ mod tests {
         change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick);
         change.insert(
             "pd_store_heartbeat_tick_interval".to_owned(),
-            ConfigValue::Duration(20_000),
+            ConfigValue::Duration(std::time::Duration::from_millis(20_000)),
         );
         assert_eq!(manager.dry_run(&change), change);
 
