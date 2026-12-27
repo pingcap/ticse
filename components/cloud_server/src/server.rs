@@ -244,7 +244,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         #[cfg(feature = "goruntime-trial")]
         let trial = crate::service::Trial::prepare(
             &kv_service,
-            cfg.value().grpc_stream_initial_window_size.0 as u32,
+            &cfg.value(),
+            security_mgr,
             raft_trial.clone(),
         )?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;

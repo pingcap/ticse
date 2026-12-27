@@ -44,9 +44,11 @@ use kvproto::{
     tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchRaftMessage},
 };
 use protobuf::Message;
+use security::{RpcAcceptor, SecurityManager};
 use tidb_goruntime::proc;
 use tikv::{
     server::{
+        Config,
         config::TxnProtocolAdmissionConfig,
         metrics::{GRPC_MSG_FAIL_COUNTER, GRPC_MSG_HISTOGRAM_STATIC},
     },
@@ -56,7 +58,11 @@ use tikv::{
         txn::{SchedulerPool, sched_pool::TaskSpawner},
     },
 };
-use tikv_util::{poll_watch::watch, sys::thread::StdThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    poll_watch::{Work, watch},
+    sys::thread::StdThreadBuildWrapper,
+    time::Instant,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -70,7 +76,11 @@ use tonic::{
     server::{Grpc, UnaryService},
 };
 
-use self::conn_task::{ConnTask, Streams};
+use self::{
+    compress::{pack_response, packing_for, unpack_request},
+    conn_task::{ConnTask, Streams},
+    forward::Forwarder,
+};
 use super::{
     BatchReceiver, BatcherBuilder, CallerInfo, Endpoint, GRPC_MSG_MAX_BATCH_BYTES,
     GRPC_MSG_MAX_BATCH_SIZE, GRPC_MSG_NOTIFY_SIZE, GRPC_REQ_BATCH_COMMANDS_SIZE,
@@ -82,13 +92,24 @@ use super::{
 };
 use crate::{RaftKv, raft_client::trial::RaftTrial};
 
+mod compress;
 mod conn_task;
+mod dial;
+mod forward;
+
+pub(crate) use self::{
+    compress::{PackedRequests, Packing},
+    dial::Dialer,
+};
 
 lazy_static::lazy_static! {
     static ref TRIAL_REQUESTS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
         "cse_trial_commands_total", "Local trial RPCs by listener and type", &["listener", "kind"]
     ).unwrap();
 }
+
+/// How long a client may take to finish its TLS handshake, as in grpcio.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub(super) fn count(listener: &str, requests: &[batch_commands_request::Request]) {
     use batch_commands_request::request::Cmd;
@@ -283,7 +304,10 @@ struct Reads<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> {
     peer: String,
     extra: Mutex<Extras<T>>,
     listener: &'static str,
-    window: u32,
+    cfg: Arc<Config>,
+    forwarder: Arc<Forwarder>,
+    /// Why the client may not use the store, if it may not.
+    refused: Option<String>,
 }
 
 struct Unary<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(Arc<Reads<T, L, F>>);
@@ -434,6 +458,18 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     req: Request<Body>,
     reads: Arc<Reads<T, L, F>>,
 ) -> Result<Response<BoxBody>, Infallible> {
+    if let Some(reason) = &reads.refused {
+        return Ok(Status::unauthenticated(reason).to_http());
+    }
+    let req = match reads.forwarder.forward(req).await {
+        Ok(reply) => return Ok(reply),
+        Err(req) => req,
+    };
+    let packing = packing_for(Packing::of_responses(&reads.cfg), req.headers());
+    let req = match unpack_request(req) {
+        Ok(req) => req,
+        Err(status) => return Ok(status.to_http()),
+    };
     let reply = match req.uri().path() {
         "/tikvpb.Tikv/MvccGetByKey" => {
             TRIAL_REQUESTS
@@ -442,6 +478,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             Grpc::new(Wire::<MvccGetByKeyRequest, MvccGetByKeyResponse>(
                 PhantomData,
             ))
+            .max_decoding_message_size(usize::MAX)
             .unary(Unary(reads), req)
             .await
         }
@@ -450,6 +487,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "safe_ts"])
                 .inc();
             Grpc::new(Wire::<StoreSafeTsRequest, StoreSafeTsResponse>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
@@ -458,6 +496,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "health"])
                 .inc();
             Grpc::new(Wire::<HealthCheckRequest, HealthCheckResponse>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
@@ -466,7 +505,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "split_region"])
                 .inc();
             Grpc::new(Wire::<SplitRegionRequest, SplitRegionResponse>(PhantomData))
-                .max_decoding_message_size(128 * 1024 * 1024)
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
@@ -475,6 +514,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "destroy_range"])
                 .inc();
             Grpc::new(Wire::<UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
@@ -482,7 +522,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             Grpc::new(Wire::<BatchCommandsRequest, BatchCommandsResponse>(
                 PhantomData,
             ))
-            .max_decoding_message_size(128 * 1024 * 1024)
+            .max_decoding_message_size(usize::MAX)
             .streaming(Batch(reads), req)
             .await
         }
@@ -500,6 +540,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "unary_get"])
                 .inc();
             Grpc::new(Wire::<GetRequest, GetResponse>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
@@ -508,18 +549,21 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
                 .with_label_values(&[reads.listener, "unary_batch"])
                 .inc();
             Grpc::new(Wire::<BatchGetRequest, BatchGetResponse>(PhantomData))
+                .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         _ => {
             TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "unsupported"])
+                .with_label_values(&[reads.listener, "sent_home"])
                 .inc();
-            eprintln!("unsupported trial RPC {}", req.uri().path());
-            Status::unimplemented("trial").to_http()
+            reads.forwarder.send_home(req).await
         }
     };
-    Ok(reply)
+    Ok(match packing {
+        Some(packing) => pack_response(reply, packing),
+        None => reply,
+    })
 }
 
 #[derive(Clone)]
@@ -532,19 +576,16 @@ pub(crate) struct Worker {
 impl Worker {
     /// Starts tasks of the store that aren't connections. Unlike connection
     /// tasks they always run to their end.
-    fn spawner(
-        &self,
-        kind: &'static str,
-    ) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
+    fn spawner(&self, work: Work) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
         let (go, handle) = (self.go, self.handle.clone());
-        let tasks =
-            TRIAL_REQUESTS.with_label_values(&[if go { "goruntime" } else { "tokio" }, kind]);
+        let tasks = TRIAL_REQUESTS
+            .with_label_values(&[if go { "goruntime" } else { "tokio" }, work.name()]);
         // Every worker has work for the Raft loop, so it runs wherever it was
         // woken. Other tasks stay beside their creator.
-        let shared = kind == "raft_loop";
+        let shared = work == Work::RaftLoop;
         move |task| {
             tasks.inc();
-            let mut task = Box::pin(watch(kind, task));
+            let mut task = Box::pin(watch(work, task));
             if go {
                 let handle = handle.clone();
                 let task = poll_fn(move |cx| {
@@ -580,7 +621,7 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
                 () = task => {},
             }
         };
-        let task = watch("network", tikv_util::init_task_local(task));
+        let task = watch(Work::Network, tikv_util::init_task_local(task));
         if self.go {
             let handle = self.handle.clone();
             let mut task = Box::pin(task);
@@ -605,12 +646,17 @@ async fn serve<
 ) {
     let streams = Streams::default();
     let mut server = Http::new().with_executor(streams.clone());
+    let cfg = &reads.cfg;
+    let window = cfg.grpc_stream_initial_window_size.0 as u32;
     // grpcio also takes its receive window from this setting. Hyper's default is
     // 1 MiB for both.
     server
         .http2_only(true)
-        .http2_initial_stream_window_size(reads.window)
-        .http2_initial_connection_window_size(reads.window);
+        .http2_initial_stream_window_size(window)
+        .http2_initial_connection_window_size(window)
+        .http2_max_concurrent_streams(cfg.grpc_concurrent_stream as u32)
+        .http2_keep_alive_interval(cfg.grpc_keepalive_time.0)
+        .http2_keep_alive_timeout(cfg.grpc_keepalive_timeout.0);
     let service = service_fn(move |req| dispatch(req, Arc::clone(&reads)));
     let connection = server.serve_connection(stream, service);
     let connection = async move {
@@ -621,16 +667,47 @@ async fn serve<
     ConnTask::new(connection, streams).await;
 }
 
+/// Serves a client after its TLS handshake, if the store uses TLS.
+async fn admit<
+    T: RaftStoreRouter + 'static,
+    L: LockManager,
+    F: KvFormat,
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+>(
+    stream: IO,
+    tls: Option<Arc<RpcAcceptor>>,
+    mut reads: Reads<T, L, F>,
+) {
+    let Some(tls) = tls else {
+        return serve(stream, Arc::new(reads)).await;
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
+        Ok(Ok((stream, allowed))) => {
+            reads.refused = allowed.err();
+            serve(stream, Arc::new(reads)).await
+        }
+        Ok(Err(e)) => warn!("TLS handshake failed"; "peer" => &reads.peer, "err" => %e),
+        Err(_) => warn!("TLS handshake timed out"; "peer" => &reads.peer),
+    }
+}
+
+struct Listener {
+    socket: TcpListener,
+    worker: Worker,
+    tls: Option<Arc<RpcAcceptor>>,
+    forwarder: Arc<Forwarder>,
+    admission: TxnProtocolAdmissionConfig,
+    cfg: Arc<Config>,
+}
+
 async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
-    listener: TcpListener,
-    pool: Worker,
+    listener: Listener,
     storage: Storage<RaftKv, L, F>,
     extra: Extras<T>,
-    admission: TxnProtocolAdmissionConfig,
-    window: u32,
 ) {
+    let pool = &listener.worker;
     loop {
-        let (socket, peer) = match listener.accept().await {
+        let (socket, peer) = match listener.socket.accept().await {
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("trial accept failed: {err}");
@@ -642,14 +719,17 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             eprintln!("trial TCP_NODELAY failed: {err}");
             continue;
         }
-        let reads = Arc::new(Reads {
+        let tls = listener.tls.clone();
+        let reads = Reads {
             storage: Mutex::new(storage.clone()),
-            admission: admission.clone(),
+            admission: listener.admission.clone(),
             peer: peer.to_string(),
             extra: Mutex::new(extra.clone()),
             listener: if pool.go { "goruntime" } else { "tokio" },
-            window,
-        });
+            cfg: listener.cfg.clone(),
+            forwarder: listener.forwarder.clone(),
+            refused: None,
+        };
         let worker = pool.clone();
         pool.execute(async move {
             let current = thread::current();
@@ -658,11 +738,11 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             eprintln!("trial accepted {name}");
             if worker.go {
                 match socket.into_std().and_then(proc::TcpStream::from_accepted) {
-                    Ok(socket) => serve(socket, reads).await,
+                    Ok(socket) => admit(socket, tls, reads).await,
                     Err(err) => eprintln!("trial socket registration failed: {err}"),
                 }
             } else {
-                serve(socket, reads).await;
+                admit(socket, tls, reads).await;
             }
         });
     }
@@ -678,7 +758,8 @@ pub(crate) struct Trial {
 impl Trial {
     pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         service: &super::Service<T, L, F>,
-        window: u32,
+        cfg: &Config,
+        security: &Arc<SecurityManager>,
         raft: Arc<RaftTrial>,
     ) -> io::Result<Option<Self>> {
         let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
@@ -750,7 +831,7 @@ impl Trial {
             "messages" => raft.send_with(to),
             "commands" => {
                 let wanted = to.is_some();
-                let spawner = to.map(|to| Box::new(to.spawner("scheduler_command")) as TaskSpawner);
+                let spawner = to.map(|to| Box::new(to.spawner(Work::Command)) as TaskSpawner);
                 let moved = scheduler
                     .as_ref()
                     .is_some_and(|pool| pool.lodge_with(spawner));
@@ -761,19 +842,20 @@ impl Trial {
             }
             "apply" => {
                 if let Some(store) = &store {
-                    store.lodge_apply(to.map(|to| Arc::new(to.spawner("apply")) as _));
+                    store.lodge_apply(to.map(|to| Arc::new(to.spawner(Work::Apply)) as _));
                 }
             }
             "loop" => {
                 if let Some(store) = &store {
-                    store.lodge_raft(to.map(|to| Arc::new(to.spawner("raft_loop")) as _));
+                    store.lodge_raft(to.map(|to| Arc::new(to.spawner(Work::RaftLoop)) as _));
                 }
             }
             "reads" => {
                 if let Some(pool) = &scheduler {
                     pool.lodge_reads(
                         &read_pool,
-                        to.map(|to| Box::new(to.spawner("pool_read")) as TaskSpawner),
+                        to.map(|to| Box::new(to.spawner(Work::Read)) as TaskSpawner),
+                        workers,
                     );
                 }
             }
@@ -787,6 +869,8 @@ impl Trial {
         };
         let control = use_tokio.then(|| bind(port)).transpose()?;
         let trial = use_go.then(|| bind(port + 1)).transpose()?;
+        let tls = security.rpc_acceptor()?.map(Arc::new);
+        let (cfg, security) = (Arc::new(cfg.clone()), security.clone());
         let storage = service.storage.clone();
         let admission = service.txn_protocol_admission.clone();
         let extra = Extras {
@@ -835,14 +919,16 @@ impl Trial {
                     let mut listeners = vec![];
                     for (socket, worker) in [(control, tokio), (trial, go)] {
                         if let Some(socket) = socket {
-                            listeners.push(listen(
-                                TcpListener::from_std(socket).unwrap(),
+                            let dialer = Dialer::new(worker.clone(), &security, &cfg);
+                            let listener = Listener {
+                                socket: TcpListener::from_std(socket).unwrap(),
                                 worker,
-                                storage.clone(),
-                                extra.clone(),
-                                admission.clone(),
-                                window,
-                            ));
+                                tls: tls.clone(),
+                                forwarder: Arc::new(Forwarder::new(dialer, &cfg)),
+                                admission: admission.clone(),
+                                cfg: cfg.clone(),
+                            };
+                            listeners.push(listen(listener, storage.clone(), extra.clone()));
                         }
                     }
                     eprintln!("trial listening {port} {workers}");

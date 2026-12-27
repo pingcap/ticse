@@ -19,7 +19,6 @@ use std::{
     future::Future,
     io,
     marker::PhantomData,
-    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Poll, ready},
@@ -28,27 +27,21 @@ use std::{
 
 use futures::Stream;
 use hyper::{
-    client::conn,
     http::uri::{PathAndQuery, Uri},
     rt::Executor,
 };
 use kvproto::{raft_serverpb::Done, tikvpb::BatchRaftMessage};
-use tidb_goruntime::proc;
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-    sync::{oneshot, watch},
-};
+use tokio::sync::{oneshot, watch};
 use tonic::client::Grpc;
 
 use super::{BatchMessageBuffer, Buffer, Outbox};
-use crate::service::{TrialWire, TrialWorker};
+use crate::service::{TrialDialer, TrialPackedRequests, TrialPacking, TrialWire, TrialWorker};
 
 /// Follows which executor sends Raft messages now.
 pub(super) type Route = watch::Receiver<Option<TrialWorker>>;
 
-/// Which executor sends Raft messages, and where the other stores' trial
-/// listeners are. No executor means grpcio.
+/// Which executor sends Raft messages, and where other stores' trial listeners
+/// are. No executor means grpcio.
 pub(crate) struct RaftTrial {
     /// Trial port by store port, all on this host.
     peers: HashMap<u16, u16>,
@@ -88,11 +81,14 @@ impl RaftTrial {
         self.worker.subscribe()
     }
 
-    pub(super) fn listener(&self, store: &str, worker: &TrialWorker) -> Option<SocketAddr> {
-        let mut addr: SocketAddr = store.parse().ok()?;
-        let port = self.peers.get(&addr.port())?;
-        addr.set_port(port + worker.is_goruntime() as u16);
-        addr.ip().is_loopback().then_some(addr)
+    /// Where to send this store's messages. A store without a known trial
+    /// listener gets them at its own address.
+    pub(super) fn listener(&self, store: &str, worker: &TrialWorker) -> String {
+        let trial = store.rsplit_once(':').and_then(|(host, port)| {
+            let port = self.peers.get(&port.parse().ok()?)?;
+            Some(format!("{host}:{}", port + worker.is_goruntime() as u16))
+        });
+        trial.unwrap_or_else(|| store.to_owned())
     }
 }
 
@@ -103,12 +99,10 @@ pub(super) enum End {
 }
 
 pub(super) struct Link {
-    pub addr: SocketAddr,
-    pub worker: TrialWorker,
-    pub window: u32,
-    pub keepalive: Duration,
-    pub keepalive_timeout: Duration,
+    pub addr: String,
+    pub dialer: TrialDialer,
     pub connect_timeout: Duration,
+    pub packing: Option<TrialPacking>,
 }
 
 impl Link {
@@ -119,65 +113,32 @@ impl Link {
         let (tx, rx) = oneshot::channel();
         let (_alive, dropped) = oneshot::channel();
         let batches = batches(outbox, dropped);
-        self.worker.clone().execute(async move {
-            let _ = tx.send(self.connect(batches).await);
+        self.dialer.worker.clone().execute(async move {
+            let _ = tx.send(self.stream(batches).await);
         });
         rx.await
             .unwrap_or_else(|_| End::Unreachable("the trial stopped".into()))
     }
 
-    async fn connect(self, batches: impl Stream<Item = BatchRaftMessage> + Send + 'static) -> End {
-        let limit = self.connect_timeout;
-        if self.worker.is_goruntime() {
-            match tokio::time::timeout(limit, proc::TcpStream::connect(self.addr)).await {
-                Ok(Ok(io)) => self.stream(io, batches).await,
-                failed => End::Unreachable(format!("{:?}", failed.map(|r| r.err()))),
-            }
-        } else {
-            match tokio::time::timeout(limit, TcpStream::connect(self.addr)).await {
-                Ok(Ok(io)) => {
-                    if let Err(e) = io.set_nodelay(true) {
-                        return End::Unreachable(e.to_string());
-                    }
-                    self.stream(io, batches).await
-                }
-                failed => End::Unreachable(format!("{:?}", failed.map(|r| r.err()))),
-            }
-        }
-    }
-
-    async fn stream<IO>(
-        self,
-        io: IO,
-        batches: impl Stream<Item = BatchRaftMessage> + Send + 'static,
-    ) -> End
-    where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let shake = conn::Builder::new()
-            .http2_only(true)
-            .http2_initial_stream_window_size(self.window)
-            .http2_initial_connection_window_size(self.window)
-            .http2_keep_alive_interval(self.keepalive)
-            .http2_keep_alive_timeout(self.keepalive_timeout)
-            .executor(self.worker.clone())
-            .handshake(io)
-            .await;
-        let (requests, connection) = match shake {
-            Ok(pair) => pair,
+    async fn stream(self, batches: impl Stream<Item = BatchRaftMessage> + Send + 'static) -> End {
+        let connect = self.dialer.connect(&self.addr);
+        let requests = match tokio::time::timeout(self.connect_timeout, connect).await {
+            Ok(Ok(requests)) => requests,
+            failed => return End::Unreachable(format!("{:?}", failed.map(|r| r.err()))),
+        };
+        let origin = Uri::builder()
+            .scheme(self.dialer.scheme())
+            .authority(self.addr)
+            .path_and_query("/")
+            .build();
+        let origin = match origin {
+            Ok(origin) => origin,
             Err(e) => return End::Unreachable(e.to_string()),
         };
-        self.worker.execute(async move {
-            if let Err(e) = connection.await {
-                info!("raft trial connection closed"; "err" => %e);
-            }
-        });
-        let origin = Uri::builder()
-            .scheme("http")
-            .authority(self.addr.to_string())
-            .path_and_query("/")
-            .build()
-            .unwrap();
+        let requests = TrialPackedRequests {
+            requests,
+            packing: self.packing,
+        };
         let mut grpc = Grpc::with_origin(requests, origin);
         if let Err(e) = grpc.ready().await {
             return End::Unreachable(e.to_string());

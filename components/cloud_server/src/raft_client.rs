@@ -665,20 +665,17 @@ where
         }
     }
 
-    /// Prepares to send over the trial's executor, if one is chosen now and
-    /// knows this store.
+    /// Prepares to send over the trial's executor, if one is chosen now.
     #[cfg(feature = "goruntime-trial")]
     fn trial_link(&mut self, addr: &str) -> Option<trial::Link> {
         let trial = self.builder.trial.as_ref()?;
         let worker = self.route.as_mut()?.borrow_and_update().clone()?;
         let cfg = self.builder.cfg.value();
         Some(trial::Link {
-            addr: trial.listener(addr, &worker)?,
-            worker,
-            window: cfg.grpc_stream_initial_window_size.0 as u32,
-            keepalive: cfg.grpc_keepalive_time.0,
-            keepalive_timeout: cfg.grpc_keepalive_timeout.0,
+            addr: trial.listener(addr, &worker),
+            dialer: crate::service::TrialDialer::new(worker, &self.builder.security_mgr, &cfg),
             connect_timeout: cfg.raft_client_max_backoff.0,
+            packing: crate::service::TrialPacking::of_raft_messages(&cfg),
         })
     }
 

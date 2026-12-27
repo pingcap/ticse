@@ -270,11 +270,6 @@ impl TikvServer {
         // TLS consumers must retain the environment-overridden paths, just like
         // the effective config used by validation and reload comparison.
         config.override_from_env();
-        #[cfg(feature = "goruntime-trial")]
-        if !config.security.ca_path.is_empty() && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
-        {
-            fatal!("the plaintext goruntime trial cannot run on a TLS store");
-        }
         // PD and security settings are needed before full config validation to
         // establish the startup connection to PD.
         let security_mgr = Arc::new(

@@ -25,7 +25,8 @@ use security::SecurityManager;
 
 use crate::server::Config;
 
-const FORWARD_METADATA_KEY: &str = "tikv-forwarded-host";
+/// gRPC metadata naming the store that a request is really for.
+pub const FORWARD_METADATA_KEY: &str = "tikv-forwarded-host";
 
 /// gRPC metadata carrying the decimal keyspace ID of the request's codec.
 pub const KEYSPACE_ID_METADATA_KEY: &str = "tikv-keyspace-id";

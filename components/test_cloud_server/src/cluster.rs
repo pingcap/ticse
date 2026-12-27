@@ -271,9 +271,10 @@ impl ServerCluster {
                 .build(),
         );
 
+        let security_mgr = Arc::new(SecurityManager::new(&config.security).unwrap());
         let mut server = TikvServer::setup(
             config,
-            self.security_mgr.clone(),
+            security_mgr.clone(),
             env,
             pd_client,
             dfs,
@@ -290,9 +291,8 @@ impl ServerCluster {
                 .keepalive_time(Duration::from_secs(1))
                 .keepalive_timeout(Duration::from_secs(1))
                 .max_reconnect_backoff(Duration::from_secs(1))
-                .initial_reconnect_backoff(Duration::from_secs(1))
-                .connect(&addr);
-            e.insert(channel);
+                .initial_reconnect_backoff(Duration::from_secs(1));
+            e.insert(security_mgr.connect(channel, &addr));
         }
         self.servers.insert(node_id, server);
     }
