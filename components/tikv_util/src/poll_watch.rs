@@ -91,7 +91,7 @@ impl<F: Future> Future for Watched<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.project();
         let outer = CURRENT.replace(Some(Current {
-            kind: *this.kind,
+            kind: this.kind,
             cause: "",
             blocked: Duration::ZERO,
         }));

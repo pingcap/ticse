@@ -69,9 +69,12 @@ impl StoreLodging {
     /// Moves the apply tasks to other threads, or back with `None`. Returns
     /// once no task is left on the threads given back.
     pub fn lodge_apply(&self, spawner: Option<StoreTaskSpawner>) {
-        let back = spawner.is_none();
+        let lodged = spawner.is_some();
         self.apply.store(spawner.map(Arc::new));
-        while back {
+        if lodged {
+            return;
+        }
+        loop {
             let mut guests = self.guests.lock().unwrap();
             if guests.apply == 0 {
                 guests.idle.clear();
