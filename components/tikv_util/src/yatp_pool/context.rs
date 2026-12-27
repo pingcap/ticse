@@ -10,6 +10,10 @@
 
 use std::{
     cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +49,20 @@ pub(super) struct YatpDispatchPrepareContext {
     pub fair_queue_group: Option<KeyspaceGroupKey>,
 }
 
+/// Where to record how long a task keeps its threads.
+struct Holds {
+    longest_ns: Arc<AtomicU64>,
+    /// Since when the task has kept this thread for what is recorded here.
+    since: Instant,
+}
+
+impl Holds {
+    fn record(&self, now: Instant) {
+        let held = now.saturating_duration_since(self.since).as_nanos() as u64;
+        self.longest_ns.fetch_max(held, Ordering::Relaxed);
+    }
+}
+
 /// Information associated with the current task dispatch on a YATP worker.
 pub struct YatpDispatchContext {
     /// When the task was scheduled into the YATP queue for this dispatch.
@@ -61,6 +79,8 @@ pub struct YatpDispatchContext {
     /// How long the task may keep the thread, if other kinds of work need it
     /// too.
     max_slice: Option<Duration>,
+    /// See [`YatpDispatchContext::record_holds`].
+    holds: RefCell<Option<Holds>>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
@@ -110,6 +130,7 @@ impl YatpDispatchContext {
             schedule_time,
             dispatch_start_time,
             max_slice,
+            holds: RefCell::default(),
             fair_queue_waited_task_slices: prepared.fair_queue_waited_task_slices,
             fair_queue_group: prepared.fair_queue_group,
         })));
@@ -162,6 +183,48 @@ impl YatpDispatchContext {
     #[inline]
     pub fn current_slice() -> Option<(Instant, Duration)> {
         Self::with_tls(|ctx| ctx.and_then(|ctx| Some((ctx.dispatch_start_time, ctx.max_slice?))))
+    }
+
+    /// From now on, records in `longest_ns` the longest time that the task on
+    /// this thread keeps a thread without a break, also in its later
+    /// dispatches. This ends the recording that was started before, so a task
+    /// can find out which of its steps are long.
+    ///
+    /// Returns how long the task may keep a thread, or `None`, and records
+    /// nothing, if only its pool's settings limit that.
+    pub fn record_holds(longest_ns: &Arc<AtomicU64>) -> Option<Duration> {
+        Self::with_tls(|ctx| {
+            let ctx = ctx?;
+            let max_slice = ctx.max_slice?;
+            let now = Instant::now();
+            let previous = ctx.holds.borrow_mut().replace(Holds {
+                longest_ns: longest_ns.clone(),
+                since: now,
+            });
+            if let Some(previous) = previous {
+                previous.record(now);
+            }
+            Some(max_slice)
+        })
+    }
+
+    /// Continues what `pause_recording` returned at the end of the task's last
+    /// dispatch.
+    pub(super) fn resume_recording(longest_ns: Option<Arc<AtomicU64>>) {
+        let Some(longest_ns) = longest_ns else { return };
+        Self::with_tls(|ctx| {
+            if let Some(ctx) = ctx {
+                let since = ctx.dispatch_start_time;
+                *ctx.holds.borrow_mut() = Some(Holds { longest_ns, since });
+            }
+        })
+    }
+
+    /// Records the end of a dispatch.
+    pub(super) fn pause_recording() -> Option<Arc<AtomicU64>> {
+        let holds = Self::with_tls(|ctx| ctx?.holds.take())?;
+        holds.record(Instant::now());
+        Some(holds.longest_ns)
     }
 
     /// Returns the time from entering the YATP queue until the worker starts

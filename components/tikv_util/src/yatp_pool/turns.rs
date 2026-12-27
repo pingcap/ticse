@@ -137,6 +137,7 @@ impl Turns {
             future,
             waker: slot.clone().into(),
             slot: slot.clone(),
+            holds: None,
         };
         *slot.unborn.lock() = Some(Box::pin(task));
         slot.ask();
@@ -424,6 +425,8 @@ struct InTurns<F> {
     slot: Arc<Slot>,
     /// Asks for a turn, so the future sees this waker instead of the task's.
     waker: Waker,
+    /// See [`YatpDispatchContext::record_holds`].
+    holds: Option<Arc<AtomicU64>>,
 }
 
 impl<F: Future<Output = ()>> Future for InTurns<F> {
@@ -455,9 +458,11 @@ impl<F: Future<Output = ()>> Future for InTurns<F> {
             Some(MAX_SLICE),
             dispatch.context,
         );
+        YatpDispatchContext::resume_recording(this.holds.take());
         let cpu = maybe_fair_cpu_guard();
         let result = this.future.poll(&mut Context::from_waker(this.waker));
         drop(cpu);
+        *this.holds = YatpDispatchContext::pause_recording();
         drop(context);
         slot.ran.lock().add(start.elapsed());
         if result.is_ready() {
@@ -483,7 +488,7 @@ impl<F> PinnedDrop for InTurns<F> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicI64;
+    use std::{sync::atomic::AtomicI64, thread};
 
     use futures::{FutureExt, executor::block_on, future::poll_fn, task::noop_waker_ref};
     use tokio::runtime::Builder;
@@ -686,6 +691,54 @@ mod tests {
         let waits = waits.lock();
         assert_eq!(waits.len(), 100);
         assert!(waits.iter().all(|&polls| polls <= 1), "{:?}", *waits);
+    }
+
+    #[test]
+    fn test_holds_are_recorded_for_the_step_that_causes_them() {
+        async fn hold(ms: u64) {
+            thread::sleep(Duration::from_millis(ms));
+            tokio::task::yield_now().await;
+        }
+
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(move |task| {
+                handle.spawn(task);
+            }),
+        );
+        let (tx, rx) = futures::channel::oneshot::channel();
+        turns.spawn(keyspace(0), 1, None, async move {
+            let [long, short] = [(), ()].map(|_| Arc::new(AtomicU64::new(0)));
+            hold(40).await;
+            thread::sleep(Duration::from_millis(40));
+            for _ in 0..2 {
+                assert_eq!(YatpDispatchContext::record_holds(&long), Some(MAX_SLICE));
+                hold(1).await;
+                hold(20).await;
+                hold(1).await;
+                thread::sleep(Duration::from_millis(1));
+                YatpDispatchContext::record_holds(&short);
+                hold(1).await;
+            }
+            tx.send([long, short].map(|ns| Duration::from_nanos(ns.load(Ordering::Relaxed))))
+                .unwrap();
+        });
+        let [long, short] = runtime.block_on(rx).unwrap();
+        assert!(long >= Duration::from_millis(20), "{:?}", long);
+        assert!(long < Duration::from_millis(40), "{:?}", long);
+        assert!(short >= Duration::from_millis(1), "{:?}", short);
+        assert!(short < Duration::from_millis(20), "{:?}", short);
+
+        // Nothing is recorded on the threads of a pool.
+        let longest = Arc::default();
+        assert_eq!(YatpDispatchContext::record_holds(&longest), None);
+        assert_eq!(Arc::strong_count(&longest), 1);
     }
 
     #[test]
