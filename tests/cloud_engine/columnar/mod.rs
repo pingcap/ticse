@@ -938,6 +938,41 @@ fn test_get_snapshot_from_leader_by_status_api() {
 }
 
 #[test]
+fn test_snapshot_lock_decode_error_rejects_cache_hit_and_payload() {
+    let node = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node], |_, _| {});
+    let key = crate::i_to_key_v1(1);
+    cluster.wait_region_replicated(&key, 1);
+    let id = cluster.new_client().get_region_id(&key);
+    let engine = cluster.get_kvengine(node);
+    let shard = engine.get_shard(id).unwrap();
+    let mut wb = kvengine::WriteBatch::default();
+    wb.reset(id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    wb.put(kvengine::LOCK_CF, &key, b"!", 0, &[], 0);
+    engine.write(&mut wb, &[]);
+
+    let snap = shard.new_snap_access();
+    let uri = format!(
+        "http://{}/kvengine/snapshot/{id}?shard_ver={}&start_ts=300",
+        cluster.status_addr(node),
+        shard.ver
+    );
+    let cached = format!(
+        "{uri}&meta_seq={}&write_seq={}",
+        snap.get_meta_seq(),
+        snap.get_write_sequence()
+    );
+    engine.get_dfs().get_runtime().block_on(async {
+        let client = hyper::Client::new();
+        for url in [uri, cached] {
+            let response = client.get(url.parse().unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    });
+}
+
+#[test]
 fn test_dump_snapshot_skips_shared_lock_wrapper() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();

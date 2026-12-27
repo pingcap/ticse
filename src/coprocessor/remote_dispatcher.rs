@@ -689,8 +689,11 @@ pub(crate) fn try_remote_dag_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     // Remote DAG workers can choose a columnar scan independently and have
-    // no capability negotiation for pending ingest SSTs. Use the local snapshot.
-    if snap.has_unconverted_ingest_files() {
+    // no capability negotiation for pending ingest SSTs. Check the request
+    // span once. A gap containing an unbuilt table only keeps the scan local.
+    if snap.has_unconverted_ingest_files()
+        || snap.has_unbuilt_columnar_table(&req_ctx.lower_bound, &req_ctx.upper_bound)
+    {
         return None;
     }
     let worker_addr = remote_ctx

@@ -59,7 +59,7 @@ use crate::{
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
-    util::{new_blob_create_pb, new_l0_create_pb, new_table_create_pb},
+    util::{new_l0_create_pb, new_table_create_pb},
     value_cache::ValueCache,
     *,
 };
@@ -1285,13 +1285,8 @@ impl EngineCore {
         );
         let mut fids = vec![];
 
-        for (id, smallest, biggest, table_meta_off) in meta.get_blob_files() {
-            let blob_create =
-                new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), table_meta_off);
-            warn!("ingest blob file: {}, {:?}, {:?}", id, smallest, biggest);
-            ingest_files.mut_blob_creates().push(blob_create);
-        }
-
+        // Legacy RocksDB values are inline. Existing blobs and their ID
+        // mappings belong to the destination and are retained by apply.
         // Tracks the previous output SST's biggest user key, to assert the cut
         // never splits a key's versions across two files (see fn doc).
         #[cfg(debug_assertions)]

@@ -7773,16 +7773,17 @@ async fn compact_table_for_columnar(
     Ok(())
 }
 
+/// Half-open handles for the intersection of a key range with one physical
+/// table.
 #[derive(Debug, PartialEq, Eq)]
-enum TableHandleRange {
+pub enum TableHandleRange {
     Common { start: Vec<u8>, end: Vec<u8> },
     Int { start: i64, end: Option<i64> },
 }
 
-/// Returns the handle range owned by this shard for one table, if the table
-/// overlaps the shard at all. SSTs can be shared by adjacent shards after a
-/// split, so row-to-columnar conversion must not scan the whole table in them.
-fn shard_table_handle_range(
+/// Project half-open outer keys onto one table's records. Conversion and DAG
+/// scans must agree at split boundaries, including splits inside a row key.
+pub fn shard_table_handle_range(
     table_id: i64,
     outer_start: &[u8],
     outer_end: &[u8],
@@ -10113,6 +10114,25 @@ mod tests {
                 start: 11,
                 end: None,
             })
+        );
+    }
+
+    #[test]
+    fn test_columnar_int_handle_successor_at_extremes() {
+        let key = |h| encode_row_key(33, h);
+        let next = |h| [key(h), vec![0]].concat();
+        for h in [i64::MIN, i64::MAX] {
+            assert_eq!(
+                shard_table_handle_range(33, &key(h), &next(h), false),
+                Some(TableHandleRange::Int {
+                    start: h,
+                    end: h.checked_add(1),
+                })
+            );
+        }
+        assert_eq!(
+            shard_table_handle_range(33, &next(i64::MAX), &encode_row_key(34, 0), false),
+            None
         );
     }
 

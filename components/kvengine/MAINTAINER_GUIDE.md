@@ -925,7 +925,9 @@ Why:
   back to one `ShardMeta` snapshot and conservatively uses all-CF physical L0
   ranges because L0 metadata does not retain CF ranges. Before apply,
   rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
-  with conversion cannot violate L1+ ordering.
+  with conversion cannot violate L1+ ordering. Legacy conversion writes inline
+  values and retains the destination's blob mappings. Older entries may
+  reference a live blob again only with identical physical metadata.
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.

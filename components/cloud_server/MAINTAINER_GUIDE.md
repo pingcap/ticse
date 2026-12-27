@@ -1312,7 +1312,10 @@ client sequences match. Using the shard's current memtable is unsafe: a switch
 can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
-Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+Before either cache check, compare the requested record ranges with the
+snapshot's schema and built table IDs. An intersecting first build returns
+HTTP 503 even while its pending list is empty. A failed lock scan must also
+stop the response before cache reuse or payload construction.
 A snapshot with pending ingest SSTs bypasses both cache-hit paths. Readers
 that merge these SSTs into columnar scans advertise `x-cse-unconverted-ingest-files: 1`.
 Other readers receive HTTP 503 until conversion finishes.

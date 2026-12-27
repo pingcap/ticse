@@ -2281,6 +2281,28 @@ impl SnapAccessCore {
         !self.data.col_levels.unconverted_ingest_files.is_empty()
     }
 
+    /// A table can have row data before its first Major publishes a baseline
+    /// and registers late ingests. Check the requested record ranges against
+    /// the schema captured by this snapshot before exporting it or reusing it.
+    pub fn has_unbuilt_columnar_table(&self, start: &[u8], end: &[u8]) -> bool {
+        let Some(schema) = &self.data.schema_file else {
+            return false;
+        };
+        let start = InnerKey::from_outer_key(start).max(self.get_inner_start());
+        let end = InnerKey::from_outer_end_key(end).min(self.get_inner_end());
+        if start >= end {
+            return false;
+        }
+        let range = DataBound::new(start, end, false);
+        schema
+            .overlap_columnar_tables(start, end)
+            .into_iter()
+            .any(|id| {
+                self.data.columnar_table_ids.binary_search(&id).is_err()
+                    && overlaps_records(range, range, &[id])
+            })
+    }
+
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
         if !self.can_read_columnar_table(table_id) {
             return None;

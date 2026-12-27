@@ -1802,9 +1802,13 @@ impl<E: Engine> Endpoint<E> {
                         false,
                         false,
                     )?;
-                    if snap_access.has_unconverted_ingest_files() {
+                    if snap_access.has_unconverted_ingest_files()
+                        || ranges
+                            .iter()
+                            .any(|(start, end)| snap_access.has_unbuilt_columnar_table(start, end))
+                    {
                         return Err(Error::Other(
-                            "retry after columnar ingest conversion".to_owned(),
+                            "retry after columnar build or ingest conversion".to_owned(),
                         ));
                     }
                     let mut resp = coppb::DelegateResponse::default();

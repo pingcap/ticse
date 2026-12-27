@@ -1052,20 +1052,30 @@ impl ShardMeta {
         u64, // ingest file id
     )> {
         let ingest_tables = ingest_files.get_table_creates();
+        let legacy = is_legacy_ingest(ingest_files).is_some();
         let mut ids = HashSet::new();
         for id in ingest_tables
             .iter()
             .map(|t| t.id)
             .chain(ingest_files.get_l0_creates().iter().map(|t| t.id))
-            .chain(ingest_files.get_blob_creates().iter().map(|t| t.id))
         {
-            if !ids.insert(id) {
+            if !ids.insert(id) || (legacy && self.files.contains_key(&id)) {
                 return Some((id, id));
             }
         }
-        if is_legacy_ingest(ingest_files).is_some() {
-            if let Some(&duplicate) = ids.iter().find(|id| self.files.contains_key(id)) {
-                return Some((duplicate, duplicate));
+        for blob in ingest_files.get_blob_creates() {
+            let id = blob.id;
+            if !ids.insert(id) {
+                return Some((id, id));
+            }
+            // Older BR log entries included the destination's existing blobs.
+            // Accept only an exact reference to the same physical file.
+            if legacy
+                && self.files.get(&id).is_some_and(|file| {
+                    file.file_type != FileType::Blob || file.to_blob_create(id) != *blob
+                })
+            {
+                return Some((id, id));
             }
         }
         let mut batch: Vec<_> = ingest_tables.iter().collect();
@@ -2118,21 +2128,6 @@ impl ShardMeta {
         TxnFileRefPropertyHelper::from_property(self.properties.get(TXN_FILE_REF))
             .unwrap()
             .get_all_chunk_ids()
-    }
-
-    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>, u32)> {
-        let mut blob_files = vec![];
-        for (id, file) in &self.files {
-            if file.file_type == FileType::Blob {
-                blob_files.push((
-                    *id,
-                    file.smallest.to_vec(),
-                    file.biggest.to_vec(),
-                    file.table_meta_off,
-                ));
-            }
-        }
-        blob_files
     }
 
     /// Finds the appropriate WRITE_CF ingest level by checking from top level

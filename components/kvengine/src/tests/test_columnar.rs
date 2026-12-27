@@ -2581,7 +2581,77 @@ fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
 }
 
 #[test]
-fn test_ingest_runner_converts_remapped_blob_values() {
+fn test_legacy_ingest_preserves_existing_blob_mapping() {
+    let (engine, shard, ..) = setup_l2_gc(30, false, false);
+    shard.set_active(false);
+    let (existing, blobs) = new_blob_sst_table_for_columnar(&engine, 30, 0, 10, 100, true);
+    let mut write_cf = ShardCf::new(WRITE_CF);
+    write_cf.set_level(LevelHandler::new(3, vec![existing]));
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    builder.set_blob_tbls(blobs);
+    shard.set_data(builder.build());
+    let snapshot = shard.new_snap_access().display();
+    let mut meta = crate::ShardMeta::new(1, &snapshot);
+    let blob = &snapshot.get_snapshot().get_blob_creates()[0];
+    assert_eq!(meta.blob_id_map.len(), 1);
+    let input = new_sst_table_for_columnar(
+        &engine,
+        engine.id_allocator.alloc_id(1).unwrap()[0],
+        30,
+        20,
+        30,
+        110,
+        &mut vec![],
+    );
+    let mut iter = input.new_iterator(false, false);
+    let mut cs = engine
+        .build_ingest_files(
+            shard.id,
+            shard.ver,
+            &mut *iter,
+            b"new-operation".to_vec(),
+            meta.clone(),
+        )
+        .unwrap();
+    cs.sequence = meta.seq + 1;
+    assert!(!meta.is_duplicated_change_set(&mut cs));
+    let ingest = cs.get_ingest_files();
+    assert_eq!(ingest.get_table_creates().len(), 1);
+    assert!(ingest.get_blob_creates().is_empty());
+    assert_eq!(meta.check_overlap_for_ingest(ingest), None);
+
+    // Older builders copied the destination blob into the Raft entry.
+    let mut old = ingest.clone();
+    old.mut_blob_creates().push(blob.clone());
+    assert_eq!(meta.check_overlap_for_ingest(&old), None);
+    old.mut_blob_creates()[0].meta_offset += 1;
+    assert_eq!(
+        meta.check_overlap_for_ingest(&old),
+        Some((blob.id, blob.id))
+    );
+    old.mut_blob_creates()[0] = blob.clone();
+    old.mut_blob_creates().push(blob.clone());
+    assert!(meta.check_overlap_for_ingest(&old).is_some());
+    let mut collision = ingest.clone();
+    collision.mut_table_creates()[0].id = blob.id;
+    assert!(meta.check_overlap_for_ingest(&collision).is_some());
+
+    meta.apply_change_set(&cs);
+    let restored = crate::ShardMeta::new(1, &meta.to_change_set());
+    assert_eq!(restored.blob_id_map, snapshot.get_snapshot().blob_id_map);
+    assert_eq!(
+        restored.unconverted_ingest_files,
+        [ingest.get_table_creates()[0].id]
+    );
+    cs.sequence += 1;
+    assert!(restored.is_duplicated_change_set(&mut cs));
+}
+
+#[rstest::rstest]
+#[case::mapped(true)]
+#[case::missing(false)]
+fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
     let (engine, shard, schema, _) = setup_l2_gc(30, false, false);
     let (sst, blobs) = new_blob_sst_table_for_columnar(&engine, 30, 0, 50, 100, true);
     let mut levels = ColumnarLevels::new();
@@ -2590,9 +2660,28 @@ fn test_ingest_runner_converts_remapped_blob_values() {
     write_cf.set_level(LevelHandler::new(2, vec![sst]));
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
-    builder.set_blob_tbls(blobs);
+    if with_blob {
+        builder.set_blob_tbls(blobs);
+    } else {
+        shard.set_active(false);
+    }
     builder.set_columnar_levels(levels);
     shard.set_data(builder.build());
+    if !with_blob {
+        let mut reader = shard
+            .new_snap_access()
+            .new_columnar_mvcc_reader_without_pack_clean_read(30, &schema.columns, None, 150, None)
+            .unwrap()
+            .unwrap();
+        let mut block = Block::new(&schema);
+        let err = block_on(async {
+            reader.set_int_handle_range(0, Some(10)).await?;
+            reader.read_block(&mut block, 10).await
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("blob table not found"));
+        return;
+    }
     let check = |snap: SnapAccess| {
         let mut reader = snap
             .new_columnar_mvcc_reader(30, &schema.columns, None, 150, None)

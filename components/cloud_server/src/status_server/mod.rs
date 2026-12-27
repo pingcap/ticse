@@ -1641,6 +1641,38 @@ impl StatusServer {
                         ));
                     }
                 };
+                let outer_start = if query_pairs.contains_key("start_key") {
+                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
+                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
+                        Err(_) => {
+                            return Ok(make_response(
+                                StatusCode::BAD_REQUEST,
+                                "start_key is not a valid hex string",
+                            ));
+                        }
+                    }
+                } else {
+                    shard.outer_start.clone()
+                };
+                let outer_end = if query_pairs.contains_key("end_key") {
+                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
+                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
+                        Err(_) => {
+                            return Ok(make_response(
+                                StatusCode::BAD_REQUEST,
+                                "end_key is not a valid hex string",
+                            ));
+                        }
+                    }
+                } else {
+                    shard.outer_end.clone()
+                };
+                if snap_access.has_unbuilt_columnar_table(&outer_start, &outer_end) {
+                    return Ok(make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "retry after first columnar build".to_owned(),
+                    ));
+                }
                 // An old reader would ignore the pending ordinary SSTs and
                 // return an incomplete scan. Require explicit support before
                 // serving either a snapshot or a cache hit for this state.
@@ -1676,32 +1708,6 @@ impl StatusServer {
                         }
                     }
                 }
-                let outer_start = if query_pairs.contains_key("start_key") {
-                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "start_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_start.clone()
-                };
-                let outer_end = if query_pairs.contains_key("end_key") {
-                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "end_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_end.clone()
-                };
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     snap_access.clone(),
@@ -1724,11 +1730,20 @@ impl StatusServer {
                     Err(_) => SNAPSHOT_LOCK_CHECK_ERROR,
                 };
                 observe_snapshot_lock_check(lock_check_result, lock_check_start);
-                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
-                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
-                    delegate_resp.set_locked(lock_info);
-                    let body = delegate_resp.write_to_bytes().unwrap();
-                    return Ok(make_ok_response(body));
+                match lock_check_res {
+                    Ok(()) => {}
+                    Err(tikv::coprocessor::Error::Locked(lock_info)) => {
+                        observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
+                        delegate_resp.set_locked(lock_info);
+                        let body = delegate_resp.write_to_bytes().unwrap();
+                        return Ok(make_ok_response(body));
+                    }
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
                 }
                 if for_new_snapshot_cache && !pending {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
