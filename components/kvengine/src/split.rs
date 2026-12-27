@@ -205,6 +205,19 @@ impl Engine {
             let schema_file = old_data.schema_file.clone();
             let mut new_col_levels = ColumnarLevels::new();
             new_col_levels.unconverted_l0s = new_unconverted_l0s;
+            for &id in &old_data.col_levels.unconverted_ingest_files {
+                if new_cfs[WRITE_CF].levels.iter().any(|level| {
+                    level.get_table_by_id(id).is_some_and(|t| {
+                        crate::table_id::overlaps_records(
+                            t.data_bound(),
+                            new_shard.data_bound(),
+                            &columnar_table_ids,
+                        )
+                    })
+                }) {
+                    new_col_levels.unconverted_ingest_files.push(id);
+                }
+            }
             for col_level in &old_data.col_levels.levels {
                 let new_col_level = &mut new_col_levels.levels[col_level.level];
                 for col_file in &col_level.files {
@@ -443,7 +456,7 @@ impl Engine {
             ));
         }
 
-        if !old_data.col_levels.unconverted_l0s.is_empty() {
+        if old_data.has_pending_columnar_inputs() {
             warn!(
                 "{} prepare_merge denied, unconverted l0s : {:?}",
                 old_shard.tag(),
@@ -918,6 +931,7 @@ fn retain_columnar_and_vector(
     });
     if columnar_table_ids.is_empty() {
         col_levels.unconverted_l0s.clear();
+        col_levels.unconverted_ingest_files.clear();
     }
     vector_indexes.retain(|idx| columnar_table_ids.contains(&idx.table_id));
     let columnar_l0_ids: Vec<u64> = col_levels.levels[0]

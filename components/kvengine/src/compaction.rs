@@ -103,7 +103,7 @@ use crate::{
         sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
     },
-    table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
+    table_id::{is_bound_overlap_with_table_ids, overlaps_records},
     util::{
         append_fts_update, new_blob_create_pb, new_columnar_create_pb, new_table_create_pb,
         new_vector_index_file_pb, patch_remove_to_fts_update,
@@ -581,7 +581,9 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. Increase it when older compactors must reject new
 /// requests.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
+// v3 has the same row file encoding. Only v4 acknowledges the scanned SSTs.
+pub(crate) const BASE_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -655,7 +657,7 @@ pub struct CompactionRequest {
 
     pub compaction_tp: CompactionType,
     /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    /// Minimum worker version required for this request.
     pub compactor_version: u32,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
@@ -1482,6 +1484,9 @@ macro_rules! try_set_alloc_ids_for_request {
     };
 }
 
+// Reserve an independent slot for each source so continuous flushes and
+// small ingest requests can both make progress in FIFO order.
+const MAX_INGEST_FILES_PER_CONVERSION: usize = 32;
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
@@ -2780,6 +2785,9 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
+        if !data.col_levels.unconverted_ingest_files.is_empty() {
+            return None;
+        }
         if data.l0_tbls.is_empty() {
             info!("{} zero L0 tables", tag);
             return None;
@@ -2981,6 +2989,9 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
+        if !data.col_levels.unconverted_ingest_files.is_empty() {
+            return None;
+        }
         let scf = data.get_cf(cf as usize);
         let bottommost_level = scf.levels.last().unwrap().level;
         // A bottommost-level pick rewrites in place: there is no lower level, so
@@ -3336,7 +3347,7 @@ impl Engine {
         // We checked the unconverted_l0s in `refresh_compaction_priority`, but new l0s
         // may be added after the check. The compact is running in the background, so we
         // need to check it again.
-        if data.has_unconverted_l0s() {
+        if data.has_pending_columnar_inputs() {
             info!(
                 "{} trigger_major_compaction skipped due to unconverted_l0s {:?}",
                 shard.tag(),
@@ -3471,7 +3482,10 @@ impl Engine {
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("{} start remove columnar", tag);
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact(req).await.map(|mut cs| {
+            stamp_conversion(cs.mut_columnar_compaction(), &data);
+            cs
+        }))
     }
 
     pub(crate) async fn trigger_l0_to_columnar(
@@ -3480,13 +3494,18 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if data.col_levels.unconverted_l0s.is_empty() {
-            info!("{} no unconverted l0s to convert to columnar", tag);
+        if !data.has_pending_columnar_inputs() {
+            info!("{} no pending columnar inputs", tag);
             return None;
         }
         debug_assert!(!data.columnar_table_ids.is_empty());
 
-        let schema_file = shard.get_schema_file()?;
+        let schema_file = data.schema_file.as_ref()?;
+        if !data.col_levels.unconverted_ingest_files.is_empty() {
+            return self
+                .trigger_ingest_to_columnar(shard, &data, schema_file)
+                .await;
+        }
         let mut req = self.new_compact_request_with_shard(shard);
         let mut source_row_tables = vec![];
         let mut snap_version = SnapVersion::zero();
@@ -3500,7 +3519,7 @@ impl Engine {
         // After merge, the target shard persisted snap version may be greater than the
         // snap_version of the unconverted l0s. We should use the greater one to
         // guarantee the columnar l0 file version monotonically increasing.
-        snap_version = snap_version.max(data.fts_levels.l0_snap_version + 1);
+        snap_version = snap_version.max(data.next_columnar_version());
 
         let num_l0s = source_row_tables.len();
         // columnar_table_ids is sorted.
@@ -3524,7 +3543,146 @@ impl Engine {
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact(req).await.map(|mut cs| {
+            stamp_conversion(cs.mut_columnar_compaction(), &data);
+            cs
+        }))
+    }
+
+    /// Reuse the ordinary SST loader (including BlobRef remapping). The
+    /// columnar L0 decoder only understands multi-CF row L0 files.
+    async fn trigger_ingest_to_columnar(
+        &self,
+        shard: &Shard,
+        data: &ShardData,
+        schema: &SchemaFile,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let pending = &data.col_levels.unconverted_ingest_files;
+        let selected = &pending[..pending.len().min(MAX_INGEST_FILES_PER_CONVERSION)];
+        let inputs = match data.pending_ingest_tables(selected) {
+            Ok(inputs) => inputs,
+            Err(err) => return Some(Err(err)),
+        };
+        let table_ids = data.get_columnar_table_ids_in_schema();
+        if table_ids.is_empty() || table_ids.len() != data.columnar_table_ids.len() {
+            return None;
+        }
+        let mut req = self.new_compact_request_with_shard(shard);
+        let mut ln_tables = Vec::new();
+        let mut input_size = 0;
+        for tables in inputs.chunk_by(|a, b| a.0 == b.0) {
+            ln_tables.push((tables[0].0, tables.iter().map(|(_, t)| t.id()).collect()));
+            input_size += tables.iter().map(|(_, t)| t.size()).sum::<u64>();
+        }
+        let mut blob_tables = vec![];
+        for blob in data.blob_tbl_map.files.values() {
+            if inputs
+                .iter()
+                .any(|(_, t)| blob.overlap_bound(t.data_bound()))
+            {
+                blob_tables.push(blob.id());
+                input_size += blob.size();
+            }
+        }
+        let pending_l0s = &data.col_levels.unconverted_l0s;
+        let l0s = &pending_l0s[..pending_l0s.len().min(MAX_INGEST_FILES_PER_CONVERSION)];
+        let l0_tables: Vec<_> = l0s.iter().map(|t| t.id()).collect();
+        input_size += l0s.iter().map(|t| t.size()).sum::<u64>();
+        let snap_version = l0s
+            .iter()
+            .map(|t| t.snap_version())
+            .fold(data.next_columnar_version(), SnapVersion::max);
+        let options = self.opts.columnar_build_options;
+        let count = inputs.len() + blob_tables.len() + l0_tables.len();
+        let estimate = input_size as usize / options.max_columnar_table_size;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, count, estimate);
+        req.input_size = input_size;
+        let conversion = ColumnarMajorCompaction {
+            gc_safe_point: req.gc_safe_point,
+            l0_tables,
+            ln_tables,
+            blob_tables,
+            old_columnar_tables: vec![],
+            schema_file_id: schema.get_file_id(),
+            table_ids: (table_ids, vec![]),
+            columnar_config: options,
+            snap_version,
+            target_level: 0,
+            metrics_type: COMPACTION_TYPE_L0_TO_COLUMNAR.to_string(),
+        };
+        info!("{} convert ingested SSTs to columnar L0", shard.tag(); "inputs" => ?selected, "input_size" => input_size);
+        Some(
+            self.compact_ssts_to_columnar(shard, data, req, conversion)
+                .await,
+        )
+    }
+
+    async fn compact_ssts_to_columnar(
+        &self,
+        shard: &Shard,
+        data: &ShardData,
+        mut req: CompactionRequest,
+        conversion: ColumnarMajorCompaction,
+    ) -> Result<pb::ChangeSet> {
+        if !data.blob_tbl_map.id_map.is_empty() {
+            let blobs: HashSet<_> = conversion.blob_tables.iter().copied().collect();
+            req.blob_id_map = data
+                .blob_tbl_map
+                .id_map
+                .iter()
+                .filter(|(_, id)| blobs.contains(id))
+                .map(|(&reference, &physical)| (reference, physical))
+                .collect();
+        }
+        let inputs: Vec<_> = conversion
+            .ln_tables
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .collect();
+        if !inputs.is_empty() && req.compactor_version == BASE_COMPACTOR_VERSION {
+            // Older workers reject before writing any output. This allows
+            // the existing local fallback to reuse the reserved file IDs.
+            req.compactor_version = CURRENT_COMPACTOR_VERSION;
+        }
+        let l0s = conversion.l0_tables.clone();
+        let (added, removed) = conversion.table_ids.clone();
+        let target = conversion.target_level;
+        let version = conversion.snap_version.into_inner();
+        shard.record_max_used_gc_safe_point(conversion.gc_safe_point.into());
+        req.compaction_tp = CompactionType::ColumnarMajor(conversion);
+        let mut cs = self.comp_client.compact(req).await?;
+        if cs.shard_id != shard.id || cs.shard_ver != shard.ver || !cs.has_columnar_compaction() {
+            return Err(box_err!("{} unexpected conversion response", shard.tag()));
+        }
+        let result = cs.mut_columnar_compaction();
+        // Workers predating ordinary-SST conversion cannot acknowledge those
+        // inputs. Never infer consumption from a successful RPC alone.
+        if result.target_level != target
+            || result.snap_version != version
+            || result.row_l0s != l0s
+            || result.base_ssts != inputs
+            || result.columnar_table_ids != added
+            || result.columnar_table_ids_to_clear != removed
+            || (target == 0
+                && !result
+                    .get_columnar_change()
+                    .get_columnar_deletes()
+                    .is_empty())
+        {
+            return Err(box_err!(
+                "{} incomplete columnar conversion result",
+                shard.tag()
+            ));
+        }
+        if target == 0 {
+            // The request groups SSTs by level, while the persisted queue is FIFO.
+            result.converted_ingest_files =
+                data.col_levels.unconverted_ingest_files[..inputs.len()].to_vec();
+            result.base_ssts.clear();
+            result.columnar_table_ids.clear();
+        }
+        stamp_conversion(result, data);
+        Ok(cs)
     }
 
     pub(crate) async fn trigger_fts_create_l0(
@@ -4090,9 +4248,13 @@ impl Engine {
         table_ids: (Vec<i64>, Vec<i64>),
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (tables_to_add, tables_to_clear) = table_ids;
+        let (mut tables_to_add, tables_to_clear) = table_ids;
+        tables_to_add.sort_unstable();
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
+        if !data.col_levels.unconverted_ingest_files.is_empty() {
+            return None;
+        }
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
                 "{} trigger_columnar_major_compaction: disabled or no schema, skip",
@@ -4131,12 +4293,7 @@ impl Engine {
                 lh.tables
                     .iter()
                     .filter_map(|t| {
-                        let data_bound = t.data_bound();
-                        let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                        if tables_to_add
-                            .iter()
-                            .any(|&id| id >= min_table_id && id <= max_table_id)
-                        {
+                        if overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add) {
                             total_size += t.size();
                             Some(t.id())
                         } else {
@@ -4169,16 +4326,12 @@ impl Engine {
             .l0_tbls
             .iter()
             .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
+                overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add)
                     && !data.get_unconverted_l0s().contains(&t.id())
             })
             .collect::<Vec<_>>();
 
-        let mut snap_version = shard.get_columnar_l2_snap_version();
+        let mut snap_version = data.col_levels.l2_snap_version;
         let target_level = if !has_columnar_file_overlap {
             // If target_level is 2 and snap_version is 0, snap_version should be updated.
             if snap_version.is_zero() {
@@ -4192,18 +4345,16 @@ impl Engine {
         } else {
             1
         };
+        // Zero is reserved for clearing all columnar data.
+        if snap_version.is_zero() {
+            snap_version = data.next_columnar_version();
+        }
 
         let blob_tbls = data
             .blob_tbl_map
             .files
             .values()
-            .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-            })
+            .filter(|t| overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add))
             .collect::<Vec<_>>();
 
         total_size += l0_tbls.iter().map(|t| t.size()).sum::<u64>();
@@ -4220,16 +4371,6 @@ impl Engine {
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files
         );
-        if !data.blob_tbl_map.id_map.is_empty() {
-            let blob_ids: HashSet<_> = blob_tbls.iter().map(|t| t.id()).collect();
-            req.blob_id_map = data
-                .blob_tbl_map
-                .id_map
-                .iter()
-                .filter(|(_, id)| blob_ids.contains(id))
-                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
-                .collect();
-        }
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -4243,9 +4384,7 @@ impl Engine {
             target_level,
             metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
         };
-        shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.input_size = total_size;
-        req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
             "{} start columnar major compact from sst, num_ids: {}, input_size: {}",
             shard.tag(),
@@ -4253,7 +4392,10 @@ impl Engine {
             total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(
+            self.compact_ssts_to_columnar(shard, &data, req, major_compaction)
+                .await,
+        )
     }
 
     async fn trigger_columnar_major_compaction_from_col(
@@ -5210,7 +5352,7 @@ impl EngineCore {
             return;
         }
         let data = shard.get_data();
-        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_pending_columnar_inputs() {
             return;
         }
         let mut priority = shard.compaction_priority.write().unwrap();
@@ -5476,7 +5618,7 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
+    if !(BASE_COMPACTOR_VERSION..=CURRENT_COMPACTOR_VERSION).contains(&req.compactor_version) {
         return Err(CompactionNotRetryable(format!(
             "invalid compactor_version {}",
             req.compactor_version
@@ -7989,6 +8131,15 @@ async fn columnar_major_compact_for_clear_tables(
     Ok(table_changes)
 }
 
+fn stamp_conversion(result: &mut pb::ColumnarCompaction, data: &ShardData) {
+    let mut input = pb::SchemaMeta::new();
+    input.file_id = data.schema_file_id().unwrap_or_default();
+    input.version = data.schema_version;
+    input.restore_version = data.restore_version;
+    result.set_input_schema(input);
+    result.input_columnar_revision = data.col_levels.revision;
+}
+
 async fn columnar_major_compact(
     ctx: &CompactionCtx,
     major_compaction: &ColumnarMajorCompaction,
@@ -8058,6 +8209,12 @@ async fn columnar_major_compact(
             pb::TableChange::new()
         };
 
+    // Acknowledge only after every iterator and output upload completed.
+    ret.base_ssts = major_compaction
+        .ln_tables
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .collect();
     ret.converted_kv_bytes = stats.converted_kv_bytes;
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());

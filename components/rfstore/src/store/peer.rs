@@ -3530,7 +3530,7 @@ impl PreprocessRef<'_> {
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
             return;
         }
-        if !shard_meta.unconverted_l0s.is_empty() {
+        if shard_meta.has_pending_columnar_inputs() {
             // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!(
                 "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",

@@ -320,6 +320,14 @@ impl Engine {
                         })
                         .collect();
                     initial_flush.set_unconverted_l0s(unconverted_l0s);
+                    let levels = &flush.shard_data.col_levels;
+                    initial_flush.columnar_revision = levels.revision;
+                    initial_flush.unconverted_ingest_files = levels
+                        .unconverted_ingest_files
+                        .iter()
+                        .filter(|&&id| initial_flush.get_table_creates().iter().any(|t| t.id == id))
+                        .copied()
+                        .collect();
 
                     flush.shard_data.for_each_columnar_level(|cl| {
                         for col_file in cl.files.iter() {

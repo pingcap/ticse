@@ -301,7 +301,7 @@ pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
-const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
+pub(crate) const MAX_UNCONVERTED_FILE_COUNT: usize = 32;
 
 // WRITE CF has 3 levels (at most one overlapping SST each) plus overlapping
 // L0. Eight files covers that common case without letting an L0 pile monopolize
@@ -524,11 +524,18 @@ impl Shard {
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if prepare_sst {
+        if prepare_sst || !snap.unconverted_ingest_files.is_empty() {
+            let pending = (!prepare_sst).then(|| crate::meta::pending_snapshot_files(snap));
             for ln in snap.get_table_creates() {
+                if pending.as_ref().is_some_and(|ids| !ids.contains(&ln.id)) {
+                    continue;
+                }
                 ids.insert(ln.id, FileMeta::from_table(ln));
             }
             for blob in snap.get_blob_creates() {
+                if pending.as_ref().is_some_and(|ids| !ids.contains(&blob.id)) {
+                    continue;
+                }
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
@@ -585,6 +592,7 @@ impl Shard {
         let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
+            crate::meta::validate_pending_ingests(snap)?;
             crate::table::blobtable::validate_blob_id_map(
                 &snap.blob_id_map,
                 snap.get_blob_creates().iter().map(|b| b.id),
@@ -1837,7 +1845,7 @@ impl Shard {
     fn ready_to_manual_major_compaction(comp: MajorCompactionType, shard_data: &ShardData) -> bool {
         match comp {
             MajorCompactionType::Disable => false,
-            MajorCompactionType::Enable => !shard_data.has_unconverted_l0s(),
+            MajorCompactionType::Enable => !shard_data.has_pending_columnar_inputs(),
             MajorCompactionType::EnableColumnar => {
                 shard_data
                     .schema_file
@@ -1860,6 +1868,12 @@ impl Shard {
             return;
         }
 
+        // An outdated schema can temporarily suspend conversion. Keep both
+        // SSTs and their blobs pinned until schema refresh or columnar clear.
+        if !data.col_levels.unconverted_ingest_files.is_empty() {
+            *self.compaction_priority.write().unwrap() = None;
+            return;
+        }
         let pending_ops = self.pending_ops.read().unwrap();
         // Set manual major compact the higher priority than inplace compactions for
         // shard.
@@ -2004,7 +2018,7 @@ impl Shard {
         }
 
         // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if !data.col_levels.unconverted_l0s.is_empty() {
+        if data.has_pending_columnar_inputs() {
             debug_assert!(!data.columnar_table_ids.is_empty());
             let Some(schema_file) = data.schema_file.as_ref() else {
                 return Some(CompactionPriority::ColumnarClear);
@@ -2012,23 +2026,35 @@ impl Shard {
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == schema_file.get_version() {
-                if data.has_too_many_unconverted_l0s() {
+                if data.has_too_many_pending_inputs() {
                     ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
-                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                        "{} schema is outdated and has {} pending files, clear schema file and columnar files.",
                         self.tag(),
                         data.col_levels.unconverted_l0s.len()
+                            + data.col_levels.unconverted_ingest_files.len()
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 } else {
                     warn!(
-                        "{} schema is outdated and has {} unconverted L0 files, wait for schema update.",
+                        "{} schema is outdated and has {} pending files, wait for schema update.",
                         self.tag(),
                         data.col_levels.unconverted_l0s.len()
+                            + data.col_levels.unconverted_ingest_files.len()
                     );
                     // Do nothing, give it a chance to update schema file.
                     return None;
                 }
+            }
+            if !data.col_levels.unconverted_ingest_files.is_empty()
+                && data
+                    .columnar_table_ids
+                    .iter()
+                    .any(|&id| !schema_file.contains_columnar_table(id))
+            {
+                // A file is consumed for all built tables or none. Rebuild
+                // derived data when a DDL removes part of that coverage.
+                return Some(CompactionPriority::ColumnarClear);
             }
             fail::fail_point!("kvengine_l0_to_columnar", |_| None);
             return Some(CompactionPriority::L0ToColumnar);
@@ -2677,7 +2703,7 @@ impl Shard {
     /// `Options::blob_gc_garbage_ratio`. The score is the garbage ratio, so
     /// blob GC never outranks a size-triggered compaction.
     fn get_blob_gc_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.has_pending_columnar_inputs() {
             return None;
         }
         // After a split, the sibling shard shares the SSTs and blob tables
@@ -2777,7 +2803,7 @@ impl Shard {
         let data = self.get_data();
         let stats = data.lv2plus_gc_stats();
         let lv2plus_max_ts = stats.max_ts;
-        if lv2plus_max_ts > gc_safe_point || data.has_unconverted_l0s() {
+        if lv2plus_max_ts > gc_safe_point || data.has_pending_columnar_inputs() {
             return false;
         }
 
@@ -2900,7 +2926,7 @@ impl Shard {
 
     pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
         self.opt.enable_columnar_gc()
-            && !data.has_unconverted_l0s()
+            && !data.has_pending_columnar_inputs()
             && self
                 .can_gc_columnar_l2_files(data, gc_safe_point)
                 .is_some_and(|(rows, reclaimable)| {
@@ -2996,14 +3022,14 @@ impl Shard {
             || self.has_compaction_priority()
             || meta.ver != self.ver
             || !meta.schema.is_valid()
-            || !meta.unconverted_l0s.is_empty()
+            || meta.has_pending_columnar_inputs()
         {
             return false;
         }
         let data = self.get_data();
         let l2_ver = data.col_levels.l2_snap_version;
         if l2_ver.is_zero()
-            || data.has_unconverted_l0s()
+            || data.has_pending_columnar_inputs()
             || data.mem_tbls.iter().any(|t| t.get_cf(WRITE_CF).size() > 0)
             || data.columnar_table_ids.is_empty()
             || data
@@ -4665,6 +4691,20 @@ impl ShardDataCore {
         })
     }
 
+    /// Multiple bounded batches can share a persisted row snapshot. Each L0
+    /// must still be newer than earlier outputs and index watermarks.
+    pub(crate) fn next_columnar_version(&self) -> SnapVersion {
+        let latest = self
+            .get_columnar_snap_version()
+            .max(self.fts_levels.l0_snap_version);
+        self.vector_indexes
+            .get_all()
+            .iter()
+            .map(|idx| idx.snap_version())
+            .fold(latest, SnapVersion::max)
+            + 1
+    }
+
     pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {
         let mut max_version = SnapVersion::zero();
         for cl in self.col_levels.levels.iter() {
@@ -5006,6 +5046,32 @@ impl ShardDataCore {
         );
     }
 
+    pub(crate) fn has_pending_columnar_inputs(&self) -> bool {
+        self.has_unconverted_l0s() || !self.col_levels.unconverted_ingest_files.is_empty()
+    }
+
+    /// Resolve IDs against this snapshot, including files reopened on a tier
+    /// transition. A missing input must never turn into a successful short
+    /// read.
+    pub(crate) fn pending_ingest_tables(&self, ids: &[u64]) -> Result<Vec<(usize, SsTable)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut missing: HashSet<_> = ids.iter().copied().collect();
+        let mut inputs = Vec::with_capacity(ids.len());
+        for level in &self.get_cf(WRITE_CF).levels {
+            for table in level.tables.iter() {
+                if missing.remove(&table.id()) {
+                    inputs.push((level.level, table.clone()));
+                }
+            }
+        }
+        if inputs.len() != ids.len() {
+            return Err(box_err!("missing or duplicate pending SSTs {:?}", ids));
+        }
+        Ok(inputs)
+    }
+
     pub fn get_unconverted_l0s(&self) -> Vec<u64> {
         self.col_levels
             .unconverted_l0s
@@ -5018,8 +5084,9 @@ impl ShardDataCore {
         !self.col_levels.unconverted_l0s.is_empty()
     }
 
-    pub(crate) fn has_too_many_unconverted_l0s(&self) -> bool {
-        self.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS
+    pub(crate) fn has_too_many_pending_inputs(&self) -> bool {
+        self.col_levels.unconverted_l0s.len() + self.col_levels.unconverted_ingest_files.len()
+            > MAX_UNCONVERTED_FILE_COUNT
     }
 
     pub(crate) fn is_sync(&self) -> bool {

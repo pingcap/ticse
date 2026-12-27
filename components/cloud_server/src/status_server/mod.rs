@@ -1631,10 +1631,35 @@ impl StatusServer {
         let mut delegate_resp = DelegateResponse::default();
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
-                if !for_new_snapshot_cache {
+                let start = Instant::now_coarse();
+                let snap_access = match shard.try_new_snap_access() {
+                    Ok(snap_access) => snap_access,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            err.to_string(),
+                        ));
+                    }
+                };
+                // An old reader would ignore the pending ordinary SSTs and
+                // return an incomplete scan. Require explicit support before
+                // serving either a snapshot or a cache hit for this state.
+                let pending = snap_access.has_unconverted_ingest_files();
+                if pending
+                    && req
+                        .headers()
+                        .get("x-cse-unconverted-ingest-files")
+                        .is_none_or(|value| value != "1")
+                {
+                    return Ok(make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "retry after columnar ingest conversion".to_owned(),
+                    ));
+                }
+                if !for_new_snapshot_cache && !pending {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
-                        let server_meta_seq = shard.get_meta_sequence();
-                        let server_write_seq = shard.get_write_sequence();
+                        let server_meta_seq = snap_access.get_meta_seq();
+                        let server_write_seq = snap_access.get_write_sequence();
 
                         if client_meta_seq == server_meta_seq
                             && client_write_seq == server_write_seq
@@ -1651,16 +1676,6 @@ impl StatusServer {
                         }
                     }
                 }
-                let start = Instant::now_coarse();
-                let snap_access = match shard.try_new_snap_access() {
-                    Ok(snap_access) => snap_access,
-                    Err(err) => {
-                        return Ok(make_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            err.to_string(),
-                        ));
-                    }
-                };
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
                         Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
@@ -1715,7 +1730,7 @@ impl StatusServer {
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));
                 }
-                if for_new_snapshot_cache {
+                if for_new_snapshot_cache && !pending {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();

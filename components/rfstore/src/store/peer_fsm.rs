@@ -2113,10 +2113,11 @@ impl<'a> PeerMsgHandler<'a> {
             if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
                 // NOTE: source shard meta maybe stale, so we should also check unconverted_l0s
                 // after propose.
-                if !source_meta.unconverted_l0s.is_empty() {
+                if source_meta.has_pending_columnar_inputs() {
                     return Err(box_err!(
-                        "failed to merge source region with {} unconverted l0s",
+                        "failed to merge source region with {} unconverted files",
                         source_meta.unconverted_l0s.len()
+                            + source_meta.unconverted_ingest_files.len()
                     ));
                 }
             }
@@ -3319,7 +3320,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !shard_meta.schema.is_valid()
             && restore_version.is_none_or(|version| version == shard_meta.schema.restore_ver())
             && shard_meta.columnar_table_ids.is_empty()
-            && shard_meta.unconverted_l0s.is_empty()
+            && !shard_meta.has_pending_columnar_inputs()
             && shard_meta.columnar_l2_snap_version.is_zero()
             && shard_meta.vector_indexes.is_empty()
             && shard_meta.fts_indexes.is_empty()
@@ -4363,7 +4364,7 @@ impl<'a> PeerMsgHandler<'a> {
                 // If source region has unconverted l0s, wait for retry instead of returning
                 // error. These l0s may be compacted during merge. This avoids inconsistent
                 // rollback/commit decisions across peers.
-                if !source_meta.unconverted_l0s.is_empty() {
+                if source_meta.has_pending_columnar_inputs() {
                     let tag = self.peer.tag();
                     info!("{} fail to schedule merge: source region has unconverted l0s, retry", tag;
                         "target" => ?expect_region,

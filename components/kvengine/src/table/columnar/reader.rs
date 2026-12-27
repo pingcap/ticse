@@ -3752,6 +3752,7 @@ fn build_prefixed_row_merge_iter(
 pub(crate) struct RowMvccReader {
     row_reader: ColumnarRowTableReader,
     read_ts: u64,
+    range: crate::ShardRange,
 }
 
 impl RowMvccReader {
@@ -3762,6 +3763,7 @@ impl RowMvccReader {
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
         read_ts: u64,
+        range: crate::ShardRange,
     ) -> table::Result<Self> {
         let merge_iter = build_prefixed_row_merge_iter(schema.table_id, iters);
         Ok(Self {
@@ -3774,6 +3776,7 @@ impl RowMvccReader {
                 0,
             )?,
             read_ts,
+            range,
         })
     }
 }
@@ -3786,12 +3789,10 @@ impl ColumnarReader for RowMvccReader {
 
     async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
         let row_key = self.row_reader.build_row_key_from_handle_bytes(handle);
-        table::with_not_ready_retry(|| {
-            self.row_reader
-                .iter
-                .seek(InnerKey::from_inner_buf(&row_key))
-        })
-        .await?;
+        // After split both shards can reference the same physical SST.
+        let start = InnerKey::from_inner_buf(&row_key).max(self.range.inner_start());
+        let iter = &mut self.row_reader.iter;
+        table::with_not_ready_retry(|| iter.seek(start)).await?;
         Ok(())
     }
 
@@ -3822,6 +3823,9 @@ impl ColumnarReader for RowMvccReader {
             }
 
             let key = self.row_reader.iter.key();
+            if key >= self.range.inner_end() {
+                break;
+            }
             let value = self.row_reader.iter.value();
 
             self.row_reader.push_handle_from_key(block, key)?;
@@ -8071,6 +8075,7 @@ pub mod tests {
             false,
             None,
             500, // read_ts, latest version is visible
+            crate::ShardRange::new(&[], crate::GLOBAL_SHARD_END_KEY),
         )
         .unwrap();
         block_on(mvcc_reader.seek(&1_i64.to_le_bytes())).unwrap();

@@ -688,6 +688,11 @@ pub(crate) fn try_remote_dag_handler(
     let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
+    // Remote DAG workers can choose a columnar scan independently and have
+    // no capability negotiation for pending ingest SSTs. Use the local snapshot.
+    if snap.has_unconverted_ingest_files() {
+        return None;
+    }
     let worker_addr = remote_ctx
         .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;

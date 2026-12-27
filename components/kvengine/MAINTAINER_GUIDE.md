@@ -929,8 +929,9 @@ Why:
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
-- Ingest updates can adjust `columnar_table_ids` to force re-derivation
-  of columnar data for that table id.
+- For a built columnar table, ingest installs WRITE_CF L1+ SSTs and their
+  `unconverted_ingest_files` IDs together. Each ID covers every built table's
+  record interval inside the shard. Split children track their own intervals.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
   the shard version to invalidate earlier ChangeSets.
 
@@ -1332,13 +1333,22 @@ Why:
 - Columnar layout allows efficient scans and predicate pushdown;
 - Packs enable vectorized processing and compression efficiency.
 
-### 17.3 Unconverted L0 Tracking
+### 17.3 Pending Row Files
 
 - Shards track `unconverted_l0s` for row files not yet converted.
 - Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
   even if the schema file is temporarily cleared during schema refresh or
   non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
+- `L0ToColumnar` consumes up to 32 pending ordinary SSTs and 32 flushed
+  files together. A v4 worker acknowledges the ordinary SSTs scanned by
+  the existing Major loader. Incremental output goes to columnar L0.
+  Publication checks the schema, restore version and columnar revision,
+  and removes only acknowledged inputs. A first build queues ordinary SSTs
+  that arrived after its inputs were frozen.
+- Reads merge pending rows with the same snapshot's columnar data through
+  MVCC. Row compaction and blob GC must preserve the pending files until
+  publication. A merge source must drain both queues.
 - Columnar conversion validates row data against schema and will fail with
   `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
   to interpret the row correctly (for example, row contains `NULL` for a column

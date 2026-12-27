@@ -136,6 +136,30 @@ pub fn is_table_boundary_key(key: InnerKey<'_>) -> bool {
     key.len() == TABLE_PREFIX_KEY_LEN && decode_table_id(key.as_ref()).is_ok()
 }
 
+/// A file has a closed upper bound, a shard has an exclusive end. Intersect
+/// both with the physical record prefix, including all common/int handles.
+/// The successor of `_r` is `_s` regardless of the last handle or table ID.
+pub(crate) fn overlaps_records(file: DataBound<'_>, shard: DataBound<'_>, ids: &[i64]) -> bool {
+    if ids.is_empty() || !file.overlap_bound(shard) {
+        return false;
+    }
+    let start = file.lower_bound.max(shard.lower_bound);
+    let min_id = decode_table_id(start.as_ref()).unwrap_or(i64::MIN);
+    let first = ids.partition_point(|&id| id < min_id);
+    for &id in &ids[first..] {
+        let mut prefix = tidb_query_datatype::codec::table::encode_row_key_prefix(id);
+        let lower = InnerKey::from_inner_buf(&prefix);
+        if file.less_than_key(lower) || shard.less_than_key(lower) {
+            return false;
+        }
+        *prefix.last_mut().unwrap() += 1;
+        if start < InnerKey::from_inner_buf(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Get the table id of the ingest files changeset belongs to.
 ///
 /// All ssts in changeset should be belongs to the same table.

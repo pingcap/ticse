@@ -2079,6 +2079,7 @@ fn test_columnar_destroy_range() {
     let shard_id = wait_columnar_built(&kvengine, table_id);
     let compact_fp = "kvengine_l0_to_columnar";
     fail::cfg(compact_fp, "return").unwrap();
+    tikv_util::defer!(fail::remove(compact_fp));
     client.put_kv(
         500..1000,
         |i: usize| gen_row_key(keyspace_id, table_id, i),

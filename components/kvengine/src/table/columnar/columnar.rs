@@ -2512,6 +2512,8 @@ impl ColumnarLevel {
 #[derive(Clone)]
 pub(crate) struct ColumnarLevels {
     pub(crate) unconverted_l0s: Vec<L0Table>,
+    pub(crate) unconverted_ingest_files: Vec<u64>,
+    pub(crate) revision: u64,
     pub(crate) levels: Vec<ColumnarLevel>,
     pub(crate) l2_snap_version: SnapVersion,
 }
@@ -2520,6 +2522,8 @@ impl ColumnarLevels {
     pub(crate) fn new() -> Self {
         Self {
             unconverted_l0s: vec![],
+            unconverted_ingest_files: vec![],
+            revision: 0,
             levels: vec![
                 ColumnarLevel::new(0),
                 ColumnarLevel::new(1),

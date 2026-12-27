@@ -77,7 +77,7 @@ use crate::{
         txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
-    table_id::encode_table_prefix_key,
+    table_id::{encode_table_prefix_key, overlaps_records},
     txn_chunk_manager::TxnChunkManager,
     *,
 };
@@ -1440,6 +1440,8 @@ impl SnapAccessCore {
             // FIXME: Overlap check
             snap.mut_blob_creates().push(v.to_blob_create());
         }
+        let pending = &self.data.col_levels.unconverted_ingest_files;
+        snap.columnar_revision = self.data.col_levels.revision;
         self.data.for_each_level(|cf, lh| {
             if write_cf_only && cf != WRITE_CF {
                 return false;
@@ -1465,6 +1467,14 @@ impl SnapAccessCore {
             }
             false
         });
+        if !pending.is_empty() {
+            let selected: HashSet<_> = snap.get_table_creates().iter().map(|t| t.id).collect();
+            snap.unconverted_ingest_files = pending
+                .iter()
+                .filter(|id| selected.contains(id))
+                .copied()
+                .collect();
+        }
         self.data.for_each_columnar_level(|cl| {
             for col_file in cl.files.iter() {
                 count += 1;
@@ -1496,6 +1506,9 @@ impl SnapAccessCore {
         });
         if let Some(schema_file) = &self.data.schema_file {
             snap.set_schema_meta(schema_file.to_schema_meta());
+        }
+        if self.data.restore_version != 0 {
+            snap.mut_schema_meta().restore_version = self.data.restore_version;
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version.into_inner());
@@ -2263,6 +2276,11 @@ impl SnapAccessCore {
         self.read_columnar && self.data.columnar_table_ids.contains(&table_id)
     }
 
+    /// Older columnar readers cannot merge ordinary SSTs into their MVCC view.
+    pub fn has_unconverted_ingest_files(&self) -> bool {
+        !self.data.col_levels.unconverted_ingest_files.is_empty()
+    }
+
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
         if !self.can_read_columnar_table(table_id) {
             return None;
@@ -2656,6 +2674,18 @@ impl SnapAccessCore {
                 iters.push(l0_write.new_iterator(false, true));
             }
         }
+        for (_, table) in self
+            .data
+            .pending_ingest_tables(&self.data.col_levels.unconverted_ingest_files)?
+        {
+            if overlaps_records(
+                table.data_bound(),
+                self.data.data_bound(),
+                &[schema.table_id],
+            ) {
+                iters.push(table.new_iterator(false, true));
+            }
+        }
         if iters.is_empty() {
             return Ok(vec![]);
         }
@@ -2669,6 +2699,7 @@ impl SnapAccessCore {
             false, // match the row reader behavior in the normal columnar read path
             self.encryption_key.clone(),
             read_ts,
+            self.data.range.clone(),
         )?;
         Ok(vec![Box::new(row_reader)])
     }
@@ -2827,6 +2858,11 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Err(Error::Other(
                 format!("fts query: columnar reads are disabled for table {table_id}").into(),
+            ));
+        }
+        if self.has_unconverted_ingest_files() {
+            return Err(Error::Other(
+                "fts query: retry after ingest conversion".into(),
             ));
         }
         let index_id = query_info.get_index_id();
@@ -3132,8 +3168,8 @@ impl SnapAccessCore {
 
     // Filter the columnar table ids that are not empty.
     // `table_ids` is the list of table ids to filter.
-    // Returns the list of columnar table ids that are not empty. If the table_id is
-    // not in the snapshot, it will be filtered out.
+    // A missing baseline inside the shard is a retry, since the table may
+    // have row data that has yet to be included in its first build.
     // NOTE: The caller should guarantee that table_ids is sorted.
     pub fn filter_columnar_table_ids_not_empty(
         &self,
@@ -3149,10 +3185,38 @@ impl SnapAccessCore {
             .cloned()
             .collect::<HashSet<_>>();
         let mut filtered_table_ids = HashSet::new();
+        let pending = self
+            .data
+            .pending_ingest_tables(&self.data.col_levels.unconverted_ingest_files)
+            .map_err(|err| table::Error::Other(err.to_string()))?;
         let mut iter = self.new_memtable_unconverted_l0_iterator();
         let mut delta_data_table_id = table_ids[0];
         for &table_id in table_ids {
-            if !columnar_table_ids.contains(&table_id) {
+            let shard = self.data.data_bound();
+            if !columnar_table_ids.contains(&table_id)
+                && !overlaps_records(shard, shard, &[table_id])
+            {
+                continue;
+            }
+            if !columnar_table_ids.contains(&table_id)
+                || !self.read_columnar
+                || !self
+                    .data
+                    .schema_file
+                    .as_ref()
+                    .is_some_and(|s| s.contains_columnar_table(table_id))
+            {
+                return Err(table::Error::Other(format!(
+                    "columnar table {table_id} is not ready"
+                )));
+            }
+            // IA SSTs can require asynchronous reads. Bounds are sufficient
+            // to keep a possibly non-empty table for the actual MVCC scan.
+            if pending
+                .iter()
+                .any(|(_, t)| overlaps_records(t.data_bound(), shard, &[table_id]))
+            {
+                filtered_table_ids.insert(table_id);
                 continue;
             }
 
@@ -3160,8 +3224,7 @@ impl SnapAccessCore {
             if table_id >= delta_data_table_id {
                 // Check data exists in the snapshot delta data.
                 let table_key_prefix = encode_table_prefix_key(table_id);
-                iter.seek(table_key_prefix.as_ref())
-                    .expect("read table iterator");
+                iter.seek(table_key_prefix.as_ref())?;
                 if iter.valid() {
                     let key = iter.key();
                     delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);

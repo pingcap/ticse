@@ -54,6 +54,10 @@ struct TestCluster {
 
 /// Setup a basic test cluster
 fn setup_test_cluster(test_name: &str) -> TestCluster {
+    setup_cluster(test_name, false)
+}
+
+fn setup_cluster(test_name: &str, columnar: bool) -> TestCluster {
     let base_dir = tempfile::Builder::new()
         .prefix(test_name)
         .tempdir()
@@ -80,6 +84,8 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
     let nodes: Vec<_> = (0..NODES_SIZE).map(|_| alloc_node_id()).collect();
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
+        conf.kvengine.build_columnar = columnar;
+        conf.kvengine.read_columnar = columnar;
     })
     .pd_server_cnt(1)
     .tikv_worker_cnt(1)
@@ -469,6 +475,173 @@ fn test_ingest_without_overlap() {
         levels_files[2].is_empty(),
         "L2 should be empty (no overlap, no compaction triggered)"
     );
+}
+
+#[test]
+fn test_pending_ingest_snapshot_and_leader_transfer() {
+    use std::sync::Mutex;
+
+    use bytes::Buf;
+    use kvengine::{dfs, table::schema_file::build_schema_file};
+    use test_cloud_server::{
+        must_wait,
+        util::{TableSchemaOptions, broadcast_schema_file_request, build_schemas},
+    };
+    use tidb_query_datatype::expr::EvalContext;
+
+    use crate::columnar::{gen_row_key, gen_row_val};
+
+    let ctx = setup_cluster("pending-ingest", true);
+    let cluster = &ctx.cluster;
+    let dfs = cluster.get_dfs().unwrap();
+    let runtime = dfs.get_runtime();
+    let table_id = 30;
+    let schemas = build_schemas(&[TableSchemaOptions {
+        table_id,
+        with_columns: true,
+        ..Default::default()
+    }]);
+    let file = build_schema_file(KEYSPACE_ID, 10, schemas.clone(), 0);
+    let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+    runtime
+        .block_on(dfs.create(100, file.into(), opts))
+        .unwrap();
+    let pd = cluster.get_pd_client();
+    let key = |i| gen_row_key(KEYSPACE_ID, table_id, i);
+    let splits = test_cloud_server::util::get_table_split_keys(KEYSPACE_ID, &[table_id]);
+    runtime
+        .block_on(pd.split_regions_with_retry(splits, Duration::from_secs(10)))
+        .unwrap();
+    cluster.wait_region_replicated(&key(0), NODES_SIZE);
+    let probe = tikv_util::codec::bytes::encode_bytes(&key(0));
+    let region = pd.get_region(&probe).unwrap();
+    let leader = cluster.leader_of_region(region.id).unwrap();
+    let node = *ctx
+        .nodes
+        .iter()
+        .find(|&&node| cluster.get_store_id(node) == leader.store_id)
+        .unwrap();
+    let engine = cluster.get_kvengine(node);
+    let shard = engine.get_shard(region.id).unwrap();
+    let stores = pd.get_all_stores(true).unwrap();
+    must_wait(
+        || {
+            runtime.block_on(broadcast_schema_file_request(
+                &stores,
+                KEYSPACE_ID,
+                100,
+                Duration::from_secs(2),
+            ));
+            shard.get_columnar_table_ids().contains(&table_id)
+        },
+        15,
+        || "empty columnar baseline".to_owned(),
+    );
+
+    // Suspend leader-only background work while Raft keeps applying ingests.
+    engine.set_shard_active(region.id, false);
+    let eval = Mutex::new(EvalContext::default());
+    let widths = [1, 2, 8, 32];
+    let rows = widths.iter().sum::<usize>() * 10;
+    let data: Vec<_> = (0..rows).map(|i| (key(i), gen_row_val(&eval, i))).collect();
+    let files: Vec<_> = data
+        .chunks(10)
+        .map(|rows| write_sst(cluster, rows, 200))
+        .collect();
+    let ingest_url = format!(
+        "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
+        cluster.status_addr(node),
+        pd.get_cluster_id().unwrap(),
+        region.id,
+        shard.ver
+    );
+    let mut requests = files.iter().map(|file| {
+        Request::post(&ingest_url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!(file).to_string()))
+            .unwrap()
+    });
+    runtime.block_on(async {
+        let client = Client::new();
+        for width in widths {
+            let batch = requests.by_ref().take(width).map(|req| client.request(req));
+            for response in futures::future::join_all(batch).await {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            }
+        }
+    });
+    ingest_sst(cluster, &[node], &files[0], &probe);
+    verify_data(&mut cluster.new_client(), &data);
+    let snap = shard.new_snap_access();
+    assert!(snap.has_unconverted_ingest_files());
+    let check = |snap: &kvengine::SnapAccess| {
+        let mut reader = snap
+            .new_columnar_mvcc_reader(table_id, &schemas[0].columns, None, 300, None)
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(reader.set_int_handle_range(0, None))
+            .unwrap();
+        let rows = runtime.block_on(reader.read_all());
+        assert_eq!(rows.length(), data.len());
+        for i in 0..rows.length() {
+            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(
+                rows.get_columns()[0].get_not_null_value(i).get_i64_le(),
+                i as i64
+            );
+            assert_eq!(rows.get_version_buf().get_version(i), 200);
+        }
+    };
+    check(&snap);
+    // The exact current cache tuple still requires pending file coverage.
+    let url = format!(
+        "http://{}/kvengine/snapshot/{}?shard_ver={}&meta_seq={}&write_seq={}",
+        cluster.status_addr(node),
+        region.id,
+        shard.ver,
+        snap.get_meta_seq(),
+        snap.get_write_sequence()
+    );
+    for ts in [u64::MAX, 300] {
+        let uri = format!("{url}&start_ts={ts}");
+        let send = |req: http::request::Builder| {
+            runtime
+                .block_on(Client::new().request(req.body(Body::empty()).unwrap()))
+                .unwrap()
+        };
+        assert_eq!(
+            send(Request::get(&uri)).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let response = send(Request::get(&uri).header("x-cse-unconverted-ingest-files", "1"));
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = runtime
+            .block_on(hyper::body::to_bytes(response.into_body()))
+            .unwrap();
+        let resp: kvproto::coprocessor::DelegateResponse =
+            protobuf::parse_from_bytes(&body).unwrap();
+        let cs: kvenginepb::ChangeSet = protobuf::parse_from_bytes(resp.get_snapshot()).unwrap();
+        assert_eq!(
+            cs.get_snapshot().unconverted_ingest_files.len(),
+            files.len()
+        );
+    }
+
+    // The next leader must discover and drain both batches on its own.
+    let next = region
+        .get_peers()
+        .iter()
+        .find(|p| p.store_id != leader.store_id)
+        .unwrap();
+    cluster.transfer_leader(region.id, next.clone());
+    must_wait(
+        || !shard.new_snap_access().has_unconverted_ingest_files(),
+        15,
+        || "new leader failed to drain pending SSTs".to_owned(),
+    );
+    check(&shard.new_snap_access());
+    check(&snap);
 }
 
 /// Test "Compact on Ingest Overlap" workflow when ingest would go to L0.

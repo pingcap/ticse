@@ -461,6 +461,7 @@ impl EngineCore {
         snap: &kvenginepb::Snapshot,
         ids: &mut HashMap<u64, FileMeta>,
     ) -> Result<()> {
+        crate::meta::validate_pending_ingests(snap)?;
         crate::table::blobtable::validate_blob_id_map(
             &snap.blob_id_map,
             snap.get_blob_creates().iter().map(|b| b.id),

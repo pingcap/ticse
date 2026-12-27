@@ -11,7 +11,7 @@ use kvengine::{
     Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
     collect_snap_lock_txn_file_refs,
     table::{
-        SnapVersion,
+        BoundedDataSet, SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
 };
@@ -425,6 +425,20 @@ fn recover_change_set(
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+            // A rejected entry can be newer than the last persisted metadata
+            // change. Reapply the same ingest checks after file-ID dedup.
+            if cs.has_ingest_files() {
+                let ingest = cs.get_ingest_files();
+                if meta.check_overlap_for_ingest(ingest).is_some()
+                    || (kvengine::is_legacy_ingest(ingest).is_none()
+                        && ingest
+                            .get_table_creates()
+                            .iter()
+                            .any(|file| !meta.range.contains_bound(file.data_bound())))
+                {
+                    return Ok(cs);
+                }
+            }
             // We don't have a background region worker now, should do it
             // synchronously.
             let cs1 = ctx.engine.prepare_change_set(

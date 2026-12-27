@@ -1313,6 +1313,9 @@ can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
 Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+A snapshot with pending ingest SSTs bypasses both cache-hit paths. Readers
+that merge these SSTs into columnar scans advertise `x-cse-unconverted-ingest-files: 1`.
+Other readers receive HTTP 503 until conversion finishes.
 Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
 `DelegateResponse`. Other Raft errors use a non-success status with a bare
 `errorpb::Error` so older clients stop before decoding a snapshot payload.
