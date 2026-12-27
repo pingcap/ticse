@@ -84,8 +84,10 @@ impl<T> Queue<T> {
     }
 }
 
-const SENDER_COUNT_BASE: usize = 1 << 1;
 const RECEIVER_COUNT_BASE: usize = 1;
+/// The last sender is gone, but its drop still uses the queue.
+const CLOSING: usize = 1 << 1;
+const SENDER_COUNT_BASE: usize = 1 << 2;
 
 pub struct Sender<T> {
     queue: *mut Queue<T>,
@@ -126,13 +128,25 @@ impl<T> Drop for Sender<T> {
     #[inline]
     fn drop(&mut self) {
         let queue = unsafe { &*self.queue };
+        const LAST: usize = SENDER_COUNT_BASE | RECEIVER_COUNT_BASE;
         let previous = queue
             .liveness
-            .fetch_sub(SENDER_COUNT_BASE, Ordering::Release);
-        if previous == SENDER_COUNT_BASE | RECEIVER_COUNT_BASE {
-            // The last sender is dropped, we need to wake up the receiver.
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |liveness| {
+                Some(match liveness {
+                    LAST => CLOSING | RECEIVER_COUNT_BASE,
+                    _ => liveness - SENDER_COUNT_BASE,
+                })
+            })
+            .unwrap();
+        let unused = if previous == LAST {
+            // The last sender is dropped, we need to wake up the receiver. Without
+            // `CLOSING` the receiver could free the queue meanwhile.
             queue.waker.wake();
-        } else if previous == SENDER_COUNT_BASE {
+            queue.liveness.fetch_sub(CLOSING, Ordering::Release) == CLOSING
+        } else {
+            previous == SENDER_COUNT_BASE
+        };
+        if unused {
             atomic::fence(Ordering::Acquire);
             drop(unsafe { Box::from_raw(self.queue) });
         }
@@ -160,7 +174,7 @@ impl<T: Send> Stream for Receiver<T> {
         if let Some(t) = queue.queue.pop_front() {
             return Poll::Ready(Some(t));
         }
-        if queue.liveness.load(Ordering::Acquire) & !RECEIVER_COUNT_BASE != 0 {
+        if queue.liveness.load(Ordering::Acquire) >= SENDER_COUNT_BASE {
             return Poll::Pending;
         }
         Poll::Ready(None)
@@ -174,7 +188,7 @@ impl<T: Send> Receiver<T> {
         if let Some(t) = queue.queue.pop_front() {
             return Ok(t);
         }
-        if queue.liveness.load(Ordering::Acquire) & !RECEIVER_COUNT_BASE != 0 {
+        if queue.liveness.load(Ordering::Acquire) >= SENDER_COUNT_BASE {
             return Err(TryRecvError::Empty);
         }
         Err(TryRecvError::Disconnected)
@@ -316,6 +330,34 @@ mod tests {
     use tokio::runtime::{Builder, Runtime};
 
     use super::*;
+
+    /// Drops both ends at once, over and over. If the receiver freed the queue
+    /// while the sender still woke it, the wake would hit other data, here
+    /// likely the next queue.
+    #[test]
+    fn test_drop_both_ends_at_once() {
+        const ROUNDS: usize = 200_000;
+        let (to_dropper, senders) = mpsc::sync_channel::<Sender<Arc<()>>>(0);
+        let dropper = thread::spawn(move || {
+            for sender in senders {
+                drop(sender);
+            }
+        });
+        let item = Arc::new(());
+        for i in 0..ROUNDS {
+            let (tx, rx) = unbounded(WakePolicy::Immediately);
+            tx.send(item.clone()).unwrap();
+            to_dropper.send(tx).unwrap();
+            for _ in 0..i % 64 {
+                std::hint::spin_loop();
+            }
+            drop(rx);
+        }
+        drop(to_dropper);
+        dropper.join().unwrap();
+        // Every queue was freed, with what it held.
+        assert_eq!(Arc::strong_count(&item), 1);
+    }
 
     fn spawn_and_wait<S: Stream + Send + 'static>(
         rx_builder: impl FnOnce() -> S,
