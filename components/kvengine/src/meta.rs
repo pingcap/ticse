@@ -283,8 +283,21 @@ impl ShardMeta {
             meta.add_file(col.get_id(), FileMeta::from_columnar_table(col));
         }
         if cs.has_parent() {
-            let parent_meta = Box::new(Self::new(engine_id, cs.get_parent()));
-            meta.parent = Some(parent_meta);
+            let mut parent = Box::new(Self::new(engine_id, cs.get_parent()));
+            // Earlier splits pruned the parent's WRITE_CF SSTs but serialized
+            // their IDs. Only repair a pruned parent of a strictly smaller range.
+            if !parent.unconverted_ingest_files.is_empty()
+                && parent.ver < meta.ver
+                && parent.range != meta.range
+                && parent.range.outer_start <= meta.range.outer_start
+                && (parent.range.outer_end.is_empty()
+                    || (!meta.range.outer_end.is_empty()
+                        && meta.range.outer_end <= parent.range.outer_end))
+                && parent.files.values().all(FileMeta::is_split_parent_file)
+            {
+                parent.unconverted_ingest_files.clear();
+            }
+            meta.parent = Some(parent);
         }
         if snap.has_schema_meta() {
             meta.schema = SchemaFileMeta::from_snapshot(snap);
@@ -1489,11 +1502,10 @@ impl ShardMeta {
         let new_ver = old.ver + new_shards_len as u64 - 1;
 
         let mut parent = old.clone();
-        // We only need lock CF files to recover the mem-table.
-        // remove other files to reduce memory usage and rfengine manifest file size.
-        parent.files.retain(|_, fm| {
-            (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
-        });
+        // Parent replay only needs lock data. Children inherit pending
+        // WRITE_CF SSTs from the original shard within their own bounds.
+        parent.files.retain(|_, fm| fm.is_split_parent_file());
+        parent.unconverted_ingest_files.clear();
         parent.vector_indexes.clear();
         parent.blob_id_map.clear();
 
@@ -2084,8 +2096,12 @@ impl ShardMeta {
             }
         }
         if let Some(hint) = sst_range_hint {
-            snap.unconverted_ingest_files
-                .retain(|id| self.files[id].data_bound().overlap_bound(hint));
+            // Preserve missing references for validation by the snapshot loader.
+            snap.unconverted_ingest_files.retain(|id| {
+                self.files
+                    .get(id)
+                    .is_none_or(|file| file.overlap_bound(hint))
+            });
         }
         if let Some(retained_l0s) = retained_l0s {
             snap.mut_unconverted_l0s()
@@ -2738,6 +2754,10 @@ impl FileMeta {
 
     pub fn has_locks(&self) -> bool {
         self.level == 0 || self.cf == LOCK_CF as i8
+    }
+
+    fn is_split_parent_file(&self) -> bool {
+        self.is_sst_file() && self.has_locks()
     }
 
     pub fn is_schema_file(&self) -> bool {
@@ -3984,7 +4004,7 @@ mod tests {
         meta.apply_change_set(&cs);
         cs.sequence += 1;
         assert!(meta.is_duplicated_change_set(&mut cs));
-        let meta = ShardMeta::new(1, &meta.to_change_set());
+        let mut meta = ShardMeta::new(1, &meta.to_change_set());
         assert_eq!(meta.unconverted_ingest_files, [10, 11]);
         let mut rewrite = pb::Compaction {
             level: 2,
@@ -3995,6 +4015,14 @@ mod tests {
 
         // File 10 includes the first key of the right child. Both children
         // own it and applying TrimOverBound on the right cannot affect the left.
+        let l0 =
+            crate::util::new_l0_create_pb(13, encode_row_key(70, 0), encode_row_key(70, 99), 512);
+        meta.add_file(l0.id, FileMeta::from_l0_table(&l0));
+        meta.unconverted_l0s.push(l0.id);
+        let mut lock = file(14, 0, 99);
+        lock.cf = LOCK_CF as i32;
+        lock.level = 1;
+        meta.add_file(lock.id, FileMeta::from_table(&lock));
         let mut split = pb::Split::new();
         split.mut_keys().push(outer_row_key(1, 70, 50));
         for id in [21, 20] {
@@ -4007,6 +4035,50 @@ mod tests {
         children.sort_by_key(|m| m.range.outer_start.clone());
         assert_eq!(children[0].unconverted_ingest_files, [10]);
         assert_eq!(children[1].unconverted_ingest_files, [10, 11]);
+
+        // Before initial flush the children persist a copy of the parent for
+        // lock recovery. Only the children own the pending WRITE_CF files.
+        for child in &children {
+            let snapshots = |m: &ShardMeta| {
+                [
+                    m.to_change_set(),
+                    m.to_change_set_with_sst_range_hint(
+                        &child.range.outer_start,
+                        &child.range.outer_end,
+                    ),
+                ]
+            };
+            let mut saved: pb::ChangeSet = protobuf::parse_from_bytes(&child.marshal()).unwrap();
+            assert!(saved.has_parent());
+            let parent = saved.get_parent().get_snapshot();
+            assert!(parent.unconverted_ingest_files.is_empty());
+            assert_eq!(parent.get_table_creates(), std::slice::from_ref(&lock));
+            assert_eq!(parent.unconverted_l0s, [l0.id]);
+            validate_pending_ingests(saved.get_snapshot()).unwrap();
+
+            // Earlier writers kept both IDs on the pruned parent, even on
+            // the left where file 11 is entirely outside the child's range.
+            saved.mut_parent().mut_snapshot().unconverted_ingest_files =
+                meta.unconverted_ingest_files.clone();
+            for cs in snapshots(&ShardMeta::new(1, &saved)) {
+                let parent = cs.get_parent().get_snapshot();
+                validate_pending_ingests(parent).unwrap();
+                assert_eq!(parent.unconverted_l0s, [l0.id]);
+                assert_eq!(parent.get_l0_creates()[0].id, l0.id);
+                validate_pending_ingests(cs.get_snapshot()).unwrap();
+                assert_eq!(
+                    cs.get_snapshot().unconverted_ingest_files,
+                    child.unconverted_ingest_files
+                );
+            }
+
+            // A dangling live reference must still fail snapshot preparation.
+            saved.mut_snapshot().clear_table_creates();
+            for cs in snapshots(&ShardMeta::new(1, &saved)) {
+                assert!(validate_pending_ingests(cs.get_snapshot()).is_err());
+            }
+        }
+
         let mut trim = new_change_set(children[1].id, children[1].ver);
         trim.sequence = 6;
         let changes = trim.mut_trim_over_bound();
