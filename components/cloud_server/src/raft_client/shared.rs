@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Sends Raft messages over the trial's HTTP/2 executors instead of grpcio.
+//! Sends Raft messages from the shared workers instead of over grpcio.
 
 use std::{
     collections::HashMap,
@@ -35,25 +35,35 @@ use tokio::sync::{oneshot, watch};
 use tonic::client::Grpc;
 
 use super::{BatchMessageBuffer, Buffer, Outbox};
-use crate::service::{TrialDialer, TrialPackedRequests, TrialPacking, TrialWire, TrialWorker};
+use crate::service::shared::{Dialer, PackedRequests, Packing, Wire, Worker};
 
-/// Follows which executor sends Raft messages now.
-pub(super) type Route = watch::Receiver<Option<TrialWorker>>;
+/// Follows which workers send Raft messages now.
+pub(super) type Route = watch::Receiver<Option<Worker>>;
 
-/// Which executor sends Raft messages, and where other stores' trial listeners
-/// are. No executor means grpcio.
-pub(crate) struct RaftTrial {
-    /// Trial port by store port, all on this host.
+/// Which workers send Raft messages. None means grpcio.
+pub(crate) struct RaftRoute {
+    /// Other listeners to use, by store port, all on this host.
     peers: HashMap<u16, u16>,
-    worker: watch::Sender<Option<TrialWorker>>,
+    worker: watch::Sender<Option<Worker>>,
 }
 
-impl RaftTrial {
+impl RaftRoute {
+    pub(crate) fn new() -> io::Result<Arc<Self>> {
+        #[cfg(feature = "goruntime-trial")]
+        let peers = Self::peers_from_env()?;
+        #[cfg(not(feature = "goruntime-trial"))]
+        let peers = HashMap::new();
+        Ok(Arc::new(Self {
+            peers,
+            worker: watch::channel(None).0,
+        }))
+    }
+
     /// Reads "store port:trial port" pairs separated by commas.
-    pub(crate) fn from_env() -> io::Result<Arc<Self>> {
+    #[cfg(feature = "goruntime-trial")]
+    fn peers_from_env() -> io::Result<HashMap<u16, u16>> {
         let raw = std::env::var("CSE_RAFT_TRIAL_PEERS").unwrap_or_default();
-        let peers = raw
-            .split(',')
+        raw.split(',')
             .filter(|pair| !pair.is_empty())
             .map(|pair| {
                 let (store, trial) = pair.split_once(':')?;
@@ -65,15 +75,11 @@ impl RaftTrial {
                     io::ErrorKind::InvalidInput,
                     "CSE_RAFT_TRIAL_PEERS must be STORE_PORT:TRIAL_PORT,...",
                 )
-            })?;
-        Ok(Arc::new(Self {
-            peers,
-            worker: watch::channel(None).0,
-        }))
+            })
     }
 
-    /// Moves every connection to this executor. Each store reconnects.
-    pub(crate) fn send_with(&self, worker: Option<TrialWorker>) {
+    /// Moves every connection to these workers. Each store reconnects.
+    pub(crate) fn send_with(&self, worker: Option<Worker>) {
         self.worker.send_replace(worker);
     }
 
@@ -81,9 +87,8 @@ impl RaftTrial {
         self.worker.subscribe()
     }
 
-    /// Where to send this store's messages. A store without a known trial
-    /// listener gets them at its own address.
-    pub(super) fn listener(&self, store: &str, worker: &TrialWorker) -> String {
+    /// Where to send this store's messages.
+    pub(super) fn listener(&self, store: &str, worker: &Worker) -> String {
         let trial = store.rsplit_once(':').and_then(|(host, port)| {
             let port = self.peers.get(&port.parse().ok()?)?;
             Some(format!("{host}:{}", port + worker.is_goruntime() as u16))
@@ -100,9 +105,9 @@ pub(super) enum End {
 
 pub(super) struct Link {
     pub addr: String,
-    pub dialer: TrialDialer,
+    pub dialer: Dialer,
     pub connect_timeout: Duration,
-    pub packing: Option<TrialPacking>,
+    pub packing: Option<Packing>,
 }
 
 impl Link {
@@ -113,11 +118,11 @@ impl Link {
         let (tx, rx) = oneshot::channel();
         let (_alive, dropped) = oneshot::channel();
         let batches = batches(outbox, dropped);
-        self.dialer.worker.clone().execute(async move {
+        self.dialer.clone().execute(async move {
             let _ = tx.send(self.stream(batches).await);
         });
         rx.await
-            .unwrap_or_else(|_| End::Unreachable("the trial stopped".into()))
+            .unwrap_or_else(|_| End::Unreachable("the workers stopped".into()))
     }
 
     async fn stream(self, batches: impl Stream<Item = BatchRaftMessage> + Send + 'static) -> End {
@@ -135,7 +140,7 @@ impl Link {
             Ok(origin) => origin,
             Err(e) => return End::Unreachable(e.to_string()),
         };
-        let requests = TrialPackedRequests {
+        let requests = PackedRequests {
             requests,
             packing: self.packing,
         };
@@ -147,7 +152,7 @@ impl Link {
             .client_streaming(
                 tonic::Request::new(batches),
                 PathAndQuery::from_static("/tikvpb.Tikv/BatchRaft"),
-                TrialWire::<Done, BatchRaftMessage>(PhantomData),
+                Wire::<Done, BatchRaftMessage>(PhantomData),
             )
             .await;
         End::Disconnected(match reply {

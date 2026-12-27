@@ -8,7 +8,7 @@ use std::{
     net::{AddrParseError, IpAddr, SocketAddr},
     result,
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,7 +48,6 @@ use tikv::{
     tikv_build_version,
 };
 use tikv_util::{
-    Either,
     codec::Error as CodecError,
     config::VersionTrack,
     sys::thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
@@ -63,7 +62,14 @@ use super::{
     raft_client::{ConnectionBuilder, RaftClient},
     transport::ServerTransport,
 };
-use crate::{RaftKv, service::KvService};
+use crate::{
+    RaftKv,
+    raft_client::shared::RaftRoute,
+    service::{
+        KvService,
+        shared::{Home, SharedWorkers},
+    },
+};
 
 const LOAD_STATISTICS_SLOTS: usize = 4;
 const LOAD_STATISTICS_INTERVAL: Duration = Duration::from_millis(100);
@@ -146,13 +152,14 @@ pub type Result<T> = result::Result<T, Error>;
 /// It hosts various internal components, including gRPC, the raftstore router
 /// and a snapshot worker.
 pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> {
-    #[cfg(feature = "goruntime-trial")]
-    trial: Option<crate::service::Trial>,
+    /// What clients connect to instead of `grpc_server`, if there is any.
+    shared_workers: Option<SharedWorkers>,
     env: Arc<Environment>,
-    /// A GrpcServer builder or a GrpcServer.
+    /// Becomes `grpc_server` when it is bound.
     ///
     /// If the listening port is configured, the server will be started lazily.
-    builder_or_server: Option<Either<ServerBuilder, GrpcServer>>,
+    builder: Option<ServerBuilder>,
+    grpc_server: Arc<Mutex<Option<GrpcServer>>>,
     grpc_mem_quota: ResourceQuota,
     local_addr: SocketAddr,
     // Transport.
@@ -239,14 +246,22 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             rpc_worker_runtime_config.clone(),
         );
 
-        #[cfg(feature = "goruntime-trial")]
-        let raft_trial = crate::raft_client::trial::RaftTrial::from_env()?;
-        #[cfg(feature = "goruntime-trial")]
-        let trial = crate::service::Trial::prepare(
+        let grpc_server = Arc::new(Mutex::new(None));
+        let home = match cfg.value().shared_worker_count {
+            // Shared workers may still run for a comparison.
+            0 if !cfg.value().advertise_addr.is_empty() => {
+                Home::Address(cfg.value().advertise_addr.clone())
+            }
+            0 => Home::Address(cfg.value().addr.clone()),
+            _ => Home::Inside(grpc_server.clone()),
+        };
+        let raft_route = RaftRoute::new()?;
+        let shared_workers = SharedWorkers::prepare(
             &kv_service,
             &cfg.value(),
             security_mgr,
-            raft_trial.clone(),
+            raft_route.clone(),
+            home,
         )?;
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
         let ip = format!("{}", addr.ip());
@@ -288,8 +303,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             sb = kv_service
                 .register_services(sb)
                 .register_service(create_health(health_controller.get_grpc_health_service()));
-            sb = security_mgr.bind(sb, &ip, addr.port());
-            Either::Left(sb)
+            // Clients connect to the shared workers instead, if there are any. They
+            // check certificates and pass on what only this server has.
+            if cfg.value().shared_worker_count == 0 {
+                sb = security_mgr.bind(sb, &ip, addr.port());
+            }
+            sb
         };
 
         let conn_builder = ConnectionBuilder::new(
@@ -300,16 +319,16 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             raft_router.clone(),
             grpc_thread_load.clone(),
         );
-        #[cfg(feature = "goruntime-trial")]
-        let conn_builder = conn_builder.with_trial(trial.is_some().then_some(raft_trial));
+        let conn_builder =
+            conn_builder.with_shared_workers(shared_workers.is_some().then_some(raft_route));
         let raft_client = RaftClient::new(conn_builder);
         let trans = ServerTransport::new(raft_client);
 
         let svr = Server {
             env: Arc::clone(&env),
-            #[cfg(feature = "goruntime-trial")]
-            trial,
-            builder_or_server: Some(builder),
+            shared_workers,
+            builder: Some(builder),
+            grpc_server,
             grpc_mem_quota: mem_quota,
             local_addr: addr,
             trans,
@@ -357,15 +376,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
     /// Register a gRPC service.
     /// Register after starting, it fails and returns the service.
     pub fn register_service(&mut self, svc: grpcio::Service) -> Option<grpcio::Service> {
-        match self.builder_or_server.take() {
-            Some(Either::Left(mut builder)) => {
-                builder = builder.register_service(svc);
-                self.builder_or_server = Some(Either::Left(builder));
+        match self.builder.take() {
+            Some(builder) => {
+                self.builder = Some(builder.register_service(svc));
                 None
-            }
-            Some(server) => {
-                self.builder_or_server = Some(server);
-                Some(svc)
             }
             None => Some(svc),
         }
@@ -378,12 +392,17 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     /// Build gRPC server and bind to address.
     pub fn build_and_bind(&mut self) -> Result<SocketAddr> {
-        let sb = self.builder_or_server.take().unwrap().left().unwrap();
-        let server = sb.build()?;
-        let (host, port) = server.bind_addrs().next().unwrap();
-        let addr = SocketAddr::new(IpAddr::from_str(host)?, port);
+        let server = self.builder.take().unwrap().build()?;
+        let shared = self.shared_workers.as_ref();
+        let addr = match shared.and_then(|workers| workers.listening_addr()) {
+            Some(addr) => addr,
+            None => {
+                let (host, port) = server.bind_addrs().next().unwrap();
+                SocketAddr::new(IpAddr::from_str(host)?, port)
+            }
+        };
         self.local_addr = addr;
-        self.builder_or_server = Some(Either::Right(server));
+        *self.grpc_server.lock().unwrap() = Some(server);
         Ok(addr)
     }
 
@@ -394,10 +413,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         _cfg: Arc<VersionTrack<Config>>,
         _security_mgr: Arc<SecurityManager>,
     ) -> Result<()> {
-        let mut grpc_server = self.builder_or_server.take().unwrap().right().unwrap();
         info!("listening on addr"; "addr" => &self.local_addr);
-        grpc_server.start();
-        self.builder_or_server = Some(Either::Right(grpc_server));
+        self.grpc_server.lock().unwrap().as_mut().unwrap().start();
 
         let mut grpc_load_stats = {
             let tl = Arc::clone(&self.grpc_thread_load);
@@ -426,9 +443,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 option_env!("TIKV_BUILD_GIT_HASH").unwrap_or("None"),
             ])
             .set(startup_ts as i64);
-        #[cfg(feature = "goruntime-trial")]
-        if let Some(trial) = self.trial.as_mut() {
-            trial.start();
+        if let Some(workers) = self.shared_workers.as_mut() {
+            workers.start();
         }
         self.health_controller.set_is_serving(true);
 
@@ -438,9 +454,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     /// Stops the TiKV server.
     pub fn stop(&mut self) -> Result<()> {
-        #[cfg(feature = "goruntime-trial")]
-        drop(self.trial.take());
-        if let Some(Either::Right(mut server)) = self.builder_or_server.take() {
+        drop(self.shared_workers.take());
+        if let Some(mut server) = self.grpc_server.lock().unwrap().take() {
             server.shutdown();
         }
         if let Some(pool) = self.stats_pool.take() {

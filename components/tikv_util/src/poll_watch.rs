@@ -40,6 +40,8 @@ use crate::{
 pub enum Work {
     /// Client connections and Raft messages from other stores.
     Network,
+    /// Connections that only pass requests on to another server.
+    Forward,
     /// What the unified read pool does on its own threads.
     Read,
     /// What the scheduler's worker pool does on its own threads.
@@ -48,8 +50,9 @@ pub enum Work {
     RaftLoop,
 }
 
-pub const WORKS: [Work; 5] = [
+pub const WORKS: [Work; 6] = [
     Work::Network,
+    Work::Forward,
     Work::Read,
     Work::Command,
     Work::Apply,
@@ -60,6 +63,7 @@ impl Work {
     pub fn name(self) -> &'static str {
         match self {
             Work::Network => "network",
+            Work::Forward => "forward",
             Work::Read => "pool_read",
             Work::Command => "scheduler_command",
             Work::Apply => "apply",
@@ -70,7 +74,7 @@ impl Work {
     /// The name of the threads that do this work when it has its own.
     pub fn own_threads(self) -> &'static str {
         match self {
-            Work::Network => GRPC_SERVER_THREAD,
+            Work::Network | Work::Forward => GRPC_SERVER_THREAD,
             Work::Read => UNIFIED_READ_POOL_THREAD,
             Work::Command => "sched-worker",
             Work::Apply => "apply",

@@ -279,7 +279,7 @@ impl TikvServer {
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(config.server.grpc_concurrency)
+                .cq_count(config.server.grpcio_threads())
                 .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());

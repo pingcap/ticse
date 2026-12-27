@@ -2822,6 +2822,15 @@ impl TikvConfig {
                     .into(),
             );
         }
+        if self.server.shared_worker_count > 0
+            && !(self.storage.use_separated_scheduler_pool && self.storage.scheduler_use_tokio)
+        {
+            return Err(
+                "shared workers need storage.use-separated-scheduler-pool and \
+                storage.scheduler-use-tokio"
+                    .into(),
+            );
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -5707,6 +5716,17 @@ mod tests {
             cfg.memory_usage_limit.unwrap(),
             ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
         );
+    }
+
+    #[test]
+    fn test_validate_shared_workers() {
+        let mut cfg = TikvConfig::default();
+        assert_eq!(cfg.server.grpcio_threads(), cfg.server.grpc_concurrency);
+        cfg.server.shared_worker_count = 4;
+        cfg.validate().unwrap();
+        assert_eq!(cfg.server.grpcio_threads(), 1);
+        cfg.storage.scheduler_use_tokio = false;
+        cfg.validate().unwrap_err();
     }
 
     #[test]

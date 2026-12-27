@@ -68,6 +68,7 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
+    rpc_peer::client_peer,
     time::{Instant, nanos_to_secs},
     worker::Scheduler,
 };
@@ -148,7 +149,7 @@ impl std::fmt::Display for CallerInfo<'_> {
         // to the caller description without changing the log consumers.
         f.write_str("{peer:")?;
         match self {
-            CallerInfo::Rpc(ctx) => write!(f, "{:?}", ctx.peer())?,
+            CallerInfo::Rpc(ctx) => write!(f, "{:?}", client_peer(ctx))?,
             CallerInfo::Resolved(peer) => write!(f, "{:?}", peer)?,
         }
         f.write_str("}")
@@ -602,7 +603,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let txn_protocol_admission = self.txn_protocol_admission.clone();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
@@ -619,7 +620,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
                 let request_ids = req.take_request_ids();
                 let requests: Vec<_> = req.take_requests().into();
                 #[cfg(feature = "goruntime-trial")]
-                trial::count("grpcio", &requests);
+                shared::count("grpcio", &requests);
                 let queue = storage.get_readpool_queue_per_worker();
                 let mut batcher = batch_builder.build(queue, request_ids.len());
                 GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
@@ -972,8 +973,7 @@ macro_rules! set_total_time {
     };
 }
 
-#[cfg(feature = "goruntime-trial")]
-pub(crate) mod trial;
+pub(crate) mod shared;
 
 fn receive_batch_raft<T: RaftStoreRouter>(
     ch: &T,
@@ -1123,7 +1123,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, ctx.peer(), req, &self.txn_protocol_admission);
+        let future = future_copr(
+            &self.copr,
+            client_peer(&ctx),
+            req,
+            &self.txn_protocol_admission,
+        );
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -1291,7 +1296,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     ) {
         forward_unary!(self.proxy, split_region, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let split = future_split_region(&self.ch, ctx.peer(), req);
+        let split = future_split_region(&self.ch, client_peer(&ctx), req);
         let task = async move {
             let resp = split.await?;
             sink.success(resp).await?;
@@ -1429,7 +1434,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             return;
         };
         let begin_instant = Instant::now();
-        let addr = ctx.peer();
+        let addr = client_peer(&ctx);
         let ts = request.get_ts();
         let leaders = request.take_regions().into();
         let (cb, resp) = paired_future_callback();

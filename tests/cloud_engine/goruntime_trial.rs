@@ -38,7 +38,6 @@ use kvproto::{
     tikvpb::{BatchCommandsRequest, BatchCommandsRequestRequest, TikvClient},
 };
 use pd_client::PdClient;
-use security::SecurityManager;
 use test_cloud_server::{ServerCluster, try_wait};
 use tikv::{
     config::TikvConfig,
@@ -52,7 +51,10 @@ use tikv_util::{
     sys::thread::{THREAD_NAME_HASHMAP, process_id, thread_stat},
 };
 
-use crate::{alloc_node_id, alloc_node_id_vec, i_to_val, new_destroy_range_req};
+use crate::{
+    alloc_node_id, alloc_node_id_vec, i_to_val, new_destroy_range_req,
+    shared_workers::{connect_tls, use_tls},
+};
 
 fn trial_key(i: usize) -> Vec<u8> {
     format!("x123key_{:03}", i).into_bytes()
@@ -104,21 +106,6 @@ fn connect(addr: &str) -> Channel {
 
 fn free_port_pair() -> u16 {
     free_port_pairs(1)[0]
-}
-
-/// Uses the test certificate, whose name is "tikv-server".
-fn use_tls(conf: &mut TikvConfig, allowed_cn: &str) {
-    let tls = test_util::new_security_cfg(None);
-    conf.security.ca_path = tls.ca_path;
-    conf.security.cert_path = tls.cert_path;
-    conf.security.key_path = tls.key_path;
-    conf.security.cert_allowed_cn = std::iter::once(allowed_cn.to_owned()).collect();
-}
-
-fn connect_tls(addr: &str) -> Channel {
-    let security = SecurityManager::new(&test_util::new_security_cfg(None)).unwrap();
-    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
-    security.connect(ChannelBuilder::new(env), addr)
 }
 
 /// The first ports of `n` pairs that don't overlap.

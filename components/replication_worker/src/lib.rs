@@ -78,6 +78,7 @@ use tikv_util::{
     debug, error, info,
     memory::MemoryQuota,
     metrics::{ServerIsBusyType, new_server_is_busy},
+    rpc_peer::client_peer,
     warn,
 };
 use txn_types::{LockType, TimeStamp};
@@ -773,7 +774,7 @@ impl ReplicationService {
         let conn_id = ConnId::new();
         let (event_sink, mut event_drain) =
             cdc::channel(conn_id, CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let conn = Conn::new(conn_id, event_sink, peer);
 
         if let Err(status) = self.scheduler.send(CdcMsg::OpenConn(conn)).map_err(|e| {
@@ -795,7 +796,7 @@ impl ReplicationService {
             future::ready(ret)
         });
 
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let scheduler = self.scheduler.clone();
         ctx.spawn(async move {
             let res = recv_req.await;
@@ -813,7 +814,7 @@ impl ReplicationService {
             }
         });
 
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let scheduler = self.scheduler.clone();
 
         ctx.spawn(async move {

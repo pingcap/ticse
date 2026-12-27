@@ -64,7 +64,7 @@ fn pool_type_of_work(work: Work) -> ThreadPoolType {
     match work {
         Work::Read => ThreadPoolType::UnifiedRead,
         Work::Command => ThreadPoolType::Scheduler,
-        Work::Network | Work::Apply | Work::RaftLoop => ThreadPoolType::Unknown,
+        Work::Network | Work::Forward | Work::Apply | Work::RaftLoop => ThreadPoolType::Unknown,
     }
 }
 

@@ -66,6 +66,7 @@ pub mod mpsc;
 pub mod poll_watch;
 pub mod retry;
 pub mod rolling_retriever;
+pub mod rpc_peer;
 pub mod semaphore;
 pub mod shared_cpu;
 pub mod store;

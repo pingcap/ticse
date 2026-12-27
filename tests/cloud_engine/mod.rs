@@ -50,6 +50,7 @@ mod rfengine_online_config;
 mod rfstore;
 mod rpc_worker;
 mod scheduler_keyspace_fairness;
+mod shared_workers;
 mod small_keyspace_memory;
 mod split;
 mod status_server;

@@ -38,13 +38,15 @@ use tikv::server::{self, Config, StoreAddrResolver, load_statistics::ThreadLoadP
 use tikv_util::{
     config::{Tracker, VersionTrack},
     lru::LruCache,
+    poll_watch::Work,
     time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use yatp::{ThreadPool, task::future::TaskCell};
 
-#[cfg(feature = "goruntime-trial")]
-pub(crate) mod trial;
+use crate::service::shared::{Dialer, Packing};
+
+pub(crate) mod shared;
 
 static CONN_ID: AtomicI32 = AtomicI32::new(0);
 
@@ -520,8 +522,7 @@ pub struct ConnectionBuilder<S, R> {
     resolver: S,
     router: R,
     loads: Arc<ThreadLoadPool>,
-    #[cfg(feature = "goruntime-trial")]
-    trial: Option<Arc<trial::RaftTrial>>,
+    shared: Option<Arc<shared::RaftRoute>>,
 }
 
 impl<S, R> ConnectionBuilder<S, R> {
@@ -540,14 +541,12 @@ impl<S, R> ConnectionBuilder<S, R> {
             resolver,
             router,
             loads,
-            #[cfg(feature = "goruntime-trial")]
-            trial: None,
+            shared: None,
         }
     }
 
-    #[cfg(feature = "goruntime-trial")]
-    pub(crate) fn with_trial(mut self, trial: Option<Arc<trial::RaftTrial>>) -> Self {
-        self.trial = trial;
+    pub(crate) fn with_shared_workers(mut self, shared: Option<Arc<shared::RaftRoute>>) -> Self {
+        self.shared = shared;
         self
     }
 }
@@ -558,8 +557,7 @@ struct StreamBackEnd<S, R> {
     store_id: u64,
     queue: Arc<Queue>,
     builder: ConnectionBuilder<S, R>,
-    #[cfg(feature = "goruntime-trial")]
-    route: Option<trial::Route>,
+    route: Option<shared::Route>,
 }
 
 impl<S, R> StreamBackEnd<S, R>
@@ -642,10 +640,8 @@ where
         &self,
         call: impl Future<Output = ()> + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
-        #[cfg(feature = "goruntime-trial")]
         let route = self.route.clone();
         async move {
-            #[cfg(feature = "goruntime-trial")]
             if let Some(mut route) = route {
                 tokio::select! {
                     () = call => {},
@@ -665,17 +661,16 @@ where
         }
     }
 
-    /// Prepares to send over the trial's executor, if one is chosen now.
-    #[cfg(feature = "goruntime-trial")]
-    fn trial_link(&mut self, addr: &str) -> Option<trial::Link> {
-        let trial = self.builder.trial.as_ref()?;
+    /// Prepares to send from the shared workers, if they are to do it now.
+    fn shared_link(&mut self, addr: &str) -> Option<shared::Link> {
+        let shared = self.builder.shared.as_ref()?;
         let worker = self.route.as_mut()?.borrow_and_update().clone()?;
         let cfg = self.builder.cfg.value();
-        Some(trial::Link {
-            addr: trial.listener(addr, &worker),
-            dialer: crate::service::TrialDialer::new(worker, &self.builder.security_mgr, &cfg),
+        Some(shared::Link {
+            addr: shared.listener(addr, &worker),
+            dialer: Dialer::new(worker, Work::Network, &self.builder.security_mgr, &cfg),
             connect_timeout: cfg.raft_client_max_backoff.0,
-            packing: crate::service::TrialPacking::of_raft_messages(&cfg),
+            packing: Packing::of_raft_messages(&cfg),
         })
     }
 
@@ -769,10 +764,7 @@ async fn maybe_backoff(backoff: Duration, last_wake_time: &mut Option<Instant>) 
 ///
 /// Every failure during the process should trigger retry automatically.
 async fn start<S, R>(
-    #[cfg_attr(not(feature = "goruntime-trial"), allow(unused_mut))] mut back_end: StreamBackEnd<
-        S,
-        R,
-    >,
+    mut back_end: StreamBackEnd<S, R>,
     conn_id: usize,
     pool: Arc<Mutex<ConnectionPool>>,
 ) where
@@ -809,8 +801,7 @@ async fn start<S, R>(
             }
         };
 
-        #[cfg(feature = "goruntime-trial")]
-        if let Some(link) = back_end.trial_link(&addr) {
+        if let Some(link) = back_end.shared_link(&addr) {
             let outbox = back_end.outbox(BatchMessageBuffer::new(
                 &back_end.builder.cfg,
                 back_end.builder.loads.clone(),
@@ -818,17 +809,17 @@ async fn start<S, R>(
             let end = tokio::select! {
                 end = link.run(outbox) => end,
                 _ = back_end.route.as_mut().unwrap().changed() => {
-                    trial::End::Disconnected("moved to another executor".into())
+                    shared::End::Disconnected("moved to other threads".into())
                 }
             };
             addr_channel = None;
             match end {
-                trial::End::Unreachable(err) => {
-                    error!("raft trial can't connect"; "store_id" => back_end.store_id, "addr" => &addr, "err" => err);
+                shared::End::Unreachable(err) => {
+                    error!("raft client can't connect"; "store_id" => back_end.store_id, "addr" => &addr, "err" => err);
                     back_end.unreachable(&mut first_time);
                 }
-                trial::End::Disconnected(err) => {
-                    info!("raft trial stream ended"; "store_id" => back_end.store_id, "err" => err);
+                shared::End::Disconnected(err) => {
+                    info!("raft stream ended"; "store_id" => back_end.store_id, "err" => err);
                     back_end.disconnected(&addr);
                     first_time = false;
                 }
@@ -989,8 +980,7 @@ where
                         store_id,
                         queue: queue.clone(),
                         builder: self.builder.clone(),
-                        #[cfg(feature = "goruntime-trial")]
-                        route: self.builder.trial.as_ref().map(|trial| trial.watch()),
+                        route: self.builder.shared.as_ref().map(|shared| shared.watch()),
                     };
                     self.future_pool
                         .spawn(start(back_end, conn_id, self.pool.clone()));

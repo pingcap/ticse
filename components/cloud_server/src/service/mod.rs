@@ -7,11 +7,7 @@ mod kv;
 mod sst_service;
 
 pub use kv::Service as KvService;
-#[cfg(feature = "goruntime-trial")]
-pub(crate) use kv::trial::{
-    Dialer as TrialDialer, PackedRequests as TrialPackedRequests, Packing as TrialPacking, Trial,
-    Wire as TrialWire, Worker as TrialWorker,
-};
+pub(crate) use kv::shared;
 pub use sst_service::ImportSstService;
 
 pub use self::diagnostics::Service as DiagnosticsService;

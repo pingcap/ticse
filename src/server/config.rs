@@ -403,6 +403,13 @@ pub struct Config {
     pub grpc_gzip_compression_level: usize,
     #[online_config(skip)]
     pub grpc_min_message_size_to_compress: usize,
+    /// How many threads serve requests all the way: connections, reads,
+    /// commands, the Raft loop and apply. 0 gives each of these threads of its
+    /// own.
+    /// With shared workers, `grpc_concurrency` and `rpc_worker` have no effect
+    /// on TiDB's requests.
+    #[online_config(skip)]
+    pub shared_worker_count: usize,
     #[online_config(skip)]
     pub grpc_concurrency: usize,
     #[online_config(skip)]
@@ -547,6 +554,7 @@ impl Default for Config {
             raft_client_grpc_compression_type: GrpcCompressionType::None,
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
+            shared_worker_count: 0,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
             grpc_raft_conn_num: *DEFAULT_GRPC_RAFT_CONN_NUM,
@@ -595,6 +603,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// How many threads grpcio gets. With shared workers it has little left to
+    /// do.
+    pub fn grpcio_threads(&self) -> usize {
+        match self.shared_worker_count {
+            0 => self.grpc_concurrency,
+            _ => 1,
+        }
+    }
+
     #[inline]
     pub fn heavy_load_wait_duration(&self) -> Duration {
         self.heavy_load_wait_duration

@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local-only comparison of client RPCs on two HTTP/2 executors.
-//! The normal grpcio listener remains responsible for cluster setup and other
-//! TiKV work.
+//! Serves requests from the socket to the engine on one set of threads.
+//!
+//! The listener here has the methods that TiDB calls often. The other methods
+//! go to the store's grpcio server over a private connection.
 
 use std::{
     convert::Infallible,
-    future::{Future, poll_fn},
+    future::Future,
     io,
     marker::PhantomData,
-    net::Ipv4Addr,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
@@ -32,7 +33,7 @@ use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use bytes::{Buf, BufMut};
 use futures::{Stream, future::BoxFuture};
 use grpcio_health::proto::{HealthCheckRequest, HealthCheckResponse};
-use hyper::{Body, Request, Response, rt::Executor, server::conn::Http, service::service_fn};
+use hyper::{Body, Request, Response, server::conn::Http, service::service_fn};
 use kvengine::table::file::defer_local_reads;
 use kvproto::{
     kvrpcpb::{
@@ -45,6 +46,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use security::{RpcAcceptor, SecurityManager};
+#[cfg(feature = "goruntime-trial")]
 use tidb_goruntime::proc;
 use tikv::{
     server::{
@@ -60,7 +62,8 @@ use tikv::{
 };
 use tikv_util::{
     poll_watch::{Work, watch},
-    sys::thread::StdThreadBuildWrapper,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    thread_group::{self, GroupProperties},
     time::Instant,
 };
 use tokio::{
@@ -81,16 +84,18 @@ use self::{
     conn_task::{ConnTask, Streams},
     forward::Forwarder,
 };
+#[cfg(feature = "goruntime-trial")]
+use super::batch_commands_request;
 use super::{
     BatchReceiver, BatcherBuilder, CallerInfo, Endpoint, GRPC_MSG_MAX_BATCH_BYTES,
     GRPC_MSG_MAX_BATCH_SIZE, GRPC_MSG_NOTIFY_SIZE, GRPC_REQ_BATCH_COMMANDS_SIZE,
     GRPC_RESP_BATCH_COMMANDS_SIZE, HealthController, HealthFeedbackAttacher, MeasuredBatchResponse,
-    RaftStoreRouter, ThreadLoadPool, WakePolicy, batch_commands_request, future_batch_get,
-    future_get, future_mvcc_get_by_key, future_split_region, future_unsafe_destroy_range,
+    RaftStoreRouter, ThreadLoadPool, WakePolicy, future_batch_get, future_get,
+    future_mvcc_get_by_key, future_split_region, future_unsafe_destroy_range,
     handle_batch_commands_request, handle_measures_for_batch_commands, receive_batch_raft,
     unbounded,
 };
-use crate::{RaftKv, raft_client::trial::RaftTrial};
+use crate::{RaftKv, raft_client::shared::RaftRoute};
 
 mod compress;
 mod conn_task;
@@ -100,8 +105,10 @@ mod forward;
 pub(crate) use self::{
     compress::{PackedRequests, Packing},
     dial::Dialer,
+    forward::Home,
 };
 
+#[cfg(feature = "goruntime-trial")]
 lazy_static::lazy_static! {
     static ref TRIAL_REQUESTS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
         "cse_trial_commands_total", "Local trial RPCs by listener and type", &["listener", "kind"]
@@ -111,6 +118,17 @@ lazy_static::lazy_static! {
 /// How long a client may take to finish its TLS handshake, as in grpcio.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The same as the apply pool's threads and the read pool's by default.
+const STACK_SIZE: usize = 10 << 20;
+
+/// Counts what a listener or pool got, for comparisons.
+#[cfg_attr(not(feature = "goruntime-trial"), allow(unused_variables))]
+fn count_one(listener: &str, kind: &str) {
+    #[cfg(feature = "goruntime-trial")]
+    TRIAL_REQUESTS.with_label_values(&[listener, kind]).inc();
+}
+
+#[cfg(feature = "goruntime-trial")]
 pub(super) fn count(listener: &str, requests: &[batch_commands_request::Request]) {
     use batch_commands_request::request::Cmd;
     TRIAL_REQUESTS
@@ -159,6 +177,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
         let storage = self.0.storage.lock().unwrap().clone();
         let extra = self.0.extra.lock().unwrap().clone();
+        #[cfg(feature = "goruntime-trial")]
         let listener = self.0.listener;
         let peer = self.0.peer.clone();
         let admission = self.0.admission.clone();
@@ -185,7 +204,10 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
                         sender.take();
                         break;
                     }
-                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                    Poll::Ready(Some(Err(e))) => {
+                        // As grpcio ends a stream that it can't read.
+                        return Poll::Ready(Some(Err(Status::cancelled(e.message()))));
+                    }
                     Poll::Ready(Some(Ok(mut req))) => {
                         let ids = req.take_request_ids();
                         let requests: Vec<_> = req.take_requests().into();
@@ -194,6 +216,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
                                 "batch length mismatch",
                             ))));
                         }
+                        #[cfg(feature = "goruntime-trial")]
                         count(listener, &requests);
                         GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
                         let mut batcher =
@@ -253,7 +276,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
         Box::pin(async move {
             while let Some(batch) = input.message().await? {
                 if let Err(e) = receive_batch_raft(&router, store, batch) {
-                    error!("dispatch raft msg from the trial to raftstore fail"; "err" => ?e);
+                    error!("dispatch raft msg to raftstore fail"; "err" => ?e);
                     return Err(Status::unknown(format!("{e:?}")));
                 }
             }
@@ -285,7 +308,7 @@ impl<I: Message, O: Message> Decoder for Wire<I, O> {
         let data = src.copy_to_bytes(src.remaining());
         protobuf::parse_from_bytes(&data)
             .map(Some)
-            .map_err(|_| Status::invalid_argument("invalid protobuf"))
+            .map_err(|e| Status::internal(format!("Failed to deserialize request message: {e:?}")))
     }
 }
 
@@ -330,7 +353,10 @@ macro_rules! read_method {
                     &self.0.admission,
                 );
                 Box::pin(async move {
-                    let resp = pending.await.map_err(|_| Status::internal("read failed"))?;
+                    let resp = pending.await.map_err(|_| {
+                        GRPC_MSG_FAIL_COUNTER.$metric.inc();
+                        Status::internal("read failed")
+                    })?;
                     let elapsed = begin.saturating_elapsed();
                     set_total_time!(resp, elapsed, $detail);
                     GRPC_MSG_HISTOGRAM_STATIC
@@ -472,9 +498,7 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     };
     let reply = match req.uri().path() {
         "/tikvpb.Tikv/MvccGetByKey" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "mvcc"])
-                .inc();
+            count_one(reads.listener, "mvcc");
             Grpc::new(Wire::<MvccGetByKeyRequest, MvccGetByKeyResponse>(
                 PhantomData,
             ))
@@ -483,36 +507,28 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             .await
         }
         "/tikvpb.Tikv/GetStoreSafeTS" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "safe_ts"])
-                .inc();
+            count_one(reads.listener, "safe_ts");
             Grpc::new(Wire::<StoreSafeTsRequest, StoreSafeTsResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/grpc.health.v1.Health/Check" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "health"])
-                .inc();
+            count_one(reads.listener, "health");
             Grpc::new(Wire::<HealthCheckRequest, HealthCheckResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/SplitRegion" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "split_region"])
-                .inc();
+            count_one(reads.listener, "split_region");
             Grpc::new(Wire::<SplitRegionRequest, SplitRegionResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/UnsafeDestroyRange" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "destroy_range"])
-                .inc();
+            count_one(reads.listener, "destroy_range");
             Grpc::new(Wire::<UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
@@ -527,37 +543,29 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             .await
         }
         "/tikvpb.Tikv/BatchRaft" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "raft_stream"])
-                .inc();
+            count_one(reads.listener, "raft_stream");
             Grpc::new(Wire::<BatchRaftMessage, Done>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .client_streaming(Raft(reads), req)
                 .await
         }
         "/tikvpb.Tikv/KvGet" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "unary_get"])
-                .inc();
+            count_one(reads.listener, "unary_get");
             Grpc::new(Wire::<GetRequest, GetResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/KvBatchGet" => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "unary_batch"])
-                .inc();
+            count_one(reads.listener, "unary_batch");
             Grpc::new(Wire::<BatchGetRequest, BatchGetResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         _ => {
-            TRIAL_REQUESTS
-                .with_label_values(&[reads.listener, "sent_home"])
-                .inc();
-            reads.forwarder.send_home(req).await
+            count_one(reads.listener, "sent_home");
+            reads.forwarder.send_home(req, &reads.peer).await
         }
     };
     Ok(match packing {
@@ -566,9 +574,13 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     })
 }
 
+/// Starts tasks on the shared threads.
 #[derive(Clone)]
 pub(crate) struct Worker {
     go: bool,
+    /// Tells tasks whether the store is shutting down.
+    #[cfg_attr(not(feature = "goruntime-trial"), allow(dead_code))]
+    store: Option<GroupProperties>,
     handle: Handle,
     stop: watch::Receiver<bool>,
 }
@@ -577,39 +589,44 @@ impl Worker {
     /// Starts tasks of the store that aren't connections. Unlike connection
     /// tasks they always run to their end.
     fn spawner(&self, work: Work) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
-        let (go, handle) = (self.go, self.handle.clone());
-        let tasks = TRIAL_REQUESTS
-            .with_label_values(&[if go { "goruntime" } else { "tokio" }, work.name()]);
-        // Every worker has work for the Raft loop, so it runs wherever it was
-        // woken. Other tasks stay beside their creator.
-        let shared = work == Work::RaftLoop;
+        let worker = self.clone();
         move |task| {
-            tasks.inc();
-            let mut task = Box::pin(watch(work, task));
-            if go {
-                let handle = handle.clone();
-                let task = poll_fn(move |cx| {
-                    let _guard = handle.enter();
-                    task.as_mut().poll(cx)
-                });
-                if shared {
-                    proc::spawn_io_shared(task);
-                } else {
-                    proc::spawn_io(task);
-                }
-            } else {
-                handle.spawn(task);
-            }
+            count_one(worker.name(), work.name());
+            // Every worker has work for the Raft loop, so it runs wherever it
+            // was woken. Other tasks stay beside their creator.
+            worker.start(work == Work::RaftLoop, watch(work, task));
         }
     }
 
-    pub(crate) fn is_goruntime(&self) -> bool {
-        self.go
+    #[cfg_attr(not(feature = "goruntime-trial"), allow(unused_variables))]
+    fn start(&self, anywhere: bool, task: impl Future<Output = ()> + Send + 'static) {
+        #[cfg(feature = "goruntime-trial")]
+        if self.go {
+            let handle = self.handle.clone();
+            let store = self.store.clone();
+            let mut task = Box::pin(task);
+            let task = std::future::poll_fn(move |cx| {
+                let _guard = handle.enter();
+                // The pool's threads belong to no store.
+                thread_group::change_properties(&store);
+                task.as_mut().poll(cx)
+            });
+            if anywhere {
+                proc::spawn_io_shared(task);
+            } else {
+                proc::spawn_io(task);
+            }
+            return;
+        }
+        self.handle.spawn(task);
     }
-}
 
-impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
-    fn execute(&self, task: J) {
+    /// Starts a task that ends when the workers stop.
+    pub(crate) fn start_connection(
+        &self,
+        work: Work,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
         let mut stop = self.stop.clone();
         // Reads record their region for the panic report.
         let task = async move {
@@ -621,17 +638,15 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
                 () = task => {},
             }
         };
-        let task = watch(Work::Network, tikv_util::init_task_local(task));
-        if self.go {
-            let handle = self.handle.clone();
-            let mut task = Box::pin(task);
-            proc::spawn_io(poll_fn(move |cx| {
-                let _guard = handle.enter();
-                task.as_mut().poll(cx)
-            }));
-        } else {
-            self.handle.spawn(task);
-        }
+        self.start(false, watch(work, tikv_util::init_task_local(task)));
+    }
+
+    pub(crate) fn is_goruntime(&self) -> bool {
+        self.go
+    }
+
+    fn name(&self) -> &'static str {
+        if self.go { "goruntime" } else { "tokio" }
     }
 }
 
@@ -661,7 +676,7 @@ async fn serve<
     let connection = server.serve_connection(stream, service);
     let connection = async move {
         if let Err(e) = connection.await {
-            eprintln!("trial connection closed: {e}");
+            debug!("connection closed"; "err" => %e);
         }
     };
     ConnTask::new(connection, streams).await;
@@ -691,6 +706,14 @@ async fn admit<
     }
 }
 
+/// Names a client as grpcio does.
+fn peer_name(peer: SocketAddr) -> String {
+    match peer {
+        SocketAddr::V4(peer) => format!("ipv4:{peer}"),
+        SocketAddr::V6(peer) => format!("ipv6:{peer}"),
+    }
+}
+
 struct Listener {
     socket: TcpListener,
     worker: Worker,
@@ -710,124 +733,187 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         let (socket, peer) = match listener.socket.accept().await {
             Ok(pair) => pair,
             Err(err) => {
-                eprintln!("trial accept failed: {err}");
+                error!("accept failed"; "err" => %err);
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             }
         };
         if let Err(err) = socket.set_nodelay(true) {
-            eprintln!("trial TCP_NODELAY failed: {err}");
+            warn!("can't set TCP_NODELAY"; "peer" => %peer, "err" => %err);
             continue;
         }
         let tls = listener.tls.clone();
         let reads = Reads {
             storage: Mutex::new(storage.clone()),
             admission: listener.admission.clone(),
-            peer: peer.to_string(),
+            peer: peer_name(peer),
             extra: Mutex::new(extra.clone()),
-            listener: if pool.go { "goruntime" } else { "tokio" },
+            listener: pool.name(),
             cfg: listener.cfg.clone(),
             forwarder: listener.forwarder.clone(),
             refused: None,
         };
-        let worker = pool.clone();
-        pool.execute(async move {
-            let current = thread::current();
-            let name = current.name().unwrap_or_default();
-            assert_eq!(worker.go, name.starts_with("goroutine-worker-"));
-            eprintln!("trial accepted {name}");
-            if worker.go {
+        #[cfg(feature = "goruntime-trial")]
+        if pool.go {
+            pool.start_connection(Work::Network, async move {
                 match socket.into_std().and_then(proc::TcpStream::from_accepted) {
                     Ok(socket) => admit(socket, tls, reads).await,
-                    Err(err) => eprintln!("trial socket registration failed: {err}"),
+                    Err(err) => error!("socket registration failed"; "err" => %err),
                 }
-            } else {
-                admit(socket, tls, reads).await;
-            }
-        });
+            });
+            continue;
+        }
+        pool.start_connection(Work::Network, admit(socket, tls, reads));
     }
 }
 
-/// Own the opt-in loopback listeners and drain their tasks before engine stop.
-pub(crate) struct Trial {
-    start: Option<oneshot::Sender<()>>,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<thread::JoinHandle<()>>,
+/// What runs on the shared threads.
+struct Plan {
+    workers: usize,
+    /// Sockets, and whether the goroutine pool serves them.
+    listeners: Vec<(std::net::TcpListener, bool)>,
+    /// Where each part of a request's path runs. `None` is a pool of its own.
+    /// In the order they start; they return in the opposite order.
+    parts: [(&'static str, Option<bool>); 5],
+    defer_reads: bool,
 }
 
-impl Trial {
-    pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
-        service: &super::Service<T, L, F>,
-        cfg: &Config,
-        security: &Arc<SecurityManager>,
-        raft: Arc<RaftTrial>,
-    ) -> io::Result<Option<Self>> {
-        let Some(raw) = std::env::var_os("CSE_READ_TRIAL_PORT") else {
+fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(feature = "goruntime-trial")]
+fn invalid(reason: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason.into())
+}
+
+const PARTS: [(&str, &str); 5] = [
+    ("messages", "CSE_RAFT_TRIAL"),
+    ("commands", "CSE_SCHED_TRIAL"),
+    ("apply", "CSE_APPLY_TRIAL"),
+    ("loop", "CSE_LOOP_TRIAL"),
+    ("reads", "CSE_READS_TRIAL"),
+];
+
+impl Plan {
+    fn new(cfg: &Config) -> io::Result<Option<Self>> {
+        if cfg.shared_worker_count > 0 {
+            #[cfg(feature = "goruntime-trial")]
+            let go = std::env::var("CSE_SHARED_RUNTIME").is_ok_and(|name| name == "goruntime");
+            #[cfg(not(feature = "goruntime-trial"))]
+            let go = false;
+            let addr = cfg.addr.parse().map_err(io::Error::other)?;
+            return Ok(Some(Self {
+                workers: cfg.shared_worker_count,
+                listeners: vec![(bind(addr)?, go)],
+                parts: PARTS.map(|(part, _)| (part, Some(go))),
+                defer_reads: true,
+            }));
+        }
+        #[cfg(feature = "goruntime-trial")]
+        return Self::from_env();
+        #[cfg(not(feature = "goruntime-trial"))]
+        Ok(None)
+    }
+
+    /// Runs any mix of parts beside the store's grpcio listener.
+    #[cfg(feature = "goruntime-trial")]
+    fn from_env() -> io::Result<Option<Self>> {
+        use std::env::{var, var_os};
+
+        let Ok(port) = var("CSE_READ_TRIAL_PORT") else {
             return Ok(None);
         };
-        let port = raw
-            .to_str()
-            .and_then(|v| v.parse::<u16>().ok())
+        let port = port.parse::<u16>().ok();
+        let port = port
             .filter(|v| (1024..65535).contains(v))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "CSE_READ_TRIAL_PORT must be 1024..=65534",
-                )
-            })?;
-        let workers = std::env::var_os("CSE_READ_TRIAL_THREADS").unwrap_or_else(|| "2".into());
-        let workers = workers
-            .to_str()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|v| *v > 0)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "CSE_READ_TRIAL_THREADS must be positive",
-                )
-            })?;
-        let pool = std::env::var_os("CSE_READ_TRIAL_POOL").unwrap_or_else(|| "both".into());
-        let (use_tokio, use_go) = match pool.to_str() {
-            Some("both") => (true, true),
-            Some("tokio") => (true, false),
-            Some("goruntime") => (false, true),
+            .ok_or_else(|| invalid("CSE_READ_TRIAL_PORT must be 1024..=65534"))?;
+        let workers = var("CSE_READ_TRIAL_THREADS").unwrap_or_else(|_| "2".into());
+        let workers = workers.parse().ok().filter(|v| *v > 0);
+        let workers = workers.ok_or_else(|| invalid("CSE_READ_TRIAL_THREADS must be positive"))?;
+        let pool = var("CSE_READ_TRIAL_POOL").unwrap_or_else(|_| "both".into());
+        let (use_tokio, use_go) = match pool.as_str() {
+            "both" => (true, true),
+            "tokio" => (true, false),
+            "goruntime" => (false, true),
             _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return Err(invalid(
                     "CSE_READ_TRIAL_POOL must be both, tokio or goruntime",
                 ));
             }
         };
         // Which pool takes the rest of a request's path, if any. The other
         // switches move a single part, or keep it on its own threads.
-        let path = std::env::var("CSE_PATH_TRIAL");
-        let mover = |name: &str| match std::env::var(name).or(path.clone()).as_deref() {
+        let path = var("CSE_PATH_TRIAL");
+        let mover = |name: &str| match var(name).or(path.clone()).as_deref() {
             Err(_) | Ok("off") => Ok(None),
             Ok("tokio") if use_tokio => Ok(Some(false)),
             Ok("goruntime") if use_go => Ok(Some(true)),
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{name} must name a running pool, tokio or goruntime, or be off"),
-            )),
+            Ok(_) => Err(invalid(format!(
+                "{name} must name a running pool, tokio or goruntime, or be off"
+            ))),
         };
-        // In the order they start; they return in the opposite order.
-        let pools = [
-            ("messages", mover("CSE_RAFT_TRIAL")?),
-            ("commands", mover("CSE_SCHED_TRIAL")?),
-            ("apply", mover("CSE_APPLY_TRIAL")?),
-            ("loop", mover("CSE_LOOP_TRIAL")?),
-            ("reads", mover("CSE_READS_TRIAL")?),
-        ];
-        let defer_reads = std::env::var_os("CSE_DEFER_READS_TRIAL").is_some()
-            || mover("CSE_PATH_TRIAL")?.is_some();
+        let mut parts = PARTS.map(|(part, _)| (part, None));
+        for ((_, to), (_, name)) in parts.iter_mut().zip(PARTS) {
+            *to = mover(name)?;
+        }
+        let mut listeners = vec![];
+        for (wanted, port, go) in [(use_tokio, port, false), (use_go, port + 1, true)] {
+            if wanted {
+                listeners.push((bind(([127, 0, 0, 1], port).into())?, go));
+            }
+        }
+        Ok(Some(Self {
+            workers,
+            listeners,
+            parts,
+            defer_reads: var_os("CSE_DEFER_READS_TRIAL").is_some()
+                || mover("CSE_PATH_TRIAL")?.is_some(),
+        }))
+    }
+}
+
+/// Owns the shared threads. Their tasks end before the engine stops.
+pub(crate) struct SharedWorkers {
+    addr: Option<SocketAddr>,
+    start: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SharedWorkers {
+    /// Returns `None` if every pool keeps its own threads.
+    pub(crate) fn prepare<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
+        service: &super::Service<T, L, F>,
+        cfg: &Config,
+        security: &Arc<SecurityManager>,
+        raft: Arc<RaftRoute>,
+        home: Home,
+    ) -> io::Result<Option<Self>> {
+        // Reserves the ports before the store is published as ready.
+        let Some(plan) = Plan::new(cfg)? else {
+            return Ok(None);
+        };
+        let Plan {
+            workers,
+            listeners: sockets,
+            parts,
+            defer_reads,
+        } = plan;
+        let addr = match cfg.shared_worker_count {
+            0 => None,
+            _ => Some(sockets[0].0.local_addr()?),
+        };
         let scheduler = match service.storage.get_scheduler().get_sched_pool() {
             SchedulerPool::Separated(pool) => Some(pool.clone()),
             SchedulerPool::Merged(_) => None,
         };
         let read_pool = service.storage.read_pool().clone();
         let store = service.ch.lodging();
-        // Moves one kind of work to a pool, or back to its own threads.
-        let send = move |kind: &str, to: Option<Worker>| match kind {
+        // Moves one part of a request's path to the shared threads, or back.
+        let move_part = move |part: &str, to: Option<Worker>| match part {
             "messages" => raft.send_with(to),
             "commands" => {
                 let wanted = to.is_some();
@@ -837,7 +923,7 @@ impl Trial {
                     .is_some_and(|pool| pool.lodge_with(spawner));
                 assert!(
                     moved || !wanted,
-                    "CSE_SCHED_TRIAL needs the scheduler's Tokio pool"
+                    "shared workers need the scheduler's Tokio pool"
                 );
             }
             "apply" => {
@@ -861,14 +947,6 @@ impl Trial {
             }
             _ => unreachable!(),
         };
-        // Reserve the ports before publishing the store as ready.
-        let bind = |port| -> io::Result<_> {
-            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        };
-        let control = use_tokio.then(|| bind(port)).transpose()?;
-        let trial = use_go.then(|| bind(port + 1)).transpose()?;
         let tls = security.rpc_acceptor()?.map(Arc::new);
         let (cfg, security) = (Arc::new(cfg.clone()), security.clone());
         let storage = service.storage.clone();
@@ -885,57 +963,59 @@ impl Trial {
         };
         let (start, ready) = oneshot::channel();
         let (stop, exit) = oneshot::channel();
+        let store = thread_group::current_properties();
         let thread = thread::Builder::new()
-            .name("trial-control".into())
+            .name("shared-control".into())
             .spawn_wrapper(move || {
                 if ready.blocking_recv().is_err() {
                     return;
                 }
-                if use_go {
+                thread_group::set_properties(store.clone());
+                #[cfg(feature = "goruntime-trial")]
+                if sockets.iter().any(|(_, go)| *go) {
                     proc::set_gomaxprocs(workers);
                 }
                 // The goroutine pool alone needs Tokio only to accept sockets
                 // and supply runtime context, which this thread can do.
-                let mut rt = if use_tokio {
+                let mut rt = if sockets.iter().any(|(_, go)| !go) {
                     let mut rt = Builder::new_multi_thread();
-                    rt.worker_threads(workers).thread_name("trial-tokio");
+                    rt.worker_threads(workers)
+                        .thread_name("shared-worker")
+                        .thread_stack_size(STACK_SIZE);
                     rt
                 } else {
                     Builder::new_current_thread()
                 };
+                let props = store.clone();
+                let enter = move || thread_group::set_properties(props.clone());
+                rt.with_sys_and_custom_hooks(enter, || {});
                 let rt = rt.enable_all().build().unwrap();
                 rt.block_on(async move {
                     let (cancel, shutdown) = watch::channel(false);
-                    let tokio = Worker {
-                        go: false,
+                    let worker = |go| Worker {
+                        go,
+                        store: store.clone(),
                         handle: Handle::current(),
-                        stop: shutdown,
+                        stop: shutdown.clone(),
                     };
-                    let go = Worker {
-                        go: true,
-                        ..tokio.clone()
-                    };
-                    let worker = tokio.clone();
                     let mut listeners = vec![];
-                    for (socket, worker) in [(control, tokio), (trial, go)] {
-                        if let Some(socket) = socket {
-                            let dialer = Dialer::new(worker.clone(), &security, &cfg);
-                            let listener = Listener {
-                                socket: TcpListener::from_std(socket).unwrap(),
-                                worker,
-                                tls: tls.clone(),
-                                forwarder: Arc::new(Forwarder::new(dialer, &cfg)),
-                                admission: admission.clone(),
-                                cfg: cfg.clone(),
-                            };
-                            listeners.push(listen(listener, storage.clone(), extra.clone()));
-                        }
+                    for (socket, go) in sockets {
+                        let worker = worker(go);
+                        let dialer = Dialer::new(worker.clone(), Work::Forward, &security, &cfg);
+                        let listener = Listener {
+                            socket: TcpListener::from_std(socket).unwrap(),
+                            worker,
+                            tls: tls.clone(),
+                            forwarder: Arc::new(Forwarder::new(dialer, home.clone(), &cfg)),
+                            admission: admission.clone(),
+                            cfg: cfg.clone(),
+                        };
+                        listeners.push(listen(listener, storage.clone(), extra.clone()));
                     }
-                    eprintln!("trial listening {port} {workers}");
-                    for (kind, pool) in pools {
-                        if let Some(go) = pool {
-                            let worker = worker.clone();
-                            send(kind, Some(Worker { go, ..worker }));
+                    info!("shared workers started"; "count" => workers);
+                    for (part, to) in parts {
+                        if let Some(go) = to {
+                            move_part(part, Some(worker(go)));
                         }
                     }
                     defer_local_reads(defer_reads);
@@ -944,20 +1024,26 @@ impl Trial {
                         _ = exit => {},
                     }
                     defer_local_reads(false);
-                    for (kind, _) in pools.iter().rev() {
-                        send(kind, None);
+                    for (part, _) in parts.iter().rev() {
+                        move_part(part, None);
                     }
-                    drop(worker);
+                    drop(shutdown);
                     cancel.send_replace(true);
                     cancel.closed().await;
                 });
-                eprintln!("trial stopped");
+                info!("shared workers stopped");
             })?;
         Ok(Some(Self {
+            addr,
             start: Some(start),
             stop: Some(stop),
             thread: Some(thread),
         }))
+    }
+
+    /// The store's address, if clients connect to the shared workers there.
+    pub(crate) fn listening_addr(&self) -> Option<SocketAddr> {
+        self.addr
     }
 
     pub(crate) fn start(&mut self) {
@@ -965,7 +1051,7 @@ impl Trial {
     }
 }
 
-impl Drop for Trial {
+impl Drop for SharedWorkers {
     fn drop(&mut self) {
         drop(self.start.take());
         drop(self.stop.take());

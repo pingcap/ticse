@@ -239,6 +239,14 @@ impl ServerCluster {
             config
         });
         update_conf(node_id, &mut config);
+        // Runs any suite with shared workers, where its settings allow them.
+        if let Ok(count) = std::env::var("TEST_SHARED_WORKERS") {
+            // A panic in a store ends the process, and only the log tells why.
+            test_util::init_log_for_test();
+            if config.storage.use_separated_scheduler_pool && config.storage.scheduler_use_tokio {
+                config.server.shared_worker_count = count.parse().unwrap();
+            }
+        }
         if is_new {
             config.add_test_extra_dir();
         }
@@ -255,7 +263,7 @@ impl ServerCluster {
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(config.server.grpc_concurrency)
+                .cq_count(config.server.grpcio_threads())
                 .name_prefix(thd_name!(format!("{}-{}", GRPC_SERVER_THREAD, node_id)))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
