@@ -15,6 +15,26 @@ the cloud-native, shared-storage architecture of TiDB X.
 - Report security vulnerabilities through the
   [security policy](SECURITY.md), not through a public issue.
 
+## Working from a Fork
+
+Use a fork for both internal and external contributions. Fork
+[pingcap/ticse](https://github.com/pingcap/ticse) on GitHub, then clone your
+fork and add the upstream repository once (replace `YOUR-USERNAME`):
+
+```bash
+git clone https://github.com/YOUR-USERNAME/ticse.git
+cd ticse
+git remote add upstream https://github.com/pingcap/ticse.git
+```
+
+For each change, fetch the latest upstream commits and create a new branch
+from `cloud-engine`. Replace `my-change` with your branch name:
+
+```bash
+git fetch upstream
+git switch -c my-change upstream/cloud-engine
+```
+
 ## Development Environment
 
 The repository pins its Rust toolchain in
@@ -62,8 +82,28 @@ concept, invariant, or critical flow.
    git commit -s
    ```
 
-5. Ensure the pull request passes the `DCO` and `license/cla` checks, along
+5. Push your branch to your fork with `git push -u origin my-change`. Open a
+   pull request from that branch into `pingcap/ticse:cloud-engine`. Open it as
+   a draft unless the [deep-review skill](.agents/skills/deep-review/SKILL.md)
+   has returned `approved`. Paste the full approved report under **Deep Review**
+   in the PR description before marking it ready for review.
+6. Ensure the pull request passes the `DCO` and `license/cla` checks, along
    with the applicable CI checks. Contributors must complete the Contributor
    License Agreement when the CLA check requires it.
+
+## CI and Review
+
+If your pull request is waiting for authorization, a trusted reviewer can
+comment `/ok-to-test` after reviewing the changes. Prow can then start the
+applicable tests, including Jenkins jobs. Prow authorization carries over to
+new commits on the same pull request, but GitHub Actions may still require
+separate approval. If a run is waiting for approval, ask a maintainer to
+review it.
+
+Test authorization is not code approval. For `cloud-engine`, a pull request
+needs two valid LGTM votes, approval from the owners of the affected files,
+and a GitHub approval from the `cloud-engine-merge-approvers` team. A reviewer
+can satisfy more than one requirement. Tide merges the pull request once the
+review requirements and required checks are met and no blocking labels remain.
 
 Thank you for helping keep CSE correct, reliable, and maintainable.
