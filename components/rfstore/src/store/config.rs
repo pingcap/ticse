@@ -1146,9 +1146,8 @@ impl Config {
         }
     }
 
-    /// A positive interval must survive the ticker's conversion to whole
-    /// milliseconds.
-    pub(super) fn validate_tick_intervals(&self) -> Result<()> {
+    /// Positive durations must survive conversion to whole milliseconds.
+    pub(super) fn validate_durations(&self) -> Result<()> {
         for (name, interval) in [
             (
                 "split_region_check_tick_interval",
@@ -1181,6 +1180,11 @@ impl Config {
                 "file_gc_compaction_check_tick_interval",
                 self.file_gc_compaction_check_tick_interval,
             ),
+            // A threshold truncated to zero milliseconds disables active resolution.
+            (
+                "txn-file-lock-active-resolve.threshold",
+                self.txn_file_lock_active_resolve.threshold,
+            ),
         ] {
             if interval != ReadableDuration::ZERO && interval.as_millis() == 0 {
                 return Err(box_err!(
@@ -1210,7 +1214,7 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
-        self.validate_tick_intervals()?;
+        self.validate_durations()?;
         if self.raft_base_tick_interval.as_millis() == 0 {
             return Err(box_err!("raft base tick interval must greater than 0"));
         }

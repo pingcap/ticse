@@ -92,7 +92,7 @@ impl RfstoreConfigManager {
         }
         let mut new_config = self.config.value().clone();
         new_config.update(change.clone())?;
-        new_config.validate_tick_intervals()?;
+        new_config.validate_durations()?;
         if cold_region_policy.is_some()
             || change.contains_key("split_region_check_tick_interval")
             || change.contains_key("max_leader_missing_duration")

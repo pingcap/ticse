@@ -5276,6 +5276,33 @@ mod tests {
     }
 
     #[test]
+    fn test_reload_active_resolve_threshold() {
+        use rfstore::store::config_manager::test_util::build_manager;
+
+        let (controller, current, _dir) = reload_fixture(RecordingCfgMgr::default());
+        let (manager, _limiter, pool) = build_manager(1);
+        controller.register(Module::Raftstore, Box::new(manager));
+        let mut candidate = current.clone();
+        candidate.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::micros(200);
+        assert_eq!(
+            controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::Invalid)
+        );
+        assert_eq!(controller.get_current(), current);
+        assert!(candidate.validate().is_err());
+        for threshold in [ReadableDuration::ZERO, ReadableDuration::millis(1)] {
+            candidate.raft_store.txn_file_lock_active_resolve.threshold = threshold;
+            candidate.validate().unwrap();
+            controller
+                .lock_updates()
+                .reload(&candidate, vec![])
+                .unwrap();
+            assert_eq!(controller.get_current(), candidate);
+        }
+        pool.shutdown();
+    }
+
+    #[test]
     fn test_reload_preserves_raftstore_ticks_on_invalid_interval() {
         use rfstore::store::config_manager::test_util::build_manager;
 
