@@ -30,7 +30,7 @@ use tikv_util::{
     yatp_pool::{
         self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKeyResolver,
         KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
-        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        ScalableTokioRuntime, TaskMetadata, Turns, YatpKeyspaceFairQueue, YatpPoolBuilder,
         keyspace_metrics_key_resolver,
     },
 };
@@ -127,19 +127,43 @@ impl Lodging {
 /// Borrowed threads that take the read pool's tasks. They are prepared as for
 /// commands, so both can take turns on one thread.
 pub struct ReadLodging {
-    spawner: TaskSpawner,
     prepare: Arc<dyn Fn() + Send + Sync>,
+    turns: Arc<Turns>,
 }
 
 impl ReadLodging {
-    pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        (self.spawner)(Box::pin(Lodger {
+    /// `prepare` readies the current thread for a read. Of the borrowed
+    /// threads, reads keep at most `threads` busy at a time.
+    pub(crate) fn new(
+        spawner: TaskSpawner,
+        prepare: Arc<dyn Fn() + Send + Sync>,
+        reads: &ReadPoolHandle,
+        threads: usize,
+    ) -> Self {
+        let turns = Turns::new(threads, reads.keyspace_fair_queue(), Arc::new(spawner));
+        Self { prepare, turns }
+    }
+
+    pub fn spawn(
+        &self,
+        future: impl Future<Output = ()> + Send + 'static,
+        metadata: TaskMetadata,
+        task_id: u64,
+        fixed_level: Option<u8>,
+    ) {
+        let future = Lodger {
             future: async move {
                 future.await;
                 try_tick_sched_ticker();
             },
             prepare: self.prepare.clone(),
-        }));
+        };
+        self.turns.spawn(metadata, task_id, fixed_level, future);
+    }
+
+    /// Decides whose turn it is.
+    pub fn turns(&self) -> &Turns {
+        &self.turns
     }
 }
 
@@ -267,13 +291,18 @@ impl SchedPool {
     }
 
     /// Moves the read pool's tasks to other threads, or back with `None`.
-    pub fn lodge_reads(&self, reads: &ReadPoolHandle, spawner: Option<TaskSpawner>) -> bool {
+    /// Of the borrowed threads, reads keep at most `threads` busy at a time.
+    pub fn lodge_reads(
+        &self,
+        reads: &ReadPoolHandle,
+        spawner: Option<TaskSpawner>,
+        threads: usize,
+    ) -> bool {
         match self {
             SchedPool::Yatp { .. } => false,
             SchedPool::Tokio { lodging, .. } => {
-                reads.lodge_with(spawner.map(|spawner| ReadLodging {
-                    spawner,
-                    prepare: lodging.prepare.clone(),
+                reads.lodge_with(spawner.map(|spawner| {
+                    ReadLodging::new(spawner, lodging.prepare.clone(), reads, threads)
                 }))
             }
         }

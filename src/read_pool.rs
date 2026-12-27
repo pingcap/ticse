@@ -37,7 +37,7 @@ use tikv_util::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
         KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceQueuePolicy,
-        KeyspaceTaskObserver, PoolTicker, YatpDispatchContext, YatpKeyspaceFairQueue,
+        KeyspaceTaskObserver, PoolTicker, TaskMetadata, YatpDispatchContext, YatpKeyspaceFairQueue,
         YatpPoolBuilder, keyspace_metrics_key_resolver,
     },
 };
@@ -1202,6 +1202,16 @@ impl ReadPoolHandle {
         true
     }
 
+    pub(crate) fn keyspace_fair_queue(&self) -> Option<&YatpKeyspaceFairQueue> {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue,
+                ..
+            } => keyspace_fair_queue.as_deref(),
+            ReadPoolHandle::FuturePools { .. } => None,
+        }
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1325,7 +1335,12 @@ impl ReadPoolHandle {
                     }
                 };
 
+                let lodging = lodging.load();
                 if let Some((keyspace_metrics, resolve_key)) = keyspace_metrics.as_ref() {
+                    let resolve_key = match lodging.as_deref() {
+                        Some(lodging) => lodging.turns().metrics_key_resolver(),
+                        None => resolve_key.clone(),
+                    };
                     // In active-set mode, long-tail keyspaces share one
                     // metrics target so label cardinality stays bounded.
                     // The observer resolves the handle weakly on every poll so
@@ -1333,7 +1348,7 @@ impl ReadPoolHandle {
                     f.set_keyspace_inner_metrics(Some((
                         keyspace_metrics.clone(),
                         keyspace_id,
-                        resolve_key.clone(),
+                        resolve_key,
                     )));
                 }
                 if track_task_count {
@@ -1355,7 +1370,10 @@ impl ReadPoolHandle {
                         f.set_enable_req_tracker_metrics(true);
                     }
                     f.set_fairness_recorder(
-                        Some(queue.get_fairness_ledger()),
+                        Some(match lodging.as_deref() {
+                            Some(lodging) => lodging.turns().fairness_ledger(),
+                            None => queue.get_fairness_ledger(),
+                        }),
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
                         fairness_max_time_slice_us.load(Ordering::Relaxed),
@@ -1384,8 +1402,18 @@ impl ReadPoolHandle {
                     },
                     tracked,
                 );
-                match lodging.load().as_deref() {
-                    Some(lodging) => lodging.spawn(task),
+                match lodging.as_deref() {
+                    Some(lodging) => {
+                        let metadata = TaskMetadata {
+                            // Without fairness all keyspaces share a queue.
+                            keyspace_id: match keyspace_fair_queue {
+                                Some(_) => keyspace_id,
+                                None => 0,
+                            },
+                            fair_cpu_admission,
+                        };
+                        lodging.spawn(task, metadata, task_id, fixed_level)
+                    }
                     None => remote.spawn(TaskCell::new(task, extras)),
                 }
             }

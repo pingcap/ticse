@@ -8,6 +8,7 @@ mod metrics;
 mod poll_fairness;
 mod task_metrics;
 mod tokio_pool;
+mod turns;
 
 use std::{
     array,
@@ -45,6 +46,7 @@ pub use task_metrics::{
     keyspace_metrics_key_resolver,
 };
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
+pub use turns::Turns;
 use yatp::{
     ThreadPool,
     pool::{CloneRunnerBuilder, Local, Runner},
@@ -349,23 +351,30 @@ fn clear_stale_fair_cpu_permit() {
     drop(take_fair_cpu_permit());
 }
 
-fn fair_cpu_metadata(task_cell: &mut TaskCell) -> Option<(u8, Option<StdInstant>)> {
-    let metadata = task_metadata(task_cell);
-    metadata
-        .fair_cpu_admission
-        .map(|admission| (admission.task_type, admission.deadline))
+/// What waits for a thread in a [`YatpKeyspaceFairQueue`]: a task slice.
+pub trait QueuedSlice: Send + 'static {
+    fn metadata(&mut self) -> TaskMetadata;
+
+    /// When the slice was queued, if known.
+    fn enqueue_time(&mut self) -> Option<StdInstant>;
+
+    /// The slice's level among its keyspace's slices.
+    fn level(&mut self, levels: &multilevel::TaskLevelManager) -> usize;
 }
 
-fn task_keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
-    task_metadata_from_metadata(metadata).keyspace_id
-}
+impl QueuedSlice for TaskCell {
+    fn metadata(&mut self) -> TaskMetadata {
+        task_metadata_from_metadata(self.mut_extras().metadata())
+    }
 
-fn task_keyspace_id(task_cell: &mut TaskCell) -> u32 {
-    task_keyspace_id_from_metadata(task_cell.mut_extras().metadata())
-}
+    fn enqueue_time(&mut self) -> Option<StdInstant> {
+        self.mut_extras().schedule_time()
+    }
 
-fn task_metadata(task_cell: &mut TaskCell) -> TaskMetadata {
-    task_metadata_from_metadata(task_cell.mut_extras().metadata())
+    fn level(&mut self, levels: &multilevel::TaskLevelManager) -> usize {
+        levels.adjust_task_level(self);
+        self.mut_extras().current_level() as usize
+    }
 }
 
 fn tick_interval() -> Duration {
@@ -750,8 +759,8 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 ///
 /// The wrapper keeps queue-local bookkeeping with the task while preserving the
 /// original YATP future [`TaskCell`] for execution.
-struct KeyspaceFairTaskCell {
-    task_cell: TaskCell,
+struct KeyspaceFairTaskCell<T = TaskCell> {
+    task_cell: T,
     /// Group the task slice was pushed into.
     group: KeyspaceGroupKey,
     fair_queue_popped_task_count_at_push: u64,
@@ -759,9 +768,9 @@ struct KeyspaceFairTaskCell {
     current_pop_waits: Option<u64>,
 }
 
-impl KeyspaceFairTaskCell {
+impl<T> KeyspaceFairTaskCell<T> {
     fn new(
-        task_cell: TaskCell,
+        task_cell: T,
         group: KeyspaceGroupKey,
         fair_queue_popped_task_count_at_push: u64,
     ) -> Self {
@@ -773,16 +782,13 @@ impl KeyspaceFairTaskCell {
         }
     }
 
-    fn into_task_cell(self) -> TaskCell {
-        self.task_cell
-    }
-
     #[inline]
     fn set_current_pop_waits(&mut self, current_pop_waits: u64) {
         self.current_pop_waits = Some(current_pop_waits);
     }
 }
 
+#[cfg(test)]
 impl YatpTaskCell for KeyspaceFairTaskCell {
     fn mut_extras(&mut self) -> &mut Extras {
         self.task_cell.mut_extras()
@@ -817,7 +823,7 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 /// the task is counted by `len` until it is popped. The count is used by the
 /// outer fair queue as a readiness hint for this keyspace, so queue operations
 /// should stay short and non-blocking.
-struct KeyspaceInnerQueue {
+struct KeyspaceInnerQueue<T = TaskCell> {
     /// Metric handles for the keyspace represented by this inner queue.
     metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
     /// Number of task slices popped from the keyspace fair queue for
@@ -829,21 +835,21 @@ struct KeyspaceInnerQueue {
     /// Latest task-slice pop time as nanoseconds after the origin, plus one.
     /// Zero means this keyspace has not popped a slice yet.
     last_task_slice_pop_time_nanos: AtomicU64,
-    queues: KeyspaceTaskQueues,
+    queues: KeyspaceTaskQueues<T>,
     /// Count of tasks covered by this queue; it may include an in-progress push
     /// before the task is visible in its queue.
     len: AtomicUsize,
 }
 
-enum KeyspaceTaskQueues {
-    Fifo(SegQueue<KeyspaceFairTaskCell>),
+enum KeyspaceTaskQueues<T> {
+    Fifo(SegQueue<KeyspaceFairTaskCell<T>>),
     Multilevel {
         level_manager: multilevel::TaskLevelManager,
-        levels: [SegQueue<KeyspaceFairTaskCell>; multilevel::LEVEL_NUM],
+        levels: [SegQueue<KeyspaceFairTaskCell<T>>; multilevel::LEVEL_NUM],
     },
 }
 
-impl KeyspaceInnerQueue {
+impl<T> KeyspaceInnerQueue<T> {
     fn new_with_config(
         metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
         fair_queue_popped_task_count: Arc<AtomicU64>,
@@ -871,17 +877,14 @@ impl KeyspaceInnerQueue {
     }
 }
 
-impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
-    fn push(&self, mut task_cell: KeyspaceFairTaskCell) {
+impl<T: QueuedSlice> GroupInnerQueue<KeyspaceFairTaskCell<T>> for KeyspaceInnerQueue<T> {
+    fn push(&self, mut task_cell: KeyspaceFairTaskCell<T>) {
         let queue = match &self.queues {
             KeyspaceTaskQueues::Fifo(queue) => queue,
             KeyspaceTaskQueues::Multilevel {
                 level_manager,
                 levels,
-            } => {
-                level_manager.adjust_task_level(&mut task_cell);
-                &levels[task_cell.mut_extras().current_level() as usize]
-            }
+            } => &levels[task_cell.task_cell.level(level_manager)],
         };
         // Count before publishing into the queue. If the task were
         // published first, a racing pop could take it and decrement len before
@@ -893,7 +896,7 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
         queue.push(task_cell);
     }
 
-    fn pop(&self) -> Option<KeyspaceFairTaskCell> {
+    fn pop(&self) -> Option<KeyspaceFairTaskCell<T>> {
         let task_cell = match &self.queues {
             KeyspaceTaskQueues::Fifo(queue) => queue.pop(),
             KeyspaceTaskQueues::Multilevel { levels, .. } => {
@@ -911,7 +914,7 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     }
 }
 
-impl KeyspaceInnerQueue {
+impl<T: QueuedSlice> KeyspaceInnerQueue<T> {
     const CHANCE_RATIO: u32 = 4;
     const LEVEL0_CHANCE: f64 = 0.8;
 
@@ -921,7 +924,7 @@ impl KeyspaceInnerQueue {
     /// A slice moved to another group is not a dispatch and must not be
     /// recorded; it is recorded once by the queue that finally dispatches it.
     /// Its schedule interval still starts from its original enqueue time.
-    fn record_dispatch(&self, task_cell: &mut KeyspaceFairTaskCell) {
+    fn record_dispatch(&self, task_cell: &mut KeyspaceFairTaskCell<T>) {
         let popped_before_current = self
             .fair_queue_popped_task_count
             .fetch_add(1, Ordering::Relaxed);
@@ -929,7 +932,7 @@ impl KeyspaceInnerQueue {
             popped_before_current.saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
         );
         if let Some(metrics) = self.metrics.as_ref() {
-            let enqueue_time = task_cell.mut_extras().schedule_time();
+            let enqueue_time = task_cell.task_cell.enqueue_time();
             let schedule_interval =
                 self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
 
@@ -1397,7 +1400,7 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    fn observe_fair_queue_popped_task_slice(&self, task_cell: &mut KeyspaceFairTaskCell) {
+    fn observe_fair_queue_popped_task_slice<T>(&self, task_cell: &mut KeyspaceFairTaskCell<T>) {
         task_cell
             .current_pop_waits
             .inspect(|&waits| self.observe_fair_queue_task_slice_waits(waits));
@@ -1543,8 +1546,8 @@ fn now_coarse_secs() -> u64 {
 }
 
 /// Fair queue of keyspace groups, with virtual time measured in microseconds.
-type KeyspaceGroupQueue =
-    MultiGroupFairQueue<KeyspaceGroupKey, KeyspaceFairTaskCell, KeyspaceInnerQueue>;
+type KeyspaceGroupQueue<T> =
+    MultiGroupFairQueue<KeyspaceGroupKey, KeyspaceFairTaskCell<T>, KeyspaceInnerQueue<T>>;
 
 /// Returns the group that schedules `keyspace_id`: its own group unless an
 /// active set routes it into a shared lane.
@@ -1561,12 +1564,12 @@ fn route_keyspace(
 
 /// Keyspace fair queue's ledger for task polls: charges virtual time to
 /// groups and reports measured usage to the active-set classifier.
-struct KeyspaceGroupLedger {
-    groups: Arc<KeyspaceGroupQueue>,
+struct KeyspaceGroupLedger<T> {
+    groups: Arc<KeyspaceGroupQueue<T>>,
     classifier: Option<Arc<ActiveKeyspaceClassifier>>,
 }
 
-impl FairnessRecorder<KeyspaceGroupKey> for KeyspaceGroupLedger {
+impl<T: QueuedSlice> FairnessRecorder<KeyspaceGroupKey> for KeyspaceGroupLedger<T> {
     #[inline]
     fn increase_vt(&self, group: KeyspaceGroupKey, vt: u64) {
         self.groups.increase_vt(group, vt);
@@ -1578,7 +1581,7 @@ impl FairnessRecorder<KeyspaceGroupKey> for KeyspaceGroupLedger {
     }
 }
 
-impl KeyspaceFairnessLedger for KeyspaceGroupLedger {
+impl<T: QueuedSlice> KeyspaceFairnessLedger for KeyspaceGroupLedger<T> {
     #[inline]
     fn route(&self, keyspace_id: u32) -> KeyspaceGroupKey {
         route_keyspace(self.classifier.as_deref(), keyspace_id)
@@ -1593,12 +1596,12 @@ impl KeyspaceFairnessLedger for KeyspaceGroupLedger {
 }
 
 /// A task slice popped by [`YatpKeyspaceFairQueue`].
-enum PoppedTask {
+enum PoppedTask<T> {
     /// The slice is dispatched to a worker.
-    Dispatch(KeyspaceFairTaskCell),
+    Dispatch(KeyspaceFairTaskCell<T>),
     /// The slice waited in a lane before its keyspace was promoted and moves
     /// to the keyspace's dedicated group instead of running.
-    Move(KeyspaceGroupKey, KeyspaceFairTaskCell),
+    Move(KeyspaceGroupKey, KeyspaceFairTaskCell<T>),
 }
 
 /// YATP custom queue used by the unified read pool when keyspace fairness is
@@ -1633,13 +1636,13 @@ enum PoppedTask {
 /// refreshes group-count metrics and removes empty groups that have been
 /// inactive for `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup
 /// additionally throttled by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL`.
-pub struct YatpKeyspaceFairQueue {
+pub struct YatpKeyspaceFairQueue<T: QueuedSlice = TaskCell> {
     /// Fair queue of keyspace groups.
-    inner: Arc<KeyspaceGroupQueue>,
+    inner: Arc<KeyspaceGroupQueue<T>>,
     /// Active-set classifier, present only when the group count is bounded.
     classifier: Option<Arc<ActiveKeyspaceClassifier>>,
     /// Ledger handed to task futures; shares `inner` and `classifier`.
-    ledger: Arc<KeyspaceGroupLedger>,
+    ledger: Arc<KeyspaceGroupLedger<T>>,
     /// Metrics used by keyspace-level read-pool observability.
     keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
     /// Number of task slices popped from the keyspace fair queue for
@@ -1650,9 +1653,12 @@ pub struct YatpKeyspaceFairQueue {
     admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
     /// Last second when inactive-keyspace cleanup was attempted.
     last_inactive_cleanup_secs: AtomicU64,
+    pool_name: String,
+    policy: KeyspaceQueuePolicy,
+    max_active_keyspaces: usize,
 }
 
-impl YatpKeyspaceFairQueue {
+impl<T: QueuedSlice> YatpKeyspaceFairQueue<T> {
     const MAX_KEYSPACE_INACTIVE_SECS: u64 = 120;
     const KEYSPACE_FAIR_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
     const KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
@@ -1708,7 +1714,21 @@ impl YatpKeyspaceFairQueue {
             last_maintenance_secs: AtomicU64::new(now_secs),
             last_inactive_cleanup_secs: AtomicU64::new(now_secs),
             admission_controller,
+            pool_name: pool_name.to_owned(),
+            policy,
+            max_active_keyspaces,
         }
+    }
+
+    /// Creates an empty queue with the same settings.
+    fn new_alike<U: QueuedSlice>(&self) -> YatpKeyspaceFairQueue<U> {
+        YatpKeyspaceFairQueue::new(
+            &self.pool_name,
+            self.keyspace_metrics.clone(),
+            self.admission_controller.clone(),
+            self.policy,
+            self.max_active_keyspaces,
+        )
     }
 
     pub fn get_fairness_ledger(&self) -> Arc<dyn KeyspaceFairnessLedger> {
@@ -1776,7 +1796,7 @@ impl YatpKeyspaceFairQueue {
     ///
     /// Moving a slice is not a dispatch: dispatch accounting is recorded only
     /// for the slice returned to the worker, by the queue it is popped from.
-    fn pop_task(&self) -> Option<KeyspaceFairTaskCell> {
+    fn pop_task(&self) -> Option<KeyspaceFairTaskCell<T>> {
         let mut migrated = 0;
         let popped = loop {
             let popped = self.inner.pop_with(|_, queue, mut task| {
@@ -1810,12 +1830,12 @@ impl YatpKeyspaceFairQueue {
 
     /// Returns the dedicated group of a slice that waited in a lane before its
     /// keyspace was promoted, or `None` if the slice should run where it is.
-    fn promoted_group(&self, task: &mut KeyspaceFairTaskCell) -> Option<KeyspaceGroupKey> {
+    fn promoted_group(&self, task: &mut KeyspaceFairTaskCell<T>) -> Option<KeyspaceGroupKey> {
         let classifier = self.classifier.as_ref()?;
         if !matches!(task.group, KeyspaceGroupKey::Lane(_)) {
             return None;
         }
-        match classifier.route(task_keyspace_id(&mut task.task_cell)) {
+        match classifier.route(task.task_cell.metadata().keyspace_id) {
             group @ KeyspaceGroupKey::Keyspace(_) => Some(group),
             KeyspaceGroupKey::Lane(_) => None,
         }
@@ -1886,55 +1906,86 @@ impl YatpKeyspaceFairQueue {
         }
     }
 
-    fn admit_popped_task(&self, task_cell: &mut TaskCell) {
-        clear_stale_fair_cpu_permit();
-        let Some(controller) = self.admission_controller.as_ref() else {
-            return;
-        };
-        let metadata = task_metadata(task_cell);
-        let Some((task_type, deadline)) = fair_cpu_metadata(task_cell) else {
-            return;
-        };
-        match controller.admit(metadata.keyspace_id, task_type, deadline) {
-            FairAdmitOutcome::Admitted(permit) => install_fair_cpu_permit(permit),
-            FairAdmitOutcome::Bypassed => {}
+    fn admit(&self, slice: &mut T) -> Option<Box<dyn FairCpuPermit>> {
+        let controller = self.admission_controller.as_ref()?;
+        let metadata = slice.metadata();
+        let admission = metadata.fair_cpu_admission?;
+        match controller.admit(
+            metadata.keyspace_id,
+            admission.task_type,
+            admission.deadline,
+        ) {
+            FairAdmitOutcome::Admitted(permit) => Some(permit),
+            FairAdmitOutcome::Bypassed => None,
         }
     }
-}
 
-impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
-    fn push(&self, mut task_cell: TaskCell) {
+    fn push_slice(&self, mut slice: T) {
         if let Some(classifier) = self.classifier.as_ref() {
             classifier
                 .tick_if_due(|keyspace_id, lane| self.prepare_promoted_keyspace(keyspace_id, lane));
         }
-        let keyspace_id = task_keyspace_id(&mut task_cell);
-        let group = self.route(keyspace_id);
+        let group = self.route(slice.metadata().keyspace_id);
         let task_cell = KeyspaceFairTaskCell::new(
-            task_cell,
+            slice,
             group,
             self.fair_queue_popped_task_count.load(Ordering::Relaxed),
         );
         self.inner.push(group, task_cell);
     }
 
-    fn pop(&self) -> PopResult<TaskCell> {
+    fn pop_slice(&self) -> PoppedSlice<T> {
         if self.inner.is_empty() {
-            return PopResult::Empty;
+            return PoppedSlice::Empty;
         }
         if let Some(controller) = self.admission_controller.as_ref() {
             if let FairQueueAdmissionResult::Pending { retry_at } = controller.precheck() {
-                return PopResult::Pending { retry_at };
+                return PoppedSlice::Pending { retry_at };
             }
         }
-        match self.pop_task() {
-            Some(task) => {
-                YatpDispatchContext::prepare(YatpDispatchPrepareContext {
-                    fair_queue_waited_task_slices: task.current_pop_waits,
-                    fair_queue_group: Some(task.group),
-                });
-                let mut task_cell = task.into_task_cell();
-                self.admit_popped_task(&mut task_cell);
+        let Some(mut task) = self.pop_task() else {
+            return PoppedSlice::Empty;
+        };
+        let dispatch = SliceDispatch {
+            context: YatpDispatchPrepareContext {
+                fair_queue_waited_task_slices: task.current_pop_waits,
+                fair_queue_group: Some(task.group),
+            },
+            permit: self.admit(&mut task.task_cell),
+        };
+        PoppedSlice::Ready(task.task_cell, dispatch)
+    }
+}
+
+/// What the queue decided for the poll of one slice.
+#[derive(Default)]
+struct SliceDispatch {
+    context: YatpDispatchPrepareContext,
+    permit: Option<Box<dyn FairCpuPermit>>,
+}
+
+enum PoppedSlice<T> {
+    Ready(T, SliceDispatch),
+    /// Slices wait, but none may run before then.
+    Pending {
+        retry_at: StdInstant,
+    },
+    Empty,
+}
+
+impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
+    fn push(&self, task_cell: TaskCell) {
+        self.push_slice(task_cell);
+    }
+
+    fn pop(&self) -> PopResult<TaskCell> {
+        match self.pop_slice() {
+            PoppedSlice::Ready(mut task_cell, dispatch) => {
+                YatpDispatchContext::prepare(dispatch.context);
+                clear_stale_fair_cpu_permit();
+                if let Some(permit) = dispatch.permit {
+                    install_fair_cpu_permit(permit);
+                }
                 let schedule_time = task_cell
                     .mut_extras()
                     .schedule_time()
@@ -1945,7 +1996,8 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
                     from_local: false,
                 })
             }
-            None => PopResult::Empty,
+            PoppedSlice::Pending { retry_at } => PopResult::Pending { retry_at },
+            PoppedSlice::Empty => PopResult::Empty,
         }
     }
 
@@ -1977,6 +2029,10 @@ mod tests {
 
     use super::*;
     use crate::{fairness::set_now_coarse_seconds_for_test, timer::GLOBAL_TIMER_HANDLE};
+
+    fn keyspace_id_from_metadata(metadata: &[u8]) -> u32 {
+        task_metadata_from_metadata(metadata).keyspace_id
+    }
 
     struct MockNowGuard;
 
@@ -2070,7 +2126,7 @@ mod tests {
         match queue.pop() {
             PopResult::Ready(mut task) => {
                 let task_id = task.task_cell.mut_extras().task_id();
-                let keyspace_id = task_keyspace_id(&mut task.task_cell);
+                let keyspace_id = task.task_cell.metadata().keyspace_id;
                 (task_id, keyspace_id)
             }
             PopResult::Pending { .. } => panic!("keyspace fair queue should not delay tasks"),
@@ -2645,7 +2701,7 @@ mod tests {
         fn pop(&self) -> PopResult<TaskCell> {
             match self.inner.pop() {
                 Some(task_cell) => PopResult::Ready(queue::Pop {
-                    task_cell: task_cell.into_task_cell(),
+                    task_cell: task_cell.task_cell,
                     schedule_time: std::time::Instant::now(),
                     from_local: false,
                 }),
@@ -2739,7 +2795,7 @@ mod tests {
         );
 
         assert_eq!(extras.metadata(), 42u32.to_be_bytes());
-        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 42);
+        assert_eq!(keyspace_id_from_metadata(extras.metadata()), 42);
 
         let deadline = StdInstant::now() + Duration::from_secs(5);
         set_task_meta(
@@ -2753,7 +2809,7 @@ mod tests {
             },
         );
 
-        assert_eq!(task_keyspace_id_from_metadata(extras.metadata()), 44);
+        assert_eq!(keyspace_id_from_metadata(extras.metadata()), 44);
         let metadata = task_metadata_from_metadata(extras.metadata());
         assert_eq!(metadata.keyspace_id, 44);
         assert_eq!(
@@ -2788,20 +2844,17 @@ mod tests {
 
     #[test]
     fn test_task_keyspace_id_falls_back_to_default_for_invalid_metadata() {
+        assert_eq!(keyspace_id_from_metadata(&[]), DEFAULT_TASK_KEYSPACE_ID);
         assert_eq!(
-            task_keyspace_id_from_metadata(&[]),
+            keyspace_id_from_metadata(&[1, 2, 3]),
             DEFAULT_TASK_KEYSPACE_ID
         );
         assert_eq!(
-            task_keyspace_id_from_metadata(&[1, 2, 3]),
+            keyspace_id_from_metadata(&[1, 0, 0, 0, 42]),
             DEFAULT_TASK_KEYSPACE_ID
         );
         assert_eq!(
-            task_keyspace_id_from_metadata(&[1, 0, 0, 0, 42]),
-            DEFAULT_TASK_KEYSPACE_ID
-        );
-        assert_eq!(
-            task_keyspace_id_from_metadata(&[0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99]),
+            keyspace_id_from_metadata(&[0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 99]),
             DEFAULT_TASK_KEYSPACE_ID
         );
     }
@@ -3021,7 +3074,7 @@ mod tests {
         assert_eq!(histogram_resolve_count.load(Ordering::Relaxed), 2);
 
         set_mock_now_coarse_secs(
-            YatpKeyspaceFairQueue::KEYSPACE_FAIR_MAINTENANCE_INTERVAL.as_secs(),
+            YatpKeyspaceFairQueue::<TaskCell>::KEYSPACE_FAIR_MAINTENANCE_INTERVAL.as_secs(),
         );
         queue.push(new_test_task(4, Some(KEYSPACE_2)));
         queue.maintain_queue_if_needed();
@@ -3051,8 +3104,9 @@ mod tests {
         );
 
         set_mock_now_coarse_secs(
-            YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS
-                + YatpKeyspaceFairQueue::KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL.as_secs()
+            YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS
+                + YatpKeyspaceFairQueue::<TaskCell>::KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL
+                    .as_secs()
                 + 1,
         );
         queue.maintain_queue_if_needed();
@@ -3743,7 +3797,7 @@ mod tests {
     fn dispatch_and_charge(queue: &YatpKeyspaceFairQueue, used: Duration) -> u32 {
         match queue.pop() {
             PopResult::Ready(mut task) => {
-                let keyspace_id = task_keyspace_id(&mut task.task_cell);
+                let keyspace_id = task.task_cell.metadata().keyspace_id;
                 let _ctx_guard = YatpDispatchContext::install(&mut task.task_cell);
                 let recorder = KeyspaceFairnessRecorder::new(
                     keyspace_id,
@@ -3882,18 +3936,19 @@ mod tests {
         assert_eq!(queue.inner.group_count(), 1);
 
         set_mock_now_coarse_secs(
-            YatpKeyspaceFairQueue::KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL.as_secs() - 1,
+            YatpKeyspaceFairQueue::<TaskCell>::KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL.as_secs()
+                - 1,
         );
         queue.maintain_queue_if_needed();
         assert_eq!(queue.inner.group_count(), 1);
         assert_eq!(queue.last_inactive_cleanup_secs.load(Ordering::Relaxed), 0);
 
-        set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 1);
+        set_mock_now_coarse_secs(YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS + 1);
         queue.maintain_queue_if_needed();
         assert_eq!(queue.inner.group_count(), 0);
         assert_eq!(
             queue.last_inactive_cleanup_secs.load(Ordering::Relaxed),
-            YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 1
+            YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS + 1
         );
     }
 
@@ -3912,16 +3967,18 @@ mod tests {
         assert_eq!(pop_task_id(&queue), 1);
         assert_eq!(queue.inner.group_count(), 1);
 
-        set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS);
+        set_mock_now_coarse_secs(YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS);
         queue.maintain_queue_if_needed();
         assert_eq!(queue.inner.group_count(), 1);
 
-        set_mock_now_coarse_secs(YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 61);
+        set_mock_now_coarse_secs(
+            YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS + 61,
+        );
         queue.maintain_queue_if_needed();
         assert_eq!(queue.inner.group_count(), 0);
         assert_eq!(
             queue.last_inactive_cleanup_secs.load(Ordering::Relaxed),
-            YatpKeyspaceFairQueue::MAX_KEYSPACE_INACTIVE_SECS + 61
+            YatpKeyspaceFairQueue::<TaskCell>::MAX_KEYSPACE_INACTIVE_SECS + 61
         );
     }
 

@@ -38,7 +38,9 @@ use kvproto::kvrpcpb::CommandPri;
 use raftstore::store::{ReadStats, WriteStats};
 use tikv_util::yatp_pool::KeyspaceQueuePolicy;
 
-use super::{ReadPool, ReadPoolHandle, build_keyspace_fair_read_pool, build_yatp_read_pool};
+use super::{
+    ReadLodging, ReadPool, ReadPoolHandle, build_keyspace_fair_read_pool, build_yatp_read_pool,
+};
 use crate::{
     config::{FairnessConfig, UnifiedReadPoolConfig},
     storage::{TestEngineBuilder, kv::FlowStatsReporter},
@@ -81,6 +83,8 @@ struct Scenario {
     name: &'static str,
     scheduler: Scheduler,
     light_keyspaces: u32,
+    /// Run the tasks on as many threads of a Tokio runtime.
+    shared_threads: bool,
 }
 
 struct LatencySummary {
@@ -197,6 +201,21 @@ fn run_scenario(scenario: &Scenario) -> Report {
     let pool_name = format!("keyspace-fairness-load-{}", scenario.name);
     let pool = build_pool(&pool_name, scenario.scheduler);
     let handle = pool.handle();
+    // A YATP pool starts with its maximum number of threads awake, and those
+    // beyond `WORKERS` only stop once they find nothing to do.
+    thread::sleep(Duration::from_millis(200));
+    let runtime = scenario.shared_threads.then(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(WORKERS)
+            .build()
+            .unwrap()
+    });
+    if let Some(runtime) = &runtime {
+        let runtime = runtime.handle().clone();
+        let spawner = Box::new(move |task| drop(runtime.spawn(task)));
+        let reads = ReadLodging::new(spawner, Arc::new(|| {}), &handle, WORKERS);
+        assert!(handle.lodge_with(Some(reads)));
+    }
     touch_light_keyspaces(&handle, scenario.light_keyspaces);
 
     let start = Instant::now();
@@ -278,8 +297,12 @@ fn run_scenario(scenario: &Scenario) -> Report {
     let groups = match &pool {
         ReadPool::Yatp {
             keyspace_fair_queue: Some(queue),
+            lodging,
             ..
-        } => Some(queue.group_count()),
+        } => Some(match lodging.load().as_deref() {
+            Some(lodging) => lodging.turns().group_count(),
+            None => queue.group_count(),
+        }),
         _ => None,
     };
     Report {
@@ -333,31 +356,37 @@ fn test_active_set_keeps_fairness_and_throughput_with_many_keyspaces() {
             name: "no-fairness",
             scheduler: Scheduler::NoFairness,
             light_keyspaces: 16,
+            shared_threads: false,
         },
         Scenario {
             name: "per-keyspace-groups-16",
             scheduler: Scheduler::PerKeyspaceGroups,
             light_keyspaces: 16,
+            shared_threads: false,
         },
         Scenario {
             name: "per-keyspace-groups-10k",
             scheduler: Scheduler::PerKeyspaceGroups,
             light_keyspaces: 10_000,
+            shared_threads: false,
         },
         Scenario {
             name: "active-set-16",
             scheduler: Scheduler::ActiveSet,
             light_keyspaces: 16,
+            shared_threads: false,
         },
         Scenario {
             name: "active-set-10k",
             scheduler: Scheduler::ActiveSet,
             light_keyspaces: 10_000,
+            shared_threads: false,
         },
         Scenario {
             name: "active-set-100k",
             scheduler: Scheduler::ActiveSet,
             light_keyspaces: 100_000,
+            shared_threads: false,
         },
     ];
     let reports: Vec<_> = scenarios.iter().map(run_scenario).collect();
@@ -411,4 +440,46 @@ fn test_active_set_keeps_fairness_and_throughput_with_many_keyspaces() {
             no_fairness.heavy_tasks_per_sec,
         );
     }
+}
+
+#[test]
+#[ignore = "CPU load scenarios; run manually with --ignored --nocapture"]
+fn test_shared_threads_are_as_fair_as_the_pools_own() {
+    let schedulers = [
+        ("no-fairness", Scheduler::NoFairness, 16),
+        ("per-keyspace-groups-16", Scheduler::PerKeyspaceGroups, 16),
+        ("active-set-10k", Scheduler::ActiveSet, 10_000),
+    ];
+    let mut reports = vec![];
+    for (name, scheduler, light_keyspaces) in schedulers {
+        for shared_threads in [false, true] {
+            reports.push(run_scenario(&Scenario {
+                name,
+                scheduler,
+                light_keyspaces,
+                shared_threads,
+            }));
+        }
+    }
+    // Each scheduler on its own threads, then on shared ones.
+    print_reports(&reports);
+
+    for pair in reports.chunks(2) {
+        let (own, shared) = (&pair[0], &pair[1]);
+        assert!(
+            shared.efficiency >= own.efficiency * 0.95,
+            "{} efficiency {:.3} on shared threads, {:.3} on its own",
+            own.name,
+            shared.efficiency,
+            own.efficiency,
+        );
+        assert!(
+            shared.light.p99 <= own.light.p99 * 3 / 2 + Duration::from_millis(1),
+            "{} light p99 {:?} on shared threads, {:?} on its own",
+            own.name,
+            shared.light.p99,
+            own.light.p99,
+        );
+    }
+    assert!(reports[5].groups.unwrap() <= MAX_ACTIVE_KEYSPACES + MAX_ACTIVE_KEYSPACES / 2);
 }

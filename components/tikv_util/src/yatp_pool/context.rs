@@ -36,6 +36,7 @@ enum YatpDispatchTlsState {
 }
 
 /// Optional dispatch information available before `Runner::handle` starts.
+#[derive(Default)]
 pub(super) struct YatpDispatchPrepareContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
@@ -83,29 +84,30 @@ impl YatpDispatchContext {
     /// This reads the current scheduling time from the task's YATP extras and
     /// merges any supplementary information previously stored by `prepare`.
     pub(super) fn install(task_cell: &mut TaskCell) -> YatpDispatchContextGuard {
-        YATP_DISPATCH_CONTEXT.with(|current| {
-            let extras = task_cell.mut_extras();
-            let schedule_time = extras.schedule_time();
-            let mut ctx = YatpDispatchContext {
-                schedule_time,
-                dispatch_start_time: Instant::now(),
-                fair_queue_waited_task_slices: None,
-                fair_queue_group: None,
-            };
-            match current.borrow_mut().take() {
-                Some(YatpDispatchTlsState::Prepare(p)) => {
-                    ctx.fair_queue_waited_task_slices = p.fair_queue_waited_task_slices;
-                    ctx.fair_queue_group = p.fair_queue_group;
-                }
-                Some(YatpDispatchTlsState::Context(_)) => {
-                    debug_assert!(false, "YATP task dispatch must not be nested");
-                }
-                None => {}
+        let prepared = YATP_DISPATCH_CONTEXT.with(|current| match current.borrow_mut().take() {
+            Some(YatpDispatchTlsState::Prepare(prepared)) => prepared,
+            Some(YatpDispatchTlsState::Context(_)) => {
+                debug_assert!(false, "YATP task dispatch must not be nested");
+                Default::default()
             }
-            _ = current
-                .borrow_mut()
-                .replace(YatpDispatchTlsState::Context(ctx));
+            None => Default::default(),
         });
+        let schedule_time = task_cell.mut_extras().schedule_time();
+        Self::install_at(schedule_time, Instant::now(), prepared)
+    }
+
+    /// Installs the context for one poll of a task, wherever it runs.
+    pub(super) fn install_at(
+        schedule_time: Option<Instant>,
+        dispatch_start_time: Instant,
+        prepared: YatpDispatchPrepareContext,
+    ) -> YatpDispatchContextGuard {
+        YATP_DISPATCH_CONTEXT.set(Some(YatpDispatchTlsState::Context(YatpDispatchContext {
+            schedule_time,
+            dispatch_start_time,
+            fair_queue_waited_task_slices: prepared.fair_queue_waited_task_slices,
+            fair_queue_group: prepared.fair_queue_group,
+        })));
         YatpDispatchContextGuard
     }
 
