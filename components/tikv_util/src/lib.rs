@@ -63,6 +63,7 @@ pub mod memory;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
+pub mod poll_watch;
 pub mod retry;
 pub mod rolling_retriever;
 pub mod semaphore;
