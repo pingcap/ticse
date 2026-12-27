@@ -86,6 +86,7 @@ impl SimulatorReadPool {
             max_tasks: Arc::new(AtomicUsize::new(usize::MAX)),
             keyspace_task_limiter: None,
             pool_size: Arc::new(AtomicUsize::new(config.workers)),
+            lodging: Arc::default(),
             fair_global_cpu_admission_controller,
         };
         worker_cpu_time.wait_for_threads(config.workers)?;

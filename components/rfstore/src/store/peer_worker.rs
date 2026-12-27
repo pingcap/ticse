@@ -414,7 +414,7 @@ impl Share {
 
     fn slowest(&self) -> [InboxPeerStat; PEER_INBOX_STATISTIC_COUNT] {
         let mut slowest = self.slowest;
-        slowest.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+        slowest.sort_by_key(|peer| std::cmp::Reverse(peer.elapsed));
         slowest
     }
 }
