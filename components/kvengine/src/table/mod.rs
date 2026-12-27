@@ -5,6 +5,7 @@ pub mod blobtable;
 pub mod columnar;
 mod compression;
 pub mod file;
+mod file_loader;
 mod file_retry;
 mod format;
 pub mod fts;

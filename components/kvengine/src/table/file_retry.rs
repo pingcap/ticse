@@ -84,6 +84,14 @@ fn run_retryable<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
+/// Runs a step that can't return [`Error::NotReady`], such as a constructor,
+/// inside an operation that can. Its reads of local files wait on this thread.
+pub(super) fn run_blocking<T>(step: impl FnOnce() -> T) -> T {
+    let outer = CAN_RETRY.replace(false);
+    tikv_util::defer!(CAN_RETRY.set(outer));
+    step()
+}
+
 tokio::task_local! {
     static READS: RefCell<FilledReads>;
 }
@@ -210,6 +218,16 @@ pub(super) fn read(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<B
     let mut bytes = vec![0; length];
     read_cached(file, &mut bytes, offset)?;
     Ok(bytes.into())
+}
+
+/// Reads the meta (index, filter) of a table. Files that aren't local keep it
+/// on the local disk and serve it themselves.
+pub(super) fn read_table_meta(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<Bytes> {
+    if file.is_sync() {
+        read(file, offset, length)
+    } else {
+        file.read_table_meta(offset, length)
+    }
 }
 
 pub(super) fn read_at(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> {

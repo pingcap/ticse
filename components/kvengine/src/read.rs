@@ -67,6 +67,7 @@ use crate::{
             HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
             is_version_column,
         },
+        file::local_reads_deferred,
         fts::{
             FtsBruteForceCondReader, FtsDeltaCache, FtsJoinReader, FtsPreparedDocCache,
             FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
@@ -972,7 +973,7 @@ impl SnapAccessCore {
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
             #[allow(clippy::if_same_then_else)]
-            let v = if cf == WRITE_CF {
+            let v = if cf == WRITE_CF || local_reads_deferred() {
                 lh.get(inner_key, version, key_hash, out_val_owner).await
             } else {
                 lh.get(inner_key, version, key_hash, out_val_owner)

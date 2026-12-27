@@ -30,7 +30,7 @@ use crate::{
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     table::{
         self,
-        file::{self, File},
+        file::{self, File, FillOrigin},
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
@@ -162,12 +162,13 @@ impl SsTable {
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter().expect("load filter");
+            let filter = expect_or_not_ready(self.get_filter(), "load filter")?;
             if !filter.contains(&key_hash) {
                 return Ok(table::Value::new());
             }
         }
-        let mut it = self.new_iterator(false, true);
+        let index = expect_or_not_ready(self.try_load_index(true), "load index")?;
+        let mut it = TableIterator::with_index(self.clone(), index, false, true);
         it.seek(key)?;
         if !it.valid() || key != it.key() {
             return Ok(table::Value::new());
@@ -345,6 +346,17 @@ impl SsTable {
             return Err(Error::InvalidFileSize);
         }
         Ok(Bytes::copy_from_slice(&file_data[meta_off..]))
+    }
+}
+
+/// A table that is open must have its meta. Only a retryable read may ask for
+/// more time to get it.
+pub(super) fn expect_or_not_ready<T>(meta: Result<T>, what: &str) -> Result<T> {
+    match meta {
+        Err(Error::NotReady(range)) => Err(Error::NotReady(
+            range.with_origin(FillOrigin::CurrentSstBlock),
+        )),
+        meta => Ok(meta.expect(what)),
     }
 }
 
@@ -611,9 +623,7 @@ impl SsTableCore {
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
-        let idx_data = self
-            .file
-            .read_table_meta(self.start_off + offset as u64, length)?;
+        let idx_data = file::read_table_meta(&self.file, self.start_off + offset as u64, length)?;
         self.validate_checksum_with_fix(idx_data.chunk())?;
         // Copy only when idx_data slices into a larger shared buffer (e.g. an
         // InMemFile whole-file load) so the cached Index never pins that file.
@@ -928,9 +938,11 @@ impl SsTableCore {
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        let mut data = self
-            .file
-            .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
+        let mut data = file::read_table_meta(
+            &self.file,
+            self.filter_offset() as u64,
+            self.filter_size() as usize,
+        )?;
         self.validate_checksum_with_fix(data.chunk())?;
         data.advance(4); // checksum verified above
         Self::parse_filter_payload(data)

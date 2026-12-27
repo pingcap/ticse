@@ -19,10 +19,11 @@ use fail::fail_point;
 use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
+use tikv_util::poll_watch::blocking;
 
 pub use super::file_retry::FileRange;
-use super::file_retry::can_retry;
-pub(super) use super::file_retry::{FillOrigin, read, read_at};
+pub(super) use super::file_retry::{FillOrigin, read, read_at, read_table_meta, run_blocking};
+use super::{file_loader, file_retry::can_retry};
 use crate::{
     error::IoContext,
     ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
@@ -243,9 +244,8 @@ impl MmapData {
 static DEFER_LOCAL_READS: AtomicBool = AtomicBool::new(false);
 
 /// Lets reads of local files that can retry leave their thread while the disk
-/// works. Readers that share a thread with network tasks need this. Only
-/// Linux can tell a page cache miss before it blocks. Elsewhere nothing
-/// changes.
+/// works. Readers that share a thread with network tasks need this. Linux
+/// reads what the page cache has at once. Elsewhere every such read leaves.
 pub fn defer_local_reads(on: bool) {
     DEFER_LOCAL_READS.store(on, Relaxed);
 }
@@ -354,9 +354,10 @@ impl LocalFile {
         }
     }
 
+    /// Other systems can't tell without waiting, so every read may wait.
     #[cfg(not(target_os = "linux"))]
-    fn read_page_cache(fd: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<bool> {
-        fd.read_exact_at(buf, offset).map(|_| true)
+    fn read_page_cache(_: &std::fs::File, _: &mut [u8], _: u64) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     fn mmap_cached(&self) -> table::Result<Bytes> {
@@ -398,7 +399,7 @@ impl File for LocalFile {
         }
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
-        fd.read_exact_at(&mut buf, off)
+        blocking("local_read", || fd.read_exact_at(&mut buf, off))
             .table_ctx(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
     }
@@ -408,19 +409,13 @@ impl File for LocalFile {
     }
 
     async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        let runtime = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) if local_reads_deferred() => runtime,
-            _ => return self.read(off, length),
-        };
-        let (id, fd) = (self.id, self.get_file()?);
-        let load = runtime.spawn_blocking(move || {
-            let mut buf = vec![0; length];
-            fd.read_exact_at(&mut buf, off)
-                .table_ctx(id, "local.read_async")?;
-            Ok(buf.into())
-        });
-        load.await
-            .map_err(|e| table::Error::Io(format!("local.read_async {id}: {e}")))?
+        if !local_reads_deferred() {
+            return self.read(off, length);
+        }
+        let buf = file_loader::load(self.get_file()?, off, length)
+            .await
+            .table_ctx(self.id, "local.read_async")?;
+        Ok(buf.into())
     }
 
     fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> table::Result<bool> {
@@ -441,7 +436,7 @@ impl File for LocalFile {
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         let fd = self.get_file()?;
-        fd.read_exact_at(buf, offset)
+        blocking("local_read", || fd.read_exact_at(buf, offset))
             .table_ctx(self.id(), "local.read_at")?;
         Ok(())
     }

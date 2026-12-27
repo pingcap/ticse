@@ -18,10 +18,10 @@ use std::{fmt, sync::Arc};
 
 use bytes::{Buf, BytesMut};
 
-use super::{BlockIterator, DataBlockSection, Index, SsTable};
+use super::{BlockIterator, DataBlockSection, Index, SsTable, sstable::expect_or_not_ready};
 use crate::table::{
     InnerKey, Iterator,
-    file::FillOrigin,
+    file::{FillOrigin, run_blocking},
     table::{self, Value},
 };
 
@@ -70,7 +70,16 @@ impl fmt::Debug for TableIterator {
 impl TableIterator {
     /// Creates a cursor with the requested scan direction and cache policy.
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.try_load_index(fill_cache).expect("load index");
+        let idx = run_blocking(|| t.try_load_index(fill_cache)).expect("load index");
+        Self::with_index(t, idx, reversed, fill_cache)
+    }
+
+    pub(super) fn with_index(
+        t: SsTable,
+        idx: Arc<Index>,
+        reversed: bool,
+        fill_cache: bool,
+    ) -> Self {
         Self {
             t,
             idx,
@@ -200,20 +209,19 @@ impl TableIterator {
             && self.old_bi.next_key_equals(self.key())
     }
 
-    fn get_old_idx(&mut self) -> Arc<Index> {
-        if self.old_idx.is_none() {
-            let old_idx = self
-                .t
-                .try_load_old_index(self.fill_cache)
-                .expect("load old index");
-            self.old_idx = Some(old_idx);
+    fn get_old_idx(&mut self) -> table::Result<Arc<Index>> {
+        if let Some(old_idx) = &self.old_idx {
+            return Ok(old_idx.clone());
         }
-        self.old_idx.as_ref().unwrap().clone()
+        let old_idx =
+            expect_or_not_ready(self.t.try_load_old_index(self.fill_cache), "load old index")?;
+        self.old_idx = Some(old_idx.clone());
+        Ok(old_idx)
     }
 
     fn seek_old_block(&mut self) -> table::Result<()> {
         assert!(self.iter_state == IterState::NewVersion);
-        let old_idx = self.get_old_idx();
+        let old_idx = self.get_old_idx()?;
         let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
