@@ -307,20 +307,20 @@ fn test_trial_raft_messages() {
                     snap.has_data_in_prefix(&trial_key(i)).unwrap()
                 })
             };
-            assert!(try_wait(everywhere, 20), "{pool} {i}");
+            assert!(try_wait(everywhere, 20), "{} {}", pool, i);
         };
         client.put_kv(100..200, trial_key, i_to_val);
         replicated(&cluster, 199);
         // The leader sends to two followers, and each of them answers it.
         let streams = trial_count(pool, "raft_stream");
-        assert!(streams >= 4, "{pool} {streams}");
+        assert!(streams >= 4, "{} {}", pool, streams);
 
         // A store that comes back has a stream in each direction again.
         cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
         client.put_kv(200..300, trial_key, i_to_val);
         replicated(&cluster, 299);
         let streams = trial_count(pool, "raft_stream") - streams;
-        assert!(streams >= 2, "{pool} {streams}");
+        assert!(streams >= 2, "{} {}", pool, streams);
         cluster.stop();
     }
     for name in [
@@ -344,24 +344,17 @@ fn test_trial_scheduler_commands() {
         client.put_kv(100..200, trial_key, i_to_val);
         // At least one prewrite and one commit.
         let commands = trial_count(pool, "scheduler_command") - before;
-        assert!(commands >= 2, "{pool} {commands}");
+        assert!(commands >= 2, "{} {}", pool, commands);
         assert_eq!(client.verify_data_with_ref_store(), (100, 0));
         trial.cluster.stop();
     }
 }
 
 /// Every step of a request runs on the trial's workers: Raft messages,
-/// commands, the Raft loop, apply and the read pool's tasks. A store can stop
-/// and come back in that state, and no write is lost.
+/// commands, the Raft loop and its helpers, apply and the read pool's tasks. A
+/// store can stop and come back in that state, and no write is lost.
 #[test]
 fn test_trial_whole_path() {
-    const MOVERS: [&str; 5] = [
-        "CSE_RAFT_TRIAL",
-        "CSE_SCHED_TRIAL",
-        "CSE_APPLY_TRIAL",
-        "CSE_LOOP_TRIAL",
-        "CSE_READS_TRIAL",
-    ];
     test_util::init_log_for_test();
     for (pool, offset) in [("tokio", 0), ("goruntime", 1)] {
         let nodes = alloc_node_id_vec(3);
@@ -371,11 +364,13 @@ fn test_trial_whole_path() {
             .map(|(id, port)| format!("{}:{}", id + 21000, port))
             .collect();
         std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
-        for name in MOVERS {
-            std::env::set_var(name, pool);
-        }
-        let start = |id: u16, _: &mut TikvConfig| {
-            std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string())
+        std::env::set_var("CSE_PATH_TRIAL", pool);
+        let start = |id: u16, conf: &mut TikvConfig| {
+            std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string());
+            // Helpers join a loop that is hardly busy.
+            conf.raft_store.aux_worker_count = 2;
+            conf.raft_store.main_worker_max_util = 0;
+            conf.raft_store.aux_worker_max_util = 1;
         };
         let kinds = ["raft_loop", "apply", "scheduler_command", "pool_read"];
         let counts = || kinds.map(|kind| trial_count(pool, kind));
@@ -387,6 +382,13 @@ fn test_trial_whole_path() {
         client.put_kv(100..200, trial_key, i_to_val);
         cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
         client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
+        // Three loops, and one of them twice. More tasks are helpers.
+        let mut rounds = 0;
+        while trial_count(pool, "raft_loop") - before[0] <= 4 {
+            assert!(rounds < 50, "{} no helper ran", pool);
+            rounds += 1;
+            client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
+        }
         assert_eq!(client.verify_data_with_ref_store(), (200, 0));
 
         // The read pool serves a batch get.
@@ -412,16 +414,15 @@ fn test_trial_whole_path() {
         }
 
         for (kind, (before, after)) in kinds.iter().zip(before.iter().zip(counts())) {
-            // Three stores, and one of them twice.
-            let least = if *kind == "raft_loop" { 4 } else { 1 };
-            assert!(after - before >= least, "{pool} {kind} {before} {after}");
+            assert!(after > *before, "{} {} {} {}", pool, kind, before, after);
         }
         cluster.stop();
     }
-    for name in MOVERS
-        .iter()
-        .chain(&["CSE_READ_TRIAL_PORT", "CSE_RAFT_TRIAL_PEERS"])
-    {
+    for name in [
+        "CSE_READ_TRIAL_PORT",
+        "CSE_PATH_TRIAL",
+        "CSE_RAFT_TRIAL_PEERS",
+    ] {
         std::env::remove_var(name);
     }
 }

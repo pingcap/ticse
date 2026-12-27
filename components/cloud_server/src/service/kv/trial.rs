@@ -56,7 +56,7 @@ use tikv::{
         txn::{SchedulerPool, sched_pool::TaskSpawner},
     },
 };
-use tikv_util::{sys::thread::StdThreadBuildWrapper, time::Instant};
+use tikv_util::{poll_watch::watch, sys::thread::StdThreadBuildWrapper, time::Instant};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -529,15 +529,19 @@ pub(crate) struct Worker {
 impl Worker {
     /// Starts tasks of the store that aren't connections. Unlike connection
     /// tasks they always run to their end.
-    fn spawner(&self, kind: &str) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
+    fn spawner(
+        &self,
+        kind: &'static str,
+    ) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
         let (go, handle) = (self.go, self.handle.clone());
         let tasks =
             TRIAL_REQUESTS.with_label_values(&[if go { "goruntime" } else { "tokio" }, kind]);
         // Every worker has work for the Raft loop, so it runs wherever it was
         // woken. Other tasks stay beside their creator.
         let shared = kind == "raft_loop";
-        move |mut task| {
+        move |task| {
             tasks.inc();
+            let mut task = Box::pin(watch(kind, task));
             if go {
                 let handle = handle.clone();
                 let task = poll_fn(move |cx| {
@@ -564,7 +568,7 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
     fn execute(&self, task: J) {
         let mut stop = self.stop.clone();
         // Reads record their region for the panic report.
-        let task = tikv_util::init_task_local(async move {
+        let task = async move {
             if *stop.borrow() {
                 return;
             }
@@ -572,7 +576,8 @@ impl<J: Future<Output = ()> + Send + 'static> Executor<J> for Worker {
                 _ = stop.changed() => {},
                 () = task => {},
             }
-        });
+        };
+        let task = watch("network", tikv_util::init_task_local(task));
         if self.go {
             let handle = self.handle.clone();
             let mut task = Box::pin(task);
@@ -705,14 +710,16 @@ impl Trial {
                 ));
             }
         };
-        // Which pool also takes other work, if any.
-        let mover = |name: &str| match std::env::var(name).as_deref() {
-            Err(_) => Ok(None),
+        // Which pool takes the rest of a request's path, if any. The other
+        // switches move a single part, or keep it on its own threads.
+        let path = std::env::var("CSE_PATH_TRIAL");
+        let mover = |name: &str| match std::env::var(name).or(path.clone()).as_deref() {
+            Err(_) | Ok("off") => Ok(None),
             Ok("tokio") if use_tokio => Ok(Some(false)),
             Ok("goruntime") if use_go => Ok(Some(true)),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{name} must name a running pool, tokio or goruntime"),
+                format!("{name} must name a running pool, tokio or goruntime, or be off"),
             )),
         };
         // In the order they start; they return in the opposite order.
@@ -723,7 +730,8 @@ impl Trial {
             ("loop", mover("CSE_LOOP_TRIAL")?),
             ("reads", mover("CSE_READS_TRIAL")?),
         ];
-        let defer_reads = std::env::var_os("CSE_DEFER_READS_TRIAL").is_some();
+        let defer_reads = std::env::var_os("CSE_DEFER_READS_TRIAL").is_some()
+            || mover("CSE_PATH_TRIAL")?.is_some();
         let scheduler = match service.storage.get_scheduler().get_sched_pool() {
             SchedulerPool::Separated(pool) => Some(pool.clone()),
             SchedulerPool::Merged(_) => None,
