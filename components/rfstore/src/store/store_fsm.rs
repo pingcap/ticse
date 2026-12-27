@@ -394,6 +394,17 @@ impl RaftBatchSystem {
             schema_scheduler: ctx.schema_scheduler.clone(),
             host: ctx.coprocessor_host.clone(),
         };
+        ctx.router.lodging.set_apply_context(Box::new({
+            let ctx = apply_pool_ctx.clone();
+            move || {
+                ApplyContext::new(
+                    ctx.engine.clone(),
+                    Some(ctx.router.clone()),
+                    Some(ctx.schema_scheduler.clone()),
+                    Some(ctx.host.clone()),
+                )
+            }
+        }));
         let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
             .name_prefix("apply")
             .stack_size(10 << 20) // 10MiB)
@@ -489,7 +500,7 @@ impl RaftBatchSystem {
         self.join_handles.push(handle);
         let peer_receiver = self.peer_receiver.take().unwrap();
 
-        let mut rw = RaftWorker::new(
+        let rw = RaftWorker::new(
             store_ctx,
             peer_receiver,
             ctx.router.clone(),

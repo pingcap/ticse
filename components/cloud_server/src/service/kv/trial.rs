@@ -527,24 +527,32 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
-    /// Starts a command of the transaction scheduler. Unlike connection tasks
-    /// it always runs to its end.
-    fn command_spawner(&self) -> TaskSpawner {
+    /// Starts tasks of the store that aren't connections. Unlike connection
+    /// tasks they always run to their end.
+    fn spawner(&self, kind: &str) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
         let (go, handle) = (self.go, self.handle.clone());
-        let commands = TRIAL_REQUESTS
-            .with_label_values(&[if go { "goruntime" } else { "tokio" }, "scheduler_command"]);
-        Box::new(move |mut task| {
-            commands.inc();
+        let tasks =
+            TRIAL_REQUESTS.with_label_values(&[if go { "goruntime" } else { "tokio" }, kind]);
+        // Every worker has work for the Raft loop, so it runs wherever it was
+        // woken. Other tasks stay beside their creator.
+        let shared = kind == "raft_loop";
+        move |mut task| {
+            tasks.inc();
             if go {
                 let handle = handle.clone();
-                proc::spawn_io(poll_fn(move |cx| {
+                let task = poll_fn(move |cx| {
                     let _guard = handle.enter();
                     task.as_mut().poll(cx)
-                }));
+                });
+                if shared {
+                    proc::spawn_io_shared(task);
+                } else {
+                    proc::spawn_io(task);
+                }
             } else {
                 handle.spawn(task);
             }
-        })
+        }
     }
 
     pub(crate) fn is_goruntime(&self) -> bool {
@@ -707,13 +715,54 @@ impl Trial {
                 format!("{name} must name a running pool, tokio or goruntime"),
             )),
         };
-        let raft_pool = mover("CSE_RAFT_TRIAL")?;
-        let command_pool = mover("CSE_SCHED_TRIAL")?;
+        // In the order they start; they return in the opposite order.
+        let pools = [
+            ("messages", mover("CSE_RAFT_TRIAL")?),
+            ("commands", mover("CSE_SCHED_TRIAL")?),
+            ("apply", mover("CSE_APPLY_TRIAL")?),
+            ("loop", mover("CSE_LOOP_TRIAL")?),
+            ("reads", mover("CSE_READS_TRIAL")?),
+        ];
         let defer_reads = std::env::var_os("CSE_DEFER_READS_TRIAL").is_some();
-        let scheduler = service.storage.get_scheduler().get_sched_pool().clone();
-        let lodge = move |spawner| match &scheduler {
-            SchedulerPool::Separated(pool) => pool.lodge_with(spawner),
-            SchedulerPool::Merged(_) => false,
+        let scheduler = match service.storage.get_scheduler().get_sched_pool() {
+            SchedulerPool::Separated(pool) => Some(pool.clone()),
+            SchedulerPool::Merged(_) => None,
+        };
+        let read_pool = service.storage.read_pool().clone();
+        let store = service.ch.lodging();
+        // Moves one kind of work to a pool, or back to its own threads.
+        let send = move |kind: &str, to: Option<Worker>| match kind {
+            "messages" => raft.send_with(to),
+            "commands" => {
+                let wanted = to.is_some();
+                let spawner = to.map(|to| Box::new(to.spawner("scheduler_command")) as TaskSpawner);
+                let moved = scheduler
+                    .as_ref()
+                    .is_some_and(|pool| pool.lodge_with(spawner));
+                assert!(
+                    moved || !wanted,
+                    "CSE_SCHED_TRIAL needs the scheduler's Tokio pool"
+                );
+            }
+            "apply" => {
+                if let Some(store) = &store {
+                    store.lodge_apply(to.map(|to| Arc::new(to.spawner("apply")) as _));
+                }
+            }
+            "loop" => {
+                if let Some(store) = &store {
+                    store.lodge_raft(to.map(|to| Arc::new(to.spawner("raft_loop")) as _));
+                }
+            }
+            "reads" => {
+                if let Some(pool) = &scheduler {
+                    pool.lodge_reads(
+                        &read_pool,
+                        to.map(|to| Box::new(to.spawner("pool_read")) as TaskSpawner),
+                    );
+                }
+            }
+            _ => unreachable!(),
         };
         // Reserve the ports before publishing the store as ready.
         let bind = |port| -> io::Result<_> {
@@ -782,21 +831,11 @@ impl Trial {
                         }
                     }
                     eprintln!("trial listening {port} {workers}");
-                    if let Some(go) = raft_pool {
-                        raft.send_with(Some(Worker {
-                            go,
-                            ..worker.clone()
-                        }));
-                    }
-                    if let Some(go) = command_pool {
-                        let worker = Worker {
-                            go,
-                            ..worker.clone()
-                        };
-                        assert!(
-                            lodge(Some(worker.command_spawner())),
-                            "CSE_SCHED_TRIAL needs the scheduler's Tokio pool"
-                        );
+                    for (kind, pool) in pools {
+                        if let Some(go) = pool {
+                            let worker = worker.clone();
+                            send(kind, Some(Worker { go, ..worker }));
+                        }
                     }
                     defer_local_reads(defer_reads);
                     tokio::select! {
@@ -804,8 +843,9 @@ impl Trial {
                         _ = exit => {},
                     }
                     defer_local_reads(false);
-                    raft.send_with(None);
-                    lodge(None);
+                    for (kind, _) in pools.iter().rev() {
+                        send(kind, None);
+                    }
                     drop(worker);
                     cancel.send_replace(true);
                     cancel.closed().await;

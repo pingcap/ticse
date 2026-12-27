@@ -37,11 +37,14 @@ use tikv_util::{
 use tracker::TrackedFuture;
 use yatp::queue::Extras;
 
-use crate::storage::{
-    config::{SCHED_MIN_WORKER_POOL_SIZE, SchedulerKeyspaceFairnessConfig},
-    kv::{Engine, FlowStatsReporter, Statistics, destroy_tls_engine, set_tls_engine},
-    metrics::*,
-    test_util::latest_feature_gate,
+use crate::{
+    read_pool::ReadPoolHandle,
+    storage::{
+        config::{SCHED_MIN_WORKER_POOL_SIZE, SchedulerKeyspaceFairnessConfig},
+        kv::{Engine, FlowStatsReporter, Statistics, destroy_tls_engine, set_tls_engine},
+        metrics::*,
+        test_util::latest_feature_gate,
+    },
 };
 
 pub struct SchedLocalMetrics {
@@ -118,6 +121,25 @@ impl Lodging {
             future,
             prepare: self.prepare.clone(),
         })
+    }
+}
+
+/// Borrowed threads that take the read pool's tasks. They are prepared as for
+/// commands, so both can take turns on one thread.
+pub struct ReadLodging {
+    spawner: TaskSpawner,
+    prepare: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ReadLodging {
+    pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
+        (self.spawner)(Box::pin(Lodger {
+            future: async move {
+                future.await;
+                try_tick_sched_ticker();
+            },
+            prepare: self.prepare.clone(),
+        }));
     }
 }
 
@@ -208,6 +230,11 @@ pub struct SchedTicker<R: FlowStatsReporter> {
 impl<R: FlowStatsReporter> PoolTicker for SchedTicker<R> {
     fn on_tick(&mut self) {
         tls_flush(&self.reporter);
+        // A borrowed thread may also have run reads.
+        if TLS_LODGER.get() != 0 {
+            crate::storage::metrics::tls_flush(&self.reporter);
+            crate::coprocessor::metrics::tls_flush(&self.reporter);
+        }
     }
 }
 
@@ -235,6 +262,19 @@ impl SchedPool {
             SchedPool::Tokio { lodging, .. } => {
                 lodging.spawner.store(spawner.map(Arc::new));
                 true
+            }
+        }
+    }
+
+    /// Moves the read pool's tasks to other threads, or back with `None`.
+    pub fn lodge_reads(&self, reads: &ReadPoolHandle, spawner: Option<TaskSpawner>) -> bool {
+        match self {
+            SchedPool::Yatp { .. } => false,
+            SchedPool::Tokio { lodging, .. } => {
+                reads.lodge_with(spawner.map(|spawner| ReadLodging {
+                    spawner,
+                    prepare: lodging.prepare.clone(),
+                }))
             }
         }
     }

@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use arc_swap::ArcSwapOption;
 use cpu_time::ThreadTime;
 use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
@@ -51,7 +52,7 @@ use crate::{
     storage::{
         kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
         metrics::set_tls_has_read_stats_ticker,
-        txn::sched_pool,
+        txn::sched_pool::{self, ReadLodging},
     },
 };
 
@@ -276,6 +277,7 @@ pub enum ReadPool {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
+        lodging: Arc<ArcSwapOption<ReadLodging>>,
     },
 }
 
@@ -1136,6 +1138,7 @@ impl ReadPool {
                 max_tasks,
                 keyspace_task_limiter,
                 pool_size,
+                lodging,
             } => ReadPoolHandle::Yatp {
                 pool_name: pool_name.clone(),
                 remote: pool.remote().clone(),
@@ -1156,6 +1159,7 @@ impl ReadPool {
                 max_tasks: max_tasks.clone(),
                 keyspace_task_limiter: keyspace_task_limiter.clone(),
                 pool_size: pool_size.clone(),
+                lodging: lodging.clone(),
             },
         }
     }
@@ -1183,10 +1187,21 @@ pub enum ReadPoolHandle {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
+        lodging: Arc<ArcSwapOption<ReadLodging>>,
     },
 }
 
 impl ReadPoolHandle {
+    /// Moves the pool's tasks to other threads, or back with `None`. Only the
+    /// unified pool can move.
+    pub fn lodge_with(&self, reads: Option<ReadLodging>) -> bool {
+        let ReadPoolHandle::Yatp { lodging, .. } = self else {
+            return false;
+        };
+        lodging.store(reads.map(Arc::new));
+        true
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1258,6 +1273,7 @@ impl ReadPoolHandle {
                 running_tasks,
                 max_tasks,
                 keyspace_task_limiter,
+                lodging,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
@@ -1358,20 +1374,20 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_cell = TaskCell::new(
-                    TrackedFuture::new_with_tracking(
-                        async move {
-                            let _keyspace_task_permit = keyspace_task_permit;
-                            tikv_util::init_task_local(f).await;
-                            if track_task_count {
-                                running_tasks.dec();
-                            }
-                        },
-                        tracked,
-                    ),
-                    extras,
+                let task = TrackedFuture::new_with_tracking(
+                    async move {
+                        let _keyspace_task_permit = keyspace_task_permit;
+                        tikv_util::init_task_local(f).await;
+                        if track_task_count {
+                            running_tasks.dec();
+                        }
+                    },
+                    tracked,
                 );
-                remote.spawn(task_cell);
+                match lodging.load().as_deref() {
+                    Some(lodging) => lodging.spawn(task),
+                    None => remote.spawn(TaskCell::new(task, extras)),
+                }
             }
         }
         Ok(())
@@ -1783,6 +1799,7 @@ fn finish_yatp_read_pool<T: PoolTicker>(
             None
         },
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
+        lodging: Arc::default(),
     }
 }
 

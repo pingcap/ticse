@@ -13,6 +13,7 @@ failpoints = ["fail/failpoints"]
 [dependencies]
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 batch-system = { workspace = true }
 bitflags = { workspace = true }

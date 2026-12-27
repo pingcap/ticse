@@ -29,7 +29,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, RpcStatusCode};
 use grpcio_health::{HealthClient, ServingStatus, proto::HealthCheckRequest};
 use kvengine::{metrics::ENGINE_DEFERRED_READ_MISSES, table::sstable::BlockCacheType};
 use kvproto::{
-    kvrpcpb::{GetRequest, SplitRegionRequest, UnsafeDestroyRangeRequest},
+    kvrpcpb::{BatchGetRequest, GetRequest, SplitRegionRequest, UnsafeDestroyRangeRequest},
     tikvpb::TikvClient,
 };
 use test_cloud_server::{ServerCluster, try_wait};
@@ -347,6 +347,82 @@ fn test_trial_scheduler_commands() {
         assert!(commands >= 2, "{pool} {commands}");
         assert_eq!(client.verify_data_with_ref_store(), (100, 0));
         trial.cluster.stop();
+    }
+}
+
+/// Every step of a request runs on the trial's workers: Raft messages,
+/// commands, the Raft loop, apply and the read pool's tasks. A store can stop
+/// and come back in that state, and no write is lost.
+#[test]
+fn test_trial_whole_path() {
+    const MOVERS: [&str; 5] = [
+        "CSE_RAFT_TRIAL",
+        "CSE_SCHED_TRIAL",
+        "CSE_APPLY_TRIAL",
+        "CSE_LOOP_TRIAL",
+        "CSE_READS_TRIAL",
+    ];
+    test_util::init_log_for_test();
+    for (pool, offset) in [("tokio", 0), ("goruntime", 1)] {
+        let nodes = alloc_node_id_vec(3);
+        let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_port_pairs(3)).collect();
+        let peers: Vec<_> = ports
+            .iter()
+            .map(|(id, port)| format!("{}:{}", id + 21000, port))
+            .collect();
+        std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
+        for name in MOVERS {
+            std::env::set_var(name, pool);
+        }
+        let start = |id: u16, _: &mut TikvConfig| {
+            std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string())
+        };
+        let kinds = ["raft_loop", "apply", "scheduler_command", "pool_read"];
+        let counts = || kinds.map(|kind| trial_count(pool, kind));
+        let before = counts();
+        let mut cluster = ServerCluster::new(nodes.clone(), start);
+        cluster.wait_region_replicated(&[], 3);
+        let mut client = cluster.new_client();
+        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+        client.put_kv(100..200, trial_key, i_to_val);
+        cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
+        client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
+        assert_eq!(client.verify_data_with_ref_store(), (200, 0));
+
+        // The read pool serves a batch get.
+        let keys: Vec<_> = (150..300).map(trial_key).collect();
+        let region_id = client.get_region_id(&keys[0]);
+        let ctx = client.new_rpc_ctx(region_id, &keys[0]).unwrap();
+        let mut req = BatchGetRequest::default();
+        req.set_context(ctx);
+        req.set_keys(keys.into());
+        req.set_version(client.get_ts().into_inner());
+        // Only the region's leader answers.
+        let resp = ports
+            .values()
+            .map(|port| {
+                let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", port + offset)));
+                tikv.kv_batch_get(&req).unwrap()
+            })
+            .find(|resp| !resp.has_region_error())
+            .unwrap();
+        assert_eq!(resp.get_pairs().len(), 150);
+        for (i, pair) in (150..300).zip(resp.get_pairs()) {
+            assert_eq!(pair.get_value(), i_to_val(i + 1));
+        }
+
+        for (kind, (before, after)) in kinds.iter().zip(before.iter().zip(counts())) {
+            // Three stores, and one of them twice.
+            let least = if *kind == "raft_loop" { 4 } else { 1 };
+            assert!(after - before >= least, "{pool} {kind} {before} {after}");
+        }
+        cluster.stop();
+    }
+    for name in MOVERS
+        .iter()
+        .chain(&["CSE_READ_TRIAL_PORT", "CSE_RAFT_TRIAL_PEERS"])
+    {
+        std::env::remove_var(name);
     }
 }
 
