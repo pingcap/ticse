@@ -29,6 +29,56 @@ use prometheus::{
     register_int_counter_vec,
 };
 
+use crate::{
+    shared_cpu::note_poll,
+    sys::thread::{GRPC_SERVER_THREAD, UNIFIED_READ_POOL_THREAD},
+};
+
+/// The kinds of work that share threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Work {
+    /// Client connections and Raft messages from other stores.
+    Network,
+    /// What the unified read pool does on its own threads.
+    Read,
+    /// What the scheduler's worker pool does on its own threads.
+    Command,
+    Apply,
+    RaftLoop,
+}
+
+pub const WORKS: [Work; 5] = [
+    Work::Network,
+    Work::Read,
+    Work::Command,
+    Work::Apply,
+    Work::RaftLoop,
+];
+
+impl Work {
+    pub fn name(self) -> &'static str {
+        match self {
+            Work::Network => "network",
+            Work::Read => "pool_read",
+            Work::Command => "scheduler_command",
+            Work::Apply => "apply",
+            Work::RaftLoop => "raft_loop",
+        }
+    }
+
+    /// The name of the threads that do this work when it has its own.
+    pub fn own_threads(self) -> &'static str {
+        match self {
+            Work::Network => GRPC_SERVER_THREAD,
+            Work::Read => UNIFIED_READ_POOL_THREAD,
+            Work::Command => "sched-worker",
+            Work::Apply => "apply",
+            Work::RaftLoop => "rfstore",
+        }
+    }
+}
+
 /// A poll that takes longer counts as slow.
 const SLOW_POLL: Duration = Duration::from_millis(1);
 
@@ -58,28 +108,57 @@ lazy_static! {
 /// The poll that runs on this thread.
 #[derive(Clone, Copy)]
 struct Current {
-    kind: &'static str,
+    work: Work,
     /// The cause that blocked the longest so far.
     cause: &'static str,
     blocked: Duration,
+    /// All causes together.
+    blocked_total: Duration,
 }
 
 thread_local! {
     static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
 }
 
+/// Measures a part of the poll that runs on this thread.
+#[derive(Clone, Copy)]
+pub struct Stopwatch {
+    work: Work,
+    start: Instant,
+    blocked: Duration,
+}
+
+impl Stopwatch {
+    /// Returns `None` on a thread that has one kind of work only.
+    pub fn start() -> Option<Self> {
+        let current = CURRENT.get()?;
+        Some(Self {
+            work: current.work,
+            start: Instant::now(),
+            blocked: current.blocked_total,
+        })
+    }
+
+    /// The work, and how long it kept the thread without blocking it.
+    pub fn stop(self) -> (Work, Duration) {
+        let blocked = CURRENT.get().map_or(self.blocked, |now| now.blocked_total);
+        let blocked = blocked.saturating_sub(self.blocked);
+        (self.work, self.start.elapsed().saturating_sub(blocked))
+    }
+}
+
 /// Measures every poll of a task that shares its thread.
-pub fn watch<F: Future>(kind: &'static str, future: F) -> Watched<F> {
+pub fn watch<F: Future>(work: Work, future: F) -> Watched<F> {
     Watched {
-        kind,
-        duration: POLL_DURATION.with_label_values(&[kind]),
+        work,
+        duration: POLL_DURATION.with_label_values(&[work.name()]),
         future,
     }
 }
 
 #[pin_project::pin_project]
 pub struct Watched<F> {
-    kind: &'static str,
+    work: Work,
     duration: Histogram,
     #[pin]
     future: F,
@@ -91,9 +170,10 @@ impl<F: Future> Future for Watched<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.project();
         let outer = CURRENT.replace(Some(Current {
-            kind: this.kind,
+            work: *this.work,
             cause: "",
             blocked: Duration::ZERO,
+            blocked_total: Duration::ZERO,
         }));
         let start = Instant::now();
         // The guard also restores the outer poll when this one panics.
@@ -103,13 +183,16 @@ impl<F: Future> Future for Watched<F> {
         let current = CURRENT.get().unwrap();
         drop(end);
         this.duration.observe(elapsed.as_secs_f64());
+        note_poll(current.work, elapsed.saturating_sub(current.blocked_total));
         if elapsed >= SLOW_POLL {
             let cause = if current.blocked >= elapsed / 2 {
                 current.cause
             } else {
                 "other"
             };
-            SLOW_POLLS.with_label_values(&[current.kind, cause]).inc();
+            SLOW_POLLS
+                .with_label_values(&[current.work.name(), cause])
+                .inc();
         }
         result
     }
@@ -134,13 +217,14 @@ pub fn blocking<T>(cause: &'static str, call: impl FnOnce() -> T) -> T {
     let blocked = start.elapsed();
     if let Some(mut current) = CURRENT.get() {
         BLOCKED
-            .with_label_values(&[current.kind, cause])
+            .with_label_values(&[current.work.name(), cause])
             .observe(blocked.as_secs_f64());
+        current.blocked_total += blocked;
         if blocked > current.blocked {
             current.cause = cause;
             current.blocked = blocked;
-            CURRENT.set(Some(current));
         }
+        CURRENT.set(Some(current));
     }
     result
 }
@@ -150,16 +234,17 @@ mod tests {
     use std::thread::sleep;
 
     use super::*;
+    use crate::shared_cpu::thread_polls;
 
     #[test]
     fn test_slow_polls_name_their_cause() {
-        let slow = |cause: &str| SLOW_POLLS.with_label_values(&["test_watch", cause]).get();
+        let slow = |cause: &str| SLOW_POLLS.with_label_values(&["apply", cause]).get();
         let polls = || {
             POLL_DURATION
-                .with_label_values(&["test_watch"])
+                .with_label_values(&["apply"])
                 .get_sample_count()
         };
-        let run = |step: fn()| futures::executor::block_on(watch("test_watch", async { step() }));
+        let run = |step: fn()| futures::executor::block_on(watch(Work::Apply, async { step() }));
 
         run(|| {});
         assert_eq!((polls(), slow("other"), slow("disk")), (1, 0, 0));
@@ -171,11 +256,25 @@ mod tests {
         });
         assert_eq!((polls(), slow("other"), slow("disk")), (3, 1, 1));
         assert_eq!(slow("lock"), 0);
+        // The second poll's 2 ms at least, without the disk's 5 ms.
+        let polls = thread_polls().unwrap().load();
+        assert!((2_000_000..5_000_000).contains(&polls[Work::Apply as usize]));
+
+        run(|| {
+            sleep(SLOW_POLL);
+            let watch = Stopwatch::start().unwrap();
+            sleep(SLOW_POLL * 2);
+            blocking("disk", || sleep(SLOW_POLL * 5));
+            let (work, time) = watch.stop();
+            assert_eq!(work, Work::Apply);
+            assert!((SLOW_POLL * 2..SLOW_POLL * 5).contains(&time), "{:?}", time);
+        });
 
         // Nothing is counted on a thread of its own.
+        assert!(Stopwatch::start().is_none());
         blocking("disk", || {});
-        let blocked = BLOCKED.with_label_values(&["test_watch", "disk"]);
-        assert_eq!(blocked.get_sample_count(), 1);
+        let blocked = BLOCKED.with_label_values(&["apply", "disk"]);
+        assert_eq!(blocked.get_sample_count(), 2);
         assert!(CURRENT.get().is_none());
     }
 }

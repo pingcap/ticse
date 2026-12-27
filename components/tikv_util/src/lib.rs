@@ -67,6 +67,7 @@ pub mod poll_watch;
 pub mod retry;
 pub mod rolling_retriever;
 pub mod semaphore;
+pub mod shared_cpu;
 pub mod store;
 pub mod stream;
 pub mod sys;

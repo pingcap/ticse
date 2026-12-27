@@ -16,6 +16,8 @@ use std::collections::HashMap;
 
 use tikv_util::{
     error,
+    poll_watch::Work,
+    shared_cpu::SharedCpu,
     sys::{cpu_time::ProcessStat, thread::Pid},
 };
 
@@ -92,8 +94,21 @@ impl ProcessCpuCollector {
     }
 }
 
+/// The work of these threads, which may also run on threads shared with other
+/// work.
+fn work_of(cpu_type: CpuType) -> Option<Work> {
+    match cpu_type {
+        CpuType::RaftWorker => Some(Work::RaftLoop),
+        CpuType::Apply => Some(Work::Apply),
+        CpuType::GrpcServer => Some(Work::Network),
+        CpuType::UnifiedReadPool => Some(Work::Read),
+        _ => None,
+    }
+}
+
 pub struct ResourceCollector {
     cpu: HashMap<CpuType, ThreadCollector>,
+    shared: SharedCpu,
     process: ProcessCpuCollector,
     disk: DiskCollector,
     test: bool,
@@ -120,6 +135,7 @@ impl ResourceCollector {
         let disk = DiskCollector::new(dir);
         Self {
             cpu,
+            shared: SharedCpu::default(),
             process,
             disk,
             test: false,
@@ -130,7 +146,7 @@ impl ResourceCollector {
         self.test = test;
     }
 
-    pub fn collect_cpu_events(&self) -> Option<Vec<ResourceEvent>> {
+    pub fn collect_cpu_events(&mut self) -> Option<Vec<ResourceEvent>> {
         if self.test {
             return None;
         }
@@ -145,8 +161,12 @@ impl ResourceCollector {
                 severity: Severity::Normal,
             }));
         }
+        self.shared.update();
         for (&cpu_type, thread_collector) in &self.cpu {
-            let cpu_time = thread_collector.collect_cpu_time();
+            let mut cpu_time = thread_collector.collect_cpu_time();
+            if let Some(work) = work_of(cpu_type) {
+                cpu_time += self.shared.seconds(work);
+            }
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,

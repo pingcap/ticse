@@ -25,7 +25,7 @@ pub use recorder::{
     SummaryRecorder, init_recorder, record_logical_read_bytes, record_logical_write_bytes,
     record_network_in_bytes, record_network_out_bytes, record_read_keys, record_write_keys,
 };
-use recorder::{LocalStorage, LocalStorageRef, STORAGE};
+use recorder::{LocalStorage, LocalStorageRef, STORAGE, SharedUse};
 pub use reporter::{
     ConfigChangeNotifier as ReporterConfigChangeNotifier, Reporter, Task,
     data_sink::DataSink,
@@ -36,6 +36,8 @@ pub use reporter::{
 };
 use tikv_util::{
     memory::HeapSize,
+    poll_watch::Stopwatch,
+    shared_cpu::thread_polls,
     sys::thread,
     warn,
     worker::{Scheduler, Worker},
@@ -81,6 +83,9 @@ impl ResourceMeteringTag {
             let mut ls = s.borrow_mut();
 
             if unlikely(!ls.registered && ls.register_failed_times < MAX_THREAD_REGISTER_RETRY) {
+                if Stopwatch::start().is_some() {
+                    ls.shared = thread_polls().map(SharedUse::new);
+                }
                 ls.registered = self.resource_tag_factory.register_local_storage(&ls);
                 if !ls.registered {
                     ls.register_failed_times += 1;
@@ -99,6 +104,9 @@ impl ResourceMeteringTag {
             debug_assert!(prev_tag.is_none());
             ls.is_set = true;
             ls.summary_cur_record.reset();
+            if let Some(shared) = &mut ls.shared {
+                shared.attached();
+            }
 
             let collect_kv_engine_block_reads =
                 io_collection_config().detailed_io_collection_enabled();
@@ -191,6 +199,9 @@ impl Drop for Guard {
 
             if !ls.summary_enable.load(SeqCst) {
                 return;
+            }
+            if let Some(shared) = &mut ls.shared {
+                shared.detached(&tag);
             }
             if tag.extra_attachment().is_empty() {
                 return;
