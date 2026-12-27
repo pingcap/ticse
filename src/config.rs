@@ -4141,9 +4141,10 @@ impl ConfigController {
     /// remaining difference from `candidate` as requiring a restart, and must
     /// find it before applying anything: apply the returned changes to a copy
     /// of the current config and compare that copy with `candidate`. Comparing
-    /// field names is not enough, as online values can lose precision (a
-    /// duration is encoded in whole milliseconds). The result holds only while
-    /// no other config update happens in between.
+    /// field names alone can miss differences in values. The snapshot retains
+    /// full duration precision, so managers must validate that their runtime
+    /// representation can apply the requested values. The result holds only
+    /// while no other config update happens in between.
     pub fn dry_run(&self, candidate: &TikvConfig) -> CfgResult<ConfigChange> {
         let mut candidate = candidate.clone();
         candidate.adjust_cpu_limited_worker_counts();
@@ -5272,6 +5273,43 @@ mod tests {
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn test_reload_preserves_raftstore_ticks_on_invalid_interval() {
+        use rfstore::store::config_manager::test_util::build_manager;
+
+        for heartbeat in [true, false] {
+            let (controller, current, _dir) = reload_fixture(RecordingCfgMgr::default());
+            let (manager, _limiter, pool) = build_manager(1);
+            controller.register(Module::Raftstore, Box::new(manager));
+            let mut candidate = current.clone();
+            let minimum = if heartbeat {
+                ReadableDuration::millis(1)
+            } else {
+                current.raft_store.raft_base_tick_interval
+            };
+            for interval in [
+                ReadableDuration::micros(200),
+                ReadableDuration::ZERO,
+                minimum,
+            ] {
+                if heartbeat {
+                    candidate.raft_store.pd_store_heartbeat_tick_interval = interval;
+                } else {
+                    candidate.raft_store.file_gc_compaction_check_tick_interval = interval;
+                }
+                let result = controller.lock_updates().reload(&candidate, vec![]);
+                if interval < ReadableDuration::millis(1) && interval != ReadableDuration::ZERO {
+                    assert_eq!(result, Err(ReloadError::Invalid));
+                    assert_eq!(controller.get_current(), current);
+                } else {
+                    result.unwrap();
+                    assert_eq!(controller.get_current(), candidate);
+                }
+            }
+            pool.shutdown();
+        }
     }
 
     #[test]
