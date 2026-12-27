@@ -70,6 +70,7 @@ use tonic::{
     server::{Grpc, UnaryService},
 };
 
+use self::conn_task::{ConnTask, Streams};
 use super::{
     BatchReceiver, BatcherBuilder, CallerInfo, Endpoint, GRPC_MSG_MAX_BATCH_BYTES,
     GRPC_MSG_MAX_BATCH_SIZE, GRPC_MSG_NOTIFY_SIZE, GRPC_REQ_BATCH_COMMANDS_SIZE,
@@ -80,6 +81,8 @@ use super::{
     unbounded,
 };
 use crate::{RaftKv, raft_client::trial::RaftTrial};
+
+mod conn_task;
 
 lazy_static::lazy_static! {
     static ref TRIAL_REQUESTS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
@@ -598,10 +601,10 @@ async fn serve<
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 >(
     stream: IO,
-    pool: Worker,
     reads: Arc<Reads<T, L, F>>,
 ) {
-    let mut server = Http::new().with_executor(pool);
+    let streams = Streams::default();
+    let mut server = Http::new().with_executor(streams.clone());
     // grpcio also takes its receive window from this setting. Hyper's default is
     // 1 MiB for both.
     server
@@ -609,9 +612,13 @@ async fn serve<
         .http2_initial_stream_window_size(reads.window)
         .http2_initial_connection_window_size(reads.window);
     let service = service_fn(move |req| dispatch(req, Arc::clone(&reads)));
-    if let Err(e) = server.serve_connection(stream, service).await {
-        eprintln!("trial connection closed: {e}");
-    }
+    let connection = server.serve_connection(stream, service);
+    let connection = async move {
+        if let Err(e) = connection.await {
+            eprintln!("trial connection closed: {e}");
+        }
+    };
+    ConnTask::new(connection, streams).await;
 }
 
 async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
@@ -651,11 +658,11 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             eprintln!("trial accepted {name}");
             if worker.go {
                 match socket.into_std().and_then(proc::TcpStream::from_accepted) {
-                    Ok(socket) => serve(socket, worker, reads).await,
+                    Ok(socket) => serve(socket, reads).await,
                     Err(err) => eprintln!("trial socket registration failed: {err}"),
                 }
             } else {
-                serve(socket, worker, reads).await;
+                serve(socket, reads).await;
             }
         });
     }
