@@ -782,6 +782,61 @@ mod tests {
         }
     }
 
+    struct ReentrantReceiverWaker {
+        receiver: Mutex<Option<Receiver<SetOnDrop>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl ArcWake for ReentrantReceiverWaker {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            let receiver = arc_self
+                .receiver
+                .lock()
+                .unwrap()
+                .take()
+                .expect("receiver already dropped");
+            drop(receiver);
+            assert!(
+                !arc_self.dropped.load(Ordering::SeqCst),
+                "payload must stay alive while the last Sender is still in drop"
+            );
+        }
+    }
+
+    // Poll once to register a synchronous waker, queue one item under a wake
+    // threshold that does not fire, then drop the last sender. The wake
+    // callback drops the receiver; the queued payload must survive until
+    // drop(tx) returns.
+    fn assert_reentrant_drop_keeps_payload_alive(tx: Sender<SetOnDrop>, rx: Receiver<SetOnDrop>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let receiver_waker = Arc::new(ReentrantReceiverWaker {
+            receiver: Mutex::new(Some(rx)),
+            dropped: Arc::clone(&dropped),
+        });
+        {
+            let waker = task::waker_ref(&receiver_waker);
+            let mut cx = Context::from_waker(&waker);
+            let mut receiver = receiver_waker.receiver.lock().unwrap();
+            let receiver = receiver.as_mut().unwrap();
+            assert!(receiver.poll_next_unpin(&mut cx).is_pending());
+        }
+
+        tx.send(SetOnDrop(Arc::clone(&dropped))).unwrap();
+        assert!(receiver_waker.receiver.lock().unwrap().is_some());
+        drop(tx);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(receiver_waker.receiver.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_sender_wake_keeps_payload_alive_until_drop_returns() {
+        let (tx, rx) = super::unbounded::<SetOnDrop>(WakePolicy::TillReach(2));
+        assert_reentrant_drop_keeps_payload_alive(tx, rx);
+
+        let (tx, rx) = super::bounded::<SetOnDrop>(4, WakePolicy::TillReach(2));
+        assert_reentrant_drop_keeps_payload_alive(tx, rx);
+    }
+
     #[test]
     fn test_bounded() {
         let (tx, mut rx) = super::bounded(1, WakePolicy::Immediately);
