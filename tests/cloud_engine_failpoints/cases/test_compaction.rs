@@ -122,9 +122,8 @@ fn test_reactivated_shard_resumes_after_obsolete_compaction(
 
     // Queue Clear before Finish and suppress the reactivation request so
     // the obsolete completion must requeue the published priority.
-    let id_ver = kv.get_shard(region_id).unwrap().id_ver();
-    kv.set_shard_active(id_ver, false, None);
-    kv.set_shard_active(id_ver, true, None);
+    kv.set_shard_active(region_id, false);
+    kv.set_shard_active(region_id, true);
     drop(trigger_guard);
     resume.unwrap().send(()).unwrap();
 

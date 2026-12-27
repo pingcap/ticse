@@ -1573,9 +1573,16 @@ impl EngineCore {
         Some(())
     }
 
+    /// Updates leadership for the currently registered shard.
+    pub fn set_shard_active(&self, shard_id: u64, active: bool) {
+        if let Some(shard) = self.get_shard(shard_id) {
+            self.set_shard_active_at(shard.id_ver(), active, None);
+        }
+    }
+
     /// Updates leadership for the exact shard version. Activation may carry
     /// the sequence of an older compaction still waiting to apply.
-    pub fn set_shard_active(&self, id_ver: IdVer, active: bool, pause_until: Option<u64>) {
+    pub fn set_shard_active_at(&self, id_ver: IdVer, active: bool, pause_until: Option<u64>) {
         let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
             return;
         };

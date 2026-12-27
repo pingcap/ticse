@@ -355,11 +355,7 @@ impl Retry {
                 RetryRoute::Remote { preferred } => preferred.clone(),
                 _ => finish.destination.clone(),
             };
-            if let Some(remote) = finish
-                .destination
-                .as_ref()
-                .filter(|_| finish.remote_call == RemoteCall::Failed)
-            {
+            if let Some(remote) = finish.destination.as_ref().filter(|_| finish.remote_failed) {
                 preferred = match reason {
                     Failure::Error if !self.record_remote_failure(client, remote) => {
                         Some(remote.clone())
@@ -398,7 +394,7 @@ impl Retry {
             _ => COOLDOWN_MS,
         };
         self.ready_at = Some(now + Duration::from_millis(jitter(bounds)));
-        if self.failures > FAST_RETRIES && finish.remote_call == RemoteCall::Failed {
+        if self.failures > FAST_RETRIES && finish.remote_failed {
             ENGINE_COMPACTION_RESULT_COUNTER
                 .with_label_values(&["remote_failure_cooldown"])
                 .inc();
@@ -484,7 +480,7 @@ pub(crate) struct AttemptFinish {
     outcome: AttemptOutcome,
     assigned_remote: bool,
     destination: Option<RemoteCompactor>,
-    remote_call: RemoteCall,
+    remote_failed: bool,
     schema_version: i64,
     finished_at: Instant,
 }
@@ -498,31 +494,27 @@ impl fmt::Debug for AttemptFinish {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RemoteCall {
-    NotSent,
-    Sent,
-    Failed,
-}
-
-pub(super) struct CompactionExecution {
-    engine: Engine,
-    id: u64,
-    shard: Arc<Shard>,
+pub(super) struct RemoteRoute {
     remote: Option<RemoteSelection>,
     destination: RefCell<Option<RemoteCompactor>>,
-    pub(super) remote_call: Cell<RemoteCall>,
-    outcome: RefCell<AttemptOutcome>,
-    schema_version: Cell<i64>,
+    pub(super) remote_failed: Cell<bool>,
 }
 
 tokio::task_local! {
     // The runner reserves a location; the first RPC chooses an endpoint.
     // Restore runs outside the background scheduler.
-    pub(super) static BACKGROUND_COMPACTION: CompactionExecution;
+    pub(super) static BACKGROUND_COMPACTION: RemoteRoute;
 }
 
-impl CompactionExecution {
+impl RemoteRoute {
+    fn new(remote: Option<RemoteSelection>) -> Self {
+        Self {
+            remote,
+            destination: RefCell::new(None),
+            remote_failed: Cell::new(false),
+        }
+    }
+
     pub(super) fn select_remote(
         &self,
         client: &CompactionClient,
@@ -542,21 +534,37 @@ impl CompactionExecution {
     }
 }
 
-impl Drop for CompactionExecution {
+/// Owns an attempt's completion from before spawn until the future is dropped.
+struct FinishGuard<F: FnOnce(AttemptFinish)> {
+    completion: Option<(AttemptFinish, F)>,
+}
+
+impl<F: FnOnce(AttemptFinish)> FinishGuard<F> {
+    fn new(finish: AttemptFinish, send_finish: F) -> Self {
+        Self {
+            completion: Some((finish, send_finish)),
+        }
+    }
+
+    fn finish_mut(&mut self) -> &mut AttemptFinish {
+        &mut self.completion.as_mut().unwrap().0
+    }
+}
+
+impl<F: FnOnce(AttemptFinish)> Drop for FinishGuard<F> {
     fn drop(&mut self) {
-        // The task-local scope owns the completion even if spawning or polling
-        // the attempt fails, or the future is dropped before its first poll.
-        self.engine
-            .send_compact_msg(CompactMsg::Finish(Box::new(AttemptFinish {
-                id: self.id,
-                shard: self.shard.clone(),
-                outcome: mem::replace(self.outcome.get_mut(), AttemptOutcome::Aborted),
-                assigned_remote: self.remote.is_some(),
-                destination: self.destination.get_mut().take(),
-                remote_call: self.remote_call.get(),
-                schema_version: self.schema_version.get(),
-                finished_at: Instant::now(),
-            })));
+        let (mut finish, send_finish) = self.completion.take().unwrap();
+        // Tokio drops the inner future inside its task-local scope, including
+        // cancellation before polling. Always send completion even if the
+        // scope is unavailable during teardown.
+        if let Ok((destination, remote_failed)) = BACKGROUND_COMPACTION
+            .try_with(|route| (route.destination.take(), route.remote_failed.get()))
+        {
+            finish.destination = destination;
+            finish.remote_failed = remote_failed;
+        }
+        finish.finished_at = Instant::now();
+        send_finish(finish);
     }
 }
 
@@ -991,29 +999,39 @@ impl CompactRunner {
                 outcome: AttemptOutcome::Aborted,
                 assigned_remote: destination.is_some(),
                 destination: destination.as_ref().and_then(|route| route.select(client)),
-                remote_call: RemoteCall::NotSent,
+                remote_failed: false,
             });
             return;
         }
         let id_ver = shard.id_ver();
         let engine = self.engine.clone();
-        let execution = CompactionExecution {
-            engine: engine.clone(),
+        let finish = AttemptFinish {
             id,
-            shard: shard.clone(),
-            remote: destination,
-            destination: RefCell::new(None),
-            remote_call: Cell::new(RemoteCall::NotSent),
-            outcome: RefCell::new(AttemptOutcome::Aborted),
-            schema_version: Cell::new(0),
+            shard,
+            outcome: AttemptOutcome::Aborted,
+            assigned_remote: destination.is_some(),
+            destination: None,
+            remote_failed: false,
+            schema_version: 0,
+            finished_at: Instant::now(),
         };
+        let mut guard = FinishGuard::new(finish, {
+            let engine = engine.clone();
+            move |finish| engine.send_compact_msg(CompactMsg::Finish(Box::new(finish)))
+        });
         self.thread_pool
             .spawn(tikv_util::init_task_local(BACKGROUND_COMPACTION.scope(
-                execution,
+                RemoteRoute::new(destination),
                 async move {
                     tikv_util::set_current_region(id_ver.id);
-                    let outcome = execute_attempt(&engine, &shard, &priority).await;
-                    BACKGROUND_COMPACTION.with(|execution| execution.outcome.replace(outcome));
+                    let finish = guard.finish_mut();
+                    finish.outcome = execute_attempt(
+                        &engine,
+                        &finish.shard,
+                        &priority,
+                        &mut finish.schema_version,
+                    )
+                    .await;
                 },
             )));
     }
@@ -1122,9 +1140,7 @@ impl CompactRunner {
                         self.engine.refresh_cached_shard_states(shard);
                         ("schema_out_of_date", Some(Failure::Schema(version)))
                     }
-                    Error::IncompatibleRemoteCompactor { .. }
-                        if finish.remote_call == RemoteCall::Failed =>
-                    {
+                    Error::IncompatibleRemoteCompactor { .. } if finish.remote_failed => {
                         ("failure", Some(Failure::Incompatible))
                     }
                     Error::RemoteCompactorIsBusy(_) => ("failure", Some(Failure::Busy)),
@@ -1132,7 +1148,7 @@ impl CompactRunner {
                 }
             }
         };
-        if finish.remote_call != RemoteCall::Failed || label != "failure" {
+        if !finish.remote_failed || label != "failure" {
             ENGINE_COMPACTION_RESULT_COUNTER
                 .with_label_values(&[label])
                 .inc();
@@ -1187,6 +1203,7 @@ async fn execute_attempt(
     engine: &Engine,
     shard: &Arc<Shard>,
     selected: &CompactionPriority,
+    schema_version: &mut i64,
 ) -> AttemptOutcome {
     let id_ver = shard.id_ver();
     if !engine
@@ -1203,8 +1220,7 @@ async fn execute_attempt(
     else {
         return AttemptOutcome::Stale;
     };
-    BACKGROUND_COMPACTION
-        .with(|execution| execution.schema_version.set(current_schema_version(shard)));
+    *schema_version = current_schema_version(shard);
     AttemptOutcome::Executed(engine.compact_operation(shard, priority).await)
 }
 

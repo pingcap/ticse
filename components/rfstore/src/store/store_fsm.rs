@@ -3003,7 +3003,7 @@ impl<'a> StoreMsgHandler<'a> {
             .global
             .engines
             .kv
-            .set_shard_active(id_ver, is_leader, None);
+            .set_shard_active_at(id_ver, is_leader, None);
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx, true);
@@ -3681,7 +3681,7 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx.global.engines.kv.set_shard_active(
+        self.ctx.global.engines.kv.set_shard_active_at(
             kvengine::IdVer::new(region.id, region.get_region_epoch().get_version()),
             is_leader,
             None,
@@ -3720,7 +3720,7 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx.global.engines.kv.set_shard_active(
+        self.ctx.global.engines.kv.set_shard_active_at(
             kvengine::IdVer::new(region.id, region.get_region_epoch().get_version()),
             is_leader,
             None,

@@ -2,7 +2,6 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet, hash_map::Entry},
     hash::Hash,
     ops::Deref,
@@ -50,8 +49,8 @@ use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
 
 mod runner;
+use runner::BACKGROUND_COMPACTION;
 pub(crate) use runner::CompactMsg;
-use runner::{BACKGROUND_COMPACTION, RemoteCall};
 
 pub use crate::compactor::{RemoteCompactor, RemoteCompactors};
 use crate::{
@@ -407,15 +406,7 @@ impl CompactionClient {
                 .unwrap_or(Ok(None))?
         };
         if let Some(remote) = remote {
-            let result = self.remote_compact(&req, &remote.remote_url).await;
-            if result.is_err() {
-                BACKGROUND_COMPACTION.with(|execution| {
-                    if execution.remote_call.get() == RemoteCall::Sent {
-                        execution.remote_call.set(RemoteCall::Failed);
-                    }
-                });
-            }
-            return result;
+            return self.remote_compact(&req, &remote.remote_url).await;
         }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
@@ -469,22 +460,28 @@ impl CompactionClient {
         let tag = ShardTag::from_comp_req(comp_req);
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
-        let _ =
-            BACKGROUND_COMPACTION.try_with(|execution| execution.remote_call.set(RemoteCall::Sent));
-        let response = self.client.as_ref().unwrap().request(req).await?;
-        let status = response.status();
-        info!("{} got response from remote compactor", tag;
-            "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
-        let body = hyper::body::to_bytes(response.into_body()).await?;
-        if !status.is_success() {
-            let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
+        // Only failures after request construction are attributable to the worker.
+        let result = async {
+            let response = self.client.as_ref().unwrap().request(req).await?;
+            let status = response.status();
+            info!("{} got response from remote compactor", tag;
+                "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
+            let body = hyper::body::to_bytes(response.into_body()).await?;
+            if !status.is_success() {
+                let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
+                return Err(decode_remote_compaction_error(status, err_msg, remote_url));
+            }
+            let mut cs = pb::ChangeSet::new();
+            if let Err(err) = cs.merge_from_bytes(&body) {
+                return Err(RemoteCompaction(err.to_string()));
+            }
+            Ok(cs)
         }
-        let mut cs = pb::ChangeSet::new();
-        if let Err(err) = cs.merge_from_bytes(&body) {
-            return Err(RemoteCompaction(err.to_string()));
+        .await;
+        if result.is_err() {
+            let _ = BACKGROUND_COMPACTION.try_with(|route| route.remote_failed.set(true));
         }
-        Ok(cs)
+        result
     }
 }
 
@@ -4717,145 +4714,96 @@ pub(crate) enum CompactionPriority {
 }
 
 impl CompactionPriority {
-    // Ordering compares only scores; retry state belongs to the underlying
-    // operation, even when its score changes.
+    // Retry state belongs to the underlying operation, even when its score changes.
     fn same_operation(&self, other: &Self) -> bool {
         use CompactionPriority::*;
         fn same_targets<T: Eq + Hash>(left: &[T], right: &[T]) -> bool {
             left == right || left.iter().collect::<HashSet<_>>() == right.iter().collect()
         }
-        match (self, other) {
-            (
-                L0 {
-                    size_triggered,
-                    file_candidate,
-                    ..
-                },
-                L0 {
-                    size_triggered: other_size_triggered,
-                    file_candidate: other_candidate,
-                    ..
-                },
-            ) => (size_triggered, file_candidate) == (other_size_triggered, other_candidate),
-            (
-                L1Plus {
-                    cf, level, file_gc, ..
-                },
-                L1Plus {
-                    cf: other_cf,
-                    level: other_level,
-                    file_gc: other_file_gc,
-                    ..
-                },
-            ) => (cf, level, file_gc) == (other_cf, other_level, other_file_gc),
-            (
-                Major { is_manual, .. },
-                Major {
-                    is_manual: other_manual,
-                    ..
-                },
-            ) => is_manual == other_manual,
-            (
-                ColumnarMajor {
-                    table_ids_to_add,
-                    table_ids_to_clear,
-                    is_manual,
-                    schema_version,
-                },
-                ColumnarMajor {
-                    table_ids_to_add: other_add,
-                    table_ids_to_clear: other_clear,
-                    is_manual: other_manual,
-                    schema_version: other_version,
-                },
-            ) => {
-                (is_manual, schema_version) == (other_manual, other_version)
-                    && same_targets(table_ids_to_add, other_add)
-                    && same_targets(table_ids_to_clear, other_clear)
-            }
-            (
-                UpdateVectorIndex {
-                    table_id,
-                    index_id,
-                    col_id,
-                    rebuild,
-                    ..
-                },
-                UpdateVectorIndex {
-                    table_id: other_table,
-                    index_id: other_index,
-                    col_id: other_col,
-                    rebuild: other_rebuild,
-                    ..
-                },
-            ) => {
-                (table_id, index_id, col_id, rebuild)
-                    == (other_table, other_index, other_col, other_rebuild)
-            }
-            (
-                FtsCreateL0 {
-                    col_file_ids,
-                    active_tracked_indexes,
-                    snap_version,
-                },
-                FtsCreateL0 {
-                    col_file_ids: other_files,
-                    active_tracked_indexes: other_indexes,
-                    snap_version: other_version,
-                },
-            ) => {
-                snap_version == other_version
-                    && same_targets(col_file_ids, other_files)
-                    && same_targets(active_tracked_indexes, other_indexes)
-            }
-            (
-                FtsAddIndex {
-                    new_indexes: indexes,
-                },
-                FtsAddIndex { new_indexes: other },
-            )
-            | (
-                FtsDropIndex {
-                    dropped_indexes: indexes,
-                },
-                FtsDropIndex {
-                    dropped_indexes: other,
-                },
-            ) => same_targets(indexes, other),
-            (
-                FtsCompactL2 { lp_key, file_ids },
-                FtsCompactL2 {
-                    lp_key: other_key,
-                    file_ids: other_files,
-                },
-            ) => lp_key == other_key && same_targets(file_ids, other_files),
-            (
-                FtsFullCompactL2 { lp_key, .. },
-                FtsFullCompactL2 {
-                    lp_key: other_key, ..
-                },
-            ) => lp_key == other_key,
-            (
-                FtsCleanup {
-                    l1_file_ids,
-                    l2_file_ids,
-                },
-                FtsCleanup {
-                    l1_file_ids: other_l1,
-                    l2_file_ids: other_l2,
-                },
-            ) => same_targets(l1_file_ids, other_l1) && same_targets(l2_file_ids, other_l2),
-            (DestroyRange, DestroyRange)
-            | (TruncateTs, TruncateTs)
-            | (TrimOverBound, TrimOverBound)
-            | (GcLockFile, GcLockFile)
-            | (GcExtraFile, GcExtraFile)
-            | (L0ToColumnar, L0ToColumnar)
-            | (ColumnarL0 { .. }, ColumnarL0 { .. })
-            | (ColumnarL1 { .. }, ColumnarL1 { .. })
-            | (ColumnarClear, ColumnarClear)
-            | (FtsCompactL0, FtsCompactL0) => true,
-            _ => false,
+        match self {
+            L0 {
+                size_triggered,
+                file_candidate,
+                ..
+            } => matches!(other, L0 {
+                size_triggered: other_size_triggered,
+                file_candidate: other_candidate,
+                ..
+            } if (size_triggered, file_candidate) == (other_size_triggered, other_candidate)),
+            L1Plus {
+                cf, level, file_gc, ..
+            } => matches!(other, L1Plus {
+                cf: other_cf, level: other_level, file_gc: other_file_gc, ..
+            } if (cf, level, file_gc) == (other_cf, other_level, other_file_gc)),
+            Major { is_manual, .. } => matches!(other, Major {
+                is_manual: other_manual, ..
+            } if is_manual == other_manual),
+            DestroyRange => matches!(other, DestroyRange),
+            TruncateTs => matches!(other, TruncateTs),
+            TrimOverBound => matches!(other, TrimOverBound),
+            GcLockFile => matches!(other, GcLockFile),
+            GcExtraFile => matches!(other, GcExtraFile),
+            L0ToColumnar => matches!(other, L0ToColumnar),
+            ColumnarL0 { .. } => matches!(other, ColumnarL0 { .. }),
+            ColumnarL1 { .. } => matches!(other, ColumnarL1 { .. }),
+            ColumnarMajor {
+                table_ids_to_add,
+                table_ids_to_clear,
+                is_manual,
+                schema_version,
+            } => matches!(other, ColumnarMajor {
+                table_ids_to_add: other_add,
+                table_ids_to_clear: other_clear,
+                is_manual: other_manual,
+                schema_version: other_version,
+            } if (is_manual, schema_version) == (other_manual, other_version)
+                && same_targets(table_ids_to_add, other_add)
+                && same_targets(table_ids_to_clear, other_clear)),
+            ColumnarClear => matches!(other, ColumnarClear),
+            UpdateVectorIndex {
+                table_id,
+                index_id,
+                col_id,
+                rebuild,
+                ..
+            } => matches!(other, UpdateVectorIndex {
+                table_id: other_table,
+                index_id: other_index,
+                col_id: other_col,
+                rebuild: other_rebuild,
+                ..
+            } if (table_id, index_id, col_id, rebuild)
+                == (other_table, other_index, other_col, other_rebuild)),
+            FtsCreateL0 {
+                col_file_ids,
+                active_tracked_indexes,
+                snap_version,
+            } => matches!(other, FtsCreateL0 {
+                col_file_ids: other_files,
+                active_tracked_indexes: other_indexes,
+                snap_version: other_version,
+            } if snap_version == other_version
+                && same_targets(col_file_ids, other_files)
+                && same_targets(active_tracked_indexes, other_indexes)),
+            FtsAddIndex { new_indexes } => matches!(other, FtsAddIndex {
+                new_indexes: other_indexes,
+            } if same_targets(new_indexes, other_indexes)),
+            FtsDropIndex { dropped_indexes } => matches!(other, FtsDropIndex {
+                dropped_indexes: other_indexes,
+            } if same_targets(dropped_indexes, other_indexes)),
+            FtsCompactL0 => matches!(other, FtsCompactL0),
+            FtsCompactL2 { lp_key, file_ids } => matches!(other, FtsCompactL2 {
+                lp_key: other_key, file_ids: other_files,
+            } if lp_key == other_key && same_targets(file_ids, other_files)),
+            FtsFullCompactL2 { lp_key, .. } => matches!(other, FtsFullCompactL2 {
+                lp_key: other_key, ..
+            } if lp_key == other_key),
+            FtsCleanup {
+                l1_file_ids,
+                l2_file_ids,
+            } => matches!(other, FtsCleanup {
+                l1_file_ids: other_l1, l2_file_ids: other_l2,
+            } if same_targets(l1_file_ids, other_l1) && same_targets(l2_file_ids, other_l2)),
         }
     }
 
@@ -4937,28 +4885,6 @@ impl CompactionPriority {
         }
     }
 }
-
-impl Ord for CompactionPriority {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.score()
-            .partial_cmp(&other.score())
-            .unwrap_or(CmpOrdering::Equal)
-    }
-}
-
-impl PartialOrd for CompactionPriority {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        self.score().partial_cmp(&other.score())
-    }
-}
-
-impl PartialEq for CompactionPriority {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == CmpOrdering::Equal
-    }
-}
-
-impl Eq for CompactionPriority {}
 
 /// `streamed_inputs` is `Some` only when `tbl_ids` form ONE SST level in key
 /// order, the group `open_inputs` opened them as. Ids it did not open, and
@@ -9253,7 +9179,7 @@ mod tests {
     fn test_destroy_range_cleanup_uses_recorded_prefixes() {
         let (engine, _) = crate::test_engine::new_test_engine_api_v2();
         let shard = engine.get_shard(1).unwrap();
-        engine.set_shard_active(shard.id_ver(), false, None);
+        engine.set_shard_active(shard.id, false);
         let prefix = shard.outer_start.to_vec();
         let partial_prefix = [prefix.as_slice(), b"t"].concat();
         // Only property handling is under test; there are no encrypted files.

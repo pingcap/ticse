@@ -2116,7 +2116,7 @@ impl Applier {
                 // Clear the old term's compaction wait before a later activation
                 // can overwrite the pending role transition.
                 let id_ver = kvengine::IdVer::new(self.region_id(), self.region_version());
-                ctx.engine.set_shard_active(id_ver, false, None);
+                ctx.engine.set_shard_active_at(id_ver, false, None);
             }
             self.shard_pending_active = None;
         }
@@ -2126,7 +2126,7 @@ impl Applier {
         debug_assert!(self.is_leader());
         let id_ver = kvengine::IdVer::new(self.region_id(), self.region_version());
         let pause_until = self.last_scheduled_compaction(id_ver.ver);
-        ctx.engine.set_shard_active(id_ver, true, pause_until);
+        ctx.engine.set_shard_active_at(id_ver, true, pause_until);
     }
 
     fn is_leader(&self) -> bool {

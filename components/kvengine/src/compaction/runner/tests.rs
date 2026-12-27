@@ -119,6 +119,177 @@ fn complete(
 }
 
 #[test]
+fn test_operation_identity_ignores_scores_and_target_order() {
+    use CompactionPriority::*;
+
+    let priority = L0 {
+        score: 1.0,
+        size_triggered: false,
+        file_candidate: Some(10),
+    };
+    assert!(priority.same_operation(&L0 {
+        score: 2.0,
+        size_triggered: false,
+        file_candidate: Some(10),
+    }));
+    assert!(!priority.same_operation(&L0 {
+        score: 1.0,
+        size_triggered: false,
+        file_candidate: Some(11),
+    }));
+    assert!(!priority.same_operation(&L0 {
+        score: 1.0,
+        size_triggered: true,
+        file_candidate: Some(10),
+    }));
+    assert!(!priority.same_operation(&ColumnarL0 { score: 1.0 }));
+
+    let priority = ColumnarMajor {
+        table_ids_to_add: vec![1, 2],
+        table_ids_to_clear: vec![3, 4],
+        is_manual: false,
+        schema_version: 100,
+    };
+    let reordered = ColumnarMajor {
+        table_ids_to_add: vec![2, 1, 1],
+        table_ids_to_clear: vec![4, 3],
+        is_manual: false,
+        schema_version: 100,
+    };
+    assert!(priority.same_operation(&reordered));
+    assert!(reordered.same_operation(&priority));
+    assert!(!priority.same_operation(&ColumnarMajor {
+        table_ids_to_add: vec![1, 2],
+        table_ids_to_clear: vec![4],
+        is_manual: false,
+        schema_version: 100,
+    }));
+    assert!(!priority.same_operation(&ColumnarMajor {
+        table_ids_to_add: vec![1, 2],
+        table_ids_to_clear: vec![3, 4],
+        is_manual: false,
+        schema_version: 101,
+    }));
+    let fts = FtsCompactL2 {
+        lp_key: vec![1],
+        file_ids: vec![10, 20],
+    };
+    assert!(fts.same_operation(&FtsCompactL2 {
+        lp_key: vec![1],
+        file_ids: vec![20, 10, 10],
+    }));
+    assert!(!fts.same_operation(&FtsCompactL2 {
+        lp_key: vec![2],
+        file_ids: vec![10, 20],
+    }));
+}
+
+#[derive(Clone, Copy)]
+enum WorkerExit {
+    BeforePoll,
+    Cancelled,
+    Panic,
+    Completed,
+}
+
+#[rstest]
+#[case::before_poll(WorkerExit::BeforePoll)]
+#[case::cancelled(WorkerExit::Cancelled)]
+#[case::panic(WorkerExit::Panic)]
+#[case::completed(WorkerExit::Completed)]
+fn test_finish_guard_reports_once_on_worker_exit(#[case] exit: WorkerExit) {
+    use std::{
+        future::Future,
+        panic::{AssertUnwindSafe, catch_unwind},
+        task::{Context, Poll},
+    };
+
+    let (engine, ..) = setup_with_local_limit(1, false, Some(1));
+    let shard = engine.get_shard(1).unwrap();
+    let remote = RemoteCompactor::new("http://worker/compact".into(), true);
+    let mut completed = Vec::new();
+    let mut guard = FinishGuard::new(
+        AttemptFinish {
+            id: 42,
+            shard,
+            outcome: AttemptOutcome::Aborted,
+            assigned_remote: true,
+            destination: None,
+            remote_failed: false,
+            schema_version: 0,
+            finished_at: Instant::now(),
+        },
+        |finish| completed.push(finish),
+    );
+
+    let mut future = Box::pin(BACKGROUND_COMPACTION.scope(
+        RemoteRoute::new(Some(RemoteSelection::default())),
+        async move {
+            let finish = guard.finish_mut();
+            finish.schema_version = 100;
+            BACKGROUND_COMPACTION.with(|route| {
+                route.destination.replace(Some(remote));
+                route.remote_failed.set(true);
+            });
+            match exit {
+                WorkerExit::BeforePoll => panic!("unexpected poll"),
+                WorkerExit::Cancelled => std::future::pending::<()>().await,
+                WorkerExit::Panic => panic!("compaction worker panicked"),
+                WorkerExit::Completed => finish.outcome = AttemptOutcome::Executed(None),
+            }
+        },
+    ));
+
+    if !matches!(exit, WorkerExit::BeforePoll) {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let poll = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut cx)));
+        match exit {
+            WorkerExit::Cancelled => assert!(matches!(poll, Ok(Poll::Pending))),
+            WorkerExit::Panic => assert!(poll.is_err()),
+            WorkerExit::Completed => assert!(matches!(poll, Ok(Poll::Ready(())))),
+            WorkerExit::BeforePoll => unreachable!(),
+        }
+    }
+    drop(future);
+
+    assert_eq!(completed.len(), 1);
+    let finish = completed.pop().unwrap();
+    assert_eq!(finish.id, 42);
+    assert!(finish.assigned_remote);
+    let polled = !matches!(exit, WorkerExit::BeforePoll);
+    assert_eq!(finish.schema_version, if polled { 100 } else { 0 });
+    assert_eq!(finish.destination.is_some(), polled);
+    assert_eq!(finish.remote_failed, polled);
+    if matches!(exit, WorkerExit::Completed) {
+        assert!(matches!(finish.outcome, AttemptOutcome::Executed(None)));
+    } else {
+        assert!(matches!(finish.outcome, AttemptOutcome::Aborted));
+    }
+}
+
+#[test]
+fn test_shard_activation_wrapper_and_version_fence() {
+    let (engine, ..) = setup_with_local_limit(1, false, Some(1));
+    let shard = engine.get_shard(1).unwrap();
+    let id_ver = shard.id_ver();
+    let stale = IdVer::new(id_ver.id, id_ver.ver + 1);
+
+    assert!(shard.is_active());
+    engine.set_shard_active_at(stale, false, None);
+    assert!(shard.is_active());
+    engine.set_shard_active(id_ver.id, false);
+    assert!(!shard.is_active());
+    engine.set_shard_active_at(stale, true, Some(100));
+    assert!(!shard.is_active());
+    engine.set_shard_active_at(id_ver, true, Some(100));
+    assert!(shard.is_active());
+    engine.set_shard_active(id_ver.id, false);
+    engine.set_shard_active(id_ver.id, true);
+    assert!(shard.is_active());
+    engine.set_shard_active(u64::MAX, true);
+}
+
+#[test]
 fn test_retained_candidates_displace_lower_scores() {
     let mut candidates = Vec::new();
     for id in 1..=5 {
@@ -482,7 +653,7 @@ fn test_retry_budget_survives_score_and_crosses_execution_routes(#[case] fallbac
             !fallback || index < FAST_RETRIES as usize
         );
         let outcome = if attempt.destination.is_some() {
-            attempt.remote_call = RemoteCall::Failed;
+            attempt.remote_failed = true;
             AttemptOutcome::Executed(Some(Err(Error::RemoteCompactorIsBusy("busy".into()))))
         } else {
             local_error()
@@ -516,7 +687,7 @@ fn test_remote_only_route_wait_restores_the_original_deadline(#[case] deadline_e
     runner.trigger(id_ver);
     runner.schedule_if_needed(true, None, now);
     let mut attempt = starts(&mut runner).pop().unwrap();
-    attempt.remote_call = RemoteCall::Failed;
+    attempt.remote_failed = true;
     complete(
         &mut runner,
         attempt,
@@ -574,7 +745,7 @@ fn test_incompatible_route_probes_or_uses_alternative_or_fallback(
     runner.trigger(id_ver);
     runner.schedule_if_needed(true, None, now);
     let mut attempt = starts(&mut runner).pop().unwrap();
-    attempt.remote_call = RemoteCall::Failed;
+    attempt.remote_failed = true;
     complete(
         &mut runner,
         attempt,
@@ -628,10 +799,10 @@ fn test_only_attributed_ordinary_failures_evict_a_registration() {
         runner.schedule_if_needed(true, None, now);
         let mut attempt = starts(&mut runner).pop().unwrap();
         let err = if contacted {
-            attempt.remote_call = RemoteCall::Failed;
+            attempt.remote_failed = true;
             Error::RemoteCompaction("temporarily unavailable".into())
         } else if index == 1 {
-            attempt.remote_call = RemoteCall::Failed;
+            attempt.remote_failed = true;
             Error::RemoteCompactorIsBusy("busy".into())
         } else {
             Error::DfsError(dfs::Error::NotExists(100))
@@ -750,7 +921,7 @@ fn test_local_first_retry_prefers_free_local_slot(#[case] fallback: bool) {
     let local_attempt = attempts.pop().unwrap();
     assert!(!local_attempt.assigned_remote);
     assert!(remote.assigned_remote);
-    remote.remote_call = RemoteCall::Failed;
+    remote.remote_failed = true;
     complete(
         &mut runner,
         remote,
@@ -808,7 +979,7 @@ fn test_local_fallback_waits_for_capacity(#[case] incompatible: bool) {
         assert_eq!(attempts.len(), 3);
         for mut attempt in attempts {
             assert!(attempt.assigned_remote);
-            attempt.remote_call = RemoteCall::Failed;
+            attempt.remote_failed = true;
             let error = if incompatible {
                 Error::IncompatibleRemoteCompactor {
                     url: "http://worker/compact".into(),

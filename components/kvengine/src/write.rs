@@ -529,7 +529,7 @@ impl Engine {
             .unpersisted_props_size()
             != 0;
         self.switch_mem_table(shard, snap_ver, force, write_seq);
-        self.set_shard_active(shard.id_ver(), true, None);
+        self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }
 }
