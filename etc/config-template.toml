@@ -143,6 +143,8 @@
 ## Wall time a read-pool task may poll before it cooperatively reschedules.
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
 ## worker sooner, at the cost of rescheduling long tasks more often.
+## With `server.shared-worker-count` above 0, a slice is 300 us at most. A read yields at its
+## next check after that: every 32 keys of a scan, and after the rows of a batch are processed.
 # max-time-slice-us = 1000
 
 ## Maximum number of keyspaces that get their own fair-queue group. 0 gives every
@@ -346,6 +348,8 @@
 ## Wall time a range-scan coroutine may run between yields on the legacy path. It applies only
 ## when keyspace fairness is not installing a poll-scoped slice for the request; see
 ## `readpool.unified.keyspace-fairness.max-time-slice-us` for that case.
+## With `server.shared-worker-count` above 0, a slice is 300 us at most. A read yields at its
+## next check after that: every 32 keys of a scan, and after the rows of a batch are processed.
 # range-scan-max-time-slice-us = 3000
 
 ## Number of BatchGet keys between fair-CPU checkpoints. Set to 0 to disable checkpoints owned by

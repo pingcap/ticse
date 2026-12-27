@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::time::LazyInstant;
+use crate::{time::LazyInstant, yatp_pool::YatpDispatchContext};
 
 /// The wall-time slice used when no other slice is configured.
 ///
@@ -57,8 +57,13 @@ impl PollRescheduleContextGuard {
     /// Installs a cooperative-rescheduling context for the current poll.
     ///
     /// `max_time_slice` is fixed for this poll, so a configuration change can
-    /// never shorten or extend a slice that is already being measured.
+    /// never shorten or extend a slice that is already being measured. It ends
+    /// earlier where other kinds of work need the thread too.
     pub fn new(poll_started_at: Instant, max_time_slice: Duration) -> Self {
+        let max_time_slice = match YatpDispatchContext::current_slice() {
+            Some((_, limit)) => max_time_slice.min(limit),
+            None => max_time_slice,
+        };
         let previous = RESCHEDULE_CONTEXT.with(|slot| {
             slot.borrow_mut()
                 .replace(RescheduleContext::new(poll_started_at, max_time_slice))

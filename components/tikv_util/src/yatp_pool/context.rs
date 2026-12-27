@@ -58,6 +58,9 @@ pub struct YatpDispatchContext {
     /// This is captured at the beginning of `Runner::handle`, immediately
     /// before the task is dispatched to the wrapped runner.
     dispatch_start_time: Instant,
+    /// How long the task may keep the thread, if other kinds of work need it
+    /// too.
+    max_slice: Option<Duration>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
@@ -93,18 +96,20 @@ impl YatpDispatchContext {
             None => Default::default(),
         });
         let schedule_time = task_cell.mut_extras().schedule_time();
-        Self::install_at(schedule_time, Instant::now(), prepared)
+        Self::install_at(schedule_time, Instant::now(), None, prepared)
     }
 
     /// Installs the context for one poll of a task, wherever it runs.
     pub(super) fn install_at(
         schedule_time: Option<Instant>,
         dispatch_start_time: Instant,
+        max_slice: Option<Duration>,
         prepared: YatpDispatchPrepareContext,
     ) -> YatpDispatchContextGuard {
         YATP_DISPATCH_CONTEXT.set(Some(YatpDispatchTlsState::Context(YatpDispatchContext {
             schedule_time,
             dispatch_start_time,
+            max_slice,
             fair_queue_waited_task_slices: prepared.fair_queue_waited_task_slices,
             fair_queue_group: prepared.fair_queue_group,
         })));
@@ -150,6 +155,13 @@ impl YatpDispatchContext {
     #[inline]
     pub fn dispatch_start_time(&self) -> Instant {
         self.dispatch_start_time
+    }
+
+    /// Returns when the task on this thread started and how long it may keep
+    /// the thread, or `None` if only its pool's settings limit that.
+    #[inline]
+    pub fn current_slice() -> Option<(Instant, Duration)> {
+        Self::with_tls(|ctx| ctx.and_then(|ctx| Some((ctx.dispatch_start_time, ctx.max_slice?))))
     }
 
     /// Returns the time from entering the YATP queue until the worker starts

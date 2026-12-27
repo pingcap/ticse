@@ -414,7 +414,9 @@ pub struct Config {
     pub range_scan_reschedule_check_keys: usize,
     /// Wall time a range-scan coroutine may run between yields on the legacy
     /// path. It applies only when keyspace fairness is not installing a
-    /// poll-scoped slice for the request.
+    /// poll-scoped slice for the request. With `server.shared-worker-count`, it
+    /// is 300 us at most. A read yields at its next check after that: every 32
+    /// keys of a scan, and after the rows of a batch are processed.
     pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.

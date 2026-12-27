@@ -24,12 +24,18 @@
 //! all of them. While a turn is free, taking it costs a counter. Otherwise the
 //! task waits in the queue that the pool's threads would pop from, with the
 //! same fairness, levels and CPU admission.
+//!
+//! Schedulers like to run a task that was woken by the one before it ahead of
+//! all others. If turns went from task to task that way, other work would wait
+//! for several of them. So a task that gets the turn of another first lets the
+//! rest of its thread's queue run.
 
 use std::{
     cell::Cell,
     future::Future,
     mem,
     pin::Pin,
+    ptr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence},
@@ -50,6 +56,11 @@ use super::{
     install_fair_cpu_permit, maybe_fair_cpu_guard,
 };
 use crate::timer::GLOBAL_TIMER_HANDLE;
+
+/// After this time a poll is asked to give up the thread, whatever the settings
+/// of its pool say. It does so at its next check. Until then, every other task
+/// on these threads can have to wait at each of its steps.
+const MAX_SLICE: Duration = Duration::from_micros(300);
 
 type Spawner = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
@@ -118,6 +129,7 @@ impl Turns {
             state: AtomicU8::new(READY),
             ran: Mutex::new(Ran::Alone(Duration::ZERO)),
             grant: Mutex::default(),
+            behind: AtomicBool::new(false),
             unborn: Mutex::default(),
             task: AtomicWaker::new(),
         });
@@ -151,16 +163,18 @@ impl Turns {
         !self.fair && self.queue.inner.is_empty() && self.take_free()
     }
 
-    fn give_back(self: &Arc<Self>) {
+    /// Ends the turn of `from`.
+    fn give_back(self: &Arc<Self>, from: &Slot) {
         self.free.fetch_add(1, Ordering::SeqCst);
-        self.hand_out();
+        self.hand_out(Some(from));
     }
 
-    /// Gives free turns to the tasks that deserve them most.
+    /// Gives free turns to the tasks that deserve them most. `from` is the task
+    /// whose turn just ended, if one did.
     ///
     /// Who adds a waiter or a free turn calls this next, so of two that race,
     /// the later one sees both.
-    fn hand_out(self: &Arc<Self>) {
+    fn hand_out(self: &Arc<Self>, from: Option<&Slot>) {
         thread_local! {
             static BUSY: Cell<bool> = const { Cell::new(false) };
         }
@@ -169,11 +183,11 @@ impl Turns {
         if BUSY.replace(true) {
             return;
         }
-        self.hand_out_all();
+        self.hand_out_all(from);
         BUSY.set(false);
     }
 
-    fn hand_out_all(self: &Arc<Self>) {
+    fn hand_out_all(self: &Arc<Self>, from: Option<&Slot>) {
         loop {
             fence(Ordering::SeqCst);
             if self.queue.inner.is_empty() || !self.take_free() {
@@ -184,7 +198,9 @@ impl Turns {
                 if !self.fair {
                     dispatch.context = Default::default();
                 }
-                if !waiter.slot.grant(waiter.queued_at, dispatch) {
+                // A task that woke itself is at the end of the queue already.
+                let behind = from.is_some_and(|from| !ptr::eq(from, &*waiter.slot));
+                if !waiter.slot.grant(waiter.queued_at, dispatch, behind) {
                     // The task is gone.
                     self.free.fetch_add(1, Ordering::SeqCst);
                 }
@@ -208,7 +224,7 @@ impl Turns {
         (self.spawn)(Box::pin(async move {
             let _ = GLOBAL_TIMER_HANDLE.delay(at).compat().await;
             turns.timer.store(false, Ordering::SeqCst);
-            turns.hand_out();
+            turns.hand_out(None);
         }));
     }
 
@@ -284,6 +300,8 @@ struct Slot {
     state: AtomicU8,
     ran: Mutex<Ran>,
     grant: Mutex<Option<(Instant, SliceDispatch)>>,
+    /// Whether the next poll must let the rest of its thread's queue go first.
+    behind: AtomicBool,
     /// The task before its first turn.
     unborn: Mutex<Option<BoxFuture<'static, ()>>>,
     /// Wakes the task in the scheduler that owns the threads.
@@ -301,8 +319,8 @@ impl Slot {
     fn ask(self: &Arc<Self>) {
         let (turns, now) = (&self.turns, Instant::now());
         if turns.take_uncontended() {
-            if !self.grant(now, SliceDispatch::default()) {
-                turns.give_back();
+            if !self.grant(now, SliceDispatch::default(), false) {
+                turns.give_back(self);
             }
             return;
         }
@@ -313,7 +331,7 @@ impl Slot {
         });
         turns.queue.maintain_queue_if_needed();
         // This may give the turn to this very task.
-        turns.hand_out();
+        turns.hand_out(None);
     }
 
     fn level(&self, now: Instant) -> usize {
@@ -333,8 +351,10 @@ impl Slot {
             .level(Duration::from_nanos(ran.load(Ordering::Relaxed)))
     }
 
-    /// Gives a turn to the task. Returns false if the task is gone.
-    fn grant(&self, asked_at: Instant, dispatch: SliceDispatch) -> bool {
+    /// Gives a turn to the task, which goes `behind` the other work of its
+    /// thread if asked to. Returns false if the task is gone.
+    fn grant(&self, asked_at: Instant, dispatch: SliceDispatch, behind: bool) -> bool {
+        self.behind.store(behind, Ordering::Relaxed);
         *self.grant.lock() = Some((asked_at, dispatch));
         if !self.change(READY, GRANTED) {
             self.grant.lock().take();
@@ -388,11 +408,11 @@ impl QueuedSlice for Waiter {
 }
 
 /// A turn, until dropped.
-struct Turn<'a>(&'a Arc<Turns>);
+struct Turn<'a>(&'a Slot);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        self.0.give_back();
+        self.0.turns.give_back(self.0);
     }
 }
 
@@ -413,16 +433,28 @@ impl<F: Future<Output = ()>> Future for InTurns<F> {
         let this = self.project();
         let slot = &*this.slot;
         slot.task.register(cx.waker());
+        if slot.state.load(Ordering::SeqCst) == GRANTED
+            && slot.behind.swap(false, Ordering::Relaxed)
+        {
+            // Schedulers put a task that wakes itself at the end.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         if !slot.change(GRANTED, RUNNING) {
             return Poll::Pending;
         }
-        let turn = Turn(&slot.turns);
+        let turn = Turn(slot);
         let (asked_at, dispatch) = slot.grant.lock().take().unwrap();
         if let Some(permit) = dispatch.permit {
             install_fair_cpu_permit(permit);
         }
         let start = Instant::now();
-        let context = YatpDispatchContext::install_at(Some(asked_at), start, dispatch.context);
+        let context = YatpDispatchContext::install_at(
+            Some(asked_at),
+            start,
+            Some(MAX_SLICE),
+            dispatch.context,
+        );
         let cpu = maybe_fair_cpu_guard();
         let result = this.future.poll(&mut Context::from_waker(this.waker));
         drop(cpu);
@@ -444,7 +476,7 @@ impl<F: Future<Output = ()>> Future for InTurns<F> {
 impl<F> PinnedDrop for InTurns<F> {
     fn drop(self: Pin<&mut Self>) {
         if self.slot.state.swap(GONE, Ordering::SeqCst) == GRANTED {
-            self.slot.turns.give_back();
+            self.slot.turns.give_back(&self.slot);
         }
     }
 }
@@ -521,6 +553,12 @@ mod tests {
             })
             .await;
         }
+    }
+
+    /// The first poll of a task that got the turn of another, which only lets
+    /// others go first.
+    fn poll_behind(future: &mut (impl Future<Output = ()> + Unpin)) {
+        assert!(!poll_once(future));
     }
 
     fn poll_once(future: &mut (impl Future<Output = ()> + Unpin)) -> bool {
@@ -610,6 +648,47 @@ mod tests {
     }
 
     #[test]
+    fn test_a_turn_from_another_task_goes_behind_other_work() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let spawn: Spawner = {
+            let handle = runtime.handle().clone();
+            Arc::new(move |task| {
+                handle.spawn(task);
+            })
+        };
+        let turns = Turns::new(1, None, spawn);
+        let ran = Arc::new(AtomicI64::new(0));
+        let waits = Arc::new(Mutex::new(vec![]));
+        let (done, mut all_done) = tokio::sync::mpsc::channel::<()>(1);
+        for id in 0..10 {
+            let (ran, waits, done) = (ran.clone(), waits.clone(), done.clone());
+            let task = async move {
+                polls(100, || {
+                    let at = ran.fetch_add(1, Ordering::SeqCst) + 1;
+                    if at % 10 == 0 {
+                        let (ran, waits, done) = (ran.clone(), waits.clone(), done.clone());
+                        tokio::spawn(async move {
+                            waits.lock().push(ran.load(Ordering::SeqCst) - at);
+                            drop(done);
+                        });
+                    }
+                })
+                .await;
+            };
+            turns.spawn(keyspace(0), id, None, task);
+        }
+        drop(done);
+        runtime.block_on(async { assert!(all_done.recv().await.is_none()) });
+        // How many polls of the pool's tasks ran before the other work.
+        let waits = waits.lock();
+        assert_eq!(waits.len(), 100);
+        assert!(waits.iter().all(|&polls| polls <= 1), "{:?}", *waits);
+    }
+
+    #[test]
     fn test_only_tasks_with_a_turn_are_started() {
         let started = Started::default();
         let turns = Turns::new(2, Some(&fair_queue(None)), started.spawner());
@@ -623,6 +702,9 @@ mod tests {
         assert!(!poll_once(&mut first[0]));
         assert_eq!(started.0.lock().len(), 1);
         assert!(!poll_once(&mut first[1]));
+        assert_eq!(started.0.lock().len(), 2);
+        // Such a turn doesn't end with the first poll.
+        poll_behind(&mut started.0.lock()[0]);
         assert_eq!(started.0.lock().len(), 2);
         // No turn yet, so this poll does nothing.
         assert!(!poll_once(&mut first[0]));
@@ -644,6 +726,7 @@ mod tests {
         tasks.clear();
         let mut tasks = started.take();
         assert_eq!(tasks.len(), 1);
+        poll_behind(&mut tasks[0]);
         assert!(poll_once(&mut tasks[0]));
         assert_eq!(started.take().len(), 1);
         assert_eq!(turns.free.load(Ordering::SeqCst), 1);
@@ -655,7 +738,9 @@ mod tests {
         assert!(!poll_once(&mut waiting[0]));
         assert_eq!(started.0.lock().len(), 1);
         drop(waiting);
-        assert!(poll_once(&mut started.take()[0]));
+        let last = &mut started.take()[0];
+        poll_behind(last);
+        assert!(poll_once(last));
         assert_eq!(turns.free.load(Ordering::SeqCst), 1);
         assert!(turns.queue.inner.is_empty());
     }
@@ -668,7 +753,8 @@ mod tests {
         for id in 0..100_000 {
             turns.spawn(keyspace(1), id, None, async {});
         }
-        turns.give_back();
+        turns.free.fetch_add(1, Ordering::SeqCst);
+        turns.hand_out(None);
         assert_eq!(turns.free.load(Ordering::SeqCst), 1);
         assert!(turns.queue.inner.is_empty());
     }
@@ -695,7 +781,9 @@ mod tests {
             turns.spawn(keyspace(6), 0, None, polls(1, look.clone()));
             turns.spawn(keyspace(7), 0, None, polls(1, look));
             poll_once(&mut started.take()[0]);
-            poll_once(&mut started.take()[0]);
+            let second = &mut started.take()[0];
+            poll_behind(second);
+            poll_once(second);
             YatpDispatchContext::with_tls(|context| assert!(context.is_none()));
             let seen = seen.lock().clone();
             seen
