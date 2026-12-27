@@ -1340,6 +1340,68 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
     check_scan(&after, 150);
 }
 
+#[test]
+fn test_stale_schema_clear_retains_unbuilt_table_on_replay() {
+    let (engine, shard, ..) = setup_l2_gc(30, false, false);
+    shard.set_active(false);
+    shard.set_outdated_schema_ver(10);
+    let apply = |cs| {
+        let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+    };
+    let ingest = |handles: std::ops::Range<usize>| {
+        let mut ingest = crate::new_change_set(shard.id, shard.ver);
+        ingest.sequence = shard.get_meta_sequence() + 1;
+        for i in handles {
+            let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+            let sst = new_sst_table_for_columnar(&engine, id, 30, i, i + 1, 100, &mut vec![]);
+            ingest
+                .mut_ingest_files()
+                .mut_table_creates()
+                .push(sst.to_table_create(WRITE_CF, 3));
+        }
+        apply(ingest);
+    };
+    ingest(0..32);
+    assert_eq!(
+        shard.get_data().col_levels.unconverted_ingest_files.len(),
+        32
+    );
+    assert!(shard.get_compaction_priority().is_none());
+    ingest(32..33);
+    assert!(matches!(
+        shard.get_compaction_priority(),
+        Some(CompactionPriority::ColumnarClear)
+    ));
+    let range = [(shard.outer_start.clone(), shard.outer_end.clone())];
+    let snapshot = || -> kvenginepb::ChangeSet {
+        protobuf::parse_from_bytes(&shard.new_snap_access().marshal(&range, true, false).1).unwrap()
+    };
+    let mut meta = crate::ShardMeta::new(1, &snapshot());
+    let mut clear = engine
+        .fs
+        .get_runtime()
+        .block_on(engine.trigger_remove_columnar_compaction(&shard))
+        .unwrap()
+        .unwrap();
+    clear.sequence = shard.get_meta_sequence() + 1;
+    meta.apply_change_set(&clear);
+    let comp = clear.get_columnar_compaction().clone();
+    apply(clear);
+    assert!(shard.get_compaction_priority().is_none());
+    for saved in [meta.to_change_set(), snapshot()] {
+        let replay = crate::ShardMeta::new(1, &saved);
+        assert_eq!(
+            replay.schema.file_id(),
+            shard.get_schema_file().unwrap().get_file_id()
+        );
+        assert_eq!(replay.schema.file_ver(), 10);
+        assert!(replay.columnar_table_ids.is_empty());
+        assert!(!replay.has_pending_columnar_inputs());
+        assert!(replay.is_duplicated_columnar_compaction(&comp));
+    }
+}
+
 #[rstest::rstest]
 #[case(1)]
 #[case(4)]

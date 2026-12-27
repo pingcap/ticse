@@ -392,9 +392,8 @@ fn build_columnar_scanner_internal(
 
     if let Some(fts_query) = fts_query {
         // `SnapAccessCore::new_fts_reader` blocks on a small async stub (to cooperate
-        // with `maybe_async`), so we must have a Tokio runtime handle here. If
-        // there is no runtime in the current context, fall back to row-based
-        // scan by returning `None`.
+        // with `maybe_async`), so we must have a Tokio runtime handle here.
+        // The table scan executor rejects an unavailable FTS scanner.
         let runtime = match tokio::runtime::Handle::try_current() {
             Ok(rt) => rt,
             Err(_) => return Ok(None),

@@ -1950,7 +1950,6 @@ mod tests {
             table_scan_with_deprecated_ann_query_descriptor(),
             table_scan_with_pushed_down_filter_descriptor(),
             table_scan_with_columnar_index_descriptor(vector_index_info()),
-            table_scan_with_columnar_index_descriptor(fts_index_info()),
         ] {
             let mut dag = DagRequest::default();
             dag.set_executors(vec![scan].into());
@@ -1959,6 +1958,25 @@ mod tests {
 
             let runner = build_runner_for_test_with_paging_size_bytes(dag, Some(100)).unwrap();
             assert_eq!(runner.paging_size_bytes, None);
+        }
+    }
+
+    #[test]
+    fn test_fts_without_snapshot_rejects_row_fallback() {
+        let scan = table_scan_with_columnar_index_descriptor(fts_index_info());
+        let mut dag = DagRequest::default();
+        dag.set_executors(vec![scan].into());
+        dag.set_output_offsets(vec![0]);
+        dag.set_encode_type(EncodeType::TypeChunk);
+        for budget in [None, Some(100)] {
+            let err = build_runner_for_test_with_paging_size_bytes(dag.clone(), budget)
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("FTS scanner unavailable"),
+                "{}",
+                err
+            );
         }
     }
 

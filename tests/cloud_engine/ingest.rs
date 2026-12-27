@@ -86,6 +86,7 @@ fn setup_cluster(test_name: &str, columnar: bool) -> TestCluster {
         conf.dfs = dfs_config.clone();
         conf.kvengine.build_columnar = columnar;
         conf.kvengine.read_columnar = columnar;
+        conf.kvengine.build_fts_index = columnar;
     })
     .pd_server_cnt(1)
     .tikv_worker_cnt(1)
@@ -478,32 +479,46 @@ fn test_ingest_without_overlap() {
 }
 
 #[rstest::rstest]
-#[case::first_build(false)]
-#[case::built(true)]
-fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
+#[case::first_build(false, false)]
+#[case::built(true, false)]
+#[case::schema_refresh(true, true)]
+fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case] stale: bool) {
     use std::sync::Mutex;
 
     use bytes::Buf;
-    use kvengine::{dfs, table::schema_file::build_schema_file};
-    use test_cloud_server::{
-        must_wait,
-        util::{TableSchemaOptions, broadcast_schema_file_request, build_schemas},
+    use kvengine::{
+        dfs,
+        table::{
+            fts::{IntPk, test_util::SchemaBuilder},
+            schema_file::build_schema_file,
+        },
     };
-    use tidb_query_datatype::expr::EvalContext;
+    use test_cloud_server::{must_wait, util::broadcast_schema_file_request};
+    use tidb_query_datatype::{FieldTypeTp, expr::EvalContext};
 
-    use crate::columnar::{gen_row_key, gen_row_val};
+    use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null};
 
     let ctx = setup_cluster("pending-ingest", true);
     let cluster = &ctx.cluster;
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
     let table_id = 30;
-    let schemas = build_schemas(&[TableSchemaOptions {
-        table_id,
-        with_columns: true,
-        ..Default::default()
-    }]);
-    let file = build_schema_file(KEYSPACE_ID, 10, schemas.clone(), 0);
+    let builder = || SchemaBuilder::<IntPk>::new(table_id).column(1, FieldTypeTp::LongLong);
+    let schema = builder()
+        .column(2, FieldTypeTp::String)
+        .fts_index(kvenginepb::fts::FullTextIndexDef {
+            index_id: 1,
+            col_id: 2,
+            parser_type: "STANDARD_V1".to_owned(),
+            ..Default::default()
+        })
+        .schema();
+    let initial = if stale {
+        builder().column_not_null(2, FieldTypeTp::String).schema()
+    } else {
+        schema.clone()
+    };
+    let file = build_schema_file(KEYSPACE_ID, 10, vec![initial], 0);
     let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
     runtime
         .block_on(dfs.create(100, file.into(), opts))
@@ -555,9 +570,20 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
     // Suspend leader-only background work while Raft keeps applying ingests.
     engine.set_shard_active(region.id, false);
     let eval = Mutex::new(EvalContext::default());
-    let widths: &[usize] = if built { &[1, 2, 8, 32] } else { &[1] };
+    let widths: &[usize] = if stale {
+        &[1, 32]
+    } else if built {
+        &[1, 2, 8, 32]
+    } else {
+        &[1]
+    };
     let rows = widths.iter().sum::<usize>() * 10;
-    let data: Vec<_> = (0..rows).map(|i| (key(i), gen_row_val(&eval, i))).collect();
+    let value = if stale {
+        gen_row_val_with_null
+    } else {
+        gen_row_val
+    };
+    let data: Vec<_> = (0..rows).map(|i| (key(i), value(&eval, i))).collect();
     let files: Vec<_> = data
         .chunks(10)
         .map(|rows| write_sst(cluster, rows, 200))
@@ -586,15 +612,41 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
     });
     ingest_sst(cluster, &[node], &files[0], &probe);
     verify_data(&mut cluster.new_client(), &data);
+    assert_eq!(
+        shard.new_snap_access().has_unconverted_ingest_files(),
+        built
+    );
+    if stale {
+        // NULL in a NOT NULL column triggers SchemaOutOfDate. With 33
+        // pending files the leader clears the derived data to release them.
+        engine.set_shard_active(region.id, true);
+        must_wait(
+            || {
+                engine.refresh_shard_states(&shard);
+                shard.get_columnar_table_ids().is_empty()
+            },
+            15,
+            || "clear outdated columnar data".to_owned(),
+        );
+    }
     let snap = shard.new_snap_access();
-    assert_eq!(snap.has_unconverted_ingest_files(), built);
+    let pending = built && !stale;
+    assert_eq!(snap.has_unconverted_ingest_files(), pending);
+    if stale {
+        assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
+        for (k, v) in &data {
+            let item = snap.get(WRITE_CF, k, 300).unwrap();
+            assert_eq!(item.version, 200);
+            assert_eq!(item.get_value(), v.as_slice());
+        }
+    }
     let check = |snap: &kvengine::SnapAccess| {
         // This assertion reads the physical handles and MVCC versions, even
         // for a fully visible L2 pack after the first build.
         let mut reader = snap
             .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
-                &schemas[0].columns,
+                &schema.columns,
                 None,
                 300,
                 None,
@@ -613,9 +665,10 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
                 i as i64
             );
             assert_eq!(rows.get_version_buf().get_version(i), 200);
+            assert_eq!(rows.get_columns()[1].is_null(i), stale);
         }
     };
-    if built {
+    if pending {
         check(&snap);
     } else {
         let err = snap
@@ -666,7 +719,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
             StatusCode::SERVICE_UNAVAILABLE
         );
         let response = send(Request::get(&uri).header("x-cse-unconverted-ingest-files", "1"));
-        if !built {
+        if !pending {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             // A range ending at the record prefix contains only indexes.
             let prefix = key(0);
@@ -701,30 +754,56 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool) {
         .find(|p| p.store_id != leader.store_id)
         .unwrap();
     cluster.transfer_leader(region.id, next.clone());
+    if stale {
+        let file = build_schema_file(KEYSPACE_ID, 11, vec![schema.clone()], 0);
+        runtime
+            .block_on(dfs.create(101, file.into(), opts))
+            .unwrap();
+        must_wait(
+            || {
+                runtime.block_on(broadcast_schema_file_request(
+                    &stores,
+                    KEYSPACE_ID,
+                    101,
+                    Duration::from_secs(2),
+                ));
+                shard
+                    .get_schema_file()
+                    .is_some_and(|sf| sf.get_version() == 11)
+            },
+            15,
+            || "install nullable column".to_owned(),
+        );
+    }
     must_wait(
         || {
             let current = shard.new_snap_access();
-            current.can_read_columnar_table(table_id) && !current.has_unconverted_ingest_files()
+            current.can_read_columnar_table(table_id)
+                && !current.has_unconverted_ingest_files()
+                && shard.fts_index_ready(table_id, 1)
         },
         15,
         || "new leader failed to drain pending SSTs".to_owned(),
     );
-    check(&shard.new_snap_access());
-    if !built {
+    let ready = shard.new_snap_access();
+    check(&ready);
+    if !pending {
         assert!(snap.has_unbuilt_columnar_table(&key(0), &key(10)));
-        return;
+    } else {
+        check(&snap);
     }
-    check(&snap);
-    check_pending_dag_ranges(runtime, &snap, &schemas[0]);
+    check_ingest_dag(runtime, &snap, &ready, &schema);
 }
 
-// Compare both local DAG paths on the same retained pending snapshot.
-fn check_pending_dag_ranges(
+// Compare fallback and columnar execution on the same retained snapshots.
+fn check_ingest_dag(
     runtime: &tokio::runtime::Runtime,
     snap: &kvengine::SnapAccess,
+    ready: &kvengine::SnapAccess,
     schema: &kvengine::table::schema_file::Schema,
 ) {
     use api_version::ApiV2;
+    use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
     use kvproto::coprocessor::KeyRange;
     use tidb_query_datatype::{codec::data_type::ScalarValue, expr::EvalConfig};
     use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
@@ -736,9 +815,18 @@ fn check_pending_dag_ranges(
 
     let table_id = schema.table_id;
     let key = |i| crate::columnar::gen_row_key(KEYSPACE_ID, table_id, i);
-    let scan = |start: Vec<u8>, end: Vec<u8>, columnar: bool, first: i64| {
+    let mut table = tipb::TableScan::default();
+    table.set_table_id(table_id);
+    table.set_columns(schema.columns.clone().into());
+    let range = |start, end| {
+        let mut range = KeyRange::default();
+        range.set_start(start);
+        range.set_end(end);
+        range
+    };
+    let build = |snapshot: &kvengine::SnapAccess, scan, ranges, columnar| {
         let store = CloudStore::new(
-            snap.clone(),
+            snapshot.clone(),
             300,
             TsSet::Empty,
             TsSet::Empty,
@@ -746,22 +834,58 @@ fn check_pending_dag_ranges(
             false,
             StorageRuntimeConfig::default(),
         );
-        let mut table = tipb::TableScan::default();
-        table.set_table_id(table_id);
-        table.set_columns(schema.columns.clone().into());
-        let mut range = KeyRange::default();
-        range.set_start(start);
-        range.set_end(end);
-        let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
+        BatchTableScanExecutor::<_, ApiV2>::new(
             TikvStorage::new(store, false),
             Arc::new(EvalConfig::default()),
-            table,
-            vec![range],
-            Some(snap.clone()),
+            scan,
+            ranges,
+            Some(snapshot.clone()),
             columnar,
             Default::default(),
         )
-        .unwrap();
+    };
+
+    // The row scanner cannot evaluate FTS. Even when the index is ready,
+    // an unavailable scanner must never turn a zero-hit query into a full scan.
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "absentword".into(),
+        top_k: 0,
+        column_id: 2,
+        index_id: 1,
+        ..Default::default()
+    });
+    let mut index = tipb::ColumnarIndexInfo::default();
+    index.set_index_type(tipb::ColumnarIndexType::TypeFulltext);
+    index.set_fts_query_info(query.info().clone());
+    let mut fts = table.clone();
+    fts.mut_used_columnar_indexes().push(index);
+    let single = vec![range(key(0), key(10))];
+    let split = vec![range(key(0), key(5)), range(key(5), key(10))];
+    let retry = |snapshot, ranges, enabled| {
+        let err = build(snapshot, fts.clone(), ranges, enabled).err().unwrap();
+        assert!(err.to_string().contains("retry"), "{}", err);
+    };
+    retry(ready, single.clone(), true);
+    let mut executor = {
+        let _guard = runtime.enter();
+        retry(snap, single.clone(), true);
+        retry(ready, split.clone(), true);
+        retry(ready, single.clone(), false);
+        build(ready, fts, single, true).unwrap()
+    };
+    let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));
+    assert!(batch.is_drained.unwrap().stop());
+    assert!(batch.logical_rows.is_empty());
+
+    if !snap.has_unconverted_ingest_files() {
+        let mut fallback = build(snap, table, split, true).unwrap();
+        let batch = runtime.block_on(tikv_util::init_task_local(fallback.next_batch(100)));
+        assert_eq!(batch.logical_rows.len(), 10);
+        assert!(batch.is_drained.unwrap().stop());
+        return;
+    }
+    let scan = |start, end, columnar, first: i64| {
+        let mut executor = build(snap, table.clone(), vec![range(start, end)], columnar).unwrap();
         let mut count = 0;
         loop {
             let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));

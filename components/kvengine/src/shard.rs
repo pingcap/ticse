@@ -301,7 +301,7 @@ pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
-pub(crate) const MAX_UNCONVERTED_FILE_COUNT: usize = 32;
+const MAX_UNCONVERTED_FILE_COUNT: usize = 32;
 
 // WRITE CF has 3 levels (at most one overlapping SST each) plus overlapping
 // L0. Eight files covers that common case without letting an L0 pile monopolize
@@ -2023,13 +2023,13 @@ impl Shard {
             let Some(schema_file) = data.schema_file.as_ref() else {
                 return Some(CompactionPriority::ColumnarClear);
             };
-            // Schema is outdated, wait for update or clear columnar if there are too many
-            // unconverted L0.
+            // Release pinned inputs on overflow. Keep the schema so readers
+            // can identify tables that need a new baseline.
             if self.get_outdated_schema_ver() == schema_file.get_version() {
                 if data.has_too_many_pending_inputs() {
                     ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
-                        "{} schema is outdated and has {} pending files, clear schema file and columnar files.",
+                        "{} schema is outdated and has {} pending files, clear columnar files.",
                         self.tag(),
                         data.col_levels.unconverted_l0s.len()
                             + data.col_levels.unconverted_ingest_files.len()
@@ -2167,6 +2167,12 @@ impl Shard {
 
     fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         if self.opt.ignore_columnar_table_load {
+            return None;
+        }
+
+        // After an overflow clear, rebuilding from the same rows and schema
+        // would repeat the decode failure on every scheduling pass.
+        if data.schema_version > 0 && data.schema_version == self.get_outdated_schema_ver() {
             return None;
         }
 

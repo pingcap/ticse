@@ -5660,6 +5660,8 @@ impl ColumnarGcPeerEnv {
         let ac = acs.mut_columnar_compaction();
         (ac.target_level, ac.snap_version) = (lvl, snap);
         if !tids.is_empty() {
+            // The first Major freezes the installed schema and an empty row input.
+            ac.set_input_schema(self.shard.get_schema_file().unwrap().to_schema_meta());
             ac.set_columnar_table_ids(tids);
         }
         for &spec in files {

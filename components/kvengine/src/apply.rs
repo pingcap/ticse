@@ -1458,17 +1458,8 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
-        let mut clear_schema = false;
         if col_comp.get_snap_version() == 0 {
-            new_col_levels.unconverted_l0s.clear();
             columnar_table_ids.clear();
-
-            // Clear the schema to re-sync.
-            clear_schema = old_data.has_too_many_pending_inputs();
-            if clear_schema {
-                warn!("{} apply columnar compaction: too many pending files, clear schema", shard.tag();
-                    "schema_file" => ?old_data.schema_file_id(), "schema_version" => old_data.schema_version);
-            }
         } else {
             columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
             columnar_table_ids.sort_unstable();
@@ -1476,8 +1467,7 @@ impl EngineCore {
             columnar_table_ids
                 .retain(|id| !col_comp.get_columnar_table_ids_to_clear().contains(id));
         };
-        // If columnar_table_ids is empty, this must be a major compaction to clear the
-        // last table. Make sure all unconverted l0s are cleared.
+        // A clear or removal of the last table releases both queues.
         if columnar_table_ids.is_empty() {
             new_col_levels.unconverted_ingest_files.clear();
             new_col_levels.unconverted_l0s.clear();
@@ -1495,7 +1485,9 @@ impl EngineCore {
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
-        if clear_schema {
+        // Match ShardMeta. The retained schema lets snapshot readers detect
+        // unbuilt tables before an export or cache hit.
+        if col_comp.get_snap_version() == 0 && !col_comp.has_input_schema() {
             builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);

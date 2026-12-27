@@ -1727,10 +1727,9 @@ impl ShardMeta {
             self.unconverted_l0s.extend(new_flushed_l0s);
         }
         if comp.snap_version == 0 {
-            if !comp.has_input_schema()
-                || self.unconverted_l0s.len() + self.unconverted_ingest_files.len()
-                    > crate::shard::MAX_UNCONVERTED_FILE_COUNT
-            {
+            // A clear with a validated input schema keeps the record ranges
+            // that require a new baseline, including across snapshot replay.
+            if !comp.has_input_schema() {
                 self.schema.clear(self.schema.restore_ver());
             }
             self.columnar_table_ids.clear();
