@@ -21,6 +21,11 @@ use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::ServerCluster;
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    logger::get_log_level,
+    sys::SysQuota,
+};
 
 use crate::{alloc_node_id, i_to_key, i_to_val};
 
@@ -100,5 +105,237 @@ fn test_status_server_rejects_malformed_protobuf_without_stopping_node() {
 
     // Rejected recovery requests must leave the existing data usable.
     assert_eq!(client.verify_data_with_ref_store(), (1, 0));
+    cluster.stop();
+}
+
+async fn put_config_reload(
+    http_client: &Client<hyper::client::HttpConnector>,
+    status_addr: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::put(format!("http://{status_addr}/config/reload"))
+        .header("Content-Type", "application/json")
+        .body(body.into())
+        .unwrap();
+    let resp = http_client.request(req).await.unwrap();
+    let status = resp.status();
+    assert_eq!(resp.headers()["Content-Type"], "application/json");
+    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn put_log_level(
+    http_client: &Client<hyper::client::HttpConnector>,
+    status_addr: &str,
+    level: &str,
+) -> StatusCode {
+    let req = Request::put(format!("http://{status_addr}/log-level"))
+        .body(Body::from(
+            serde_json::json!({ "log-level": level }).to_string(),
+        ))
+        .unwrap();
+    http_client.request(req).await.unwrap().status()
+}
+
+fn reload_request(expected_sha256: &str) -> String {
+    serde_json::json!({ "expected_sha256": expected_sha256 }).to_string()
+}
+
+fn sha256(contents: &[u8]) -> String {
+    hex::encode(openssl::sha::sha256(contents))
+}
+
+/// Publishes `config` as the config file and returns its digest.
+fn publish_config(path: &std::path::Path, config: &tikv::config::TikvConfig) -> String {
+    let mut file = toml::Value::try_from(config).unwrap();
+    // Serde omits the raft client backoffs, which the raft client still reads
+    // and the harness sets, so write them for the file to hold `config`.
+    let server = file["server"].as_table_mut().unwrap();
+    server.insert(
+        "raft-client-initial-reconnect-backoff".to_owned(),
+        toml::Value::try_from(config.server.raft_client_initial_reconnect_backoff).unwrap(),
+    );
+    server.insert(
+        "raft-client-max-backoff".to_owned(),
+        toml::Value::try_from(config.server.raft_client_max_backoff).unwrap(),
+    );
+    let contents = toml::to_string(&file).unwrap();
+    std::fs::write(path, &contents).unwrap();
+    sha256(contents.as_bytes())
+}
+
+#[test]
+fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("tikv.toml");
+    let startup_path = config_path.clone();
+    let mut cluster = ServerCluster::new(vec![node_id], move |_, config| {
+        // Start from a published config file, as a ConfigMap deployment does.
+        config.cfg_path = startup_path.display().to_string();
+        // The harness skips `TikvServer::prepare`, which applies the
+        // DFS-dependent defaults that reload resolution also applies.
+        config.adjust_dfs_config();
+        // Without an explicit limit, validation derives the startup-only
+        // memory-usage-limit from the block cache capacity, so a cache change
+        // would correctly require a restart.
+        config.memory_usage_limit = Some(ReadableSize(SysQuota::memory_limit_in_bytes() / 2));
+        publish_config(&startup_path, config);
+    });
+    let status_addr = cluster.status_addr(node_id);
+    let mut config = cluster.get_node_config(node_id).clone();
+    let startup_digest = sha256(&std::fs::read(&config_path).unwrap());
+    // The block cache is a runtime consumer of `storage.block-cache.capacity`.
+    let kvengine = cluster.get_kvengine(node_id);
+    let startup_capacity = kvengine.block_cache_capacity().unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let http_client = Client::new();
+        // The startup file resolves to the live config.
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&startup_digest)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "unchanged",
+                "applied_sha256": startup_digest,
+                "changed_fields": [],
+                "overridden_fields": [],
+            })
+        );
+
+        // Malformed requests are rejected.
+        for request in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            serde_json::json!([startup_digest]).to_string(),
+            serde_json::json!({ "expected_sha256": startup_digest, "path": "/etc/passwd" })
+                .to_string(),
+            reload_request(&startup_digest.to_uppercase()),
+            format!("{}{}", reload_request(&startup_digest), " ".repeat(8192)),
+        ] {
+            let (status, body) = put_config_reload(&http_client, &status_addr, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, serde_json::json!({ "code": "invalid_request" }));
+        }
+
+        // A runtime change is applied once the mount has the expected content.
+        config.storage.block_cache.capacity = Some(ReadableSize(startup_capacity / 2));
+        let digest = publish_config(&config_path, &config);
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&startup_digest)).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "config_content_mismatch",
+                "expected_sha256": startup_digest,
+                "observed_sha256": digest,
+            })
+        );
+        assert_eq!(kvengine.block_cache_capacity(), Some(startup_capacity));
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["code"], "reloaded");
+        assert_eq!(body["applied_sha256"], digest.as_str());
+        assert_eq!(
+            body["changed_fields"],
+            serde_json::json!(["storage.block-cache.capacity"])
+        );
+        let reloaded_capacity = kvengine.block_cache_capacity().unwrap();
+        assert!(reloaded_capacity < startup_capacity);
+
+        // An invalid resource-control interval also rejects the block cache change.
+        let mut mixed = config.clone();
+        mixed.storage.block_cache.capacity = Some(ReadableSize(startup_capacity / 4));
+        mixed.resource_control.stats_interval = ReadableDuration::millis(0);
+        let mixed_digest = publish_config(&config_path, &mixed);
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&mixed_digest)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+        assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
+
+        // At the valid lower bound, the queued interval and restart-only raft
+        // setting go through normal admission. Neither can be applied by reload.
+        mixed.resource_control.stats_interval = ReadableDuration::millis(1);
+        mixed.raft_store.raft_log_gc_threshold += 1;
+        let mixed_digest = publish_config(&config_path, &mixed);
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&mixed_digest)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": "restart_required",
+                "fields": ["raftstore.raft-log-gc-threshold", "resource-control.stats-interval"],
+            })
+        );
+        assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
+        // Republishing the applied file confirms nothing else changed.
+        let digest = publish_config(&config_path, &config);
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["code"], "unchanged");
+
+        // A log level set through /log-level is part of the live config, so
+        // reloading the file restores the file's level.
+        assert_eq!(
+            put_log_level(&http_client, &status_addr, "debug").await,
+            StatusCode::OK
+        );
+        assert_eq!(get_log_level(), Some(slog::Level::Debug));
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed_fields"], serde_json::json!(["log.level"]));
+        assert_eq!(get_log_level(), Some(config.log.level.into()));
+
+        // An invalid file with the expected digest is rejected.
+        std::fs::write(&config_path, "[split\n").unwrap();
+        let (status, body) = put_config_reload(
+            &http_client,
+            &status_addr,
+            reload_request(&sha256(b"[split\n")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+
+        // A missing file cannot be read.
+        std::fs::remove_file(&config_path).unwrap();
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, serde_json::json!({ "code": "config_read_failed" }));
+
+        // Setting a restart-only engine switch to its current value changes
+        // nothing; flipping it leaves reload unable to prove the file applied.
+        let digest = publish_config(&config_path, &config);
+        let build_fts_index = kvengine.opts.build_fts_index();
+        for (switch, expected_code) in [
+            (build_fts_index, "unchanged"),
+            (!build_fts_index, "runtime_state_uncertain"),
+        ] {
+            let uri = format!("http://{status_addr}/build_fts_index?switch={switch}");
+            let req = Request::post(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                http_client.request(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            let (_, body) =
+                put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+            assert_eq!(body["code"], expected_code, "{body}");
+        }
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.get("applied_sha256").is_none());
+    });
     cluster.stop();
 }
