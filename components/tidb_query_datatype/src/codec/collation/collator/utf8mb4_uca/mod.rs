@@ -19,6 +19,8 @@ pub trait UnicodeVersion: 'static + Send + Sync + Debug {
     fn preprocess(s: &str) -> &str;
 
     fn char_weight(ch: char) -> u128;
+
+    fn like_pattern_match(a: char, b: char) -> bool;
 }
 
 #[derive(Debug)]
@@ -31,10 +33,18 @@ impl<T: UnicodeVersion> Collator for CollatorUca<T> {
     type Weight = u128;
 
     const IS_CASE_INSENSITIVE: bool = true;
+    const LIKE_PATTERN_MODE: LikePatternMode = LikePatternMode::CollatorDefined;
 
     #[inline]
     fn char_weight(ch: char) -> Self::Weight {
         T::char_weight(ch)
+    }
+
+    #[inline]
+    fn like_pattern_compare(a: &[u8], b: &[u8]) -> Result<bool> {
+        let a = str::from_utf8(a).ok().and_then(|s| s.chars().next());
+        let b = str::from_utf8(b).ok().and_then(|s| s.chars().next());
+        Ok(matches!((a, b), (Some(a), Some(b)) if T::like_pattern_match(a, b)))
     }
 
     #[inline]
