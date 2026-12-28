@@ -61,7 +61,7 @@ use tikv::{
     },
 };
 use tikv_util::{
-    poll_watch::{Work, watch},
+    poll_watch::{Work, watch, watch_timers},
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     thread_group::{self, GroupProperties},
     time::Instant,
@@ -120,6 +120,23 @@ const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12
 
 /// The same as the apply pool's threads and the read pool's by default.
 const STACK_SIZE: usize = 10 << 20;
+
+/// After so many tasks, a worker that still has work looks for network messages
+/// and timers. Idle workers wait for them, but reads can keep all workers busy.
+/// As a read gives up its thread after about 0.3 ms, a message is noticed
+/// within about 5 ms. With Tokio's 61, the few messages that a snapshot can
+/// need took up to 50 ms in all. See `tikv_shared_worker_timer_delay_seconds`.
+const EVENT_INTERVAL: u32 = 16;
+
+fn worker_threads(count: usize) -> Builder {
+    let mut threads = Builder::new_multi_thread();
+    threads
+        .worker_threads(count)
+        .thread_name("shared-worker")
+        .thread_stack_size(STACK_SIZE)
+        .event_interval(EVENT_INTERVAL);
+    threads
+}
 
 /// Counts what a listener or pool got, for comparisons.
 #[cfg_attr(not(feature = "goruntime-trial"), allow(unused_variables))]
@@ -978,11 +995,7 @@ impl SharedWorkers {
                 // The goroutine pool alone needs Tokio only to accept sockets
                 // and supply runtime context, which this thread can do.
                 let mut rt = if sockets.iter().any(|(_, go)| !go) {
-                    let mut rt = Builder::new_multi_thread();
-                    rt.worker_threads(workers)
-                        .thread_name("shared-worker")
-                        .thread_stack_size(STACK_SIZE);
-                    rt
+                    worker_threads(workers)
                 } else {
                     Builder::new_current_thread()
                 };
@@ -1013,6 +1026,9 @@ impl SharedWorkers {
                         listeners.push(listen(listener, storage.clone(), extra.clone()));
                     }
                     info!("shared workers started"; "count" => workers);
+                    if let Some(go) = parts.iter().find_map(|(_, to)| *to) {
+                        worker(go).start_connection(Work::Network, watch_timers());
+                    }
                     for (part, to) in parts {
                         if let Some(go) = to {
                             move_part(part, Some(worker(go)));
@@ -1056,5 +1072,57 @@ impl Drop for SharedWorkers {
         drop(self.start.take());
         drop(self.stop.take());
         self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::UdpSocket,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    use super::*;
+
+    #[test]
+    fn test_busy_workers_look_for_messages() {
+        const BUSY_TASKS: u32 = 4;
+        let rt = worker_threads(1).enable_all().build().unwrap();
+        let runs = Arc::new(AtomicU32::new(0));
+        for _ in 0..BUSY_TASKS {
+            let runs = runs.clone();
+            // Always ready, like a long read.
+            rt.spawn(futures::future::poll_fn::<(), _>(move |cx| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }));
+        }
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        let (seen, received) = std::sync::mpsc::channel();
+        let runs_seen = runs.clone();
+        rt.spawn(async move {
+            let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
+            while receiver.recv(&mut [0]).await.is_ok() {
+                seen.send(runs_seen.load(Ordering::SeqCst)).unwrap();
+            }
+        });
+        // The new runtime may take longer to begin with the tasks.
+        sender.send(&[1]).unwrap();
+        received.recv().unwrap();
+        let mut longest = 0;
+        for _ in 0..50 {
+            sender.send(&[1]).unwrap();
+            let sent = runs.load(Ordering::SeqCst);
+            longest = longest.max(received.recv().unwrap().saturating_sub(sent));
+        }
+        // The message's task then waits for its place among the others.
+        let limit = EVENT_INTERVAL + 2 * BUSY_TASKS;
+        assert!(longest <= limit, "noticed after {} runs", longest);
+        rt.shutdown_background();
     }
 }

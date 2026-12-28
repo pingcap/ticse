@@ -26,8 +26,8 @@ use std::{
 use cpu_time::ThreadTime;
 use lazy_static::lazy_static;
 use prometheus::{
-    Histogram, HistogramVec, IntCounterVec, exponential_buckets, register_histogram_vec,
-    register_int_counter_vec,
+    Histogram, HistogramVec, IntCounterVec, exponential_buckets, register_histogram,
+    register_histogram_vec, register_int_counter_vec,
 };
 
 use crate::{
@@ -106,6 +106,12 @@ lazy_static! {
         &["type", "cause"]
     )
     .unwrap();
+    static ref TIMER_DELAY: Histogram = register_histogram!(
+        "tikv_shared_worker_timer_delay_seconds",
+        "How late a timer woke a task on the shared workers, up to 1 ms of which is rounding. Workers that all have work also notice network messages this late",
+        exponential_buckets(0.0005, 2.0, 12).unwrap() // 0.5ms ~ 1s
+    )
+    .unwrap();
     static ref BLOCKED: HistogramVec = register_histogram_vec!(
         "tikv_shared_worker_blocked_duration_seconds",
         "How long a task blocked a shared worker in a call that waits",
@@ -113,6 +119,18 @@ lazy_static! {
         exponential_buckets(0.000004, 4.0, 10).unwrap() // 4us ~ 1s
     )
     .unwrap();
+}
+
+/// How often [`watch_timers`] sets a timer.
+const TIMER_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Measures how late the threads that run this task notice a timer.
+pub async fn watch_timers() {
+    loop {
+        let due = tokio::time::Instant::now() + TIMER_INTERVAL;
+        tokio::time::sleep_until(due).await;
+        TIMER_DELAY.observe(due.elapsed().as_secs_f64());
+    }
 }
 
 /// The poll that runs on this thread.
@@ -257,6 +275,21 @@ mod tests {
 
     use super::*;
     use crate::shared_cpu::thread_polls;
+
+    #[tokio::test]
+    async fn test_late_timers_are_counted() {
+        let before = (TIMER_DELAY.get_sample_count(), TIMER_DELAY.get_sample_sum());
+        let timers = tokio::spawn(watch_timers());
+        tokio::task::yield_now().await;
+        // Keeps the only thread past the first timer.
+        sleep(TIMER_INTERVAL * 2);
+        while TIMER_DELAY.get_sample_count() == before.0 {
+            tokio::task::yield_now().await;
+        }
+        timers.abort();
+        let late = TIMER_DELAY.get_sample_sum() - before.1;
+        assert!(late >= TIMER_INTERVAL.as_secs_f64() * 0.9, "{}", late);
+    }
 
     #[test]
     fn test_slow_polls_name_their_cause() {
