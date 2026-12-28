@@ -29,7 +29,7 @@ use grpcio::{
 use hyper::Method;
 use kvproto::tikvpb::{BatchCommandsRequest, BatchCommandsRequestRequest, BatchCommandsResponse};
 use security::{RestfulClient, SecurityManager};
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, own_threads};
 use tikv::server::config::RpcWorkerTasks;
 use tikv_util::config::ReadableSize;
 
@@ -112,6 +112,8 @@ fn set_concurrency(status_addr: String, limit: usize) {
 
 #[test]
 fn test_heavy_codec_shares_execution_limit_across_directions_and_keyspaces() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
         config.readpool.unified.min_thread_count = 4;
@@ -250,6 +252,8 @@ fn test_heavy_codec_shares_execution_limit_across_directions_and_keyspaces() {
 
 #[test]
 fn test_heavy_decode_failure_after_request_eof_cancels_rpc_with_pending_response() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
         config.readpool.unified.min_thread_count = 4;

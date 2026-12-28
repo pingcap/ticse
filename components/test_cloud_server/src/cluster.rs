@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs, ops,
     path::{Path, PathBuf},
@@ -98,6 +99,28 @@ pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
     AbsoluteOrPercentSize::Percent(20.0);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+thread_local! {
+    static OWN_THREADS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keeps the stores that this thread starts off shared workers.
+#[must_use]
+pub struct OwnThreads(());
+
+/// For tests about the threads that shared workers replace, or that hold one
+/// of them. They run without shared workers also when `TEST_SHARED_WORKERS` is
+/// set.
+pub fn own_threads() -> OwnThreads {
+    OWN_THREADS.set(true);
+    OwnThreads(())
+}
+
+impl Drop for OwnThreads {
+    fn drop(&mut self) {
+        OWN_THREADS.set(false);
+    }
+}
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
@@ -243,7 +266,10 @@ impl ServerCluster {
         if let Ok(count) = std::env::var("TEST_SHARED_WORKERS") {
             // A panic in a store ends the process, and only the log tells why.
             test_util::init_log_for_test();
-            if config.storage.use_separated_scheduler_pool && config.storage.scheduler_use_tokio {
+            if config.storage.use_separated_scheduler_pool
+                && config.storage.scheduler_use_tokio
+                && !OWN_THREADS.get()
+            {
                 config.server.shared_worker_count = count.parse().unwrap();
             }
         }

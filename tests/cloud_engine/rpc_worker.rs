@@ -35,7 +35,7 @@ use kvproto::{
     },
 };
 use security::{RestfulClient, SecurityConfig, SecurityManager};
-use test_cloud_server::{ServerCluster, client::ClusterClient};
+use test_cloud_server::{ServerCluster, client::ClusterClient, own_threads};
 use tikv::server::config::RpcWorkerTasks;
 use tikv_util::config::ReadableSize;
 
@@ -277,6 +277,8 @@ fn assert_heavy_codec_round_trip(
 
 #[test]
 fn test_heavy_codec_online_updates_are_independent_of_stream_tasks() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let _lock = lock_stream_metrics();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
@@ -447,6 +449,8 @@ fn assert_stream_executors(
 
 #[test]
 fn test_rpc_worker_online_switches_apply_to_new_streams() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let _lock = lock_stream_metrics();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
@@ -512,6 +516,8 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
 
 #[test]
 fn test_batch_commands_use_selected_executor() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let _lock = lock_stream_metrics();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
@@ -615,6 +621,8 @@ fn test_batch_commands_use_selected_executor() {
 
 #[test]
 fn test_forwarded_batch_commands_preserve_keyspace_metadata() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let _lock = lock_stream_metrics();
     let node_a = alloc_node_id();
     let node_b = alloc_node_id();
@@ -692,6 +700,8 @@ fn test_forwarded_batch_commands_preserve_keyspace_metadata() {
 
 #[test]
 fn test_manual_batch_commands_rejects_invalid_protobuf() {
+    // Shared workers do what `rpc_worker` chooses here.
+    let _own_threads = own_threads();
     let _lock = lock_stream_metrics();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {

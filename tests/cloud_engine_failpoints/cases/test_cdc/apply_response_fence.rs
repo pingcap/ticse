@@ -32,6 +32,7 @@ use pd_client::PdClient;
 use test_cloud_server::{
     ServerCluster, alloc_node_id,
     client::{ClusterClient, Error as ClientError, PrewriteExt, TxnMutations},
+    own_threads,
     util::Mutation,
 };
 use tikv_util::config::{ReadableDuration, ReadableSize};
@@ -370,6 +371,9 @@ fn test_cdc_apply_response_fence_one_pc() {
 
 #[test]
 fn test_cdc_apply_response_fence_no_subscription() {
+    // The pause holds apply's thread. On a shared worker, that is also where
+    // the response's task waits, as the callback has just woken it there.
+    let _own_threads = own_threads();
     // Start an unsubscribed cluster and pause the terminal CDC flush.
     let mut env = TestEnv::new();
     let key = i_to_key(20);
