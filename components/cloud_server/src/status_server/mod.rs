@@ -1801,37 +1801,8 @@ impl StatusServer {
                         ));
                     }
                 };
-<<<<<<< HEAD
-                let outer_start = if query_pairs.contains_key("start_key") {
-                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "start_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_start.clone()
-                };
-                let outer_end = if query_pairs.contains_key("end_key") {
-                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "end_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_end.clone()
-                };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
-=======
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     region_snapshot,

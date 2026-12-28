@@ -435,14 +435,7 @@ fn snapshot_value(
             MemoryLimiter::new(u64::MAX, None),
         ))
         .unwrap();
-<<<<<<< HEAD
-    let value = snapshot.get(WRITE_CF, &secondary, read_ts.into_inner());
-    assert_eq!(value.version, commit_ts.into_inner());
-    assert_eq!(value.get_value(), b"new");
-    warm_cache(&read_uri);
-    cluster.stop();
-=======
-    let value = snapshot.get(WRITE_CF, key, read_ts.into_inner()).unwrap();
+    let value = snapshot.get(WRITE_CF, key, read_ts.into_inner());
     (value.version, value.get_value().to_vec())
 }
 
@@ -876,5 +869,4 @@ fn test_snapshot_fast_commit(
         assert_eq!(value, b"old");
         assert_eq!(snapshot_value(&engine, &second, &key, commit_ts).1, b"new");
     }
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
 }
