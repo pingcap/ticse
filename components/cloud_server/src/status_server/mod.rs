@@ -134,6 +134,7 @@ use crate::{
         SNAPSHOT_BUILD_DURATION, SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION,
         SNAPSHOT_PAYLOAD_BYTES, STATUS_REQUEST_DURATION,
     },
+    tikv_server::redacted_config,
     tikv_util::codec::number::NumberEncoder,
 };
 
@@ -680,12 +681,17 @@ impl StatusServer {
                 None => false,
             };
         }
+        // GET /config is anonymous without TLS, and its authorized callers do
+        // not need secret values, so both views must hide secrets. The encoder
+        // only filters hidden fields, not skipped submodules such as `dfs` and
+        // `security`.
+        let config = redacted_config(&cfg_controller.get_current());
         let encode_res = if full {
             // Get all config
-            serde_json::to_string(&cfg_controller.get_current())
+            serde_json::to_string(&config)
         } else {
             // Filter hidden config
-            serde_json::to_string(&cfg_controller.get_current().get_encoder())
+            serde_json::to_string(&config.get_encoder())
         };
         Ok(match encode_res {
             Ok(json) => Response::builder()
@@ -5625,6 +5631,7 @@ mod tests {
         service::{make_service_fn, service_fn},
     };
     use protobuf::Message;
+    use tikv::config::{ConfigController, TikvConfig};
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
@@ -5696,6 +5703,50 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_config_redacts_secrets_in_default_and_full_views() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "status-s3-id".to_string();
+        config.dfs.s3_secret_key = "status-s3-secret".to_string();
+        config.dfs.s3_bucket = "status-bucket".to_string();
+        config.dfs.azure.connection_string = "status-azure-connection".to_string();
+        config.dfs.azure.account_key = "status-azure-key".to_string();
+        config.security.master_key.cipher_text = "status-master-key-cipher".to_string();
+        let secrets = [
+            config.dfs.s3_key_id.clone(),
+            config.dfs.s3_secret_key.clone(),
+            config.dfs.azure.connection_string.clone(),
+            config.dfs.azure.account_key.clone(),
+            config.security.master_key.cipher_text.clone(),
+        ];
+        let cfg_controller = ConfigController::new(config);
+
+        for uri in ["/config", "/config?full=true"] {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            let resp = StatusServer::get_config(req, &cfg_controller)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), hyper::StatusCode::OK);
+            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            let json = String::from_utf8(body.to_vec()).unwrap();
+            for secret in &secrets {
+                assert!(!json.contains(secret.as_str()), "{} leaks {}", uri, secret);
+            }
+            let returned: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(returned["dfs"]["s3-secret-key"], "[REDACTED]", "{uri}");
+            assert_eq!(
+                returned["security"]["master-key"]["cipher-text"], "[REDACTED]",
+                "{uri}"
+            );
+            assert_eq!(returned["dfs"]["s3-bucket"], "status-bucket", "{uri}");
+        }
+        // The live config keeps the real credentials for authentication.
+        assert_eq!(
+            cfg_controller.get_current().dfs.s3_secret_key,
+            "status-s3-secret"
+        );
     }
 
     #[test]

@@ -878,6 +878,19 @@ impl MasterKeyConfig {
         Self::env_or_default("AWS_REGION", &mut self.region);
     }
 
+    /// Returns a master key config for diagnostic serialization without the
+    /// wrapped key material. KMS coordinates are kept because they are not
+    /// secrets on their own and are needed to diagnose KMS access problems.
+    pub fn redacted_for_logging(&self) -> Self {
+        let mut config = self.clone();
+        // Keep an unset cipher text empty so diagnostics distinguish it from a
+        // configured key.
+        if !config.cipher_text.is_empty() {
+            config.cipher_text = "[REDACTED]".to_string();
+        }
+        config
+    }
+
     fn env_or_default(name: &str, val: &mut String) {
         if let Ok(v) = std::env::var(name) {
             *val = v;
@@ -2512,6 +2525,32 @@ mod tests {
     use rand::Rng;
 
     use super::*;
+
+    #[test]
+    fn test_master_key_config_redacts_cipher_text_only() {
+        let config = MasterKeyConfig {
+            cipher_text: "wrapped-master-key".to_string(),
+            key_id: "kms-key-id".to_string(),
+            region: "us-west-2".to_string(),
+            vendor: "aws".to_string(),
+            endpoint: "https://kms.example.com".to_string(),
+            encryption_context: BTreeMap::from([("tenant".to_string(), "t1".to_string())]),
+        };
+
+        let redacted = config.redacted_for_logging();
+        assert_eq!(redacted.cipher_text, "[REDACTED]");
+        assert_eq!(
+            MasterKeyConfig {
+                cipher_text: config.cipher_text.clone(),
+                ..redacted
+            },
+            config
+        );
+        assert_eq!(
+            MasterKeyConfig::default().redacted_for_logging(),
+            MasterKeyConfig::default()
+        );
+    }
 
     fn initial_meta(keyspace_id: u32, file_id: u64, data_key_id: u32) -> EncryptionMeta {
         let mut meta = EncryptionMeta::default();
