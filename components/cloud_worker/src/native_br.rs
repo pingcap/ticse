@@ -3082,19 +3082,20 @@ pub mod v1x {
         ) -> Result<Backup> {
             let timestamp = point_in_time_to_ts(point_in_time)?.into_inner();
             let dfs = self.overridden_storage_local(s3_override);
-            let (backup, safe_ts) = raft_log_backup::find_backup_for_pitr(dfs.as_ref(), source_keyspace_id, timestamp)
+            let backup = raft_log_backup::find_backup_for_pitr(dfs.as_ref(), source_keyspace_id, timestamp)
                 .await?
                 .ok_or_else(|| {
                     Error::noted_not_found("backup", format_args!(
                         "no raft-log backup covers {point_in_time} for keyspace {source_keyspace_id}"
                     ))
                 })?;
-            Ok(backup.map(|source| {
+            Ok(backup.map(|meta| {
                 let details = BackupDetails {
-                    backup_ts: source.backup_ts,
-                    safe_ts,
+                    backup_ts: meta.backup_ts,
+                    safe_ts: meta.safe_ts,
                     keyspaces: vec![KeyspaceBackupInfo {
-                        keyspace_id: source.keyspace_id,
+                        keyspace_id: source_keyspace_id,
+                        size: meta.estimated_size(),
                         ..Default::default()
                     }],
                     skipped_keyspace_count: 0,

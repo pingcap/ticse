@@ -32,13 +32,22 @@ use crate::store::{
 /// The archive carries publication state separately from the initial snapshot
 /// metadata.
 pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
+    build_initial_snapshot(region, meta).0
+}
+
+/// Returns the encoded snapshot and its file metadata so export can estimate
+/// the size without rebuilding or decoding the snapshot.
+pub(super) fn build_initial_snapshot(
+    region: &Region,
+    meta: &ShardMeta,
+) -> (InitialSnapshot, kvenginepb::Snapshot) {
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;
     let mut cs = meta.to_change_set();
     cs.mut_snapshot().clear_raft_log_backup_region_state();
     cs.mut_snapshot().clear_raft_log_backup_revision();
     snapshot.set_snapshot_data(encode_snap_data(region, &cs));
-    snapshot
+    (snapshot, cs.take_snapshot())
 }
 
 /// Checks keyspace policy for a complete preprocessed shard range without

@@ -44,6 +44,9 @@ message RaftLogBackupRegionState {
     //      v
     //     Repeat without new user writes
     uint64 nop_after_index = 5;
+    // Estimated bytes of snapshot files, dependencies and Raft entry payloads
+    // since the last initial snapshot, before archive compression.
+    uint64 estimated_size = 6;
 }
 
 // Conditional installation of an independently recoverable publication.

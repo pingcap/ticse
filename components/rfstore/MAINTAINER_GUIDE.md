@@ -647,10 +647,12 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.
-  Flush SSTs remain dependencies so replay can reuse their physical output.
-  Flush properties can repeat transaction-file references, so their chunk
-  dependencies advance to the flush's Raft index.
-  Compaction outputs stay outside this set because replay retains their inputs.
+  Replay reuses flush SSTs and retains compaction inputs. Repeated chunk
+  references advance their last-use index.
+  Estimate bytes from archived file metadata and uncompressed Raft payloads
+  so source GC cannot shrink the reported size. Count a file once per Region
+  since snapshot refresh, including when the tail repeats a snapshot SST.
+  A flush preserves the archived writes, so this estimate includes both.
   When a custom log or a ChangeSet gains a file reference, update
   `CustomRaftLog::referenced_files` and check whether the exporter's replay
   filter should retain it.

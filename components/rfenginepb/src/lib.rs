@@ -18,6 +18,14 @@ pub use raft_log_backup::{
 impl RaftLogBackupMeta {
     /// Manifest format, independent of the segment and log block formats.
     pub const VERSION: u32 = 1;
+
+    /// Estimated bytes of files and Raft payloads across the captured Regions.
+    pub fn estimated_size(&self) -> u64 {
+        self.regions
+            .iter()
+            .map(|region| region.get_state().estimated_size)
+            .sum()
+    }
 }
 
 impl RaftLogBackupRegionState {

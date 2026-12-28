@@ -48,7 +48,8 @@ use super::{
         format::{SegmentMeta, SegmentWriter},
         keyspace_region_range,
     },
-    FileDependencyKey, FlushResults, into_region_meta, is_export_enabled, new_initial_snapshot,
+    FileDependencyKey, FlushResults, into_region_meta, is_export_enabled,
+    state::build_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
@@ -119,13 +120,21 @@ struct EncodedSegment {
 struct LogTail {
     entries: Vec<Entry>,
     has_ingest: bool,
-    last_use_indexes: BTreeMap<FileDependencyKey, u64>,
+    payload_bytes: u64,
+    files: BTreeMap<FileDependencyKey, TailFile>,
+}
+
+struct TailFile {
+    last_index: u64,
+    size: u32,
 }
 
 impl LogTail {
     fn from_entries(entries: Vec<Entry>) -> Result<Self> {
         let mut tail = Self::default();
         for entry in &entries {
+            // Archived writes still contribute payload bytes after a flush.
+            tail.payload_bytes += entry.data.len() as u64;
             tail.record_entry(entry)?;
         }
         tail.entries = entries;
@@ -171,17 +180,25 @@ impl LogTail {
         // TODO: Skip dependencies of flushes at or below the initial snapshot's
         // ShardMeta.seq. The tail starts after data_sequence, so it can include
         // flushes whose SSTs the snapshot already references. Replay skips them.
-        for (file_type, id) in custom.referenced_files()? {
-            self.record(file_type, id, entry.index);
+        for (file_type, id, size) in custom.referenced_files()? {
+            // Use the first size hint regardless of export batch boundaries.
+            self.files
+                .entry((file_type as u32, id))
+                .and_modify(|file| file.last_index = file.last_index.max(entry.index))
+                .or_insert(TailFile {
+                    last_index: entry.index,
+                    size,
+                });
         }
         Ok(())
     }
 
-    fn record(&mut self, file_type: FileType, file_id: u64, index: u64) {
-        self.last_use_indexes
-            .entry((file_type as u32, file_id))
-            .and_modify(|last_use| *last_use = (*last_use).max(index))
-            .or_insert(index);
+    fn snapshot_bytes(&self, snapshot: kvenginepb::Snapshot) -> u64 {
+        // A republished flush can reference an SST already in the snapshot.
+        rlog::snapshot_files(snapshot)
+            .filter(|&(kind, id, _)| !self.files.contains_key(&(kind as u32, id)))
+            .map(|(_, _, size)| u64::from(size))
+            .sum()
     }
 
     /// Advance coverage and merge dependencies before handing the entries to
@@ -194,21 +211,28 @@ impl LogTail {
         }
         state.exported_index = end;
         state.nop_after_index = end;
-        if self.last_use_indexes.is_empty() {
+        state.estimated_size += self.payload_bytes;
+        if self.files.is_empty() {
             return self.entries;
         }
-        // New references always follow the previous archive boundary.
+        // A repeated reference advances the last-use index, but the previous
+        // estimate already includes the file.
         for dep in &state.dependency_objects {
-            self.last_use_indexes
+            self.files
                 .entry((dep.file_type, dep.file_id))
-                .or_insert(dep.index);
+                .and_modify(|file| file.size = 0)
+                .or_insert(TailFile {
+                    last_index: dep.index,
+                    size: 0,
+                });
         }
         state.dependency_objects.clear();
-        for ((file_type, file_id), index) in self.last_use_indexes {
+        for ((file_type, file_id), file) in self.files {
+            state.estimated_size += u64::from(file.size);
             state.dependency_objects.push(FileDependency {
                 file_type,
                 file_id,
-                index,
+                index: file.last_index,
                 ..Default::default()
             });
         }
@@ -383,7 +407,7 @@ impl RegionExportDelta {
                 .fetch_tail(ctx.meta.data_sequence, size_limit)?
                 .ok_or_else(|| ctx.tail_too_large(size_limit))?,
         };
-        let snapshot = new_initial_snapshot(&ctx.region, &ctx.meta);
+        let (snapshot, files) = build_initial_snapshot(&ctx.region, &ctx.meta);
         NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
             .with_label_values(&[reason])
             .inc();
@@ -392,6 +416,7 @@ impl RegionExportDelta {
             epoch_version: ctx.meta.ver,
             exported_index: snapshot.index,
             nop_after_index: snapshot.index,
+            estimated_size: tail.snapshot_bytes(files),
             ..Default::default()
         };
         let entries = tail.apply_to(&mut state, ctx.preprocessed_index);
@@ -1304,9 +1329,16 @@ mod tests {
             .change_set(&initial_flush)
             .into_entries();
 
+        let mut state = RaftLogBackupRegionState::default();
+        LogTail::from_entries(entries)
+            .unwrap()
+            .apply_to(&mut state, 11);
+        let [dep] = state.get_dependency_objects() else {
+            panic!("expected the initial flush's transaction chunk");
+        };
         assert_eq!(
-            LogTail::from_entries(entries).unwrap().last_use_indexes,
-            BTreeMap::from([((FileType::TxnChunk as u32, 853), 11)]),
+            (dep.file_type, dep.file_id, dep.index),
+            (FileType::TxnChunk as u32, 853, 11)
         );
     }
 

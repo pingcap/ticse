@@ -182,7 +182,7 @@ impl RaftLogBackupWorkload {
         pack_first: bool,
     ) {
         let truncate_ts = expected.backup_ts;
-        let (backup, _) = self
+        let backup_ts = self
             .runtime
             .block_on(raft_log_backup::find_backup_for_pitr(
                 self.dfs.as_ref(),
@@ -190,7 +190,10 @@ impl RaftLogBackupWorkload {
                 truncate_ts,
             ))
             .unwrap()
-            .expect("retained manifest for the reference snapshot");
+            .expect("retained manifest for the reference snapshot")
+            .value
+            .backup_ts;
+        let backup = BackupMetaRef::new(self.keyspace_id, backup_ts);
         let expected_records = expected
             .ref_store
             .values()
@@ -208,11 +211,11 @@ impl RaftLogBackupWorkload {
         let _target_lock_guard = target_lock_guard.unwrap();
         assert_ne!(target_keyspace_id, self.keyspace_id);
         let restored = if pack_first {
-            self.pack_then_restore_packed(&backup.value, target_keyspace_id, truncate_ts)
+            self.pack_then_restore_packed(&backup, target_keyspace_id, truncate_ts)
         } else {
             let dir = tempfile::tempdir().unwrap();
             raft_log_backup::restore_keyspace(
-                &backup.value,
+                &backup,
                 target_keyspace_id,
                 Some(truncate_ts),
                 dir.path().to_path_buf(),
@@ -248,7 +251,7 @@ impl RaftLogBackupWorkload {
         info!("raft-log backup PiTR restore success";
             "packed" => pack_first,
             "source_keyspace" => self.keyspace_id, "target_keyspace" => target_keyspace_id,
-            "backup_ts" => backup.value.backup_ts, "truncate_ts" => truncate_ts, "records" => verified_records,
+            "backup_ts" => backup_ts, "truncate_ts" => truncate_ts, "records" => verified_records,
             "restore_bytes" => restored.restore_bytes);
     }
 

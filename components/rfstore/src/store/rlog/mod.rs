@@ -321,9 +321,9 @@ impl<'a> CustomRaftLog<'a> {
         Ok(cs)
     }
 
-    /// Iterates over direct KV engine file references for archive export.
-    /// Initial snapshots carry ingested files.
-    pub fn referenced_files(&self) -> crate::Result<impl Iterator<Item = (FileType, u64)>> {
+    /// Yields (type, ID, estimated bytes) for archive export. Initial snapshots
+    /// carry ingested files. References without a size hint contribute zero.
+    pub fn referenced_files(&self) -> crate::Result<impl Iterator<Item = (FileType, u64, u32)>> {
         let (chunk_ids, change_set) = if self.is_txn_file_ref() {
             (self.get_txn_file_ref()?.take_chunk_ids(), None)
         } else if is_engine_meta_log(self.get_raw()) {
@@ -334,7 +334,7 @@ impl<'a> CustomRaftLog<'a> {
         };
         Ok(chunk_ids
             .into_iter()
-            .map(|id| (FileType::TxnChunk, id))
+            .map(|id| (FileType::TxnChunk, id, 0))
             .chain(change_set.into_iter().flat_map(change_set_files)))
     }
 
@@ -959,14 +959,20 @@ fn flush_txn_chunk_ids(cs: &kvenginepb::ChangeSet) -> crate::Result<Vec<u64>> {
     Ok(chunk_ids)
 }
 
+// Match FileMeta::size_hint_for_download without copying the key bounds.
+// L0 carries the full file size. Other tables carry the body length.
+fn l0_file(file: kvenginepb::L0Create) -> (FileType, u64, u32) {
+    (FileType::Sst, file.id, file.size)
+}
+
 macro_rules! file_refs {
     ($($kind:ident => $source:expr),+ $(,)?) => {
         std::iter::empty()
-            $(.chain(($source).into_vec().into_iter().map(|file| (FileType::$kind, file.id))))+
+            $(.chain(($source).into_vec().into_iter().map(|file| (FileType::$kind, file.id, file.meta_offset))))+
     };
 }
 
-fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (FileType, u64)> {
+fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (FileType, u64, u32)> {
     let flush = cs.take_flush();
     let compaction = cs.take_compaction();
     let mut major = cs.take_major_compaction();
@@ -993,12 +999,13 @@ fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (File
     })
     .flatten()
     .filter_map(protobuf::SingularPtrField::into_option);
-    let legacy_l0 = flush
-        .l0_create
-        .into_option()
-        .map(|file| (FileType::Sst, file.id));
+    let l0s = flush
+        .l0_creates
+        .into_vec()
+        .into_iter()
+        .chain(flush.l0_create.into_option())
+        .map(l0_file);
     file_refs! {
-        Sst => flush.l0_creates,
         Sst => compaction.table_creates,
         Blob => compaction.blob_tables,
         Blob => major.new_blob_tables,
@@ -1007,7 +1014,7 @@ fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (File
         FtsPackedFile => fts.l1_add_files,
         FtsDedicatedFile => fts.l2_add_files,
     }
-    .chain(legacy_l0)
+    .chain(l0s)
     .chain(schema)
     .chain(IntoIterator::into_iter(table_changes).flat_map(|change| {
         file_refs! {
@@ -1018,10 +1025,12 @@ fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (File
     .chain(snapshots.flat_map(snapshot_files))
 }
 
-fn snapshot_files(snap: kvenginepb::Snapshot) -> impl Iterator<Item = (FileType, u64)> {
+/// File references and byte estimates carried by an engine snapshot.
+pub(crate) fn snapshot_files(
+    snap: kvenginepb::Snapshot,
+) -> impl Iterator<Item = (FileType, u64, u32)> {
     let schema = schema_file(snap.get_schema_meta().file_id);
     file_refs! {
-        Sst => snap.l0_creates,
         Sst => snap.table_creates,
         Blob => snap.blob_creates,
         Columnar => snap.columnar_creates,
@@ -1029,6 +1038,7 @@ fn snapshot_files(snap: kvenginepb::Snapshot) -> impl Iterator<Item = (FileType,
         FtsPackedFile => snap.fts_l1_files,
         FtsDedicatedFile => snap.fts_l2_files,
     }
+    .chain(snap.l0_creates.into_vec().into_iter().map(l0_file))
     .chain(
         snap.vector_indexes
             .into_vec()
@@ -1040,8 +1050,8 @@ fn snapshot_files(snap: kvenginepb::Snapshot) -> impl Iterator<Item = (FileType,
     .chain(schema)
 }
 
-fn schema_file(id: u64) -> Option<(FileType, u64)> {
-    (id != 0).then_some((FileType::Schema, id))
+fn schema_file(id: u64) -> Option<(FileType, u64, u32)> {
+    (id != 0).then_some((FileType::Schema, id, 0))
 }
 
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {

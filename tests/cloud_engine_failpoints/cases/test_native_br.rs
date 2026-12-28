@@ -1284,7 +1284,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     assert!((manifest.safe_ts..manifest.backup_ts).contains(&truncate_ts.into_inner()));
     for region in &manifest.regions {
         let snapshot = region.get_state().get_initial_snapshot();
-        assert!(snapshot.get_in_segment().segment_meta_id < manifest.segment_meta_id_upper_bound);
+        assert!(snapshot.segment_meta_id < manifest.segment_meta_id_upper_bound);
     }
     assert!(
         manifest
@@ -1306,22 +1306,21 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .unwrap();
     let key_for_second_keyspace = i_to_keyspace_key(2);
     let region_id = client.get_region_by_key(&key_for_second_keyspace(0)).id;
-    let snapshot_index = |backup: &BackupMetaRef| {
-        runtime
-            .block_on(dfs.read_backup_meta(backup))
-            .unwrap()
+    let region_backup = |backup: &BackupMetaRef| {
+        let meta = runtime.block_on(dfs.read_backup_meta(backup)).unwrap();
+        let state = meta
             .regions
             .iter()
             .find(|region| region.region_id == region_id)
             .unwrap()
-            .get_state()
-            .get_initial_snapshot()
-            .index
+            .get_state();
+        (state.get_initial_snapshot().index, state.estimated_size)
     };
-    let baseline_index = snapshot_index(&baseline);
+    let (baseline_index, baseline_size) = region_backup(&baseline);
 
-    // Flush new data so a scheduled refresh can advance the snapshot index.
-    client.put_kv(10..11, key_for_second_keyspace, |_| vec![2; 64]);
+    // Make the write large enough that dropping its Raft payload at refresh
+    // outweighs any new backup progress entries.
+    client.put_kv(10..11, key_for_second_keyspace, |_| vec![2; 64 * 1024]);
     cluster.flush_memtable(region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
     let removed_backups = backups(1);
@@ -1343,8 +1342,12 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         || "updated PD policy did not schedule two backups".into(),
     );
     let checkpoints = backups(2);
-    assert_eq!(snapshot_index(&checkpoints[1].value), baseline_index);
-    assert!(snapshot_index(&checkpoints[2].value) > baseline_index);
+    let (incremental_index, incremental_size) = region_backup(&checkpoints[1].value);
+    let (refreshed_index, refreshed_size) = region_backup(&checkpoints[2].value);
+    assert_eq!(incremental_index, baseline_index);
+    assert!(refreshed_index > baseline_index);
+    assert!(incremental_size > baseline_size);
+    assert!(refreshed_size > 0 && refreshed_size < incremental_size);
     assert_eq!(backups(1), removed_backups);
 
     // Disabling backup releases the worker's GC barrier. A higher service safe
@@ -1427,6 +1430,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let [source] = details.keyspaces.as_slice() else {
         panic!("expected exactly one Raft-log source");
     };
+    assert!(source.size > 0);
     runtime
         .block_on(br_client.pack_raft_log_backup(3, source.keyspace_id, details.backup_ts))
         .unwrap();

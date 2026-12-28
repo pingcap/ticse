@@ -101,13 +101,12 @@ impl ResolvedBackupMeta {
     }
 }
 
-/// Returns the earliest manifest covering the requested timestamp and its
-/// inclusive lower bound (`safe_ts`).
+/// Returns the earliest manifest covering the requested timestamp.
 pub async fn find_backup_for_pitr(
     dfs: &dyn Dfs,
     keyspace_id: u32,
     timestamp: u64,
-) -> Result<Option<(DfsObject<BackupMetaRef>, u64)>> {
+) -> Result<Option<DfsObject<RaftLogBackupMeta>>> {
     let manifests = dfs.enumerate_backup_metas(EnumerateBackupMetasOptions::Keyspace {
         keyspace_id,
         min_ts: timestamp,
@@ -127,7 +126,7 @@ pub async fn find_backup_for_pitr(
             info!("selected raft-log backup manifest for point-in-time restore";
                 "keyspace_id" => keyspace_id, "backup_ts" => manifest.value.backup_ts,
                 "truncate_ts" => timestamp, "safe_ts" => meta.safe_ts);
-            return Ok(Some((manifest, meta.safe_ts)));
+            return Ok(Some(manifest.map(|_| meta)));
         }
     }
     Ok(None)
