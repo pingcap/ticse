@@ -1242,7 +1242,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(
             ids,
-            (1..=counts.into_iter().sum::<usize>() as u64).collect::<HashSet<_>>()
+            (1..=counts.into_iter().sum::<usize>() as u64).collect()
         );
         assert_eq!(observed_active_total.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1637,7 +1637,7 @@ mod tests {
             state.calls,
             (1..=last_id)
                 .map(|id| (id, if id == 1 { 1 } else { 2 }))
-                .collect::<HashMap<_, _>>()
+                .collect()
         );
     }
 
@@ -1903,10 +1903,7 @@ mod tests {
                     .iter()
                     .map(|hole| hole.region.get_id())
                     .collect::<HashSet<_>>(),
-                indexes
-                    .iter()
-                    .map(|&index| index as u64 + 1)
-                    .collect::<HashSet<_>>()
+                indexes.iter().map(|&index| index as u64 + 1).collect()
             );
         }
     }

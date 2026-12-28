@@ -793,16 +793,8 @@ mod tests {
     fn test_japanese_match_ignores_separators_in_index_and_fallback() -> Result<()> {
         use tipb::ScalarFuncSig::{FtsMatchPrefix, FtsMatchWord};
 
-        let field = Field::from_field_id(0);
-        let layout = crate::IndexLayout::from_field_names(["0"]);
-        let mut index_field = FullTextIndexFieldDef::new();
-        index_field.set_col_id(101);
-        let option = index_field.mut_index_field_option();
-        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerJapaneseV1);
-        option.set_enable_bm25(true);
-        let index_fields = [index_field];
-        // The phrase spans multiple sentence delimiters after a long prefix.
-        let cross_sentence = format!("{}。\n\t京都", "東京".repeat(100));
+        // The phrase spans the batch boundary after a long sentence.
+        let cross_batch = format!("{}。\n\t京都", "東京".repeat(100));
         let docs = [
             "東京\u{3000}京都",
             "東京・京都",
@@ -818,17 +810,11 @@ mod tests {
             "لغة العربية",
             "カフェ・オ・レ",
             "カフェ オ レ",
-            &cross_sentence,
+            &cross_batch,
             "カフェ",
+            "私は、スマホを買った",
         ];
-        let mut writer =
-            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
-        for text in docs {
-            writer.add_document_fields([(field, text)])?;
-        }
-        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
-
-        for (sig, text, expected) in [
+        let cases = [
             (FtsMatchWord, "東京。", &[0, 1, 6, 14][..]),
             (FtsMatchWord, "。", &[]),
             (FtsMatchWord, "서울", &[3]),
@@ -837,14 +823,78 @@ mod tests {
             (FtsMatchWord, "（株）", &[6]),
             (FtsMatchWord, "العربية", &[7, 8, 9, 10, 11]),
             (FtsMatchWord, "العربية،", &[7, 8, 9, 10, 11]),
-            // Word matches any term. Phrase prefixes require all three in order.
-            (FtsMatchWord, "カフェ・オ・レ", &[12, 13, 15]),
-            (FtsMatchWord, "カフェ", &[12, 13, 15]),
-            (FtsMatchPrefix, "カフェ・オ・レ", &[12, 13]),
+            // IPADIC keeps the middle dots in this dictionary entry.
+            (FtsMatchWord, "カフェ・オ・レ", &[12]),
+            (FtsMatchWord, "カフェ", &[13, 15]),
+            (FtsMatchPrefix, "カフェ・オ・レ", &[12]),
+            (FtsMatchWord, "スマホ", &[16]),
             (FtsMatchPrefix, "東京 京都", &[0, 1, 14]),
             (FtsMatchPrefix, "العربية لغة", &[9, 10]),
             (FtsMatchPrefix, "العربية،لغة", &[9, 10]),
-        ] {
+        ];
+        assert_japanese_matches(&docs, &cases)
+    }
+
+    #[test]
+    fn test_japanese_matches_across_forced_batches_in_index_and_fallback() -> Result<()> {
+        use tipb::ScalarFuncSig::{FtsMatchPrefix, FtsMatchWord};
+
+        // A single Lindera 0.43.3 lattice overflows its i32 path cost here
+        // and splits the only 東京 into 東 and 京 in release builds.
+        let long = format!("{}東京", "a ".repeat(105_021));
+        // The 32 KiB limit falls inside 京, so 京都 starts the next batch.
+        let phrase = format!("{}京都", "東京".repeat(32 * 1024 / "東京".len()));
+        assert_japanese_matches(
+            &[&long, &phrase],
+            &[
+                (FtsMatchWord, "東京", &[0, 1]),
+                (FtsMatchWord, "京都", &[1]),
+                (FtsMatchPrefix, "東京 京都", &[1]),
+            ],
+        )
+    }
+
+    #[test]
+    fn test_japanese_word_split_at_32_kib_in_index_and_fallback() -> Result<()> {
+        use tipb::ScalarFuncSig::{FtsMatchPrefix, FtsMatchWord};
+
+        // With 5,460 repetitions the last character boundary within 32 KiB
+        // falls between 京 and 都 at byte 32,766. Replacing と with 。 keeps
+        // 京都 at the same offset but gives Lindera a natural sentence break.
+        let [before, split, after] =
+            [5_459, 5_460, 5_461].map(|n| format!("{}と京都", "東京".repeat(n)));
+        let natural = format!("{}。京都", "東京".repeat(5_460));
+        assert_japanese_matches(
+            &[&before, &split, &after, &natural],
+            &[
+                (FtsMatchWord, "京都", &[0, 2, 3]),
+                (FtsMatchWord, "京", &[1]),
+                (FtsMatchPrefix, "と 京都", &[0, 2]),
+                (FtsMatchPrefix, "京 都", &[1]),
+            ],
+        )
+    }
+
+    fn assert_japanese_matches(
+        docs: &[&str],
+        cases: &[(tipb::ScalarFuncSig, &str, &[u32])],
+    ) -> Result<()> {
+        let field = Field::from_field_id(0);
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(101);
+        let option = index_field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerJapaneseV1);
+        option.set_enable_bm25(true);
+        let index_fields = [index_field];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        for &text in docs {
+            writer.add_document_fields([(field, text)])?;
+        }
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        for &(sig, text, expected) in cases {
             let mut info = PlainFtsQueryInfo::default().as_query_info();
             info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
             info.mut_match_expr().push(match_leaf(
@@ -866,7 +916,11 @@ mod tests {
                     brute.evaluate_document(&document)?,
                     DocumentEvaluation::Match(_)
                 );
-                assert_eq!(matched, expected.contains(&(id as u32)), "{text} in {doc}");
+                assert_eq!(
+                    matched,
+                    expected.contains(&(id as u32)),
+                    "{text} in document {id}"
+                );
             }
         }
         Ok(())

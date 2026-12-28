@@ -5369,8 +5369,10 @@ mod tests {
     }
 
     fn assert_gc_safe_point_metric_labels(reported: &Mutex<HashSet<String>>, labels: &[&str]) {
-        let expected: HashSet<_> = labels.iter().map(|&label| label.to_owned()).collect();
-        assert_eq!(*reported.lock().unwrap(), expected);
+        assert_eq!(
+            *reported.lock().unwrap(),
+            labels.iter().map(|label| (*label).to_owned()).collect()
+        );
     }
 
     #[rstest::rstest]

@@ -16,8 +16,7 @@ publish = false
 [dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
-base64-2b5c6dc72f624058 = { package = "base64", version = "0.23" }
-base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
+base64 = { version = "0.22" }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -28,8 +27,7 @@ crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.5", features = ["powerfmt", "serde"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc"] }
+digest = { version = "0.10", features = ["mac", "std"] }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
 flate2 = { version = "1", features = ["zlib"] }
@@ -47,7 +45,6 @@ half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
-httparse = { version = "1" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service"] }
@@ -56,8 +53,7 @@ indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["
 instant = { version = "0.1", default-features = false, features = ["inaccurate", "wasm-bindgen"] }
 itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-lindera-dictionary-15128469a54ed75a = { package = "lindera-dictionary", version = "7", default-features = false, features = ["build_rs"] }
-lindera-dictionary-85f82d51228f6385 = { package = "lindera-dictionary", version = "0.43", default-features = false, features = ["build_rs", "compress"] }
+lindera-dictionary = { version = "0.43", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
@@ -74,8 +70,7 @@ percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
-rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
+rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
@@ -83,8 +78,8 @@ regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
-serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
+serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
 sha2 = { version = "0.10" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
@@ -116,8 +111,7 @@ zstd-sys = { version = "2", features = ["experimental", "std"] }
 [build-dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
-base64-2b5c6dc72f624058 = { package = "base64", version = "0.23" }
-base64-3c51e837cfc5589a = { package = "base64", version = "0.22" }
+base64 = { version = "0.22" }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
@@ -129,8 +123,7 @@ crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.5", features = ["powerfmt", "serde"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc"] }
+digest = { version = "0.10", features = ["mac", "std"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
@@ -149,7 +142,6 @@ half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
-httparse = { version = "1" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service"] }
@@ -158,8 +150,7 @@ indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["
 instant = { version = "0.1", default-features = false, features = ["inaccurate", "wasm-bindgen"] }
 itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-lindera-dictionary-15128469a54ed75a = { package = "lindera-dictionary", version = "7", default-features = false, features = ["build_rs"] }
-lindera-dictionary-85f82d51228f6385 = { package = "lindera-dictionary", version = "0.43", default-features = false, features = ["build_rs", "compress"] }
+lindera-dictionary = { version = "0.43", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
@@ -177,8 +168,7 @@ phf_shared = { version = "0.11" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
-rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
+rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
@@ -186,8 +176,8 @@ regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
-serde_core = { version = "1", features = ["alloc", "rc"] }
-serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
+serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
 sha2 = { version = "0.10" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
@@ -198,7 +188,6 @@ stable_deref_trait = { version = "1" }
 standback = { version = "0.2", default-features = false, features = ["std"] }
 static_assertions = { version = "1", default-features = false, features = ["nightly"] }
 strum = { version = "0.27", features = ["derive"] }
-syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["full"] }
 syn-dff4ba8e3ae991db = { package = "syn", version = "1", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
