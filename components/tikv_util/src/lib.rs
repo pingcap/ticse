@@ -190,6 +190,19 @@ thread_local! {
 
 task_local! {
     static TASK_CURRENT_REGION: std::cell::Cell<u64>;
+    static DAG_PANIC_RECOVERY: bool;
+}
+
+/// Installs the DAG exception to the process-wide fatal hook only while a
+/// matching unwind boundary is on the stack. For async work, wrap each poll
+/// separately so cancellation and unrelated tasks never inherit this scope.
+#[inline]
+pub fn catch_dag_panic<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> thread::Result<T> {
+    std::panic::catch_unwind(|| DAG_PANIC_RECOVERY.sync_scope(true, f)).inspect_err(|_| {
+        metrics::CRITICAL_ERROR
+            .with_label_values(&["coprocessor_dag_panic"])
+            .inc();
+    })
 }
 
 #[inline]
@@ -637,9 +650,10 @@ impl<T> Drop for MustConsumeVec<T> {
     }
 }
 
-/// Exit the whole process when panic.
+/// Exit on panics outside a recoverable DAG call. Explicit panic marks and
+/// allocation failures retain the fatal path even inside a DAG.
 pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
-    use std::{panic, process};
+    use std::{panic, process, sync::atomic::AtomicU64};
 
     // HACK! New a backtrace ahead for caching necessary elf sections of this
     // tikv-server, in case it can not open more files during panicking
@@ -659,6 +673,22 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     let data_dir = data_dir.to_string();
 
     panic::set_hook(Box::new(move |info: &panic::PanicHookInfo<'_>| {
+        if cfg!(panic = "unwind")
+            && DAG_PANIC_RECOVERY.try_get().unwrap_or(false)
+            && !panic_mark_is_on()
+        {
+            // A single query can fan out to many regions. Sample the source
+            // location without logging user data or symbolizing every panic.
+            static LAST_LOG_WINDOW: AtomicU64 = AtomicU64::new(u64::MAX);
+            let window = time::monotonic_raw_now_millis() / 10_000;
+            if LAST_LOG_WINDOW.swap(window, Ordering::Relaxed) != window {
+                error!("coprocessor DAG panicked";
+                    "location" => ?info.location(),
+                    "current_region" => get_current_region(),
+                );
+            }
+            return;
+        }
         let msg = match info.payload().downcast_ref::<&'static str>() {
             Some(s) => *s,
             None => match info.payload().downcast_ref::<String>() {
@@ -723,7 +753,9 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         }
     }));
     alloc::set_alloc_error_hook(|layout| {
-        panic!("memory allocation of {} bytes failed", layout.size());
+        DAG_PANIC_RECOVERY.sync_scope(false, || {
+            panic!("memory allocation of {} bytes failed", layout.size());
+        });
     })
 }
 
@@ -925,12 +957,17 @@ mod tests {
     fn test_panic_hook_records_task_local_current_region_without_tokio_runtime() {
         const CHILD_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_CHILD";
         const DATA_DIR_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_DATA_DIR";
+        const DAG_REGION_ID: u64 = 41;
         const REGION_ID: u64 = 42;
 
         if std::env::var_os(CHILD_ENV).is_some() {
             let data_dir = std::env::var(DATA_DIR_ENV).unwrap();
             set_panic_hook(false, &data_dir);
             futures::executor::block_on(init_task_local(async {
+                // Recovery must skip region markers and restore the fatal
+                // hook for the next operation on the same thread.
+                set_current_region(DAG_REGION_ID);
+                assert!(catch_dag_panic(|| panic!("DAG failure")).is_err());
                 set_current_region(REGION_ID);
                 panic!("panic with a task-local current region");
             }));
@@ -951,11 +988,35 @@ mod tests {
             .output()
             .unwrap();
 
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!panic_region_file_path(dir.path(), DAG_REGION_ID).exists());
         assert_eq!(
             get_panic_region_count(panic_region_file_path(dir.path(), REGION_ID)),
             1
         );
+    }
+
+    #[test]
+    fn test_dag_panic_with_explicit_mark_remains_fatal() {
+        const CHILD_DIR: &str = "TIKV_TEST_MARKED_DAG_PANIC_DIR";
+        if let Ok(dir) = std::env::var(CHILD_DIR) {
+            set_panic_hook(false, &dir);
+            let _ = catch_dag_panic(|| {
+                set_panic_mark();
+                panic!("storage requested fail-stop");
+            });
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::test_dag_panic_with_explicit_mark_remains_fatal")
+            .env(CHILD_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(panic_mark_file_exists(dir.path()));
     }
 
     #[test]

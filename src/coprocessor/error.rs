@@ -43,6 +43,11 @@ pub enum Error {
     #[error("Coprocessor task canceled due to exceeding memory quota")]
     MemoryQuotaExceeded,
 
+    /// A failed DAG has already been counted and logged by the recovery
+    /// boundary.
+    #[error("coprocessor DAG panicked")]
+    DagPanicked,
+
     #[error("{0}")]
     Other(String),
 }
@@ -159,7 +164,7 @@ impl ErrorCodeExt for Error {
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
             Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
-            Error::Other(_) => error_code::UNKNOWN,
+            Error::DagPanicked | Error::Other(_) => error_code::UNKNOWN,
         }
     }
 }

@@ -952,21 +952,23 @@ impl<E: Engine> Endpoint<E> {
         worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
-        dispatch_api_version!(
-            api_version,
-            {
-                self.parse_request_and_check_memory_locks_impl::<API>(
-                    req,
-                    peer,
-                    mode,
-                    max_resp_size,
-                    worker_addr,
-                )
-            },
-            Err(box_err!(
-                "API V3 is not supported on the cloud-engine branch"
-            ))
-        )
+        catch_dag_panic(req.get_tp() == REQ_TYPE_DAG, || {
+            dispatch_api_version!(
+                api_version,
+                {
+                    self.parse_request_and_check_memory_locks_impl::<API>(
+                        req,
+                        peer,
+                        mode,
+                        max_resp_size,
+                        worker_addr,
+                    )
+                },
+                Err(box_err!(
+                    "API V3 is not supported on the cloud-engine branch"
+                ))
+            )
+        })?
     }
 
     /// Parse the raw `Request` to create `RequestExecutionBuilder` and
@@ -1959,29 +1961,12 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopResult> {
-    debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
-    let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(
-        api_version,
-        {
-            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                snap,
-            )?;
-            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, false)
-                .await
-                .map(|output| RemoteCopResult {
-                    response: output.output.response,
-                    scan_stats: output.scan_stats,
-                })
-        },
-        Err(box_err!(
-            "API V3 is not supported on the cloud-engine branch"
-        ))
-    )
+    let output =
+        execute_remote_cop(req, peer, max_handle_duration, max_resp_size, snap, false).await?;
+    Ok(RemoteCopResult {
+        response: output.output.response,
+        scan_stats: output.scan_stats,
+    })
 }
 
 /// Executes one worker-batch item without materializing its Analyze result.
@@ -1999,26 +1984,45 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopBatchOutput> {
-    // Guards the per-item TLS tracker contract in the doc comment.
+    execute_remote_cop(req, peer, max_handle_duration, max_resp_size, snap, true).await
+}
+
+/// Keep each worker item inside its own recovery boundary, including DAG
+/// decoding and construction, before the worker classifies the result.
+fn execute_remote_cop<S: 'static + Snapshot>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    max_resp_size: u64,
+    snap: S,
+    for_batch: bool,
+) -> impl Future<Output = Result<RemoteCopBatchOutput>> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
-    let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(
-        api_version,
-        {
-            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                snap,
-            )?;
-            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, true)
+    catch_dag_future(req.get_tp() == REQ_TYPE_DAG, async move {
+        let api_version = req.get_context().get_api_version();
+        dispatch_api_version!(
+            api_version,
+            {
+                let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
+                    req,
+                    peer,
+                    max_handle_duration,
+                    max_resp_size,
+                    snap,
+                )?;
+                handle_remote_cop_handler(
+                    handler.as_mut(),
+                    request_kind,
+                    max_handle_duration,
+                    for_batch,
+                )
                 .await
-        },
-        Err(box_err!(
-            "API V3 is not supported on the cloud-engine branch"
-        ))
-    )
+            },
+            Err(box_err!(
+                "API V3 is not supported on the cloud-engine branch"
+            ))
+        )
+    })
 }
 
 fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
@@ -2576,6 +2580,10 @@ macro_rules! make_error_response_common {
                 ));
                 $resp.set_region_error(errorpb);
             }
+            Error::DagPanicked => {
+                $tag = "dag_panic";
+                $resp.set_other_error($e.to_string());
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -2658,7 +2666,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             ));
             resp.set_region_error(errorpb);
         }
-        Error::Other(_) => {
+        Error::DagPanicked | Error::Other(_) => {
             tag = "other";
             resp.set_other_error(e.to_string());
         }
@@ -3403,6 +3411,105 @@ mod tests {
             Arc::new(SecurityManager::default()),
         );
         (copr, read_pool)
+    }
+
+    #[test]
+    fn test_dag_panic_discards_handler_and_releases_read_pool_quota() {
+        struct PanickingHandler(Arc<AtomicBool>);
+
+        #[async_trait]
+        impl RequestHandler for PanickingHandler {
+            async fn handle_request(&mut self) -> Result<HandlerOutput> {
+                yatp::task::future::reschedule().await;
+                panic!("private evaluation details");
+            }
+
+            fn collect_scan_statistics(&mut self, _: &mut Statistics) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (copr, _pool) = remote_analyze_test_btree_endpoint();
+        let mut scope = TestTrackerScope::new();
+        let token = scope.insert(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::CoprocessorDag,
+            1,
+        ));
+        scope.set(token);
+        let collected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&collected);
+        let mut build = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+            panic!("private builder details")
+        }));
+        build.req_tag = ReqTag::index;
+        let mut execute = ParseCopRequestResult::default_for_test(Box::new(move |_, _| {
+            Ok(PanickingHandler(flag).into_boxed())
+        }));
+        execute.req_tag = ReqTag::select;
+        for request in [build, execute] {
+            let result = block_on(copr.handle_unary_request(request));
+            let response = make_error_response(result.err().unwrap());
+            assert_eq!(response.get_other_error(), "coprocessor DAG panicked");
+            assert!(!response.has_region_error());
+            assert!(!response.get_can_be_cached());
+            assert!(response.get_data().is_empty());
+        }
+        assert!(!collected.load(Ordering::SeqCst));
+
+        // A subsequent task must succeed even after a panic on a later poll.
+        let mut next = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+            Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+        }));
+        next.req_tag = ReqTag::select;
+        block_on(copr.handle_unary_request(next)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while copr.memory_quota.in_use() != 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    #[test]
+    fn test_remote_dag_panic_during_storage_access_fails_only_the_item() {
+        #[derive(Clone)]
+        struct PanickingSnapshot(Arc<AtomicBool>);
+
+        impl Snapshot for PanickingSnapshot {
+            type Ext<'a> = tikv_kv::DummySnapshotExt;
+
+            fn ext(&self) -> Self::Ext<'_> {
+                tikv_kv::DummySnapshotExt
+            }
+
+            fn get_kvengine_snap(&self) -> Option<&SnapAccess> {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("private storage details");
+            }
+        }
+
+        let mut request = make_batch_dag_request(1, kvrpcpb::CommandPri::Normal, 0);
+        request.clear_tasks();
+        let mut scope = TestTrackerScope::new();
+        let token = scope.insert(RequestInfo::new(
+            request.get_context(),
+            RequestType::CoprocessorDag,
+            request.get_start_ts(),
+        ));
+        scope.set(token);
+        for for_batch in [false, true] {
+            let accessed = Arc::new(AtomicBool::new(false));
+            let result = block_on(execute_remote_cop(
+                request.clone(),
+                None,
+                Duration::from_secs(5),
+                1024,
+                PanickingSnapshot(Arc::clone(&accessed)),
+                for_batch,
+            ));
+            assert!(accessed.load(Ordering::SeqCst));
+            assert!(matches!(result, Err(Error::DagPanicked)));
+        }
     }
 
     #[test]

@@ -87,6 +87,9 @@ impl<E: Engine> Endpoint<E> {
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         };
+        // Recovery must run on the read pool, inside the submission's
+        // tracker, memory charge and result channel.
+        let future = catch_dag_future(matches!(req_tag, ReqTag::select | ReqTag::index), future);
         let future = submission.spawn(future, options);
         async move {
             let HandlerOutput { response, state } = future.await?;
