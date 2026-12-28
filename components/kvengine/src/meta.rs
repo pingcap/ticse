@@ -567,8 +567,8 @@ impl ShardMeta {
         self.apply_change_set_with_mode(cs, false);
     }
 
-    /// Replays a persisted pre-upgrade metadata diff entry using the legacy
-    /// ingest invalidation and columnar revision rules.
+    /// Replay pre-upgrade metadata diffs and Raft entries with their original
+    /// rules.
     pub fn apply_legacy_change_set(&mut self, cs: &pb::ChangeSet) {
         self.apply_change_set_with_mode(cs, true);
     }
@@ -673,16 +673,16 @@ impl ShardMeta {
         !self.unconverted_l0s.is_empty() || !self.unconverted_ingest_files.is_empty()
     }
 
-    fn is_duplicated_compaction(&self, comp: &mut pb::Compaction) -> bool {
+    fn is_duplicated_compaction(&self, comp: &mut pb::Compaction, legacy: bool) -> bool {
         for i in 0..comp.get_top_deletes().len() {
             let id = comp.get_top_deletes()[i];
-            if self.is_compaction_file_deleted(id, comp.level, comp) {
+            if self.is_compaction_file_deleted(id, comp.level, comp, legacy) {
                 return true;
             }
         }
         for i in 0..comp.get_bottom_deletes().len() {
             let id = comp.get_bottom_deletes()[i];
-            if self.is_compaction_file_deleted(id, comp.level + 1, comp) {
+            if self.is_compaction_file_deleted(id, comp.level + 1, comp, legacy) {
                 return true;
             }
         }
@@ -690,18 +690,16 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction) -> bool {
+        self.is_duplicated_major_with_mode(comp, false)
+    }
+
+    fn is_duplicated_major_with_mode(&self, comp: &mut pb::MajorCompaction, legacy: bool) -> bool {
         let ssts_already_deleted =
             comp.get_sstable_change()
                 .get_table_deletes()
                 .iter()
                 .any(|sst_delete| {
-                    self.unconverted_ingest_files.contains(&sst_delete.id)
-                        || self.unconverted_l0s.contains(&sst_delete.id)
-                        || !self.has_file_at_level(
-                            sst_delete.get_id(),
-                            sst_delete.get_level(),
-                            FileType::Sst,
-                        )
+                    self.compaction_input_unavailable(sst_delete.id, sst_delete.level, legacy)
                 });
         let blobs_already_deleted = comp
             .get_old_blob_tables()
@@ -709,7 +707,9 @@ impl ShardMeta {
             .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, 0, FileType::Blob));
         if ssts_already_deleted
             || blobs_already_deleted
-            || (!self.unconverted_ingest_files.is_empty() && !comp.old_blob_tables.is_empty())
+            || (!legacy
+                && !self.unconverted_ingest_files.is_empty()
+                && !comp.old_blob_tables.is_empty())
         {
             info!("{} skip duplicated major compaction {:?}", self.tag(), comp);
             // set compaction to be conflicted, so that newly created files will be GCed.
@@ -814,12 +814,17 @@ impl ShardMeta {
         {
             return true;
         }
+        self.columnar_inputs_missing(comp)
+    }
+
+    fn columnar_inputs_missing(&self, comp: &pb::ColumnarCompaction) -> bool {
         match comp.target_level {
             0 => {
                 let unconverted_l0s = self.unconverted_l0s.iter().collect::<HashSet<_>>();
                 comp.row_l0s.iter().any(|l0| !unconverted_l0s.contains(l0))
             }
-            1 | 2 => change
+            1 | 2 => comp
+                .get_columnar_change()
                 .get_columnar_deletes()
                 .iter()
                 .any(|delete| !self.has_file_at_level(delete.id, delete.level, FileType::Columnar)),
@@ -828,6 +833,15 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
+        self.is_duplicated_change_set_with_mode(cs, false)
+    }
+
+    /// Raft catch-up and recovery must check inputs under the proposal's rules.
+    pub fn is_duplicated_raft_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
+        self.is_duplicated_change_set_with_mode(cs, cs.columnar_version == 0)
+    }
+
+    fn is_duplicated_change_set_with_mode(&self, cs: &mut pb::ChangeSet, legacy: bool) -> bool {
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         if self.seq >= cs.sequence {
@@ -859,25 +873,31 @@ impl ShardMeta {
         }
         if cs.has_compaction() {
             let comp = cs.mut_compaction();
-            if self.is_duplicated_compaction(comp) {
+            if self.is_duplicated_compaction(comp, legacy) {
                 return true;
             }
         }
         if cs.has_major_compaction() {
             let comp = cs.mut_major_compaction();
-            if self.is_duplicated_major_compaction(comp) {
+            if self.is_duplicated_major_with_mode(comp, legacy) {
                 return true;
             }
         }
-        if cs.has_columnar_compaction()
-            && self.is_duplicated_columnar_compaction(cs.get_columnar_compaction())
-        {
-            info!(
-                "{} skip duplicated columnar compaction {:?}",
-                self.tag(),
-                cs
-            );
-            return true;
+        if cs.has_columnar_compaction() {
+            let comp = cs.get_columnar_compaction();
+            let duplicated = if legacy {
+                self.columnar_inputs_missing(comp)
+            } else {
+                self.is_duplicated_columnar_compaction(comp)
+            };
+            if duplicated {
+                info!(
+                    "{} skip duplicated columnar compaction {:?}",
+                    self.tag(),
+                    cs
+                );
+                return true;
+            }
         }
         if cs.has_destroy_range() && self.is_duplicated_table_change(cs.get_destroy_range()) {
             info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
@@ -980,11 +1000,21 @@ impl ShardMeta {
         false
     }
 
-    fn is_compaction_file_deleted(&self, id: u64, level: u32, comp: &mut pb::Compaction) -> bool {
-        if self.unconverted_ingest_files.contains(&id)
-            || self.unconverted_l0s.contains(&id)
-            || !self.has_file_at_level(id, level, FileType::Sst)
-        {
+    fn compaction_input_unavailable(&self, id: u64, level: u32, legacy: bool) -> bool {
+        !self.has_file_at_level(id, level, FileType::Sst)
+            || (!legacy
+                && (self.unconverted_ingest_files.contains(&id)
+                    || self.unconverted_l0s.contains(&id)))
+    }
+
+    fn is_compaction_file_deleted(
+        &self,
+        id: u64,
+        level: u32,
+        comp: &mut pb::Compaction,
+        legacy: bool,
+    ) -> bool {
+        if self.compaction_input_unavailable(id, level, legacy) {
             info!(
                 "{} skip duplicated compaction file {} at level {}, already deleted.",
                 self.tag(),
@@ -1028,6 +1058,15 @@ impl ShardMeta {
         ingest_files.get_l0_creates().is_empty()
             && ingest_files.get_table_creates().is_empty()
             && ingest_files.get_blob_creates().is_empty()
+    }
+
+    /// Historical proposals checked existing files only, before batch
+    /// validation was added.
+    pub fn check_raft_ingest_overlap(&self, cs: &pb::ChangeSet) -> Option<(u64, u64)> {
+        if cs.columnar_version == 0 {
+            return self.check_existing_ingest_overlap(cs.get_ingest_files());
+        }
+        self.check_overlap_for_ingest(cs.get_ingest_files())
     }
 
     /// Returns an existing and incoming file ID when an ingest would create
@@ -1080,6 +1119,12 @@ impl ShardMeta {
             {
                 return Some((ingest_file.id, ingest_file.id));
             }
+        }
+        self.check_existing_ingest_overlap(ingest_files)
+    }
+
+    fn check_existing_ingest_overlap(&self, ingest_files: &pb::IngestFiles) -> Option<(u64, u64)> {
+        for ingest_file in ingest_files.get_table_creates() {
             for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
                 file.get_cf() == WRITE_CF as i32
                     && file.get_level() == ingest_file.get_level()
@@ -3733,7 +3778,7 @@ mod tests {
                 });
 
                 assert_eq!(
-                    meta.is_duplicated_compaction(&mut comp),
+                    meta.is_duplicated_compaction(&mut comp, false),
                     is_duplicated,
                     "case {}",
                     idx
@@ -3994,7 +4039,7 @@ mod tests {
             bottom_deletes: vec![10],
             ..Default::default()
         };
-        assert!(meta.is_duplicated_compaction(&mut rewrite) && rewrite.conflicted);
+        assert!(meta.is_duplicated_compaction(&mut rewrite, false) && rewrite.conflicted);
 
         // File 10 includes the first key of the right child. Both children
         // own it and applying TrimOverBound on the right cannot affect the left.

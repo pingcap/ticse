@@ -753,8 +753,9 @@ Where change sets originate.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
-- Duplicated change sets are detected and skipped.
-- Ingest change sets check overlap (unless legacy ingest).
+- Raft `ChangeSet.columnar_version` selects duplicate checks, ingest validation
+  and apply rules. Unmarked entries invalidate columnar coverage on ingest.
+  Version 1 tracks pending SSTs for incremental conversion.
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
 Legacy SST conversion consumes caller-supplied metadata and records. Validation
@@ -767,7 +768,8 @@ Meta persistence strategy.
 - Diffs are stored under `KV_ENGINE_META_DIFF_KEY` when enabled.
 - Snapshot diffs are stored under `KV_ENGINE_META_SNAP_DIFF_KEY`.
 - Diffs are merged on load to reconstruct full `ShardMeta`.
-- When diffs grow beyond a threshold, metadata is rewritten fully.
+- Checkpoint legacy columnar edits during Raft catch-up before writing v1 diffs.
+  Full rewrites also occur when diffs exceed the size threshold.
 
 Prepare and apply phases.
 - `ApplyMsg::PrepareChangeSet` calls `engine.prepare_change_set` in a background thread.

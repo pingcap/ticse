@@ -50,6 +50,9 @@ message ChangeSet {
   Snapshot snapshot_diff = 27;
   ClearColumnar clear_columnar_with_restore_version = 28;
   FtsUpdate fts_update = 29;
+  // Raft proposals use 1 for incremental ingest conversion. Unmarked Raft
+  // entries predate the upgrade and invalidate columnar coverage on ingest.
+  uint32 columnar_version = 30;
 }
 
 // A set of small changesets of the same peer.

@@ -424,12 +424,12 @@ fn recover_change_set(
     // exec_custom_log, other change sets are applied asynchronously.
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
-        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_raft_change_set(&mut cs) {
             // A rejected entry can be newer than the last persisted metadata
             // change. Reapply the same ingest checks after file-ID dedup.
             if cs.has_ingest_files() {
                 let ingest = cs.get_ingest_files();
-                if meta.check_overlap_for_ingest(ingest).is_some()
+                if meta.check_raft_ingest_overlap(&cs).is_some()
                     || (kvengine::is_legacy_ingest(ingest).is_none()
                         && ingest
                             .get_table_creates()
@@ -450,7 +450,7 @@ fn recover_change_set(
                     ..Default::default()
                 },
             )?;
-            ctx.engine.apply_change_set(&cs1)?;
+            ctx.engine.apply_raft_change_set(&cs1)?;
             cs = cs1.into_inner();
         }
     }

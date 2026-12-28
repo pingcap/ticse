@@ -1653,6 +1653,13 @@ mod tests {
 
     #[test]
     fn test_legacy_meta_diff_replay_matches_full_snapshot_and_upgrades() {
+        use tikv_util::thread_group;
+
+        use crate::store::{
+            PreprocessContext, PreprocessRef, PreprocessResult, initial_region,
+            tests::new_test_peer_env,
+        };
+
         let store_id = 1;
         let peer_id = 10;
         let shard_id = 10;
@@ -1781,11 +1788,33 @@ mod tests {
             cs_major_legacy.clone(),
         ]);
         let diff_103 = decode_engine_meta(store_id, &base_bytes, Some(&legacy_diffs_103), None);
-        for meta in [&full_103, &diff_103] {
+
+        // Catch up from index 100 via Raft and reload the resulting metadata.
+        let previous = thread_group::current_properties();
+        thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(thread_group::set_properties(previous));
+        let region = initial_region(store_id, shard_id, peer_id);
+        let (mut fsm, mut raft_ctx, _dir) = new_test_peer_env(&region, None);
+        fsm.peer.mut_store().shard_meta = Some(base);
+        let mut ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
+        let mut peer = PreprocessRef::from_peer(&mut fsm.peer);
+        for mut cs in [cs_build, cs_ingest_legacy, cs_major_legacy] {
+            let entry = Entry {
+                index: cs.sequence,
+                ..Default::default()
+            };
+            cs.clear_sequence();
+            let result = peer.preprocess_change_set(&mut ctx, &entry, cs, false);
+            assert!(matches!(result, PreprocessResult::Ok), "{:?}", result);
+        }
+        let replayed = load_engine_meta_from_wb(&ctx.writes, store_id, peer_id).unwrap();
+        for meta in [&full_103, &diff_103, &replayed] {
             assert_eq!(meta.columnar_table_ids, vec![31]);
             assert!(meta.unconverted_ingest_files.is_empty());
+            assert!(meta.unconverted_l0s.is_empty());
             let cs = meta.to_change_set();
             let snap = cs.get_snapshot();
+            assert_eq!(snap.columnar_revision, 0);
             assert!(!snap.get_table_creates().iter().any(|t| t.id == 901));
             assert!(snap.get_table_creates().iter().any(|t| t.id == 902));
             kvengine::validate_pending_ingests(snap).unwrap();

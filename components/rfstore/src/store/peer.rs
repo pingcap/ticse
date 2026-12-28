@@ -2983,7 +2983,7 @@ impl PreprocessRef<'_> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
-        } else if shard_meta.is_duplicated_change_set(&mut cs) {
+        } else if shard_meta.is_duplicated_raft_change_set(&mut cs) {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
@@ -3004,7 +3004,7 @@ impl PreprocessRef<'_> {
             // create a same-level WRITE_CF overlap while an ingest SST is
             // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_overlap_for_ingest(ingest_files)
+                shard_meta.check_raft_ingest_overlap(&cs)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -3118,7 +3118,12 @@ impl PreprocessRef<'_> {
         let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
-            shard_meta.apply_change_set(&cs);
+            let legacy = cs.columnar_version == 0;
+            if legacy {
+                shard_meta.apply_legacy_change_set(&cs);
+            } else {
+                shard_meta.apply_change_set(&cs);
+            }
             let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
@@ -3152,9 +3157,9 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            // Cleanup's new index and term are not in the original change set;
-            // replace the metadata base so diff rewrites retain this boundary.
-            if clear_keyspace {
+            // A v1 diff cannot reproduce cleanup's new index/term or legacy
+            // columnar semantics. Checkpoint the resulting metadata instead.
+            if clear_keyspace || (legacy && tracks_columnar_meta(&cs)) {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             } else if let (true, PreprocessWriteTarget::Online(batch)) =
                 (independent, &mut ctx.writes.target)
@@ -4257,17 +4262,7 @@ impl Peer {
         let is_encryption_meta_change = engine_meta_cs.as_ref().is_some_and(|cs| {
             !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
         });
-        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(|cs| {
-            cs.has_update_schema_meta()
-                || cs.get_clear_columnar()
-                || cs.has_clear_columnar_with_restore_version()
-                || cs.has_columnar_compaction()
-                || cs.has_ingest_files()
-                || cs.has_destroy_range()
-                || cs.has_truncate_ts()
-                || cs.has_trim_over_bound()
-                || cs.has_restore_shard()
-        });
+        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(tracks_columnar_meta);
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -6398,8 +6393,24 @@ fn ordinary_maintenance_envelope(req: &RaftCmdRequest, region: &Region) -> bool 
         && matches!(custom.get_data(), [ty, 0, ..] if *ty == CustomRaftLogType::EngineMeta as u8)
 }
 
+fn tracks_columnar_meta(cs: &kvenginepb::ChangeSet) -> bool {
+    cs.has_update_schema_meta()
+        || cs.get_clear_columnar()
+        || cs.has_clear_columnar_with_restore_version()
+        || cs.has_columnar_compaction()
+        || cs.has_ingest_files()
+        || cs.has_destroy_range()
+        || cs.has_truncate_ts()
+        || cs.has_trim_over_bound()
+        || cs.has_restore_shard()
+}
+
 fn ordinary_maintenance_change_set(cs: &mut kvenginepb::ChangeSet, meta: &ShardMeta) -> bool {
-    let plain = kvengine::new_change_set(meta.id, meta.ver);
+    if cs.columnar_version > rlog::COLUMNAR_VERSION {
+        return false;
+    }
+    let mut plain = kvengine::new_change_set(meta.id, meta.ver);
+    plain.columnar_version = cs.columnar_version;
     // Compare the rest of the message without copying its file lists. Restore
     // the operation before returning the decoded ChangeSet to preprocessing.
     if cs.has_flush() {
@@ -6532,6 +6543,11 @@ mod tests {
         c.mut_table_creates().push(table);
         for cs in [&flush, &compaction] {
             assert!(check(cs, &meta));
+            let mut stamped = cs.clone();
+            stamped.columnar_version = rlog::COLUMNAR_VERSION;
+            assert!(check(&stamped, &meta));
+            stamped.columnar_version += 1;
+            assert!(!check(&stamped, &meta));
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;

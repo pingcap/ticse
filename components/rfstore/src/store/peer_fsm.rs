@@ -2461,12 +2461,12 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
             tikv_util::set_current_region(shard_meta.id);
             match convert_sst(kv, importer, &msg, shard_meta) {
-                Ok(cs) => {
+                Ok(mut cs) => {
                     // Make ingest command.
                     let mut cmd = RaftCmdRequest::default();
                     cmd.set_header(msg.get_header().clone());
                     let mut custom_builder = CustomBuilder::new();
-                    custom_builder.set_change_set(&cs);
+                    custom_builder.set_proposed_change_set(&mut cs);
                     cmd.set_custom_request(custom_builder.build());
                     router.send_command(cmd, trace_ctx, cb);
                 }
@@ -3103,7 +3103,7 @@ impl<'a> PeerMsgHandler<'a> {
         cs.set_property_value(prefix);
         cs.set_property_merge(true);
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
+        custom_builder.set_proposed_change_set(&mut cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
@@ -3132,7 +3132,7 @@ impl<'a> PeerMsgHandler<'a> {
             cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
         }
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
+        custom_builder.set_proposed_change_set(&mut cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
@@ -3438,7 +3438,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
+        custom_builder.set_proposed_change_set(&mut cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
@@ -3476,7 +3476,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&compact_cs);
+        custom_builder.set_proposed_change_set(&mut compact_cs);
         cmd.set_custom_request(custom_builder.build());
 
         let region_id = self.region_id();
@@ -3660,7 +3660,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(cs, cb);
     }
 
-    fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+    fn propose_change_set(&mut self, mut cs: kvenginepb::ChangeSet, cb: Callback) {
         let source = if cs.has_initial_flush() || (!cs.has_flush() && !cs.has_compaction()) {
             ProposalSource::IneligibleChangeSet
         } else {
@@ -3669,7 +3669,7 @@ impl<'a> PeerMsgHandler<'a> {
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
-        builder.set_change_set(&cs);
+        builder.set_proposed_change_set(&mut cs);
         let custom_req = builder.build();
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
@@ -4609,7 +4609,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
+        custom_builder.set_proposed_change_set(&mut cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }

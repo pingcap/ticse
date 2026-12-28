@@ -2804,7 +2804,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_propose_engine_change_set(
         &mut self,
         region_id: u64,
-        change_set: kvenginepb::ChangeSet,
+        mut change_set: kvenginepb::ChangeSet,
         expected_region_epoch: Option<RegionEpoch>,
         callback: Callback,
     ) {
@@ -2842,7 +2842,7 @@ impl<'a> StoreMsgHandler<'a> {
         req.mut_header().set_term(term);
 
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&change_set);
+        custom_builder.set_proposed_change_set(&mut change_set);
         req.set_custom_request(custom_builder.build());
 
         let was_cold = peer_fsm.peer.is_cold();

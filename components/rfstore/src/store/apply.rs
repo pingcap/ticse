@@ -2224,7 +2224,7 @@ impl Applier {
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
-                ctx.engine.apply_change_set(&cs)
+                ctx.engine.apply_raft_change_set(&cs)
             };
 
             match result {
