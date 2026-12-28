@@ -547,17 +547,85 @@ mod tests {
         }
     }
 
+    fn or(left: Expr, right: Expr) -> Expr {
+        ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
+            .push_child(left)
+            .push_child(right)
+            .build()
+    }
+
     #[test]
     fn test_selection_matches_only_the_last_or_branch() {
         let eq = |value| compare_int(ScalarFuncSig::EqInt, value);
-        let or = |left: Expr, right: Expr| {
-            ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, FieldTypeTp::LongLong)
-                .push_child(left)
-                .push_child(right)
-                .build()
-        };
         let predicate = or(or(eq(-1), eq(-2)), eq(7));
         check_selection_in_both_modes(vec![predicate], 3, &[0, 7, 2]);
+    }
+
+    #[test]
+    fn test_selection_with_independent_errors_and_warnings_across_chunks() {
+        use tidb_query_common::error::ErrorInner;
+        use tidb_query_datatype::{
+            FieldTypeTp::{LongLong, VarChar},
+            codec::error::{ERR_DATA_OUT_OF_RANGE, ERR_TRUNCATE_WRONG_VALUE},
+            expr::Flag,
+        };
+
+        let cast = |offset| {
+            ExprDefBuilder::scalar_func(ScalarFuncSig::CastStringAsInt, LongLong)
+                .push_child(ExprDefBuilder::column_ref(offset, VarChar))
+                .build()
+        };
+        // The right operand truncates on the first row. The left operand
+        // overflows or truncates on the last row, in a separate chunk.
+        let run = |cooperative, left, flags| {
+            let mut config = EvalConfig::from_flag(flags);
+            config.set_max_warning_cnt(1);
+            let src = MockExecutor::new(
+                vec![LongLong.into(), VarChar.into(), VarChar.into()],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![
+                        VectorValue::Int(vec![Some(0), Some(0), Some(i64::MIN)].into()),
+                        VectorValue::Bytes(vec![None, None, Some(b"1x".to_vec())].into()),
+                        VectorValue::Bytes(vec![Some(b"1y".to_vec()), None, None].into()),
+                    ]),
+                    logical_rows: vec![0, 1, 2],
+                    warnings: config.new_eval_warnings(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let mut exec =
+                BatchSelectionExecutor::new(Arc::new(config), src, vec![or(left, cast(2))])
+                    .unwrap();
+            exec.conditions[0].chunk_size = 1;
+            if cooperative {
+                run_with_checkpoints(&mut exec).0
+            } else {
+                futures::FutureExt::now_or_never(exec.next_batch(BATCH_MAX_SIZE)).unwrap()
+            }
+        };
+
+        for cooperative in [false, true] {
+            // Either error can surface first, but the whole batch must fail.
+            let negate = ExprDefBuilder::scalar_func(ScalarFuncSig::UnaryMinusInt, LongLong)
+                .push_child(ExprDefBuilder::column_ref(0, LongLong))
+                .build();
+            let failed = run(cooperative, negate, Flag::empty());
+            assert!(failed.logical_rows.is_empty());
+            let ErrorInner::Evaluate(err) = *failed.is_drained.unwrap_err().0 else {
+                panic!("expected a predicate evaluation error");
+            };
+            assert!(matches!(
+                err.code(),
+                ERR_DATA_OUT_OF_RANGE | ERR_TRUNCATE_WRONG_VALUE
+            ));
+
+            // Count both warnings regardless of which detail fills the single slot.
+            let result = run(cooperative, cast(1), Flag::TRUNCATE_AS_WARNING);
+            assert_eq!(result.is_drained.unwrap(), BatchExecIsDrain::Drain);
+            assert_eq!(result.logical_rows, [0, 2]);
+            assert_eq!(result.warnings.warning_cnt, 2);
+            assert_eq!(result.warnings.warnings.len(), 1);
+        }
     }
 
     #[test]
