@@ -1421,7 +1421,7 @@ fn pause_io_at(
         .dispatch(
             [(
                 "io_worker_min_write_duration".to_owned(),
-                ConfigValue::Duration(0),
+                ConfigValue::Duration(std::time::Duration::ZERO),
             )]
             .into(),
         )

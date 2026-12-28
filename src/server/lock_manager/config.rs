@@ -76,6 +76,14 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        // The queue treats a delay truncated to zero milliseconds as cancellation.
+        if self.wake_up_delay_duration != ReadableDuration::ZERO
+            && self.wake_up_delay_duration.as_millis() == 0
+        {
+            return Err(
+                "pessimistic-txn.wake-up-delay-duration must be zero or at least 1ms".into(),
+            );
+        }
         if self.wait_for_lock_timeout.as_millis() == 0 {
             return Err("pessimistic-txn.wait-for-lock-timeout can not be 0".into());
         }
