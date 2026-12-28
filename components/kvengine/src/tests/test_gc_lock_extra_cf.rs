@@ -121,6 +121,17 @@ fn test_compaction_old_data_does_not_trigger_before_safe_ts() {
     let shard = engine.get_shard(1).unwrap();
 
     assert!(!shard.check_need_gc_compaction(99, false));
+
+    // Apply publishes live-only files before the periodic shard statistics refresh.
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    cf.add_table(
+        new_table(&engine, 103, 0, 100, 40, false, &mut Vec::new()),
+        2,
+    );
+    let mut replacement = ShardDataBuilder::new(shard.get_data());
+    replacement.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(replacement.build());
+    assert!(!shard.check_need_gc_compaction(99, false));
 }
 
 #[test]
@@ -163,7 +174,7 @@ fn test_compaction_old_data_keeps_tombstone_trigger_effective() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(shard.check_need_gc_compaction(100, false));
+    assert!(shard.check_need_gc_compaction(101, false));
 }
 
 #[test]

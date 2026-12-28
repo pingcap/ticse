@@ -51,7 +51,7 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
-    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag, WRITE_CF,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardTag, WRITE_CF,
     dfs::{self, Dfs, FileType},
     encryption_key_from_shard_properties,
     limiter::StoreLimiter,
@@ -114,7 +114,7 @@ use crate::{
         self, NATIVE_BR_RESTORE_PENDING_DATA_SIZE, NATIVE_BR_RESTORED_DATA_SIZE,
         NATIVE_BR_RESTORED_KV_SIZE,
     },
-    packing::RestorePackEnv,
+    packing::{DirectRestoreBackup, RestorePackEnv},
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
@@ -351,6 +351,12 @@ impl RestoreScheduleGuardState {
             valid_until: Some(Arc::new(Mutex::new(valid_until))),
         }
     }
+
+    /// Expires this lease and all clones at a deterministic point in a test.
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self) {
+        *self.valid_until.as_ref().unwrap().lock().unwrap() = StdInstant::now();
+    }
 }
 
 /// Owns a renewable `schedule=deny` rule. A renewal failure is tolerated only
@@ -549,11 +555,13 @@ fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Res
     Ok(())
 }
 
+/// Resolves the source and target keyspace names before restoring from
+/// `source`.
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
     target_keyspace_name: &str,
-    backup_name: &str,
+    source: RestoreSource,
     working_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     pd_client: Arc<dyn PdClient>,
@@ -593,7 +601,7 @@ pub fn restore_keyspace_with_cfg(
     restore_keyspace(
         keyspace_id,
         target_keyspace_id,
-        backup_name,
+        source,
         working_path,
         dfs,
         config,
@@ -808,10 +816,22 @@ fn sync_target_keyspace_encryption_config(
     Ok(())
 }
 
+/// Input to the common restore entry point.
+pub enum RestoreSource {
+    /// A cluster backup metadata key, with archive fallback.
+    BackupName(String),
+    /// A packed manifest key to load and validate before restoration.
+    PackedBackupName(String),
+    /// A manifest already validated for reuse in its physical cluster and DFS.
+    DirectPacked(Box<DirectRestoreBackup>),
+}
+
+/// Restores a keyspace from a cluster backup, a named packed manifest, or a
+/// validated direct packed manifest.
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
-    backup_name: &str,
+    source: RestoreSource,
     working_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     config: RestoreConfig,
@@ -852,26 +872,28 @@ pub fn restore_keyspace(
         ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    if config.restore_packed_backup {
-        let packed = get_packed_backup_meta(dfs.as_ref(), backup_name.to_owned())?;
-        if let Some(tts) = truncate_ts {
-            check_packed_backup_meta_ts(&packed, tts)?;
+    let packed_env = |pd_control, master_key, restore_config| RestorePackEnv {
+        dfs: dfs.clone(),
+        pd_client: pd_client.clone(),
+        pd_control,
+        target_keyspace: target_keyspace_id,
+        reporter: reporter.clone(),
+        restore_config,
+        data_dir: &working_path,
+        truncate_ts,
+        master_key,
+    };
+    let backup_name = match source {
+        RestoreSource::BackupName(name) => name,
+        RestoreSource::PackedBackupName(name) => {
+            let packed = get_packed_backup_meta(dfs.as_ref(), name)?;
+            return packed_env(pd_control, master_key, config).execute(packed);
         }
-        let mut env = RestorePackEnv {
-            dfs: dfs.clone(),
-            pd_client: pd_client.clone(),
-            pd_control,
-            target_keyspace: target_keyspace_id,
-            reporter: reporter.clone(),
-            restore_config: config.clone(),
-            data_dir: &working_path,
-            truncate_ts,
-            master_key,
-        };
-        let restored = env.execute(packed)?;
-        return Ok(restored);
-    }
-    let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), backup_name)?;
+        RestoreSource::DirectPacked(backup) => {
+            return packed_env(pd_control, master_key, config).execute_direct(*backup);
+        }
+    };
+    let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), &backup_name)?;
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {
@@ -1452,7 +1474,7 @@ pub(crate) struct OnlineSnapshotShard<M = Vec<u8>> {
 /// file is removed when its capture is discarded or consumed.
 pub(crate) enum OnlinePackMemTableData {
     Memory(Vec<u8>),
-    File(tempfile::TempPath),
+    File(crate::online_snapshot::spill::SpillFile),
 }
 
 /// An online pack capture backed by retained bytes or a local spill file.
@@ -1611,7 +1633,8 @@ impl schema::KvGetter for BackupSchemaReader {
         let snapshot = self.snapshot(shard)?;
         let item = snapshot
             .get_async(WRITE_CF, key, start_ts.into_inner())
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
         let value = item.get_value();
         // Committed MVCC deletes are stored as empty user values rather than table
         // tombstones. Hide them to match transactional snapshot semantics.
@@ -1653,13 +1676,15 @@ impl schema::KvScanner for BackupSchemaReader {
                 break;
             }
             let snapshot = self.snapshot(shard)?;
-            let mut iterator = snapshot
-                .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
-                .await;
+            let mut iterator =
+                snapshot.new_iterator(WRITE_CF, false, false, Some(start_ts.into_inner()), true);
             let scan_start = cmp::max(start, shard.start_key.as_ref());
-            iterator.seek_async(scan_start).await;
+            iterator
+                .seek_async(scan_start)
+                .await
+                .map_err(|e| e.to_string())?;
             while iterator.valid() && iterator.key() < end {
-                let value = iterator.val().to_vec();
+                let value = iterator.val().map_err(|err| err.to_string())?.to_vec();
                 // See `get`: an empty value represents a committed MVCC delete.
                 if !value.is_empty() {
                     pairs.push((iterator.key().to_vec(), value));
@@ -1667,7 +1692,7 @@ impl schema::KvScanner for BackupSchemaReader {
                         return Ok(pairs);
                     }
                 }
-                iterator.next_async().await;
+                iterator.next_async().await.map_err(|e| e.to_string())?;
             }
         }
         Ok(pairs)
@@ -2905,11 +2930,7 @@ impl BackupCluster {
             master_key,
             |data| match data {
                 OnlinePackMemTableData::Memory(data) => Ok(data),
-                OnlinePackMemTableData::File(path) => {
-                    let data = box_try!(fs::read(&path));
-                    box_try!(path.close());
-                    Ok(data)
-                }
+                OnlinePackMemTableData::File(path) => path.read(),
             },
             Some((deadline, flush_timeout)),
         )
@@ -2968,6 +2989,10 @@ impl BackupCluster {
         cluster.static_region_metas = static_region_metas;
 
         let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
+        // Reuse the restore filter: shards marked for truncation select all
+        // tables, including lock-free historical WRITE_CF files. Online pack
+        // only resolves locks here and truncates when the manifest is restored,
+        // so a post-timestamp flush can cause extra DFS reads during engine setup.
         let table_filter = cluster.lock_resolving_restore_table_filter();
         cluster.setup_kv_engine_with(
             SNAPSHOT_RESTORE_STORE_ID,
@@ -3029,15 +3054,14 @@ impl BackupCluster {
                                 errors
                             ));
                         }
-                        let stats = shard.get_stats();
-                        if stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
-                        {
+                        if shard.get_initial_flushed() && shard.data_all_persisted() {
                             break;
                         }
                         if begin.saturating_elapsed() >= timeout {
                             return Err(box_err!(
-                                "online pack Region {} flush timed out",
-                                shard_id
+                                "online pack Region {} flush timed out, stats: {:?}",
+                                shard_id,
+                                shard.get_stats()
                             ));
                         }
                         thread::sleep(Duration::from_millis(10));
@@ -3070,14 +3094,7 @@ impl BackupCluster {
             RESOLVE_LOCKS_BATCH_SIZE,
             self.get_shard_meta_getter(),
         );
-        let resolved = match deadline {
-            Some(deadline) => {
-                deadline
-                    .run("packed backup lock resolution", resolver.resolve_locks())
-                    .await?
-            }
-            None => resolver.resolve_locks().await?,
-        };
+        let resolved = resolver.resolve_locks_with_deadline(deadline).await?;
         self.add_shards_need_flush(&resolved.resolved_shards);
         reporter.report_step(PackBackupStep::FlushShard);
         let flush_timeout = match deadline {
@@ -4297,28 +4314,24 @@ impl BackupCluster {
     }
 
     fn check_flushed(&self, timeout: Duration) -> Result<()> {
-        let is_flushed = |stats: &ShardStats| {
-            stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        let pending_shards = || {
+            kv_engine
+                .get_all_shard_id_vers()
+                .into_iter()
+                .filter_map(|id_ver| kv_engine.get_shard(id_ver.id))
+                .filter(|shard| !shard.get_initial_flushed() || !shard.data_all_persisted())
         };
 
-        let kv_engine = self.kv_engine.as_ref().unwrap();
         let begin = Instant::now_coarse();
         while begin.saturating_elapsed() < timeout {
-            let done = kv_engine
-                .get_all_shard_stats()
-                .into_iter()
-                .all(|stats| is_flushed(&stats));
-            if done {
+            if pending_shards().next().is_none() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(500));
         }
 
-        let stats: Vec<_> = kv_engine
-            .get_all_shard_stats()
-            .into_iter()
-            .filter(|stats| !is_flushed(stats))
-            .collect();
+        let stats: Vec<_> = pending_shards().map(|shard| shard.get_stats()).collect();
         error!(
             "Keyspace {} wait_for_mem_table_flush timeout, stats: {:?}",
             self.keyspace_id, stats
@@ -5306,8 +5319,7 @@ impl BackupCluster {
                     .values()
                     .filter(|file| file.is_columnar_file() && file.get_level() == 2)
                     .map(|file| file.get_snap_version())
-                    .max()
-                    .unwrap_or_default();
+                    .fold(source.meta.columnar_l2_snap_version, cmp::max);
 
                 if retention.retain_fts {
                     sstables_cnt += Self::copy_retained_fts(&source.meta, &mut meta);
@@ -6842,7 +6854,8 @@ mod tests {
             if !fail_second_parent {
                 let snapshot = engine.try_get_snap_access(3, 1).unwrap().unwrap();
                 let item =
-                    futures::executor::block_on(snapshot.get_async(WRITE_CF, b"a", u64::MAX));
+                    futures::executor::block_on(snapshot.get_async(WRITE_CF, b"a", u64::MAX))
+                        .unwrap();
                 assert_eq!(item.get_value(), b"child value");
             }
         }

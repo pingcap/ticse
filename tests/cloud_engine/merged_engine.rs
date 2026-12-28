@@ -77,7 +77,6 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
-        backup::BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
@@ -345,14 +344,14 @@ fn kv_engine_to_ref_store(kv: &kvengine::Engine) -> RefStore {
         let shard = kv.get_shard(id_ver.id).unwrap();
         let snap_access = shard.new_snap_access();
         let mut iter = snap_access.new_iterator(WRITE_CF, false, false, None, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         while iter.valid() {
             if iter.meta() == BIT_DELETE {
                 ref_store.insert(iter.key().to_vec(), None);
             } else {
-                ref_store.insert(iter.key().to_vec(), Some(iter.val().to_vec()));
+                ref_store.insert(iter.key().to_vec(), Some(iter.val().unwrap().to_vec()));
             }
-            iter.next()
+            iter.next().unwrap()
         }
     }
     ref_store

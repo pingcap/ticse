@@ -51,6 +51,14 @@ pub trait Storage: Send {
     #[maybe_async]
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
 
+    /// Where supported, advance the open interval to an inclusive forward or
+    /// exclusive backward boundary. The caller also filters returned keys,
+    /// so storage without cursor positioning can continue sequentially.
+    #[maybe_async]
+    async fn advance_scan(&mut self, _boundary: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     #[maybe_async]
     fn get_entry(
         &mut self,
@@ -96,6 +104,11 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     #[maybe_async]
     async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
         (**self).scan_next_entry().await
+    }
+
+    #[maybe_async]
+    async fn advance_scan(&mut self, boundary: &[u8]) -> Result<()> {
+        (**self).advance_scan(boundary).await
     }
 
     #[maybe_async]

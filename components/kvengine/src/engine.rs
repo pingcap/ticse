@@ -48,7 +48,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{CompactionMetrics, ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -195,8 +195,10 @@ impl Engine {
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
+            l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -247,6 +249,7 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.restore_ia_segment_keyspaces()?;
         en.encryption_key_manager
             .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
@@ -479,7 +482,7 @@ impl Engine {
         );
     }
 
-    /// Refreshes the Store limiter from live memtable memory accounting.
+    /// Refreshes the Store limiter from live and GC-retained memtable usage.
     ///
     /// This deliberately avoids disk inspection and per-file statistics so a
     /// foreground controller can refresh memory pressure independently of the
@@ -504,6 +507,12 @@ impl Engine {
                 usage = usage.saturating_add(memtable.memory_usage());
             }
         }
+        // Read the retirement charge before rechecking the live set. If a
+        // scanned shard was transferred to GC, discard the overlapping sample.
+        let retired_usage = match self.retired_files.try_lock() {
+            Ok(retired) => retired.memory_usage.used(),
+            Err(_) => return,
+        };
         let shards = self.shards.pin();
         if versions.iter().any(|id_ver| {
             shards
@@ -514,7 +523,7 @@ impl Engine {
             return;
         }
         drop(shards);
-        self.update_memtables_usage(usage, observed_at);
+        self.update_memtables_usage(usage.saturating_add(retired_usage), observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -587,8 +596,11 @@ pub struct EngineCore {
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
+    /// SST compression type for memtable flushes, independent of compaction.
+    pub(crate) l0_flush_compression: u8,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -818,6 +830,8 @@ impl EngineCore {
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
+        // A collector can observe the new version as soon as it is published.
+        shard.refresh_states();
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         let shards = self.shards.pin();
         shards.update_or_insert(shard.id, |old| {
@@ -843,7 +857,8 @@ impl EngineCore {
                 old.clone()
             }
         }, shard.clone());
-        self.refresh_shard_states(&shard);
+        fail_point!("after_ingest_shard_publish");
+        self.schedule_shard_compactions(&shard);
         Ok(())
     }
 
@@ -862,13 +877,28 @@ impl EngineCore {
     /// This try API returns encryption-key readiness failures to the caller
     /// instead of panicking.
     pub fn try_get_snap_access(&self, id: u64, ver: u64) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, Some(ver), None)
+    }
+
+    /// Captures a local read snapshot with the engine's value cache. CDC has
+    /// already checked the region epoch and passes no shard version.
+    pub fn try_get_read_snapshot(&self, id: u64, ver: Option<u64>) -> Result<Option<SnapAccess>> {
+        self.try_get_snap_access_inner(id, ver, self.value_cache.as_ref())
+    }
+
+    fn try_get_snap_access_inner(
+        &self,
+        id: u64,
+        ver: Option<u64>,
+        value_cache: Option<&ValueCache>,
+    ) -> Result<Option<SnapAccess>> {
         let Some(shard) = self.get_shard(id) else {
             return Ok(None);
         };
-        if shard.ver != ver {
+        if ver.is_some_and(|ver| shard.ver != ver) {
             return Ok(None);
         }
-        Ok(Some(shard.try_new_snap_access()?))
+        SnapAccess::new_with_value_cache(&shard, value_cache.cloned()).map(Some)
     }
 
     pub fn get_shard(&self, id: u64) -> Option<Arc<Shard>> {
@@ -1137,7 +1167,7 @@ impl EngineCore {
                         "data_seq" => data_sequence,
                         "base_ver" => base_version);
                 }
-                if mem_tbl.has_data_in_bound(shard.data_bound()) {
+                if mem_tbl.has_data_in_bound(shard.data_bound())? {
                     max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
                     mem_tbls.push(mem_tbl.clone());
                 }
@@ -1266,7 +1296,7 @@ impl EngineCore {
         // never splits a key's versions across two files (see fn doc).
         #[cfg(debug_assertions)]
         let mut prev_file_biggest: Option<Vec<u8>> = None;
-        iter.rewind();
+        iter.rewind()?;
         while iter.valid() {
             if fids.is_empty() {
                 fids = self.id_allocator.alloc_id(10)?;
@@ -1275,7 +1305,7 @@ impl EngineCore {
             builder.reset(id);
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
-                iter.next();
+                iter.next()?;
                 // Cut by size only — safe because the source is single-version
                 // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
@@ -1342,6 +1372,31 @@ impl EngineCore {
             return Err(errs.pop().unwrap().into());
         }
         Ok(cs)
+    }
+
+    /// Attribute restored IA segments to the keyspaces of the loaded shards.
+    /// Preserve all references so shared files can use spare capacity on
+    /// restart.
+    fn restore_ia_segment_keyspaces(&self) -> Result<()> {
+        let IaCtx::Enabled(mgr, _) = &self.ia_ctx else {
+            return Ok(());
+        };
+        if !mgr.keyspace_isolation_enabled() {
+            return Ok(());
+        }
+        let files = self
+            .get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id))
+            .flat_map(|shard| {
+                let keyspace_id = shard.keyspace_id;
+                shard
+                    .get_all_files()
+                    .into_iter()
+                    .map(move |id| (id, keyspace_id))
+            });
+        mgr.restore_segment_keyspaces(files)?;
+        Ok(())
     }
 
     // get_all_shard_id_vers collects all the id and vers of the engine.
@@ -1550,12 +1605,33 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
+            if crate::meta::is_columnar_l2_gc(cs.get_columnar_compaction()) {
+                // Replicated entries lack the task ID. The local proposal
+                // callback releases the matching GC on rejection.
+                return Some(());
+            }
+            shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
         }
         Some(())
+    }
+
+    /// Release only the matching attempt and proposal phase. Fence failures
+    /// schedule a refresh on the apply thread.
+    pub fn reject_pending_columnar_gc(&self, id_ver: IdVer, task_id: u64, proposed: bool) -> bool {
+        let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+            return false;
+        };
+        let released = shard.take_pending_columnar_gc(task_id, proposed, || {
+            shard.set_compacting(false);
+            self.send_compact_msg(CompactMsg::Applied(id_ver));
+        });
+        if released && proposed {
+            self.refresh_shard_states(&shard);
+        }
+        released
     }
 
     pub fn set_shard_active(&self, shard_id: u64, active: bool) {
@@ -1565,7 +1641,8 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
+            shard.set_pending_columnar_gc(None);
+            shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -1580,14 +1657,47 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_shard_compactions(shard);
+    }
+
+    // Publish the shard before scheduling work that looks it up by ID.
+    pub(crate) fn schedule_shard_compactions(&self, shard: &Shard) {
         self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
+    /// Queue eligible work using the priority already published by the shard.
+    pub fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+        if shard.ready_to_compact()
+            && shard.get_compaction_priority().is_some_and(|pri| {
+                !matches!(pri, CompactionPriority::ColumnarMajor { .. })
+                    || self.opts.build_columnar()
+            })
+        {
             self.trigger_compact(shard.id_ver());
+        }
+    }
+
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for remote compaction.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Remove a worker registration and reschedule work using the remaining
+    /// routes.
+    pub fn deregister_remote_compactor(&self, url: &str) {
+        if self.comp_client.remove_registered_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
         }
     }
 
@@ -1596,8 +1706,7 @@ impl EngineCore {
     /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
-        self.get_shard(shard_id)
-            .map(|shard| load_bool(&shard.compacting))
+        self.get_shard(shard_id).map(|shard| shard.is_compacting())
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
@@ -1728,10 +1837,6 @@ impl EngineCore {
 
     pub fn remove_schema_file(&self, file_id: u64) {
         self.schema_files.remove(&file_id);
-    }
-
-    pub fn get_value_cache(&self) -> Option<&ValueCache> {
-        self.value_cache.as_ref()
     }
 
     fn add_worker_handle(&self, handle: thread::JoinHandle<()>) {
@@ -1997,10 +2102,13 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 
         match msg {
             FreeMemMsg::FreeMem(tbl) => {
+                // Check the waiting tables on every message, as the timeout above may
+                // never be reached. A waiting table keeps its transaction chunk files
+                // on disk.
+                check_and_free_mem(&mut tables);
                 if Arc::strong_count(&tbl.core) == 1 {
                     free_table(&tbl);
                 } else {
-                    check_and_free_mem(&mut tables);
                     let ptr = Arc::as_ptr(&tbl.core);
                     tables.insert(ptr, tbl);
                 }
@@ -2140,7 +2248,15 @@ mod tests {
         batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
         table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
         let bytes = table.memory_usage();
-        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
+        let usage = || {
+            engine.refresh_store_memtable_pressure();
+            let sampled = engine.store_limiter.pressure_snapshot().unwrap().usage;
+            assert_eq!(
+                sampled,
+                engine.collect_store_usage_stats().mem_tables_memory_usage
+            );
+            sampled
+        };
         assert!(bytes > 0);
         assert_eq!(usage(), bytes);
 
@@ -2274,6 +2390,24 @@ mod tests {
 
         engine.refresh_store_memtable_pressure();
         assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_retirement() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let _retiring = engine.retired_files.lock().unwrap();
+        engine.refresh_store_memtable_pressure();
+        assert_eq!(
+            engine
+                .store_limiter
+                .pressure_snapshot()
+                .unwrap()
+                .observed_at,
+            before.observed_at
+        );
     }
 
     #[test]
@@ -2439,6 +2573,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
         }
 
+        // A formerly shared table is released while unshared tables keep arriving, so
+        // the worker never waits long enough for its timeout.
+        let shared = CfTable::new();
+        let released = Arc::downgrade(&shared.core);
+        // The second handle keeps the table shared until the worker has stored it.
+        free_tx.send(FreeMemMsg::FreeMem(shared.clone())).unwrap();
+        free_tx.send(FreeMemMsg::FreeMem(shared)).unwrap();
+        let start_time = Instant::now_coarse();
+        while released.strong_count() > 0 {
+            assert!(
+                start_time.saturating_elapsed() < Duration::from_secs(10),
+                "the formerly shared table was not released"
+            );
+            free_tx.send(FreeMemMsg::FreeMem(CfTable::new())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
         free_tx.send(FreeMemMsg::Stop).unwrap();
         handle.join().unwrap();
     }
@@ -2570,7 +2721,7 @@ mod tests {
         let (engine, _) = crate::test_engine::new_test_engine();
         let shard = engine.get_shard(1).unwrap();
         let meta = pending_legacy_ingest_l0_meta(&shard, 100);
-        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&vec![
+        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&[
             ("1000".to_owned(), "value".to_owned()),
             ("2000".to_owned(), "value".to_owned()),
         ]);

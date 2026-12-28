@@ -57,6 +57,7 @@ use url::form_urlencoded;
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
+type ReadPathStats = Arc<DashMap<String /* object path */, usize /* bytes */>>;
 
 struct PutResponseGate {
     suffix: String,
@@ -115,6 +116,7 @@ struct ServiceContext {
     put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
+    read_path_stats: ReadPathStats,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns HTTP 429 (Too Many Requests).
@@ -303,6 +305,7 @@ pub struct ObjectStorageService {
     put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
+    read_path_stats: ReadPathStats,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns 429.
@@ -332,6 +335,7 @@ impl ObjectStorageService {
             put_response_gate: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
+            read_path_stats: Default::default(),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
             throttle_count: Default::default(),
@@ -479,6 +483,15 @@ impl ObjectStorageService {
             .statistics()
             .unwrap()
             .fetch(READ_IO_TYPE, IoOp::Read)
+    }
+
+    /// Returns bytes read from object paths containing `keyword`.
+    pub fn read_bytes_stats_for_path(&self, keyword: &str) -> usize {
+        self.read_path_stats
+            .iter()
+            .filter(|entry| entry.key().contains(keyword))
+            .map(|entry| *entry.value())
+            .sum()
     }
 
     pub fn written_bytes_stats(&self) -> usize {
@@ -646,7 +659,8 @@ impl ObjectStorageService {
     ) -> Result<Response<Body>> {
         let start_time = Instant::now_coarse();
         let (parts, _) = req.into_parts();
-        let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
+        let object_path = parts.uri.path().to_owned();
+        let file_path = Self::make_file_path(&ctx.store_path, &object_path);
         let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
             return Ok(Self::bad_request("bad range".to_string()));
         };
@@ -698,6 +712,10 @@ impl ObjectStorageService {
                 pos += allowed;
                 remains -= allowed;
             }
+            ctx.read_path_stats
+                .entry(object_path)
+                .and_modify(|bytes| *bytes += buf.len())
+                .or_insert(buf.len());
 
             info!(
                 "handle_get_object: file_path {}, len {}, range [{:?}, {:?}), takes {:?}",
@@ -854,7 +872,7 @@ impl ObjectStorageService {
             ok(())
         })
         .await?;
-        let tagging: Tagging = quick_xml::de::from_slice(&body_content).unwrap();
+        let tagging: Tagging = quick_xml::de::from_reader(body_content.as_slice()).unwrap();
         info!("Put object {} tag {:?}", file, tagging);
         // Only support replace tagging for now. TODO: Support append tags.
         ctx.insert_tagging(file, tagging);
@@ -1122,8 +1140,9 @@ impl ObjectStorageService {
         .await?;
 
         // Parse the XML body to get the parts list
-        let complete_request: CompleteMultipartUpload = quick_xml::de::from_slice(&body_content)
-            .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
+        let complete_request: CompleteMultipartUpload =
+            quick_xml::de::from_reader(body_content.as_slice())
+                .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
 
         // Get the completed parts from the upload
         let parts = ctx.complete_multipart_upload(&upload_id)?;
@@ -1296,6 +1315,7 @@ impl ObjectStorageService {
             put_response_gate: self.put_response_gate.clone(),
             as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
+            read_path_stats: self.read_path_stats.clone(),
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
             throttle_count: self.throttle_count.clone(),

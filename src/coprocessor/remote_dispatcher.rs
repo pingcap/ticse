@@ -29,7 +29,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use codec::number::NumberDecoder;
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
     coprocessor::{KeyRange, Request, Response},
@@ -37,7 +37,8 @@ use kvproto::{
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
-use protobuf::Message;
+use protobuf::{Message, ProtobufResult};
+use raftstore::store::FlowStatistics;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
@@ -47,11 +48,12 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
     time::Instant,
+    yatp_pool::RpcTaskMetricType,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
@@ -60,6 +62,10 @@ use crate::{
     coprocessor::{
         Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
         ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
+    },
+    rpc_worker::{CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType},
+    server::{
+        config::RpcWorkerRuntimeConfig, metrics::RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC,
     },
     storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -72,6 +78,11 @@ const REMOTE_COP_HEADER_LEN: usize = 4 * mem::size_of::<u32>();
 /// opaque V1 bodies. Each decoder rejects the other marker, so a V2 body can
 /// never be mistaken for a V1 request.
 pub const REMOTE_COP_FORMAT_V2: u32 = 2;
+
+/// Optional worker response headers for the combined write/default CF read
+/// flow.
+pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
+pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -157,15 +168,38 @@ pub struct RemoteRequest {
     pub key: String,
     pub cop_req: Vec<u8>,
     pub req_body: Bytes,
+    pub worker_url: Arc<str>,
 }
 
-pub async fn remote_request(
+struct RemoteResponse {
+    body: Vec<u8>,
+    read_flow: FlowStatistics,
+}
+
+fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
+    Some(FlowStatistics {
+        read_keys: headers
+            .get(COP_READ_KEYS_HEADER)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()?,
+        read_bytes: headers
+            .get(COP_READ_BYTES_HEADER)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()?,
+    })
+}
+
+async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -185,6 +219,8 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                // Workers without these headers provide no read-flow sample.
+                let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
@@ -197,7 +233,10 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                Ok(RemoteResponse {
+                    body: body.to_vec(),
+                    read_flow,
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -215,12 +254,9 @@ pub async fn remote_handle_request(
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let worker_url = remote_ctx
-        .kvengine_config
-        .value()
-        .remote_worker_addr
-        .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
+    let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
+        .await?
+        .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -266,6 +302,57 @@ pub async fn remote_handle_request_with_retry(
 #[derive(Clone)]
 pub struct RemoteContext {
     pub core: Arc<RemoteContextCore>,
+    rpc_codec: Option<Arc<RemoteCopRpcCodec>>,
+}
+
+struct RemoteCopRpcCodec {
+    handle: CodecHandle,
+    config: RpcWorkerRuntimeConfig,
+    /// The coprocessor memory quota, charged for response bodies that wait for
+    /// codec capacity.
+    memory_quota: Arc<MemoryQuota>,
+}
+
+impl RemoteCopRpcCodec {
+    /// Decodes a worker response body, offloading it to an RPC worker when
+    /// heavy-codec selects it.
+    ///
+    /// For an eligible body, the quota reservation follows the input and then
+    /// the result. If the quota cannot cover the body, inline decoding
+    /// requires an immediately available execution permit.
+    async fn decode(
+        &self,
+        keyspace_id: u32,
+        metering: Option<CodecTaskMetering>,
+        deadline: Deadline,
+        body: Vec<u8>,
+    ) -> Result<ProtobufResult<Response>> {
+        if !self.config.should_offload_codec(body.len()) {
+            return Ok(decode_remote_response(&body));
+        }
+        let mut queued_body_quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
+        if queued_body_quota.alloc(body.len()).is_err() {
+            RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                .with_label_values(&[RpcTaskMetricType::RemoteCopDecode.label(), "memory_quota"])
+                .inc();
+            return self
+                .handle
+                .try_run_inline(keyspace_id, || decode_remote_response(&body))
+                .ok_or(Error::MemoryQuotaExceeded);
+        }
+        let dispatch = self.handle.dispatch_codec(
+            Some(keyspace_id),
+            RpcTaskType::RemoteCopDecode,
+            None,
+            metering,
+            (body, queued_body_quota),
+            RemoteCopCodec(self.config.clone()),
+        );
+        let ((output, _quota), _) = timeout_at(deadline, dispatch)
+            .await?
+            .map_err(|err| Error::Other(err.to_string()))?;
+        Ok(output)
+    }
 }
 
 impl Deref for RemoteContext {
@@ -277,7 +364,7 @@ impl Deref for RemoteContext {
 
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
-    pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
+    pub remote_worker_provider: Arc<dyn RemoteWorkerProvider>,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -313,21 +400,36 @@ struct RemoteDagCandidate<'a> {
     eligibility_reason: Option<RemoteDecisionReason>,
 }
 
-pub trait CopWorkerProvider: Send + Sync {
+pub trait RemoteWorkerProvider: Send + Sync {
+    /// Returns the ordinary cop worker for DAG and DB9 requests.
     fn get(&self, keyspace_id: u32, start_ts: u64) -> Option<String>;
+
+    /// Returns the worker for ANALYZE and CHECKSUM, preferring the TiKV worker
+    /// over the ordinary cop worker.
+    fn get_for_statistics(&self) -> Option<Arc<str>>;
 }
 
-pub struct StaticCopWorkerProvider {
+pub struct StaticRemoteWorkerProvider {
     config: Arc<VersionTrack<KvEngineConfig>>,
 }
 
-impl CopWorkerProvider for StaticCopWorkerProvider {
+impl RemoteWorkerProvider for StaticRemoteWorkerProvider {
     fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
         let addr = self.config.value().remote_coprocessor_addr.clone();
         if addr.is_empty() {
             return None;
         }
         Some(addr)
+    }
+
+    fn get_for_statistics(&self) -> Option<Arc<str>> {
+        let config = self.config.value();
+        let addr = if config.remote_worker_addr.is_empty() {
+            config.remote_coprocessor_addr.as_str()
+        } else {
+            config.remote_worker_addr.as_str()
+        };
+        (!addr.is_empty()).then(|| Arc::from(addr))
     }
 }
 
@@ -342,14 +444,14 @@ impl RemoteContext {
         let client = security_mgr
             .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
-        let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
+        let remote_worker_provider = Arc::new(StaticRemoteWorkerProvider {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                cop_worker_provider,
+                remote_worker_provider,
                 runtime,
                 client,
                 lazy_remote_patterns,
@@ -359,12 +461,26 @@ impl RemoteContext {
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
+            rpc_codec: None,
         }
     }
 
-    pub fn active_worker_addr(&self) -> Option<String> {
-        let addr = self.core.kvengine_config.value().remote_worker_addr.clone();
-        (!addr.is_empty()).then_some(addr)
+    pub(super) fn set_rpc_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+        memory_quota: Arc<MemoryQuota>,
+    ) {
+        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec {
+            handle,
+            config,
+            memory_quota,
+        }));
+    }
+
+    /// Resolves the worker for ANALYZE and CHECKSUM.
+    pub fn active_worker_addr(&self) -> Option<Arc<str>> {
+        self.remote_worker_provider.get_for_statistics()
     }
 
     #[cfg(test)]
@@ -573,7 +689,7 @@ pub(crate) fn try_remote_dag_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -597,7 +713,9 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+        estimate_blocks_size(&ranges, |ranges| {
+            snap.estimated_range_blocks_size(ranges).unwrap_or(0)
+        })
     });
     remote_ctx.remote_offload_reason(
         load_state,
@@ -653,7 +771,7 @@ pub(crate) fn try_remote_db9_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -676,7 +794,9 @@ pub(crate) fn try_remote_db9_handler(
         ranges.push((start, end))
     }
     let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+        estimate_blocks_size(&ranges, |ranges| {
+            snap.estimated_range_blocks_size(ranges).unwrap_or(0)
+        })
     });
     remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -860,7 +980,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
@@ -883,7 +1003,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
@@ -1031,6 +1151,10 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.fallback_cpu_token_observer = Some(observer);
     }
 
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.remote.set_codec_metering(metering);
+    }
+
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
         if let Some(local) = self.local.as_mut() {
             return local.set_copr_runtime_budget(budget);
@@ -1099,6 +1223,32 @@ fn set_remote_cache_metadata(
     }
 }
 
+struct RemoteCopCodec(RpcWorkerRuntimeConfig);
+
+fn decode_remote_response(body: &[u8]) -> ProtobufResult<Response> {
+    let mut response = Response::default();
+    response.merge_from_bytes(body)?;
+    Ok(response)
+}
+
+/// The same reservation covers the queued body and the result awaiting
+/// delivery.
+type WithBodyQuota<T> = (T, OwnedAllocated);
+
+impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<ProtobufResult<Response>>>
+    for RemoteCopCodec
+{
+    fn codec(
+        (body, quota): WithBodyQuota<Vec<u8>>,
+    ) -> (WithBodyQuota<ProtobufResult<Response>>, usize) {
+        ((decode_remote_response(&body), quota), body.len())
+    }
+
+    fn estimate_offload(&self, (body, _): &WithBodyQuota<Vec<u8>>) -> bool {
+        self.0.should_offload_codec(body.len())
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1108,7 +1258,10 @@ pub struct RemoteDagDispatcher {
     worker_addr: String,
     tag: String,
     exec_details: Option<ExecDetailsV2>,
+    read_flow: FlowStatistics,
     deadline: Deadline,
+    /// The endpoint's resource attribution for offloaded response decoding.
+    codec_metering: Option<CodecTaskMetering>,
 }
 
 impl RemoteDagDispatcher {
@@ -1131,7 +1284,9 @@ impl RemoteDagDispatcher {
             worker_addr,
             tag,
             exec_details: None,
+            read_flow: FlowStatistics::default(),
             deadline,
+            codec_metering: None,
         }
     }
 
@@ -1144,7 +1299,9 @@ impl RemoteDagDispatcher {
             NewerTsCheckState::Unknown
         };
         for (start, end) in &self.ranges {
-            lock_iter.set_range(start.clone(), end.clone());
+            lock_iter
+                .set_range(start.clone(), end.clone())
+                .map_err(crate::storage::mvcc::Error::from)?;
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
@@ -1159,7 +1316,29 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+    /// Decodes the worker's response body, through the RPC codec dispatcher
+    /// when the endpoint shares one.
+    async fn decode_response(
+        &mut self,
+        RemoteResponse { body, read_flow }: RemoteResponse,
+    ) -> Result<ProtobufResult<Response>> {
+        self.read_flow = read_flow;
+        match &self.remote_ctx.rpc_codec {
+            Some(rpc_codec) => {
+                rpc_codec
+                    .decode(
+                        self.snap.get_keyspace_id(),
+                        self.codec_metering.clone(),
+                        self.deadline,
+                        body,
+                    )
+                    .await
+            }
+            None => Ok(decode_remote_response(&body)),
+        }
+    }
+
+    async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
@@ -1236,10 +1415,11 @@ impl RequestHandler for RemoteDagDispatcher {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok((data, met_newer_ts)) => {
-                let memory_size = data.capacity();
-                let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+            Ok((response, met_newer_ts)) => {
+                let memory_size = response.body.capacity();
+                let mut resp = self.decode_response(response).await?.map_err(|err| {
+                    Error::Other(format!("{}: decode response failed: {err}", self.tag))
+                })?;
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1272,17 +1452,12 @@ impl RequestHandler for RemoteDagDispatcher {
         }
     }
 
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.codec_metering = Some(metering);
+    }
+
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next = scan_detail_v2.total_versions as usize;
-                dest.total_size = scan_detail_v2.total_versions_size as usize;
-            }
-        }
+        collect_remote_scan_statistics(self.exec_details.as_ref(), &self.read_flow, dest);
     }
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1300,6 +1475,25 @@ impl RequestHandler for RemoteDagDispatcher {
     fn collect_executor_iterations(&self) -> u64 {
         collect_remote_executor_iterations(self.exec_details.as_ref())
     }
+}
+
+fn collect_remote_scan_statistics(
+    exec_details: Option<&ExecDetailsV2>,
+    read_flow: &FlowStatistics,
+    dest: &mut Statistics,
+) {
+    if let Some(exec_details_v2) = exec_details {
+        if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
+            dest.processed_size = scan_detail_v2.processed_versions_size as usize;
+            dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
+            // TODO: we treat arbitrary versions as write, this is not totally accurate,
+            // but it should be enough here.
+            dest.write.next = scan_detail_v2.total_versions as usize;
+            dest.total_size = scan_detail_v2.total_versions_size as usize;
+        }
+    }
+    // The worker sends a combined flow. The metrics collector sums write and data.
+    dest.write.flow_stats = read_flow.clone();
 }
 
 fn collect_remote_executor_inputs(
@@ -1570,6 +1764,7 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
         request: Request,
         req_ctx: &ReqContext,
         remote_ctx: RemoteContext,
+        worker_url: Arc<str>,
         memory_quota: Arc<MemoryQuota>,
         resource_tag_factory: ResourceTagFactory,
     ) -> Result<Self> {
@@ -1600,6 +1795,7 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
                 _quota: quota,
                 _snapshot_lease: snapshot,
                 remote_ctx,
+                worker_url,
                 memory_quota,
                 deadline: req_ctx.deadline,
                 resource_tag_factory,
@@ -1648,6 +1844,7 @@ pub(super) struct RemoteAnalyzeRequest<Snap> {
     _quota: OwnedAllocated,
     _snapshot_lease: Snap,
     remote_ctx: RemoteContext,
+    worker_url: Arc<str>,
     memory_quota: Arc<MemoryQuota>,
     deadline: Deadline,
     resource_tag_factory: ResourceTagFactory,
@@ -1662,11 +1859,9 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
             "remote Analyze",
             async move {
                 let remote_ctx = &request.remote_ctx;
-                let worker_url = remote_ctx.active_worker_addr().ok_or_else(|| {
-                    Error::Other("remote Analyze worker is unavailable".to_owned())
-                })?;
+                let worker_url = request.worker_url.as_ref();
                 let tag = format!("is remote true url [{worker_url}] [{}]", request.key);
-                let (request, worker_url, tag) = (&*request, worker_url.as_str(), tag.as_str());
+                let (request, tag) = (&*request, tag.as_str());
                 let memory_quota = &request.memory_quota;
                 let start_time = Instant::now_coarse();
                 let result = retry_remote_analyze(tag, request.deadline, move || async move {
@@ -1745,15 +1940,11 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
 ) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
     let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
-    // Like the unary route, read the worker address when sending. The batch
-    // route is the sibling of the worker's `/coprocessor` route; for another
-    // address the batch route is unknown, so the batch uses V1.
-    let Some(worker_url) = remote_ctx.active_worker_addr().and_then(|url| {
-        url.strip_suffix("/coprocessor")
-            .map(|base| format!("{base}/coprocessor/batch"))
-    }) else {
+    // V2 and its per-item fallback use the same worker selected at entry.
+    let Some(base) = top.worker_url.strip_suffix("/coprocessor") else {
         return Ok(Err(AnalyzeBatchFallback::Unsupported));
     };
+    let worker_url = format!("{base}/coprocessor/batch");
     let encode = || {
         let top = top.encode()?;
         let children = children
@@ -2729,6 +2920,33 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_remote_scan_statistics_uses_optional_read_flow() {
+        let mut exec_details = ExecDetailsV2::default();
+        let scan_detail = exec_details.mut_scan_detail_v2();
+        scan_detail.set_processed_versions(12);
+        scan_detail.set_processed_versions_size(480);
+        scan_detail.set_total_versions(25);
+        scan_detail.set_total_versions_size(1024);
+
+        let mut headers = HeaderMap::new();
+        for (keys, bytes) in [(0, 0), (6, 223)] {
+            let flow = read_flow_from_headers(&headers).unwrap_or_default();
+            let mut stats = Statistics::default();
+            collect_remote_scan_statistics(Some(&exec_details), &flow, &mut stats);
+
+            assert_eq!(stats.write.processed_keys, 12);
+            assert_eq!(stats.processed_size, 480);
+            assert_eq!(stats.write.next, 25);
+            assert_eq!(stats.total_size, 1024);
+            assert_eq!(stats.write.flow_stats.read_keys, keys);
+            assert_eq!(stats.write.flow_stats.read_bytes, bytes);
+
+            headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+            headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+        }
+    }
+
+    #[test]
     fn test_remote_offload_without_load_aware_reports_eligibility_reason() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
@@ -3382,5 +3600,149 @@ mod tests {
         let limit_executor = executor.mut_limit();
         limit_executor.set_limit(limit);
         executor
+    }
+
+    #[test]
+    fn test_remote_response_waits_for_decode_only_within_memory_quota() {
+        use futures::{FutureExt as _, executor::block_on};
+
+        struct BlockingDecode;
+        impl<F: FnOnce()> CodecMethod<F, ()> for BlockingDecode {
+            fn estimate_offload(&self, _: &F) -> bool {
+                true
+            }
+
+            fn codec(block: F) -> ((), usize) {
+                block();
+                ((), 0)
+            }
+        }
+
+        let engine = cloud_server::mock_kv_engine::TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let keyspace_id = snap.get_keyspace_id();
+        // One read-pool thread lets the test hold back offloaded decodes.
+        let read_pool = crate::read_pool::build_keyspace_fair_read_pool(
+            "test-remote-cop-decode-quota",
+            &crate::config::UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                max_tasks_per_worker: 10,
+                auto_adjust_pool_size: false,
+                keyspace_fairness: crate::config::FairnessConfig {
+                    enabled: true,
+                    max_read_cpu_ratio: 0.0,
+                    use_wall_time: false,
+                    slice_precharge_us: 0,
+                    max_tasks_per_keyspace: 10,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            tikv_util::yatp_pool::KeyspaceQueuePolicy::Multilevel,
+        );
+        let rpc_config = RpcWorkerRuntimeConfig::new(
+            &crate::server::config::RpcWorkerConfig {
+                tasks: crate::server::config::RpcWorkerTasks::HEAVY_CODEC,
+                heavy_codec_threshold: tikv_util::config::ReadableSize::kb(1),
+                ..Default::default()
+            },
+            1,
+        );
+        let rpc_pool = crate::rpc_worker::RpcWorkerPoolHandle::new(read_pool.handle(), &rpc_config);
+        let new_codec = |quota_bytes: usize| RemoteCopRpcCodec {
+            handle: rpc_pool.codec_handle(),
+            config: rpc_config.clone(),
+            memory_quota: Arc::new(MemoryQuota::new(quota_bytes)),
+        };
+        let mut response = Response::default();
+        response.set_data(vec![7; 4096]);
+        let body = response.write_to_bytes().unwrap();
+        let deadline = Deadline::from_now(Duration::from_secs(30));
+        let skipped_for_quota = || {
+            RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                .with_label_values(&[RpcTaskMetricType::RemoteCopDecode.label(), "memory_quota"])
+                .get()
+        };
+        let skipped_before = skipped_for_quota();
+
+        // A BatchCommands decode in another keyspace holds the only codec permit.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut server_decode = Box::pin(rpc_pool.codec_handle().dispatch_codec(
+            Some(keyspace_id + 1),
+            RpcTaskType::ServerDecode,
+            None,
+            None,
+            move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            },
+            BlockingDecode,
+        ));
+        assert!(server_decode.as_mut().now_or_never().is_none());
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let small = Arc::new(new_codec(body.len() - 1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig::default())),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        remote_ctx.rpc_codec = Some(Arc::clone(&small));
+        let mut dispatcher = RemoteDagDispatcher::new(
+            Default::default(),
+            snap,
+            vec![],
+            TsSet::Empty,
+            remote_ctx,
+            String::new(),
+            "decode-quota".to_owned(),
+            deadline,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+        headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+        let rejected = dispatcher
+            .decode_response(RemoteResponse {
+                body: body.clone(),
+                read_flow: read_flow_from_headers(&headers).unwrap(),
+            })
+            .now_or_never();
+        assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));
+        let mut stats = Statistics::default();
+        dispatcher.collect_scan_statistics(&mut stats);
+        assert_eq!(stats.write.flow_stats.read_keys, 6);
+        assert_eq!(stats.write.flow_stats.read_bytes, 223);
+        assert_eq!(skipped_for_quota(), skipped_before + 1);
+        assert_eq!(small.memory_quota.in_use(), 0);
+
+        // Cancel after submission. Only the queued worker can release this body.
+        let large = new_codec(body.len());
+        let mut queued = Box::pin(large.decode(keyspace_id, None, deadline, body.clone()));
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(queued);
+        assert_eq!(large.memory_quota.in_use(), body.len());
+        release_tx.send(()).unwrap();
+        block_on(server_decode).unwrap();
+        let wait_start = Instant::now();
+        while large.memory_quota.in_use() != 0 {
+            assert!(wait_start.saturating_elapsed() < Duration::from_secs(10));
+            sleep(Duration::from_millis(10));
+        }
+
+        // With execution capacity available, both inline and offloaded decodes succeed.
+        for codec in [small.as_ref(), &large] {
+            let decoded = block_on(codec.decode(keyspace_id, None, deadline, body.clone()));
+            assert_eq!(decoded.unwrap().unwrap(), response);
+        }
+        assert_eq!(large.memory_quota.in_use(), 0);
+        assert_eq!(skipped_for_quota(), skipped_before + 2);
     }
 }

@@ -1464,7 +1464,7 @@ mod tests {
                 farmhash::fingerprint64(b"x"),
                 &mut value_buf,
             );
-            assert_eq!(value.get_value(), b"value");
+            assert_eq!(value.unwrap().get_value(), b"value");
             assert!(reader.is_empty());
             assert_eq!(
                 fs::read(&path).unwrap(),
@@ -1805,6 +1805,7 @@ mod tests {
                 ia_file1.mgr.clone(),
                 Some(&cached),
                 true,
+                0,
             )
             .unwrap();
             assert_eq!(reopened.segment_offsets, ia_file1.segment_offsets);
@@ -2519,7 +2520,8 @@ mod tests {
             )
             .unwrap();
         let meta_file = InMemFile::new(t.id(), meta_data);
-        let ia_file = IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true).unwrap();
+        let ia_file =
+            IaFile::open_for_sst(t.id(), Arc::new(meta_file), mgr, None, true, 0).unwrap();
         SsTable::new(
             Arc::new(ia_file),
             BlockCache::None,

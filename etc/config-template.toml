@@ -290,10 +290,10 @@
 ## read pool: "stream-recv" receives and decodes requests; "stream-send" encodes
 ## and sends responses. Task names are comma-separated, for example:
 ## "stream-recv,stream-send".
-## "heavy-codec" spawns encoding or decoding for messages exceeding
-## heavy-codec-threshold as separate RPC worker tasks and waits for the result,
-## independently of the stream selections.
-## The codec selection is checked for each message, including on existing streams.
+## "heavy-codec" runs large BatchCommands codecs and remote coprocessor
+## response decoding on the unified read pool, independently of stream placement.
+## BatchCommands streams created with "heavy-codec" disabled stay inline for
+## their lifetime. Other streams and remote responses check it per message.
 ## An empty string disables offloading. Whitespace around each name is ignored,
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
@@ -303,8 +303,9 @@
 ## keep both directions on the gRPC executor.
 # tasks = ""
 
-## Messages exceeding this protobuf size are offloaded with "heavy-codec";
-## other messages execute locally. The minimum allowed value is 1KiB.
+## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG and DB9
+## response decoding uses the received body length.
+## The minimum allowed value is 1KiB.
 ## This option can be updated online and applies to existing streams.
 # heavy-codec-threshold = "8MiB"
 
@@ -327,7 +328,7 @@
 ## This is separate from the global execution concurrency limit.
 ## The allowed range is 1 to 65535, inclusive.
 ## This option can be updated online and applies to existing streams.
-# heavy-codec-backlog-limit-per-keyspace = 64
+# heavy-codec-backlog-limit-per-keyspace = 16
 
 [storage]
 ## The path to RocksDB directory.
@@ -563,12 +564,28 @@
 # report-store-size-with-keyspace-name = false
 
 ## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
-## The cost grows with the number of keyspaces in the cluster. When false,
-## components that read keyspace config use their defaults. TiKV panics if PD
-## does not support `WatchKeyspaces`. Startup-only.
+## The cost grows with the number of keyspaces in the cluster. IA keyspace
+## isolation (`kvengine.ia.keyspace-isolation`) starts the watch even when this
+## is false. TiKV panics if PD does not support `WatchKeyspaces`. Startup-only.
 # watch-keyspace-config = false
 
 [kvengine]
+## Opt in to local-first compaction. The startup-only limit is capped by
+## rocksdb.max-background-jobs. Remote jobs that fall back locally keep their
+## original slot and can run alongside the configured number of local jobs.
+# num-local-compactors = 1
+
+## Additional KV data directories in file hash order, after storage.data-dir/db.
+## KVENGINE_EXTRA_DIRS overrides this list with comma-separated paths. An empty
+## value clears it. Paths and order are immutable after the first startup.
+## Requires external DFS and raftstore.capacity = 0. On Kubernetes, use a
+## separate volume for each directory, including storage.data-dir.
+# extra-dirs = []
+
+## Compress data blocks with LZ4 when flushing memtables to L0, including split
+## L0 files. Applies to new flushes after restart.
+# enable-l0-lz4-compression = false
+
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
@@ -579,8 +596,10 @@
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
-## Requires restart and a PD version supporting WatchGCStates. When enabled,
-## failures retry Watch without falling back to full polling or legacy GC.
+## Requires a restart and NextGen PD with incremental WatchGCStates support.
+## Enable only when every keyspace uses keyspace-level GC. PD publishes unified GC
+## updates under the null scope, so a cold store can keep using zero for a unified keyspace.
+## When enabled, failures retry Watch without falling back to full polling or legacy GC.
 ## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false
 
@@ -674,6 +693,16 @@
 ## It's recommanded to set it to 3/4 of `region-split-size`.
 # raft-log-gc-size-limit = "72MB"
 
+## NextGen publishes pending Raft logs when their estimated size exceeds this limit.
+## The default is the smaller of 1 GiB and one sixteenth of host memory.
+# raft-log-export-pending-size-limit = "1GB"
+
+## NextGen soft limit for uncompressed Raft entries per Region per export (0 < limit <= 512MiB).
+## The last entry may exceed the limit. A longer range triggers a fresh snapshot
+## when it shortens the range. If the remaining logs still exceed the limit,
+## the Region waits for a later export. Changes require a restart.
+# raft-log-export-region-size-limit = "256MB"
+
 ## Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
 ## GC them after ticks `raft_log_reserve_max_ticks` times.
 # raft_log_reserve_max_ticks = 6
@@ -736,6 +765,21 @@
 
 ## Maximum concurrent active-resolve tasks on this store.
 # concurrency = 4
+
+#[split]
+# enable-load-based-split = false
+# qps-threshold = 3000
+# split-balance-score = 0.8
+# split-contained-score = 0.5
+# detect-times = 10
+# sample-num = 20
+# sample-threshold = 100
+# byte-threshold = 31457280
+
+## CPU-based load splitting requires resource-metering.precision <= "1s".
+# grpc-thread-cpu-overload-threshold-ratio = 0.5
+# unified-read-pool-thread-cpu-overload-threshold-ratio = 0.4
+# region-cpu-overload-threshold-ratio = 0.25
 
 [coprocessor]
 ## When it is set to `true`, TiKV will try to split a Region with table prefix if that Region
@@ -1742,9 +1786,11 @@
 ## Enabling this will improve performance, but slightly increase the transaction failure rate
 # pipelined = true
 
-## Enable in-memory pessimistic lock, only effect when processing perssimistic transactions.
-## Enabling this will improve performance, but slightly increase the transaction failure rate.
-## It only takes effect when `pessimistic-txn.pipelined` is also set to true.
+## In-memory pessimistic locking only takes effect when `pessimistic-txn.pipelined` is true.
+## If omitted, enable automatically once the reported cluster version reaches 26.3.11.
+## Set false to explicitly disable it, or true to retain the historical 6.0.0 version gate.
+## Enabling this improves performance, but may slightly increase the transaction failure rate.
+## The following is an explicit override, not the default:
 # in-memory = false
 
 [gc]

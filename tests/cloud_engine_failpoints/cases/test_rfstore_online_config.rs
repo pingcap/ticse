@@ -23,7 +23,7 @@ use health_controller::HealthController;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
-use raftstore::coprocessor::CoprocessorHost;
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{ResourceController, TransferLeaderLimiter};
 use resource_metering::CollectorRegHandle;
 use rfstore::store::{
@@ -92,7 +92,8 @@ fn test_rfstore_online_config() {
         TxnFileLockResolveScheduler::new(txn_file_lock_resolve_scheduler);
     let txn_file_lock_resolve_limiter =
         TxnFileLockResolveLimiter::new(cfg.raft_store.txn_file_lock_active_resolve.concurrency);
-    let coprocessor_host = CoprocessorHost::default();
+    let mut coprocessor_host = CoprocessorHost::default();
+    let region_info = RegionInfoAccessor::new(&mut coprocessor_host);
     let cm = ConcurrencyManager::new(1.into());
     let importer = {
         let dir = dir.path().join("import-sst");
@@ -120,6 +121,8 @@ fn test_rfstore_online_config() {
             resource_controller,
             AutoSplitController::default(),
             CollectorRegHandle::new_for_test(),
+            Arc::default(),
+            region_info.clone(),
         )
         .unwrap();
 
@@ -147,7 +150,10 @@ fn test_rfstore_online_config() {
 
     for cfg in [
         ("raft_worker_max_batch_size", ConfigValue::Size(10240)),
-        ("io_worker_min_write_duration", ConfigValue::Duration(100)),
+        (
+            "io_worker_min_write_duration",
+            ConfigValue::Duration(std::time::Duration::from_millis(100)),
+        ),
     ] {
         update_config(&mut rfstore_cfg_mgr, cfg.0, cfg.1);
         recv_config_update(&raft_receiver, "raft worker");
@@ -179,6 +185,8 @@ fn test_rfstore_online_config() {
     }
     fail::remove("rfstore_raft_worker_update_cfg");
     fail::remove("rfstore_io_worker_update_cfg");
+    system.shutdown();
+    region_info.stop();
 }
 
 fn update_config(cfg_mgr: &mut RfstoreConfigManager, key: &str, val: ConfigValue) {
@@ -207,13 +215,17 @@ fn test_change_ticker_interval(
     let _ = notify_receiver.try_recv();
     notify_receiver.recv_timeout(tick_timeout).unwrap();
 
-    update_config(rfstore_cfg_mgr, cfg_name, ConfigValue::Duration(100000));
+    update_config(
+        rfstore_cfg_mgr,
+        cfg_name,
+        ConfigValue::Duration(std::time::Duration::from_millis(100000)),
+    );
     let _ = notify_receiver.recv_timeout(default_dur * 2);
     notify_receiver.recv_timeout(default_dur * 5).unwrap_err();
     update_config(
         rfstore_cfg_mgr,
         cfg_name,
-        ConfigValue::Duration(default_dur.as_millis() as u64),
+        ConfigValue::Duration(default_dur),
     );
     notify_receiver.recv_timeout(tick_timeout).unwrap();
     fail::remove(fp);

@@ -5,7 +5,6 @@ use tikv_util::{Either, box_err};
 use txn_types::{Key, TimeStamp, Write, WriteType};
 
 use crate::storage::{
-    Snapshot,
     mvcc::{
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result as MvccResult, SnapshotReader,
         metrics::{
@@ -20,9 +19,9 @@ use crate::storage::{
 };
 
 #[maybe_async::both]
-pub async fn commit<S: Snapshot>(
+pub async fn commit(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     commit_ts: TimeStamp,
 ) -> MvccResult<Option<ReleasedLock>> {

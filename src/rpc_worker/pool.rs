@@ -38,8 +38,7 @@ use crate::{
 /// Classifies RPC work for CPU admission and per-task metrics.
 ///
 /// Transport tasks and codec tasks have separate fairness classes. Codec
-/// dispatch accepts only `ServerDecode` and `ServerEncode`; the codec strategy
-/// decides whether a particular input actually needs worker execution.
+/// strategies decide which messages need worker execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpcTaskType {
     /// Receives an RPC stream and performs its inline decoding.
@@ -50,6 +49,8 @@ pub enum RpcTaskType {
     ServerDecode,
     /// Classifies server-side encoding submitted as a separate task.
     ServerEncode,
+    /// Decodes a response from a remote coprocessor worker.
+    RemoteCopDecode,
 }
 
 impl RpcTaskType {
@@ -60,6 +61,7 @@ impl RpcTaskType {
             Self::StreamSend => RpcTaskMetricType::StreamSend,
             Self::ServerDecode => RpcTaskMetricType::ServerDecode,
             Self::ServerEncode => RpcTaskMetricType::ServerEncode,
+            Self::RemoteCopDecode => RpcTaskMetricType::RemoteCopDecode,
         }
     }
 
@@ -67,13 +69,15 @@ impl RpcTaskType {
     fn fair_cpu_task_type(self) -> FairCpuTaskType {
         match self {
             Self::StreamRecv | Self::StreamSend => FairCpuTaskType::RpcBatchCommandsStream,
-            Self::ServerDecode | Self::ServerEncode => FairCpuTaskType::Codec,
+            Self::ServerDecode | Self::ServerEncode | Self::RemoteCopDecode => {
+                FairCpuTaskType::Codec
+            }
         }
     }
 
     #[inline]
     pub(super) fn is_codec_task_type(self) -> bool {
-        matches!(self, Self::ServerDecode | Self::ServerEncode)
+        self.metric_type().is_codec()
     }
 }
 

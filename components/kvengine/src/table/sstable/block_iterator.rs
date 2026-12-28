@@ -34,7 +34,6 @@ pub struct BlockIterator {
     /// Index of the current entry in the block.
     /// This is a 0-based index, meaning the first entry is at index 0.
     idx: i32,
-    err: Option<table::Error>,
 
     // current entry fields.
     diff_key_addr: LocalAddr,
@@ -56,7 +55,6 @@ impl fmt::Debug for BlockIterator {
             .field("num_entries", &self.num_entries)
             .field("b", &LogValue::value(&self.b))
             .field("idx", &self.idx)
-            .field("err", &self.err)
             .field("diff_key_addr", &self.diff_key_addr)
             .field("ver", &self.ver)
             .field("old_ver", &self.old_ver)
@@ -69,10 +67,33 @@ impl fmt::Debug for BlockIterator {
 }
 
 impl BlockIterator {
+    /// Check the block envelope before caching. Navigation uses the writer's
+    /// entry layout.
+    pub(super) fn validate_header(body: Bytes) -> table::Result<Bytes> {
+        use crate::table::Error::InvalidFileSize;
+
+        let mut data = body.as_ref();
+        if data.try_get_u32_le().ok() != Some(BLOCK_FORMAT_V1) {
+            return Err(table::Error::Other(
+                "invalid SST data block format".to_owned(),
+            ));
+        }
+        let count = data.try_get_u32_le().map_err(|_| InvalidFileSize)? as usize;
+        if count == 0 || count > data.len() / size_of::<u32>() {
+            return Err(InvalidFileSize);
+        }
+        let (offsets, mut payload) = data.split_at(count * size_of::<u32>());
+        let prefix_len = payload.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
+        let entries = payload.get(prefix_len..).ok_or(InvalidFileSize)?;
+        if LittleEndian::read_u32(offsets) != 0 || entries.is_empty() {
+            return Err(InvalidFileSize);
+        }
+        Ok(body)
+    }
+
     /// Takes ownership of a loaded block without copying its backing bytes.
     pub(super) fn set_block(&mut self, block: DataBlockHandle) -> table::Result<()> {
         self.b = block.into_block_v1()?;
-        self.err = None;
         self.idx = 0;
         self.reset_current_entry();
         self.load_entries();
@@ -97,16 +118,12 @@ impl BlockIterator {
         self.b.clear();
     }
 
-    pub(super) fn error(&self) -> &Option<table::Error> {
-        &self.err
+    pub(super) fn valid(&self) -> bool {
+        self.is_loaded() && (self.idx as usize) < self.num_entries
     }
 
     pub(super) fn has_next(&self) -> bool {
         self.is_loaded() && self.idx + 1 < self.num_entries() as i32
-    }
-
-    pub(super) fn has_prev(&self) -> bool {
-        self.is_loaded() && self.idx > 0
     }
 
     pub(super) fn copy_key_into(&self, key: &mut BytesMut) {
@@ -241,13 +258,11 @@ impl BlockIterator {
         LocalAddr::new(start, addr.end)
     }
 
-    pub(super) fn set_idx(&mut self, i: i32) {
+    fn set_idx(&mut self, i: i32) {
         self.idx = i;
-        if i >= self.num_entries() as i32 || i < 0 {
-            self.err = Some(table::Error::Eof);
+        if !self.valid() {
             return;
         }
-        self.err = None;
         let cur_entry_addr = self.get_entry_addr(i as usize);
         let entry_data = cur_entry_addr.get(self.b.chunk());
 
@@ -316,8 +331,24 @@ mod tests {
     }
 
     #[test]
+    fn test_sst_block_rejects_invalid_header() {
+        let valid = create_test_block_data(2);
+        BlockIterator::validate_header(valid.clone()).unwrap();
+        for end in 0..12 {
+            BlockIterator::validate_header(valid.slice(..end)).unwrap_err();
+        }
+        let mut data = valid.to_vec();
+        LittleEndian::write_u32(&mut data[8..], u32::MAX);
+        assert!(matches!(
+            BlockIterator::validate_header(data.into()),
+            Err(table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
     fn test_block_iterator_set_block() {
         let mut iterator = BlockIterator::default();
+        assert!(!iterator.valid());
         let block_data = create_test_block_data(2); // Create block data with 2 entries
         iterator
             .set_block(DataBlockHandle::from_cache_item(CacheItem::from_raw_block(
@@ -326,9 +357,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(iterator.b, block_data);
-        assert!(iterator.err.is_none());
+        assert!(iterator.valid());
         assert_eq!(iterator.idx, 0);
         assert_eq!(iterator.num_entries, 2);
+        iterator.clear();
+        assert!(!iterator.valid());
     }
 
     #[test]
@@ -388,7 +421,7 @@ mod tests {
 
         iterator.next();
         assert_eq!(iterator.idx, 3); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+        assert!(!iterator.valid());
     }
 
     #[test]
@@ -411,7 +444,7 @@ mod tests {
 
         iterator.prev();
         assert_eq!(iterator.idx, -1); // Should be out of bounds
-        assert!(iterator.err.is_some()); // Should set an error
+        assert!(!iterator.valid());
     }
 
     #[test]

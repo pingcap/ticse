@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{convert::TryInto, ops::Range, sync::Arc};
 
 use aligned_vec::{AVec, avec};
 use bytes::{Buf, BufMut};
@@ -27,20 +27,23 @@ use tipb::ColumnInfo;
 use crate::{
     metrics::{ENGINE_COLUMNAR_FILE_CACHE_HIT, ENGINE_COLUMNAR_FILE_CACHE_MISS},
     table::{
-        BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION, SnapVersion,
+        BoundedDataSet, DataBound, Error, InnerKey, LZ4_COMPRESSION, SnapVersion,
         columnar::{
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
             builder::{
                 ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-                PROP_KEY_ORIGIN_FID, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
+                PROP_KEY_ORIGIN_FID, PROP_KEY_ROW_COUNTS, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+                TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
         },
         file::File,
-        parse_prop_data,
         schema_file::Schema,
         search,
-        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+        sstable::{
+            L0Table, PROP_KEY_ENCRYPTION_VER, parse_prop_data, parse_u32_property,
+            parse_u64_property,
+        },
     },
 };
 
@@ -113,22 +116,42 @@ pub struct ColumnarFileFooter {
     pub magic: u32,
 }
 
+fn take_bytes<'a>(buf: &mut &'a [u8], len: usize) -> crate::table::Result<&'a [u8]> {
+    buf.split_off(..len).ok_or(Error::InvalidFileSize)
+}
+
+fn take_section<'a>(buf: &mut &'a [u8]) -> crate::table::Result<&'a [u8]> {
+    let len = buf.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+    take_bytes(buf, len as usize)
+}
+
 impl ColumnarFileFooter {
-    pub fn parse(mut buf: &[u8]) -> Self {
+    pub fn parse(mut buf: &[u8]) -> crate::table::Result<Self> {
+        if buf.len() != Self::compute_size() {
+            return Err(Error::InvalidFileSize);
+        }
         let number_tables = buf.get_u32_le();
         let properties_size = buf.get_u32_le();
         let compression_type = buf.get_u8();
         let checksum_type = buf.get_u8();
         let format_version = buf.get_u16_le();
         let magic = buf.get_u32_le();
-        Self {
+        if magic != COLUMNAR_MAGIC {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if format_version != 1 {
+            return Err(Error::Other(format!(
+                "unknown columnar file format {format_version}"
+            )));
+        }
+        Ok(Self {
             number_tables,
             properties_size,
             compression_type,
             checksum_type,
             format_version,
             magic,
-        }
+        })
     }
 
     pub fn write_to(&self, buf: &mut Vec<u8>) {
@@ -183,34 +206,59 @@ pub(crate) struct TableMeta {
 }
 
 impl TableMeta {
-    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Self {
+    pub(crate) fn parse(
+        table_id: i64,
+        pack_range: Range<u32>,
+        mut buf: &[u8],
+    ) -> crate::table::Result<Self> {
         let mut size = buf.len();
-        let num_cols = buf.get_u32_le();
-        let (handle_column, remained) = ColumnMeta::parse(buf);
-        buf = remained;
-        let (version_column, remained) = ColumnMeta::parse(buf);
-        buf = remained;
+        let num_cols = buf.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+        if num_cols < 3 {
+            return Err(Error::InvalidFileSize);
+        }
+        // The writer appends the columns in metadata order, without gaps.
+        let mut next_pack = pack_range.start;
+        let mut read_column = || -> crate::table::Result<ColumnMeta> {
+            let (column, rest) = ColumnMeta::parse(buf)?;
+            if column.pack_offsets.get(0).0 != next_pack {
+                return Err(Error::InvalidFileSize);
+            }
+            next_pack = column.pack_offsets.end_offset().0;
+            buf = rest;
+            Ok(column)
+        };
+        let handle_column = read_column()?;
+        let version_column = read_column()?;
+        if version_column.pack_offsets.row_offsets != handle_column.pack_offsets.row_offsets {
+            return Err(Error::InvalidFileSize);
+        }
         let mut columns = HashMap::default();
-        let mut pk_col_ids = vec![];
         for _ in 0..(num_cols - 3) {
-            let (col, remained) = ColumnMeta::parse(buf);
-            buf = remained;
-            if get_primary_key(&col.col_info) {
-                pk_col_ids.push(col.col_info.get_column_id());
+            let col = read_column()?;
+            // Rough filters address fixed-width packs by the handle pack index.
+            // Variable-width columns split by byte size and share only the row total.
+            let aligned = if col.fixed_size == 0 {
+                col.rows() == handle_column.rows()
+            } else {
+                col.pack_offsets.row_offsets == handle_column.pack_offsets.row_offsets
+            };
+            if !aligned {
+                return Err(Error::InvalidFileSize);
             }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
+        if next_pack != pack_range.end {
+            return Err(Error::InvalidFileSize);
+        }
         let mut uncompressed_buf = avec![];
-        let compressed_handle_len = buf.get_u32_le() as usize;
-        let compressed_handle_idx_buf = &buf[..compressed_handle_len];
-        buf = &buf[compressed_handle_len..];
+        let compressed_handle_idx_buf = take_section(&mut buf)?;
         let handle_col_id = handle_column.col_info.get_column_id() as i32;
         let mut handle_index_buf = ColumnBuffer::new(
             handle_col_id,
             handle_column.fixed_size,
             handle_column.nullable,
         );
-        decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf);
+        decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf)?;
         // refine the size
         let column_meta_mem_size = std::mem::size_of::<ColumnMeta>();
         let self_mem_size = std::mem::size_of::<TableMeta>();
@@ -218,24 +266,29 @@ impl TableMeta {
         size += self_mem_size;
         size += uncompressed_buf.len();
         size -= compressed_handle_idx_buf.len();
-        handle_index_buf.parse(&uncompressed_buf);
+        let trailing = handle_index_buf.parse(&uncompressed_buf, None)?;
+        let packs = handle_column.pack_offsets.num_packs();
+        if !trailing.is_empty()
+            || packs == 0
+            || !(packs..=packs + 1).contains(&handle_index_buf.length())
+        {
+            return Err(Error::InvalidFileSize);
+        }
         let handle_index = HandleIndex::new(handle_index_buf);
-        let table_props_len = buf.get_u32_le() as usize;
-        let properties = &buf[..table_props_len];
+        let properties = take_section(&mut buf)?;
         let mut prop_remain = properties;
         let mut max_version = None;
         let mut pack_mvcc_stats = None;
         while !prop_remain.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_remain);
+            let (key, val, remain) = parse_prop_data(prop_remain)?;
             if key == PROP_KEY_MAX_VERSION {
-                let mut val = val;
-                max_version = Some(val.get_u64_le());
+                max_version = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_PACK_MVCC_STATS {
                 pack_mvcc_stats = PackMvccStats::parse(val, handle_column.pack_offsets.num_packs());
             }
             prop_remain = remain;
         }
-        Self {
+        Ok(Self {
             table_id,
             size: size as u64,
             handle_index,
@@ -244,7 +297,7 @@ impl TableMeta {
             columns,
             max_version,
             pack_mvcc_stats,
-        }
+        })
     }
 
     pub fn get_last_handle(&self) -> &[u8] {
@@ -359,15 +412,31 @@ impl MinMaxIndex {
         self.has_value_marks[pack_idx] == 1
     }
 
-    pub(crate) fn parse(&mut self, mut buf: &[u8]) {
+    pub(crate) fn parse(&mut self, mut buf: &[u8]) -> crate::table::Result<()> {
         self.min_max.reset();
-        buf = self.min_max.parse(buf);
+        buf = self.min_max.parse(buf, None)?;
         let length = self.min_max.length() / 2;
+        if !self.min_max.length().is_multiple_of(2) || buf.len() < length * 2 {
+            return Err(Error::InvalidFileSize);
+        }
+        let (legacy_nulls, marks) = buf.split_at(buf.len() - length * 2);
+        let (has_null, has_value) = marks.split_at(length);
+        // Legacy push_null wrote 1 even for NOT NULL columns, adding two 1s per
+        // pack without bounds before the trailing mark arrays.
+        if !legacy_nulls.is_empty() {
+            let missing_bounds = has_value.iter().filter(|&&m| m == 0).count() * 2;
+            if self.min_max.nullable
+                || legacy_nulls.len() != missing_bounds
+                || legacy_nulls.iter().any(|&m| m != 1)
+            {
+                return Err(Error::InvalidFileSize);
+            }
+        }
         self.has_null_marks.clear();
-        self.has_null_marks.extend_from_slice(&buf[..length]);
-        buf = &buf[length..];
+        self.has_null_marks.extend_from_slice(has_null);
         self.has_value_marks.clear();
-        self.has_value_marks.extend_from_slice(&buf[..length]);
+        self.has_value_marks.extend_from_slice(has_value);
+        Ok(())
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -609,31 +678,34 @@ impl ColumnMeta {
         }
     }
 
-    pub(crate) fn parse(mut buf: &[u8]) -> (Self, &[u8]) {
-        let pack_offsets = PackOffsets::parse(buf).unwrap();
+    pub(crate) fn parse(mut buf: &[u8]) -> crate::table::Result<(Self, &[u8])> {
+        let pack_offsets = PackOffsets::parse(buf).ok_or(Error::InvalidFileSize)?;
         buf = &buf[pack_offsets.compute_size()..];
-        let col_info_len = buf.get_u32_le() as usize;
-        let col_info_buf = &buf[..col_info_len];
+        let col_info_buf = take_section(&mut buf)?;
         let mut col_info = ColumnInfo::new();
-        col_info.merge_from_bytes(col_info_buf).unwrap();
-        buf = &buf[col_info_len..];
+        col_info
+            .merge_from_bytes(col_info_buf)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        FieldTypeTp::from_i32(col_info.get_tp())
+            .ok_or_else(|| Error::Other(format!("unknown column type {}", col_info.get_tp())))?;
         let col_id = col_info.get_column_id() as i32;
         let fixed_size = get_fixed_size(&col_info);
         let nullable = get_nullable(&col_info);
-        let min_max_idx_len = buf.get_u32_le() as usize;
-        let min_max_opt = if min_max_idx_len > 0 {
-            let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
-            buf = &buf[min_max_idx_len..];
+        let compressed_min_max_idx_buf = take_section(&mut buf)?;
+        let min_max_opt = if !compressed_min_max_idx_buf.is_empty() {
             let mut uncompressed_min_max_buf = avec![];
-            decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
+            decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf)?;
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
-            min_max.parse(&uncompressed_min_max_buf);
+            min_max.parse(&uncompressed_min_max_buf)?;
+            if min_max.has_value_marks.len() != pack_offsets.num_packs() {
+                return Err(Error::InvalidFileSize);
+            }
             Some(min_max)
         } else {
             None
         };
-        buf = &buf[4..]; // column props, currently not used.
-        (
+        take_section(&mut buf)?; // Reserved column properties.
+        Ok((
             Self {
                 col_info,
                 fixed_size,
@@ -643,7 +715,7 @@ impl ColumnMeta {
                 compressed_min_max_pack: vec![],
             },
             buf,
-        )
+        ))
     }
 
     // num_packs(4) | pack_offsets | num_old_packs(4) | old_pack_offsets |
@@ -702,8 +774,8 @@ impl Default for PackOffsets {
 
 impl PackOffsets {
     pub fn parse(mut buf: &[u8]) -> Option<Self> {
-        let offsets_len = buf.get_u32_le() as usize;
-        if offsets_len == 0 {
+        let offsets_len = buf.try_get_u32_le().ok()? as usize;
+        if offsets_len == 0 || offsets_len > buf.len() / 8 {
             return None;
         }
         let mut offsets = Vec::with_capacity(offsets_len);
@@ -713,6 +785,9 @@ impl PackOffsets {
         }
         for _ in 0..offsets_len {
             row_offsets.push(buf.get_u32_le());
+        }
+        if !offsets.is_sorted() || !row_offsets.is_sorted() || row_offsets[0] != 0 {
+            return None;
         }
         Some(Self {
             offsets,
@@ -801,41 +876,52 @@ impl ColumnarFile {
 
         let file_len = file.size();
         let footer_len = ColumnarFileFooter::compute_size();
-        let footer_offset = file_len - footer_len as u64;
+        let footer_offset = file_len
+            .checked_sub(footer_len as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let footer_data = file.read_footer(footer_len)?;
-        let footer = ColumnarFileFooter::parse(&footer_data);
+        let footer = ColumnarFileFooter::parse(&footer_data)?;
 
         let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
-        let table_offsets_offset = footer_offset - table_offsets_size;
+        let table_offsets_offset = footer_offset
+            .checked_sub(table_offsets_size)
+            .ok_or(Error::InvalidFileSize)?;
         let buf = file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
-        let table_offsets = TableOffsets::parse(&buf, footer.number_tables);
+        let table_offsets = TableOffsets::parse(&buf, footer.number_tables)?;
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
         let mut max_version = 0;
+        let mut row_counts = None;
         let mut snap_version = None;
         let mut encryption_ver = 0;
         let mut origin_fid = None;
         let mut estimated_kv_size = 0;
-        let property_offset = table_offsets_offset - footer.properties_size as u64;
+        let property_offset = table_offsets_offset
+            .checked_sub(footer.properties_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let property_buf =
             file.read_table_meta(property_offset, footer.properties_size as usize)?;
         let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
-            let (key, mut val, remain) = parse_prop_data(prop_remain);
+            let (key, val, remain) = parse_prop_data(prop_remain)?;
             if key == PROP_KEY_SMALLEST {
                 smallest_key = val.to_vec();
             } else if key == PROP_KEY_BIGGEST {
                 biggest_key = val.to_vec();
             } else if key == PROP_KEY_MAX_VERSION {
-                max_version = val.get_u64_le();
+                max_version = parse_u64_property(val)?;
+            } else if key == PROP_KEY_ROW_COUNTS && val.len() == 16 {
+                let rows = parse_u64_property(&val[..8])?;
+                let reclaimable = parse_u64_property(&val[8..])?;
+                row_counts = (reclaimable <= rows).then_some((rows, reclaimable));
             } else if key == PROP_KEY_SNAP_VERSION {
-                snap_version = Some(val.get_u64_le().into());
+                snap_version = Some(parse_u64_property(val)?.into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = val.get_u32_le();
+                encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_ORIGIN_FID {
-                origin_fid = Some(val.get_u64_le());
+                origin_fid = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ESTIMATED_KV_SIZE {
-                estimated_kv_size = val.get_u64_le() as usize;
+                estimated_kv_size = parse_u64_property(val)? as usize;
             }
             prop_remain = remain;
         }
@@ -843,9 +929,19 @@ impl ColumnarFile {
         let index_offset = table_offsets.index_offset();
         for i in 0..footer.number_tables as usize {
             let (idx_start, idx_end) = table_offsets.get_index_range(i);
-            let off = (index_offset + idx_start) as u64;
+            if u64::from(index_offset) + u64::from(idx_end) > property_offset {
+                return Err(Error::InvalidFileSize);
+            }
+            let off = u64::from(index_offset) + u64::from(idx_start);
             let len = (idx_end - idx_start) as usize;
-            tables.insert(table_offsets.table_ids[i], (off, len));
+            tables.insert(
+                table_offsets.table_ids[i],
+                TableLocation {
+                    meta_offset: off,
+                    meta_len: len,
+                    packs: table_offsets.pack_range(i),
+                },
+            );
         }
 
         let file_id = file.id();
@@ -855,6 +951,7 @@ impl ColumnarFile {
                 smallest_key,
                 biggest_key,
                 max_version,
+                row_counts,
                 snap_version,
                 tables,
                 columnar_meta_cache,
@@ -870,6 +967,7 @@ impl ColumnarFile {
         Ok(columnar_file)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_table(&self, table_id: i64) -> Arc<TableMeta> {
         self.try_get_table(table_id).unwrap()
     }
@@ -878,9 +976,12 @@ impl ColumnarFile {
         self.core
             .columnar_meta_cache
             .try_get_with(self.id(), table_id, || {
-                let (off, len) = self.core.tables.get(&table_id).cloned().unwrap();
-                let buf = self.core.file.read_table_meta(off, len)?;
-                let table_meta = TableMeta::parse(table_id, &buf);
+                let location = self.core.tables.get(&table_id).ok_or(Error::NotFound)?;
+                let buf = self
+                    .core
+                    .file
+                    .read_table_meta(location.meta_offset, location.meta_len)?;
+                let table_meta = TableMeta::parse(table_id, location.packs.clone(), &buf)?;
                 Ok(Arc::new(table_meta))
             })
     }
@@ -893,12 +994,12 @@ impl ColumnarFile {
         self.core.tables.contains_key(&table_id)
     }
 
-    pub fn get_table_last_handle(&self, table_id: i64) -> Option<Vec<u8>> {
+    pub fn get_table_last_handle(&self, table_id: i64) -> crate::table::Result<Option<Vec<u8>>> {
         if !self.has_table(table_id) {
-            return None;
+            return Ok(None);
         }
-        let table_meta = self.get_table(table_id);
-        Some(table_meta.get_last_handle().to_vec())
+        let table_meta = self.try_get_table(table_id)?;
+        Ok(Some(table_meta.get_last_handle().to_vec()))
     }
 
     pub fn get_file(&self) -> Arc<dyn File> {
@@ -969,6 +1070,12 @@ impl ColumnarFile {
         self.core.max_version
     }
 
+    /// Physical rows and reclaimable rows (old MVCC versions plus
+    /// latest-version delete markers), absent on older files.
+    pub(crate) fn row_counts(&self) -> Option<(u64, u64)> {
+        self.core.row_counts
+    }
+
     pub fn get_snap_version(&self) -> Option<SnapVersion> {
         self.core.snap_version
     }
@@ -1005,13 +1112,13 @@ impl ColumnarFile {
     }
 
     /// Sum of handle column rows across all tables in this columnar file.
-    pub fn estimated_rows(&self) -> usize {
+    pub fn estimated_rows(&self) -> crate::table::Result<usize> {
         self.core
             .tables
             .keys()
             .map(|id| {
-                let table = self.get_table(*id);
-                table.handle_column.rows()
+                let table = self.try_get_table(*id)?;
+                Ok(table.handle_column.rows())
             })
             .sum()
     }
@@ -1035,14 +1142,20 @@ impl BoundedDataSet for ColumnarFile {
     }
 }
 
+struct TableLocation {
+    meta_offset: u64,
+    meta_len: usize,
+    packs: Range<u32>,
+}
+
 struct ColumnarFileCore {
     file: Arc<dyn File>,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
     max_version: u64,
+    row_counts: Option<(u64, u64)>,
     snap_version: Option<SnapVersion>,
-    // table_id -> (table_meta_off, table_meta_len)
-    tables: HashMap<i64, (u64, usize)>,
+    tables: HashMap<i64, TableLocation>,
     columnar_meta_cache: ColumnarMetaCache,
     encryption_ver: u32,
     origin_fid: Option<u64>,
@@ -1634,31 +1747,45 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
-        self.kind = ColumnBufferKind::Materialized;
-        let _pack_format = uncompressed_pack.get_u16();
-        let _encoding_type = uncompressed_pack.get_u16();
-        let length = uncompressed_pack.get_u32_le() as usize;
-        let data_end_offset = if self.fixed_size == 0 {
-            self.offsets.truncate(0);
-            let offsets_end_idx = (length + 1) * 4;
-            let offsets = bytemuck::cast_slice(&uncompressed_pack[..offsets_end_idx]);
-            self.offsets.extend_from_slice(offsets);
-            uncompressed_pack = &uncompressed_pack[offsets_end_idx..];
-            self.offsets.last().copied().unwrap() as usize
-        } else {
-            length * self.fixed_size
-        };
-        self.data_buf.truncate(0);
-        self.data_buf
-            .extend_from_slice(&uncompressed_pack[..data_end_offset]);
-        uncompressed_pack = &uncompressed_pack[data_end_offset..];
-        if self.nullable {
-            self.nulls.truncate(0);
-            self.nulls.extend_from_slice(&uncompressed_pack[..length]);
-            uncompressed_pack = &uncompressed_pack[length..]
+    /// A data pack holds exactly the indexed row count. Metadata buffers can be
+    /// followed by additional fields, returned to their caller as a suffix.
+    pub(crate) fn parse<'a>(
+        &mut self,
+        mut buf: &'a [u8],
+        pack_rows: Option<usize>,
+    ) -> crate::table::Result<&'a [u8]> {
+        let mut header = take_bytes(&mut buf, 8)?;
+        if header.get_u16_le() != PACK_FORMAT || header.get_u16_le() != ENCODING_TYPE_NONE {
+            return Err(Error::Other("unsupported columnar pack encoding".into()));
         }
-        uncompressed_pack
+        let rows = header.get_u32_le() as usize;
+        let offsets = if self.fixed_size == 0 {
+            take_bytes(&mut buf, (rows + 1) * 4)?
+        } else {
+            &[]
+        };
+        let data_len = if offsets.is_empty() {
+            rows.checked_mul(self.fixed_size)
+                .ok_or(Error::InvalidFileSize)?
+        } else {
+            (&offsets[rows * 4..]).get_u32_le() as usize
+        };
+        let data = take_bytes(&mut buf, data_len)?;
+        let nulls = take_bytes(&mut buf, if self.nullable { rows } else { 0 })?;
+        if pack_rows.is_some_and(|expected| rows != expected || !buf.is_empty()) {
+            return Err(Error::InvalidFileSize);
+        }
+
+        if !offsets.is_empty() {
+            self.offsets.resize(rows + 1, 0);
+            bytemuck::cast_slice_mut(&mut self.offsets).copy_from_slice(offsets);
+        }
+        self.data_buf.clear();
+        self.data_buf.extend_from_slice(data);
+        self.nulls.clear();
+        self.nulls.extend_from_slice(nulls);
+        self.kind = ColumnBufferKind::Materialized;
+        Ok(buf)
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -2291,24 +2418,32 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
-    let check_sum_offset = compressed_pack.len() - 4;
-    let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
-    compressed_pack = &compressed_pack[..check_sum_offset];
-    if crc32fast::hash(compressed_pack) != checksum {
-        panic!("checksum mismatch");
+pub(crate) fn decompress_pack(pack: &[u8], out_buf: &mut AVec<u8>) -> crate::table::Result<()> {
+    let checksum_off = pack.len().checked_sub(4).ok_or(Error::InvalidFileSize)?;
+    let (body, mut checksum) = pack.split_at(checksum_off);
+    if crc32fast::hash(body) != checksum.get_u32_le() {
+        return Err(Error::InvalidChecksum("columnar pack".into()));
     }
-    let last_offset = compressed_pack.len() - 1;
-    let compression_type = compressed_pack[last_offset];
-    compressed_pack = &compressed_pack[..last_offset];
-    if compression_type == LZ4_COMPRESSION {
-        let decompressed_len = compressed_pack.get_u32_le() as usize;
-        out_buf.resize(decompressed_len, 0);
-        lz4::block::decompress_to_buffer(compressed_pack, Some(decompressed_len as i32), out_buf)
-            .unwrap();
-    } else {
-        panic!("unsupported compression type");
+    let (&compression, mut payload) = body.split_last().ok_or(Error::InvalidFileSize)?;
+    if compression != LZ4_COMPRESSION {
+        return Err(Error::Other(format!(
+            "unknown columnar compression {compression}"
+        )));
     }
+    let len = payload
+        .try_get_i32_le()
+        .map_err(|_| Error::InvalidFileSize)?;
+    // Each LZ4 match-length byte represents at most 255 output bytes.
+    if len < 0 || len as usize > payload.len().saturating_mul(255) {
+        return Err(Error::InvalidFileSize);
+    }
+    out_buf.resize(len as usize, 0);
+    let written = lz4::block::decompress_to_buffer(payload, Some(len), out_buf)
+        .map_err(|e| Error::Other(format!("invalid columnar LZ4 pack: {e}")))?;
+    if written != out_buf.len() {
+        return Err(Error::InvalidFileSize);
+    }
+    Ok(())
 }
 
 pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8>) -> Vec<u8> {
@@ -2671,6 +2806,29 @@ mod test_serialize_for_tiflash {
     use super::{ColumnBuffer, ColumnBufferKind, HANDLE_COL_ID, PackOffsets, VERSION_COL_ID};
 
     #[test]
+    fn test_columnar_pack_rejects_corruption() {
+        let mut compressed = super::compress_pack(b"column values", &mut Vec::new());
+        let mut decoded = aligned_vec::avec![];
+        super::decompress_pack(&compressed, &mut decoded).unwrap();
+        assert_eq!(&decoded[..], b"column values");
+        compressed[0] ^= 1;
+        assert!(matches!(
+            super::decompress_pack(&compressed, &mut decoded),
+            Err(super::Error::InvalidChecksum(_))
+        ));
+        super::decompress_pack(&[], &mut decoded).unwrap_err();
+
+        let checksum_offset = compressed.len() - 4;
+        let (body, checksum) = compressed.split_at_mut(checksum_offset);
+        body[..4].copy_from_slice(&14u32.to_le_bytes());
+        checksum.copy_from_slice(&crc32fast::hash(body).to_le_bytes());
+        assert!(matches!(
+            super::decompress_pack(&compressed, &mut decoded),
+            Err(super::Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
     fn test_append_const_value_for_int_handle_zero() {
         let mut col = ColumnBuffer::new(HANDLE_COL_ID, 8, false);
         col.append_const_value(&0_i64.to_le_bytes(), false, 4);
@@ -2835,5 +2993,144 @@ mod test_serialize_for_tiflash {
         assert_eq!(offsets.find_pack_idx(7), Some(2));
         assert_eq!(offsets.find_pack_idx(9), Some(2));
         assert_eq!(offsets.find_pack_idx(10), None);
+    }
+
+    #[test]
+    fn test_legacy_min_max_parse() {
+        use tipb::ColumnInfo;
+
+        use super::{ColumnMeta, Error, FieldTypeFlag, MinMaxIndex, compress_pack};
+
+        // Exact NOT NULL DECIMAL MinMax bytes emitted by legacy push_null (f7aee16b0b).
+        const LEGACY_DECIMAL: &[u8] = &[
+            1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0,
+        ];
+        let encode = |fixed, nullable, bounds: &[Option<(i64, i64)>], legacy| {
+            let mut idx = MinMaxIndex::new(1, fixed, nullable);
+            for b in bounds {
+                idx.push_has_null(nullable && b.is_none());
+                if let Some((min, max)) = b {
+                    idx.push_value(&min.to_le_bytes());
+                    idx.push_value(&max.to_le_bytes());
+                } else {
+                    idx.push_null();
+                    idx.push_null();
+                }
+                idx.push_has_value(b.is_some());
+            }
+            let mut buf = Vec::new();
+            idx.write_to(&mut buf);
+            if legacy && !nullable {
+                let extra = bounds.iter().filter(|b| b.is_none()).count() * 2;
+                let pos = buf.len() - bounds.len() * 2;
+                buf.splice(pos..pos, std::iter::repeat_n(1u8, extra));
+            }
+            buf
+        };
+        let expect_err = |fixed, nullable, raw: &[u8]| {
+            assert!(matches!(
+                MinMaxIndex::new(1, fixed, nullable).parse(raw),
+                Err(Error::InvalidFileSize)
+            ));
+        };
+
+        // The exact legacy DECIMAL fixture and current layout both round-trip
+        // through compressed ColumnMeta with checksum and pack-count checks.
+        assert_eq!(encode(0, false, &[None], true), LEGACY_DECIMAL);
+        let mut col_info = ColumnInfo::new();
+        col_info.set_column_id(1);
+        col_info.set_tp(FieldTypeTp::NewDecimal as i32);
+        col_info.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+        let encode_col_meta = |compressed_min_max_pack| {
+            let mut meta = ColumnMeta::new(col_info.clone(), false);
+            meta.pack_offsets.push(16, 2);
+            meta.compressed_min_max_pack = compressed_min_max_pack;
+            let mut buf = Vec::new();
+            meta.write_to(&mut buf);
+            buf
+        };
+        let parse_col_meta = |raw: &[u8]| {
+            let buf = encode_col_meta(compress_pack(raw, &mut Vec::new()));
+            ColumnMeta::parse(&buf).map(|(m, rest)| {
+                assert!(rest.is_empty());
+                m.min_max.unwrap()
+            })
+        };
+        for raw in [LEGACY_DECIMAL, &encode(0, false, &[None], false)] {
+            let mm = parse_col_meta(raw).unwrap();
+            assert_eq!((mm.has_null_marks, mm.has_value_marks), (vec![0], vec![0]));
+        }
+        assert!(matches!(
+            parse_col_meta(&encode(0, false, &[None, None], true)),
+            Err(Error::InvalidFileSize)
+        ));
+        let mut corrupted = compress_pack(LEGACY_DECIMAL, &mut Vec::new());
+        corrupted[0] ^= 1;
+        assert!(matches!(
+            ColumnMeta::parse(&encode_col_meta(corrupted)),
+            Err(Error::InvalidChecksum(_))
+        ));
+
+        // Multi-pack DECIMAL and mixed numeric bounds retain marks and pruning
+        // across legacy, current NOT NULL, and nullable layouts.
+        for (fixed, bounds) in [
+            (0, [None, None, None]),
+            (8, [None, Some((10, 20)), None]),
+            (8, [Some((1, 2)), None, Some((30, 40))]),
+        ] {
+            for (nullable, legacy) in [(false, true), (false, false), (true, false)] {
+                let mut idx = MinMaxIndex::new(1, fixed, nullable);
+                idx.parse(&encode(fixed, nullable, &bounds, legacy))
+                    .unwrap();
+                let exp_null: Vec<u8> = bounds
+                    .iter()
+                    .map(|b| (nullable && b.is_none()) as u8)
+                    .collect();
+                let exp_val: Vec<u8> = bounds.iter().map(|b| b.is_some() as u8).collect();
+                assert_eq!(
+                    (&idx.has_null_marks, &idx.has_value_marks),
+                    (&exp_null, &exp_val)
+                );
+                if fixed == 8 {
+                    for (p, b) in bounds.iter().enumerate() {
+                        assert_eq!(
+                            idx.check_less(p, &25i64.to_le_bytes(), FieldTypeTp::LongLong, false),
+                            b.is_some_and(|(min, _)| min < 25)
+                        );
+                    }
+                }
+            }
+        }
+
+        // Reject incomplete bounds or marks, odd bound counts, and malformed
+        // legacy maps. Nullable buffers already contain their full null map.
+        for fixed in [0, 8] {
+            let current = encode(fixed, false, &[None], false);
+            let bounds_end = current.len() - 2;
+            for len in [0, 7, bounds_end - 1, bounds_end, bounds_end + 1] {
+                expect_err(fixed, false, &current[..len]);
+            }
+            let mut odd = MinMaxIndex::new(1, fixed, false);
+            odd.push_null();
+            odd.push_has_null(false);
+            odd.push_has_value(false);
+            let mut raw = Vec::new();
+            odd.write_to(&mut raw);
+            expect_err(fixed, false, &raw);
+
+            for extra in [&[1][..], &[1, 1, 1], &[0, 1], &[1, 2]] {
+                let mut raw = current.clone();
+                raw.splice(bounds_end..bounds_end, extra.iter().copied());
+                expect_err(fixed, false, &raw);
+            }
+
+            let mut raw = encode(fixed, true, &[None], false);
+            let marks_start = raw.len() - 2;
+            raw.splice(marks_start..marks_start, [1, 1]);
+            expect_err(fixed, true, &raw);
+        }
+        let mut raw = encode(8, false, &[Some((10, 11)), None], true);
+        *raw.last_mut().unwrap() = 1;
+        expect_err(8, false, &raw);
     }
 }

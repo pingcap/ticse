@@ -569,6 +569,11 @@ Keyspace fairness and admission:
   interval since the later of the previous pop and current enqueue, task-slice
   CPU duration after every poll, plus a periodically refreshed gauge for the
   current number of keyspace groups.
+- Read and foreground scheduler pools publish `tikv_yatp_pool_keyspace_last_active_ts`
+  during metrics maintenance, converting each keyspace's last recorded activity
+  to Unix seconds. The gauge expires with the other keyspace series. Shared
+  Resource Diagnosis uses it to map keyspace names to IDs. The pool-level
+  `tikv_yatp_pool_keyspace_last_maintain_ts` records the last completed pass.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -653,6 +658,9 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
+For HTTP DAG and DB9 offload, TiKV decodes large worker responses with the
+RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
+
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
 serialization observed data absent from that snapshot. The origin
@@ -675,6 +683,11 @@ Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
+
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
 
 Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
 route, and only the worker merges. For a full-sampling request that asks for
@@ -1029,13 +1042,14 @@ interpreted or written as destination PD state. Compatibility identity fields
 are views of the same source identity and must remain consistent with it.
 
 Online packed backup instead captures live leader snapshots for multiple
-keyspaces at one PD timestamp. A commit barrier covers all potential leader
-Stores before capture; membership is revalidated afterward, and changes
-invalidate the attempt. It captures concurrently across leader Stores,
+keyspaces at the minimum timestamp across PD TSO groups. A commit barrier covers
+all potential leader Stores before capture. A membership change detected after
+capture invalidates the attempt. Capture runs concurrently across leader Stores,
 with serial batches within each Store. It resolves locks and flushes new files
 using online PD IDs into canonical cluster DFS paths. Each independently
-published manifest retains all typed file refs;
-callers must exclude concurrent DFS GC, and future GC must honor those refs.
+published manifest retains all typed file refs. The scheduling worker excludes
+local online packs while scheduled DFS GC collects these refs and sweeps.
+Callers coordinate GC and packing across processes.
 Restore skips unpack only when physical cluster, bucket, canonical paths, and
 complete snapshot references match local DFS. See the
 [native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)
@@ -1150,6 +1164,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

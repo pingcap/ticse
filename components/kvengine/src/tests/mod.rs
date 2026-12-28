@@ -46,27 +46,49 @@ use crate::{
     *,
 };
 
+/// Selects whether a test read must complete synchronously or may fill a miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Sync,
+    Async,
+}
+
+impl ReadMode {
+    pub(crate) fn file(self, id: u64, bytes: Bytes) -> InMemFile {
+        match self {
+            Self::Sync => InMemFile::new(id, bytes),
+            Self::Async => InMemFile::new_async_only(id, bytes),
+        }
+    }
+
+    pub(crate) async fn read<T>(
+        self,
+        mut op: impl FnMut() -> table::Result<T>,
+    ) -> table::Result<T> {
+        match self {
+            Self::Sync => op(),
+            Self::Async => table::with_not_ready_retry(op).await,
+        }
+    }
+}
+
 const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DURATION";
 const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-// NOTE: In async test, access underlying file with async methods is not
-// checked, as `load_data` can only generate tables with `LocalFile`.
-// TODO: generate sstables with `IaFile`.
-#[maybe_async::test]
-async fn test_engine() {
+#[test]
+fn test_engine() {
     ::test_util::init_log_for_test();
     for implementation in [
         MemTableImplementation::Arena,
         MemTableImplementation::Crossbeam,
     ] {
-        test_engine_with_memtable_implementation(implementation).await;
+        test_engine_with_memtable_implementation(implementation);
     }
 }
 
-#[maybe_async::both]
-async fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
+fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
     let (engine, applier_tx) =
         new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
             options.enable_crossbeam_memtable = implementation == MemTableImplementation::Crossbeam;
@@ -111,13 +133,12 @@ async fn test_engine_with_memtable_implementation(implementation: MemTableImplem
         true,
         None,
         engine.opts.blob_table_build_options.min_blob_size,
-    )
-    .await;
-    check_iterator(begin, end, &engine).await;
+    );
+    check_iterator(begin, end, &engine);
 }
 
-#[maybe_async::test]
-async fn test_large_value_survives_memtable_flush() {
+#[test]
+fn test_large_value_survives_memtable_flush() {
     const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
 
     ::test_util::init_log_for_test();
@@ -149,7 +170,7 @@ async fn test_large_value_survives_memtable_flush() {
     );
     {
         let snap = shard.new_snap_access();
-        let item = snap.get(WRITE_CF, key, u64::MAX).await;
+        let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
         assert_eq!(item.get_value(), value);
     }
 
@@ -164,15 +185,15 @@ async fn test_large_value_survives_memtable_flush() {
     );
 
     let snap = shard.new_snap_access();
-    let item = snap.get(WRITE_CF, key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), value);
-    let item = snap.get(WRITE_CF, versioned_key, 1).await;
+    let item = snap.get(WRITE_CF, versioned_key, 1).unwrap();
     assert_eq!(item.get_value(), b"version-1");
-    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), b"version-2");
-    let item = snap.get(WRITE_CF, deleted_key, 1).await;
+    let item = snap.get(WRITE_CF, deleted_key, 1).unwrap();
     assert_eq!(item.get_value(), b"before-delete");
-    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).unwrap();
     assert!(item.is_deleted());
 }
 
@@ -221,7 +242,7 @@ fn test_destroy_range() {
             if del_prefixes.is_empty() {
                 break;
             }
-            if Shard::ready_to_destroy_range(&del_prefixes, &data) {
+            if Shard::ready_to_destroy_range(&del_prefixes, &data).unwrap() {
                 engine.trigger_compact(shard.id_ver());
             }
             thread::sleep(Duration::from_millis(100));
@@ -344,14 +365,24 @@ fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
 #[case(false)]
 #[case(true)]
 fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
-    use txn_types::{GcStateChange::Upsert, SYSTEM_KEYSPACE_ID};
+    use txn_types::{
+        GcStateChange::{Removed, Upsert},
+        SYSTEM_KEYSPACE_ID,
+    };
 
     let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
         opts.enable_watch_gc_states = watch;
     });
-    let publish = |states: Vec<GcState>| {
+    let publish = |states: Vec<GcState>, removed: &[u32]| {
         if watch {
-            engine.apply_gc_states_changes(true, states.into_iter().map(Upsert).collect());
+            engine.apply_gc_states_changes(
+                removed
+                    .iter()
+                    .copied()
+                    .map(Removed)
+                    .chain(states.into_iter().map(Upsert))
+                    .collect(),
+            );
         } else {
             engine.update_cluster_gc_states_cache(ClusterGcStates::new(
                 states
@@ -365,7 +396,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
 
-    publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)]);
+    publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)], &[]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 1);
     assert_eq!(
@@ -382,7 +413,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         gc_state(SYSTEM_KEYSPACE_ID, true, 42),
         gc_state(5, true, 50),
     ];
-    publish(states.clone());
+    publish(states.clone(), &[NULL_KEYSPACE_ID]);
     assert_eq!(engine.try_collect_gc_safe_points(threshold), None);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 3);
@@ -392,7 +423,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
 
     // Raw metrics must not substitute the effective unified-GC boundary.
     states.push(gc_state(NULL_KEYSPACE_ID, false, 99));
-    publish(states);
+    publish(states, &[]);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 4);
     assert_eq!(
@@ -410,7 +441,10 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         vec![(DEFAULT_KEYSPACE_ID, 0), (NULL_KEYSPACE_ID, 99)]
     );
 
-    publish(vec![]);
+    publish(
+        vec![],
+        &[DEFAULT_KEYSPACE_ID, SYSTEM_KEYSPACE_ID, 5, NULL_KEYSPACE_ID],
+    );
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 0);
     assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
@@ -439,35 +473,29 @@ fn test_gc_watch_default_requires_its_own_state() {
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
-    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
 
-    engine.apply_gc_states_changes(
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))],
-    );
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         100
     );
-    engine.apply_gc_states_changes(false, vec![Removed(DEFAULT_KEYSPACE_ID)]);
+    engine.apply_gc_states_changes(vec![Removed(DEFAULT_KEYSPACE_ID)]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
     // Known unified scopes retain their own value when null is absent.
-    engine.apply_gc_states_changes(
-        false,
-        vec![
-            Removed(NULL_KEYSPACE_ID),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
-            Upsert(gc_state(2, false, 20)),
-        ],
-    );
+    engine.apply_gc_states_changes(vec![
+        Removed(NULL_KEYSPACE_ID),
+        Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
+        Upsert(gc_state(2, false, 20)),
+    ]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         10
@@ -477,7 +505,7 @@ fn test_gc_watch_default_requires_its_own_state() {
 }
 
 #[test]
-fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
+fn test_gc_watch_changes_preserve_order_and_untouched_scopes() {
     use txn_types::GcStateChange::{Removed, Upsert};
 
     let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
@@ -493,14 +521,11 @@ fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
             Instant::now(),
         ))
     };
-    engine.apply_gc_states_changes(
-        true,
-        vec![
-            state(1, true, 10),
-            state(NULL_KEYSPACE_ID, false, 30),
-            state(2, false, 0),
-        ],
-    );
+    engine.apply_gc_states_changes(vec![
+        state(1, true, 10),
+        state(NULL_KEYSPACE_ID, false, 30),
+        state(2, false, 0),
+    ]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 10);
     assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
     assert_eq!(
@@ -510,37 +535,38 @@ fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
     assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
     assert_eq!(engine.gc_safe_points_for_keyspaces([2, 3]), vec![(2, 0)]);
 
-    engine.apply_gc_states_changes(
-        false,
-        vec![state(1, true, 20), Removed(1), state(1, true, 25)],
-    );
+    engine.apply_gc_states_changes(vec![state(1, true, 20), Removed(1), state(1, true, 25)]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 25);
-    engine.apply_gc_states_changes(false, vec![Removed(1)]);
+    engine.apply_gc_states_changes(vec![Removed(1)]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
 
     // PD's latest received GC boundary wins, including decreases. A lower
     // transaction safe point must not suppress a later GC advance.
     for (gc, txn) in [(100, 120), (99, 130), (101, 119), (110, 140)] {
-        engine.apply_gc_states_changes(
-            false,
-            vec![Upsert(GcState::new(
-                1,
-                true,
-                gc.into(),
-                txn.into(),
-                vec![],
-                Instant::now(),
-            ))],
-        );
+        engine.apply_gc_states_changes(vec![Upsert(GcState::new(
+            1,
+            true,
+            gc.into(),
+            txn.into(),
+            vec![],
+            Instant::now(),
+        ))]);
         assert_eq!(engine.get_gc_safe_point(1).into_inner(), gc);
     }
-    // Reset discards absent scopes, and removals do not retain tombstones.
-    engine.apply_gc_states_changes(true, vec![state(4, true, 40)]);
-    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
-    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 0);
-    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    engine.apply_gc_states_changes(vec![state(4, true, 40)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 110);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 30);
     assert_eq!(engine.get_gc_safe_point(4).into_inner(), 40);
-    engine.apply_gc_states_changes(false, vec![Removed(4), state(4, true, 0)]);
+
+    // Removed scopes leave the cache. A later upsert can recreate one.
+    engine.apply_gc_states_changes(vec![
+        Removed(1),
+        Removed(2),
+        Removed(NULL_KEYSPACE_ID),
+        Removed(4),
+        state(4, true, 0),
+    ]);
     assert_eq!(engine.gc_safe_points_for_keyspaces([4, 5]), vec![(4, 0)]);
     assert_eq!(engine.gc_states_cache_len(), 1);
 }
@@ -1061,8 +1087,8 @@ fn test_lost_tombstone_issue() {
 // This test case construct a three level LSM tree and with different version
 // and add tombstone with latest version. Iterator should return all versions of
 // the key, excluding the tombstoned key.
-#[maybe_async::test]
-async fn test_read_iterator_all_versions() {
+#[test]
+fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -1077,15 +1103,15 @@ async fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals).await,
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals).await,
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals).await,
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
         1,
     );
 
@@ -1093,9 +1119,9 @@ async fn test_read_iterator_all_versions() {
     builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
-    let mut iter = snap.new_iterator(cf, false, true, None, false).await;
-    iter.seek(shard.outer_start.chunk()).await;
+    let snap = SnapAccess::new(&shard).unwrap();
+    let mut iter = snap.new_iterator(cf, false, true, None, false);
+    iter.seek(shard.outer_start.chunk()).unwrap();
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -1122,8 +1148,8 @@ async fn test_read_iterator_all_versions() {
             .key_builder
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
-        assert_eq!(iter.val(), key.repeat(2).as_slice());
-        iter.next().await;
+        assert_eq!(iter.val().unwrap(), key.repeat(2).as_slice());
+        iter.next().unwrap();
     }
 }
 
@@ -1160,48 +1186,48 @@ fn test_delta_iterator_basic() {
 
     // Create snapshot and set a very large managed_ts so parse_item doesn't filter
     // by read_ts.
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
 
     let lower = Bytes::from(snap.get_start_key().to_vec());
     let upper = Bytes::from(snap.get_end_key().to_vec());
 
     // since_ts = 0 -> expect two versions per key
     let mut it = snap.new_delta_iterator(false, 0);
-    it.set_range(lower.clone(), upper.clone());
+    it.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt = 0;
     while it.valid() {
         cnt += 1;
-        it.next();
+        it.next().unwrap();
     }
     assert_eq!(cnt, 50 /* keys */ * 2 /* versions */);
 
     // since_ts = 150 -> expect only version 200
     let mut it2 = snap.new_delta_iterator(false, 150);
-    it2.set_range(lower.clone(), upper.clone());
+    it2.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt2 = 0;
     while it2.valid() {
         cnt2 += 1;
-        it2.next();
+        it2.next().unwrap();
     }
     assert_eq!(cnt2, 50);
 
     // since_ts = 100 -> expect only version 200
     let mut it3 = snap.new_delta_iterator(false, 100);
-    it3.set_range(lower.clone(), upper.clone());
+    it3.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt3 = 0;
     while it3.valid() {
         cnt3 += 1;
-        it3.next();
+        it3.next().unwrap();
     }
     assert_eq!(cnt3, 50);
 
     // since_ts = 200 -> expect no newer version
     let mut it4 = snap.new_delta_iterator(false, 200);
-    it4.set_range(lower, upper);
+    it4.set_range(lower, upper).unwrap();
     let mut cnt4 = 0;
     while it4.valid() {
         cnt4 += 1;
-        it4.next();
+        it4.next().unwrap();
     }
     assert_eq!(cnt4, 0);
 }
@@ -1250,9 +1276,9 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
     builder.set_cfs([write_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_delta_write_iterator(since_ts);
-    iter.rewind();
+    iter.rewind().unwrap();
 
     let mut expected = 5;
     while iter.valid() {
@@ -1271,9 +1297,40 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
         };
         assert_eq!(iter.value().version, expected_version);
         expected += 1;
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(expected, 25);
+}
+
+#[rstest]
+#[case::forward(false)]
+#[case::reverse(true)]
+fn test_iterator_seek_past_range_repositions_for_adjacent_range(
+    #[case] reversed: bool,
+    #[values(false, true)] has_later_key: bool,
+) {
+    let (engine, _) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+    let mem = shard.get_writable_mem_table();
+    let key = |i| engine.key_builder.i_to_outer_key(i);
+    let bound = |i| Bytes::from(key(i));
+    let (start, first, target) = if reversed { (4, 3, 1) } else { (0, 1, 3) };
+    put_write_cf_memtable_record(&mem, &key(first), 9, 10);
+    if has_later_key {
+        put_write_cf_memtable_record(&mem, &key(target), 9, 10);
+    }
+
+    let snap = shard.new_snap_access();
+    let mut iter = snap.new_iterator(WRITE_CF, reversed, false, None, false);
+    iter.set_range(bound(start), bound(start + 1)).unwrap();
+    // This seek skips the first key of [1, 4), landing on a later key or EOF.
+    iter.seek(&key(target)).unwrap();
+    assert!(!iter.valid());
+
+    let seeked = iter.set_range(bound(1), bound(4)).unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.key(), key(first));
+    assert!(seeked);
 }
 
 #[test]
@@ -1296,14 +1353,15 @@ fn test_iterator_range_clamped_to_snapshot_bounds() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key4.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key4.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1323,10 +1381,10 @@ fn test_iterator_range_preserves_x_prefixed_inner_bound(#[case] crossbeam: bool)
     write_data(wb, &applier_tx);
 
     let shard = engine.get_shard(1).unwrap();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
     // The t-prefixed row is below xabc0; stripping xabc would admit it.
-    iter.set_range(outer(b"xabc0"), outer(b"z"));
+    iter.set_range(outer(b"xabc0"), outer(b"z")).unwrap();
     assert!(!iter.valid());
 }
 
@@ -1352,14 +1410,15 @@ fn test_iterator_range_outside_snapshot_upper_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1384,9 +1443,9 @@ fn test_iterator_seek_before_snapshot_start_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.seek(&key1);
+    iter.seek(&key1).unwrap();
     assert!(iter.valid());
     assert_eq!(iter.key(), key2.as_slice());
 }
@@ -1411,9 +1470,9 @@ fn test_reverse_iterator_seek_after_snapshot_end_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.seek(&key5);
+    iter.seek(&key5).unwrap();
     assert!(iter.valid());
     assert_eq!(iter.key(), key3.as_slice());
 }
@@ -1437,9 +1496,9 @@ fn test_reverse_iterator_seek_before_snapshot_start_should_be_invalid() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.seek(&key1);
+    iter.seek(&key1).unwrap();
     assert!(!iter.valid());
 }
 
@@ -1465,14 +1524,15 @@ fn test_reverse_iterator_range_outside_snapshot_lower_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key3, key2]);
 }
@@ -1497,15 +1557,16 @@ fn test_iterator_rewind_respects_range_forward() {
     builder.set_range(ShardRange::new(&key1, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()));
-    iter.rewind();
+    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()))
+        .unwrap();
+    iter.rewind().unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1530,15 +1591,16 @@ fn test_iterator_rewind_respects_range_reverse() {
     builder.set_range(ShardRange::new(&key1, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()));
-    iter.rewind();
+    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()))
+        .unwrap();
+    iter.rewind().unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key3, key2]);
 }
@@ -1556,7 +1618,7 @@ fn test_lock_cf_repeatable_read() {
     let verify_locks = |snap: &SnapAccess, start: usize, end: usize, version: u64, del: bool| {
         let tag = format!("{start}->{end}, {version}, {del}");
         let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
-        it.seek(&kb.i_to_outer_key(start));
+        it.seek(&kb.i_to_outer_key(start)).unwrap();
 
         if del {
             assert!(
@@ -1572,7 +1634,7 @@ fn test_lock_cf_repeatable_read() {
             assert_eq!(it.key(), kb.i_to_outer_key(i).as_slice(), "{}", tag);
             assert_eq!(it.version(), version, "{}", tag);
             assert_eq!(table::is_deleted(it.meta()), del, "{}", tag);
-            it.next();
+            it.next().unwrap();
         }
     };
 
@@ -2178,7 +2240,7 @@ fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[test]
@@ -2226,7 +2288,7 @@ fn test_approx_split_rejects_multi_keyspace_range() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[rstest]
@@ -2259,7 +2321,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
@@ -2300,7 +2361,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
         .unwrap()
-        .unwrap()
     {
         ApproxSplitKey::Block(key) => assert_eq!(
             key.into_encoded(),
@@ -2324,7 +2384,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 
@@ -2341,7 +2400,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 }
@@ -2368,7 +2426,7 @@ fn test_approx_split_does_not_return_range_start() {
     shard.set_data_opt(builder.build(), false);
 
     let start = outer_key(100);
-    match shard.approx_split(&start, &outer_key(120)).unwrap() {
+    match shard.approx_split(&start, &outer_key(120)) {
         None => {}
         Some(ApproxSplitKey::Sst(key) | ApproxSplitKey::Block(key)) => {
             assert_ne!(key.to_raw().unwrap(), start);
@@ -2400,7 +2458,6 @@ fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(200))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {
@@ -2438,7 +2495,6 @@ fn test_approx_split_returns_none_when_no_in_span_block() {
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(200))
-            .unwrap()
             .is_none()
     );
 }
@@ -2470,7 +2526,6 @@ fn test_approx_split_finds_smaller_sst_within_index_budget() {
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
     let key = shard
         .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 2, u64::MAX)
-        .unwrap()
         .expect("smaller SST should still be tried within budget");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2513,7 +2568,6 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
             1,
             small.current_index_size(),
         )
-        .unwrap()
         .expect("oversized SST must not consume the only file-load slot");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2525,9 +2579,8 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
 fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("hot-span block must take priority over the Region SST start");
     };
@@ -2540,9 +2593,8 @@ fn test_approx_split_region_fallback_reuses_loaded_indexes() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[20, 450]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("a block outside the hot span should keep the Region splitable");
     };
@@ -2558,9 +2610,8 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 50], &[300, 400]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Sst(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Sst(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("Region SST metadata should provide the last-resort key");
     };
@@ -2571,7 +2622,6 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     assert!(
         shard
             .approx_split_with_region_fallback(&outer_key(700), &outer_key(800))
-            .unwrap()
             .is_none()
     );
 }
@@ -2585,7 +2635,6 @@ fn test_approx_split_does_not_read_index_beyond_file_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2603,7 +2652,6 @@ fn test_approx_split_failed_index_load_consumes_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2635,7 +2683,6 @@ fn test_approx_split_uses_loaded_l0() {
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
         .unwrap()
-        .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
             key.into_encoded(),
@@ -2643,6 +2690,88 @@ fn test_approx_split_uses_loaded_l0() {
         ),
         ApproxSplitKey::Block(_) => panic!("loaded L0 start key must participate"),
     }
+}
+
+pub(crate) fn collect_during_local_split() -> (u64, stats::StoreUsageStats, u64) {
+    use kvenginepb as pb;
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    let split = |id: u64, child: u64, at: usize| {
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(id);
+        cs.set_shard_ver(engine.get_shard(id).unwrap().ver);
+        cs.set_sequence(10 * child);
+        let mut split = pb::Split::new();
+        split.mut_keys().push(engine.key_builder.i_to_outer_key(at));
+        for shard_id in [child, id] {
+            let mut props = pb::Properties::new();
+            props.set_shard_id(shard_id);
+            split.mut_new_shards().push(props);
+        }
+        cs.set_split(split);
+        engine.engine.split(cs, 1, &[]).unwrap();
+    };
+    split(1, 2, 1000);
+    let ids = engine.get_all_shard_id_vers();
+    let first = engine.get_shard(ids[0].id).unwrap();
+    let target = engine.get_shard(ids[1].id).unwrap();
+    let base = if target.id == 2 { 0 } else { 1000 };
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    for offset in [100, 600] {
+        let start = base + offset;
+        cf.add_table(
+            new_table(
+                &engine,
+                offset as u64,
+                start,
+                start + 100,
+                1,
+                false,
+                &mut Vec::new(),
+            ),
+            1,
+        );
+    }
+    target.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let mut data = ShardDataBuilder::new(target.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    target.set_data(data.build());
+    engine.refresh_shard_states(&target);
+    let key = target.keyspace_id;
+    let full = engine.collect_store_usage_stats().ia_data_size_by_keyspace[&key];
+    assert!(full > 0);
+    // T1: Block the real collector on its first shard after enumeration.
+    let guard = first.store_usage_stats.write().unwrap();
+    let refs = Arc::strong_count(&first);
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let started = Instant::now();
+    while Arc::strong_count(&first) <= refs {
+        assert!(started.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Split the other shard between its SSTs before the collector gets it.
+    split(target.id, 3, base + 500);
+    let fresh = engine.get_shard(target.id).unwrap();
+    assert!(fresh.ver > target.ver);
+    assert_eq!(fresh.get_all_files().len(), 1);
+    assert_eq!(engine.get_shard(3).unwrap().get_all_files().len(), 1);
+    // T3: Resume the same collection and compare with a complete traversal.
+    drop(guard);
+    let sample = task.join().unwrap();
+    let correct = engine.collect_store_usage_stats();
+    assert_eq!(sample.num_shards + 1, correct.num_shards);
+    assert!(sample.incomplete_shard_sample);
+    assert!(!correct.incomplete_shard_sample);
+    assert!(sample.ia_data_size_by_keyspace[&key] < full);
+    (full, sample, correct.ia_data_size_by_keyspace[&key])
 }
 
 #[test]
@@ -2674,7 +2803,6 @@ fn test_approx_split_uses_ia_sst_index() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {
@@ -2737,9 +2865,9 @@ fn test_refresh_stats() {
     assert_eq!(load_u64(&shard.sst_max_ts), 150); // max(WRITE_CF, EXTRA_CF). TODO: test with mem tables.
     assert_eq!(shard.get_max_ts(), 150); // max(WRITE_CF, EXTRA_CF)
     assert_eq!(shard.get_estimated_kv_size(), 3780); // 100*27 + 120*9
-    assert_eq!(load_u64(&shard.lv2plus_max_ts), 102); // max(WRITE_CF & Level 2+)
-    assert_eq!(load_u64(&shard.lv2plus_tombs), 100); // WRITE_CF & Level 2+ only
-    assert_eq!(load_u64(&shard.lv2plus_entries_write_cf), 200); // WRITE_CF & Level 2+ only
+    let data = shard.get_data();
+    let gc = data.lv2plus_gc_stats();
+    assert_eq!((gc.max_ts, gc.latest_tombs, gc.entries), (102, 100, 200));
 }
 
 #[test]
@@ -2873,7 +3001,7 @@ fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 0);
     assert_eq!(stats.surviving_memtables, 1);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
 }
 
@@ -2909,7 +3037,7 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
     assert_eq!(stats.surviving_memtables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(!iter.valid());
 }
 
@@ -2957,12 +3085,12 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     assert_eq!(stats.candidate_stables, 1);
     assert_eq!(stats.pruned_stables_by_max_ts, 1);
     assert_eq!(stats.surviving_stables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
     let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
     assert_eq!(um.start_ts, 400);
     assert_eq!(um.commit_ts, 400);
-    iter.next();
+    iter.next().unwrap();
     assert!(!iter.valid() || !iter.key().starts_with(raw_key));
 }
 
@@ -3134,7 +3262,7 @@ fn collect_pruned_extra_cf_user_metas(
 ) -> (read::TsFilterStats, Vec<UserMeta>) {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return (stats, Vec::new());
     }
@@ -3147,7 +3275,7 @@ fn collect_pruned_extra_cf_user_metas(
                 iter.key().deref(),
             ));
         }
-        iter.next();
+        iter.next().unwrap();
     }
     (stats, metas)
 }
@@ -3352,7 +3480,7 @@ fn collect_full_extra_cf_conflicts(
     }
 
     let mut iter = table::new_merge_iterator(iters, false);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     let mut conflicts = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {
@@ -3361,7 +3489,7 @@ fn collect_full_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }
@@ -3373,7 +3501,7 @@ fn collect_pruned_extra_cf_conflicts(
 ) -> Vec<(u64, u64)> {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return Vec::new();
     }
@@ -3385,7 +3513,7 @@ fn collect_pruned_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }
@@ -3424,7 +3552,7 @@ fn parse_test_user_meta(user_meta: &[u8], key: impl AsRef<[u8]>) -> UserMeta {
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
     let mut it = snap.new_iterator(LOCK_CF, false, all_versions, read_ts, false);
-    it.rewind();
+    it.rewind().unwrap();
     while it.valid() {
         debug!(
             "key: {:?}, version: {:?}, meta: {:?}",
@@ -3432,7 +3560,7 @@ fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
             it.version(),
             it.meta()
         );
-        it.next();
+        it.next().unwrap();
     }
 }
 
@@ -3494,8 +3622,7 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
-#[maybe_async::both]
-async fn new_table_ext<F>(
+fn new_table_ext<F>(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3537,15 +3664,12 @@ where
     builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
-    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts)
-        .await
-        .unwrap();
-    let file = InMemFile::new(id, data).await;
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts).unwrap();
+    let file = InMemFile::new(id, data);
     SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
-#[maybe_async::both]
-async fn new_table(
+fn new_table(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3554,7 +3678,7 @@ async fn new_table(
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
-    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
+    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals)
 }
 
 fn txn_file_extra_cf_fixture(engine: &TestEngine, bounds: std::ops::Range<usize>) -> TxnFile {
@@ -3632,7 +3756,10 @@ fn test_txn_file_extra_cf_greatest_key_sources(#[case] flush: bool, #[case] stab
     }
 
     let snap = engine.get_snap_access(1).unwrap();
-    let (conflict_key, meta) = snap.get_txn_file_conflict_write(&txn_file).unwrap();
+    let (conflict_key, meta) = snap
+        .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
+        .unwrap();
     assert_eq!(conflict_key, key);
     assert_eq!((meta.start_ts, meta.commit_ts), (10, 20));
 }
@@ -3663,6 +3790,7 @@ fn test_txn_file_extra_cf_status_semantics(
     let snap = shard.new_snap_access();
     let actual = snap
         .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         actual,
@@ -3726,6 +3854,7 @@ fn test_txn_file_extra_cf_tombstone_hides_old_status(
     let snap = engine.get_snap_access(1).unwrap();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         later_status.then(|| (key_builder.i_to_outer_key(13), 11, 21))
     );
@@ -3762,6 +3891,7 @@ fn test_txn_file_extra_cf_half_open_bounds(
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         conflicts.then(|| (kb.i_to_outer_key(status_index), 10, 20))
     );
@@ -3831,6 +3961,7 @@ fn test_txn_file_extra_cf_ignores_side_data(
     let snap = engine.get_snap_access(1).unwrap();
     let conflict = snap
         .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         conflict,
@@ -3853,6 +3984,7 @@ fn test_txn_file_extra_cf_preserves_write_cf_precedence() {
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         Some((kb.i_to_outer_key(13), 11, 21))
     );
@@ -4017,15 +4149,6 @@ fn dfs_create_table(
     runtime.block_on(fs.create(file_id, data, opts))
 }
 
-async fn dfs_create_table_async(
-    dfs: &dyn dfs::Dfs,
-    file_id: u64,
-    data: Bytes,
-    opts: dfs::Options,
-) -> dfs::Result<()> {
-    dfs.create(file_id, data, opts).await
-}
-
 fn new_l0table_file(
     engine: &TestEngine,
     id: u64,
@@ -4145,8 +4268,7 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-#[maybe_async::both]
-async fn check_get(
+fn check_get(
     begin: usize,
     end: usize,
     version: u64,
@@ -4159,10 +4281,10 @@ async fn check_get(
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
-        let snap = SnapAccess::new(&shard);
+        let snap = SnapAccess::new(&shard).unwrap();
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version).await;
+            let item = snap.get(cf, key.as_bytes(), version).unwrap();
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -4193,26 +4315,25 @@ async fn check_get(
     }
 }
 
-#[maybe_async::both]
-async fn check_iterator(begin: usize, end: usize, en: &Engine) {
+fn check_iterator(begin: usize, end: usize, en: &Engine) {
     for cf in 0..3 {
         let mut i = begin;
         // let ids = vec![2, 3, 4, 5, 1];
         let ids = vec![1];
         for id in ids {
             let shard = en.get_shard(id).unwrap();
-            let snap = SnapAccess::new(&shard);
-            let mut iter = snap.new_iterator(cf, false, false, None, true).await;
-            iter.seek(shard.outer_start.chunk()).await;
+            let snap = SnapAccess::new(&shard).unwrap();
+            let mut iter = snap.new_iterator(cf, false, false, None, true);
+            iter.seek(shard.outer_start.chunk()).unwrap();
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
                 }
                 let key = i_to_key(i as i32, en.opts.blob_table_build_options.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
-                assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
+                assert_eq!(iter.val().unwrap(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next().await;
+                iter.next().unwrap();
             }
         }
         assert_eq!(i, end);
@@ -4253,4 +4374,107 @@ pub(crate) fn generate_encryption_key() -> EncryptionKey {
     let master_key_plain_text = thread_rng().gen::<[u8; 32]>().to_vec();
     let master_key = MasterKey::new(&master_key_plain_text);
     master_key.generate_encryption_key()
+}
+
+#[test]
+fn test_collect_store_usage_stats_rejects_removal_after_enumeration() {
+    let (engine, _tx) = new_test_engine();
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(10);
+    cs.mut_split().mut_keys().push(b"k50000".to_vec());
+    for id in [2, 1] {
+        let mut props = kvenginepb::Properties::new();
+        props.set_shard_id(id);
+        cs.mut_split().mut_new_shards().push(props);
+    }
+    engine.engine.split(cs, 1, &[]).unwrap();
+    // T1: Hold both locks so either traversal order blocks after enumeration.
+    let a = engine.get_shard(1).unwrap();
+    let b = engine.get_shard(2).unwrap();
+    let first = a.store_usage_stats.write().unwrap();
+    let second = b.store_usage_stats.write().unwrap();
+    let refs = (Arc::strong_count(&a), Arc::strong_count(&b));
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let start = Instant::now();
+    while Arc::strong_count(&a) <= refs.0 && Arc::strong_count(&b) <= refs.1 {
+        assert!(start.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Remove the shard which the reader has yet to visit.
+    let other = if Arc::strong_count(&a) > refs.0 { 2 } else { 1 };
+    assert!(engine.remove_shard(other));
+    drop((first, second));
+    let sample = task.join().unwrap();
+    assert_eq!(sample.num_shards, 1);
+    assert!(sample.incomplete_shard_sample);
+    let next = engine.collect_store_usage_stats();
+    assert!(!next.incomplete_shard_sample);
+    assert_eq!(next.num_shards, 1);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn test_collect_store_usage_stats_at_ingest_publication() {
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    // T1: Replace an existing shard with a snapshot containing one IA file.
+    let parent = engine.get_shard(1).unwrap();
+    parent.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let table = new_table(&engine, 100, 100, 140, 1, false, &mut Vec::new());
+    let expected = table.size();
+    assert!(expected > 0);
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(2);
+    cs.set_sequence(2);
+    let snap = cs.mut_snapshot();
+    snap.set_outer_start(parent.outer_start.to_vec());
+    snap.set_outer_end(parent.outer_end.to_vec());
+    snap.set_inner_key_off(parent.get_data().inner_key_off as u32);
+    snap.set_properties(parent.properties.to_pb(1));
+    snap.mut_table_creates()
+        .push(table.to_table_create(WRITE_CF, 1));
+    let mut prepared = apply::ChangeSet::new(cs);
+    prepared.ln_tables.insert(table.id(), table);
+
+    // T2: Run the collector immediately after publication, before scheduling.
+    let reader = engine.engine.clone();
+    let writer = thread::current().id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fail::cfg_callback("after_ingest_shard_publish", move || {
+        if thread::current().id() == writer {
+            tx.send((
+                reader.get_shard(1).unwrap().ver,
+                reader.collect_store_usage_stats(),
+            ))
+            .unwrap();
+        }
+    })
+    .unwrap();
+    tikv_util::defer!(fail::remove("after_ingest_shard_publish"));
+    engine.ingest(prepared, false).unwrap();
+
+    // T3: The first visible version must already agree with the settled one.
+    let (version, sample) = rx.try_recv().unwrap();
+    let settled = engine.collect_store_usage_stats();
+    assert_eq!(version, 2);
+    assert_eq!(
+        settled.ia_data_size_by_keyspace[&parent.keyspace_id],
+        expected
+    );
+    assert!(!sample.incomplete_shard_sample);
+    assert_eq!(
+        sample.ia_data_size_by_keyspace,
+        settled.ia_data_size_by_keyspace
+    );
 }
