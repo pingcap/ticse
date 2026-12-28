@@ -24,7 +24,7 @@ use std::{
     marker::PhantomData,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::RecvTimeoutError},
     task::Poll,
     thread,
 };
@@ -136,6 +136,30 @@ fn worker_threads(count: usize) -> Builder {
         .thread_stack_size(STACK_SIZE)
         .event_interval(EVENT_INTERVAL);
     threads
+}
+
+/// How often [`keep_watching`] wakes a worker.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Makes sure that a worker waits for network messages and timers while another
+/// one is held, until the result is dropped.
+///
+/// One idle worker waits for them, and the others sleep. If a single task
+/// becomes ready, that worker runs it and wakes no other. Should the task hold
+/// its thread, then nobody waits for messages, however many workers are idle,
+/// and clients give up their connections. An idle worker that is woken takes
+/// over the waiting.
+fn keep_watching(workers: Handle) -> std::sync::mpsc::Sender<()> {
+    let (stop, stopped) = std::sync::mpsc::channel();
+    thread::Builder::new()
+        .name("shared-watch".into())
+        .spawn_wrapper(move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(WATCH_INTERVAL) {
+                workers.spawn(async {});
+            }
+        })
+        .unwrap();
+    stop
 }
 
 /// Counts what a listener or pool got, for comparisons.
@@ -1003,6 +1027,7 @@ impl SharedWorkers {
                 let enter = move || thread_group::set_properties(props.clone());
                 rt.with_sys_and_custom_hooks(enter, || {});
                 let rt = rt.enable_all().build().unwrap();
+                let _watch = keep_watching(rt.handle().clone());
                 rt.block_on(async move {
                     let (cancel, shutdown) = watch::channel(false);
                     let worker = |go| Worker {
@@ -1123,6 +1148,52 @@ mod tests {
         // The message's task then waits for its place among the others.
         let limit = EVENT_INTERVAL + 2 * BUSY_TASKS;
         assert!(longest <= limit, "noticed after {} runs", longest);
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn test_held_worker_does_not_hide_messages() {
+        use std::time::{Duration, Instant};
+
+        const HOLD: Duration = Duration::from_secs(1);
+        let rt = worker_threads(2).enable_all().build().unwrap();
+        let _watch = keep_watching(rt.handle().clone());
+        let pair = || {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.connect(receiver.local_addr().unwrap()).unwrap();
+            (sender, receiver)
+        };
+        let (hold, held) = pair();
+        let (sender, receiver) = pair();
+        let (holding, holds) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let held = tokio::net::UdpSocket::from_std(held).unwrap();
+            while held.recv(&mut [0]).await.is_ok() {
+                holding.send(()).unwrap();
+                std::thread::sleep(HOLD);
+            }
+        });
+        let (seen, received) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
+            while receiver.recv(&mut [0]).await.is_ok() {
+                seen.send(()).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            // Both workers sleep, one of them for network messages.
+            std::thread::sleep(Duration::from_millis(50));
+            hold.send(&[1]).unwrap();
+            holds.recv().unwrap();
+            let sent = Instant::now();
+            sender.send(&[1]).unwrap();
+            received.recv().unwrap();
+            let noticed = sent.elapsed();
+            assert!(noticed < HOLD / 2, "noticed after {:?}", noticed);
+            std::thread::sleep(HOLD);
+        }
         rt.shutdown_background();
     }
 }
