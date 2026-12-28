@@ -238,3 +238,36 @@ TiDB source/tests on this branch accept `endpoint`, `access-key`, `secret-access
 MinIO is explicitly configured with `MINIO_REGION=us-west-2` and `MINIO_REGION_NAME=us-west-2`. Without that, MinIO reports the default bucket region as `us-east-1`, and TiDB rejects the `tidb_cloud_storage_uri` region check.
 
 The compose file also clears inherited proxy variables and sets `NO_PROXY`/`no_proxy` for the local service names. This is required in proxy-enabled shells because PD and gRPC clients must not route `pd:2379`, `minio:9000`, or TiKV worker URLs through a host proxy.
+
+## Benchmark remote DAG admission
+
+Use an isolated project and the local image built above. Each replica has its own
+anonymous data and log volumes. Generate the three TiKV configs before startup
+to direct requests through the benchmark router. Run from scripts/docker-compose.
+
+```bash
+export COMPOSE_PROJECT_NAME=copr7564
+export COMPOSE_FILE=docker-compose.yml:benchmark.yml
+export PROMETHEUS_PORT=17564 GRAFANA_PORT=17565
+for i in 1 2 3; do
+  sed 's|http://copr-worker:19000|http://copr-router:19000|g' "configs/tikv-$i.toml" > "scaling/tikv-$i.toml"
+done
+docker compose up -d --scale copr-worker=3 --wait
+docker compose logs -f copr-router
+```
+
+The proxy checks readiness every second and sends one attempt per request.
+Inspect the worker IP, HTTP status and busy header in the logs. Prometheus
+discovers replica addresses through Docker DNS. Keep replica count fixed for
+latency comparisons. For scaling experiments start the controller on the host.
+
+```bash
+python3 scaling/controller.py "$COMPOSE_PROJECT_NAME" --prometheus "http://127.0.0.1:$PROMETHEUS_PORT" --apply
+```
+
+Omit --apply for dry runs. Every five seconds the policy measures utilization
+as one minus total available permits divided by total capacity. It scales up
+after 30 seconds at 80% utilization or 50% of workers with an exhausted keyspace.
+It scales down after five minutes below 40% with no exhausted keyspaces. The
+controller drains one worker at a time and waits 60 seconds between changes.
+Use --help for overrides. Stop the controller before running docker compose down.

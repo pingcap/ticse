@@ -1158,6 +1158,7 @@ async fn handle_remote_coprocessor(
         Deadline::from_now(timeout)
     };
 
+    let dag = cop_req.get_tp() == REQ_TYPE_DAG;
     let permit_timeout = if ctx.coprocessor_pool.is_some() {
         deadline.check().unwrap_or_default()
     } else {
@@ -1172,10 +1173,13 @@ async fn handle_remote_coprocessor(
                 accept_pb,
             );
         }
-        res = tokio::time::timeout(
-            permit_timeout,
-            ctx.coprocessor_limiter.acquire_permit(keyspace_id),
-        ) => res,
+        res = async {
+            if dag && !permit_timeout.is_zero() {
+                Ok(ctx.coprocessor_limiter.try_acquire_permit(keyspace_id))
+            } else {
+                tokio::time::timeout(permit_timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await
+            }
+        } => res,
     };
     match res {
         Ok(Ok(permit)) => {
@@ -1253,6 +1257,15 @@ async fn handle_remote_coprocessor(
         Ok(Err(PermitError::Closed)) => {
             outcome.record_failure(RemoteCopFailureType::draining);
             http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
+        }
+        Ok(Err(PermitError::QueueFull)) if dag => {
+            outcome.record_failure(RemoteCopFailureType::queue_full);
+            crate::metrics::COP_CAPACITY_REJECTIONS.inc();
+            Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("x-tikv-coprocessor-busy", "permits")
+                .body(Body::from("coprocessor permits exhausted"))
+                .unwrap())
         }
         Ok(Err(PermitError::QueueFull)) => {
             outcome.record_failure(RemoteCopFailureType::queue_full);

@@ -135,10 +135,19 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
 #[derive(Default)]
 struct RemoteDispatchRetryState {
     retryable_errors: usize,
+    permit_retries: usize,
     consecutive_remote_network_errors: usize,
 }
 
 impl RemoteDispatchRetryState {
+    fn take_permit_retry(&mut self, busy: bool) -> bool {
+        if !busy || self.permit_retries >= 2 {
+            return false;
+        }
+        self.permit_retries += 1;
+        true
+    }
+
     fn record_retryable_error(&mut self, err: &Error) {
         self.retryable_errors += 1;
         if matches!(err, Error::RemoteNetwork(_)) {
@@ -193,13 +202,21 @@ fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
     })
 }
 
+/// Only explicit pre-execution saturation permits a fast retry.
+fn is_permit_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && headers
+            .get("x-tikv-coprocessor-busy")
+            .is_some_and(|value| value == "permits")
+}
+
 async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<RemoteResponse> {
+) -> Result<Option<RemoteResponse>> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -219,11 +236,15 @@ async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                let busy = is_permit_rejection(status, response.headers());
                 // Workers without these headers provide no read-flow sample.
                 let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                if busy {
+                    return Ok(None);
+                }
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -233,10 +254,10 @@ async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(RemoteResponse {
+                Ok(Some(RemoteResponse {
                     body: body.to_vec(),
                     read_flow,
-                })
+                }))
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -256,6 +277,7 @@ pub async fn remote_handle_request(
     let req_body = remote_req.req_body.clone();
     let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
         .await?
+        .ok_or_else(|| Error::RemoteServiceUnavailable("permits exhausted".into()))?
         .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
@@ -1359,22 +1381,45 @@ impl RemoteDagDispatcher {
             usize::MAX,
         );
         let mut retry_state = RemoteDispatchRetryState::default();
+        let mut fast_attempt = false;
+        let retries = &super::metrics::COPR_PERMIT_RETRY;
         loop {
-            match remote_request(
+            deadline.check().map_err(|_| Error::DeadlineExceeded)?;
+            if fast_attempt {
+                retries.with_label_values(&["attempt"]).inc();
+            }
+            let result = remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
                 &self.tag,
                 req_body.clone(),
                 deadline,
             )
-            .await
-            {
+            .await;
+            if fast_attempt {
+                let outcome = match &result {
+                    Ok(Some(_)) => "success",
+                    Ok(None) => "busy",
+                    Err(_) => "error",
+                };
+                retries.with_label_values(&[outcome]).inc();
+            }
+            let busy = matches!(result, Ok(None)) && self.req.get_tp() == REQ_TYPE_DAG;
+            fast_attempt = retry_state.take_permit_retry(busy);
+            match result.and_then(|response| {
+                response.ok_or_else(|| Error::RemoteServiceUnavailable("permits exhausted".into()))
+            }) {
                 Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
+                    if fast_attempt {
+                        let jitter = Duration::from_millis(rand::random::<u64>() % 11);
+                        sleep_async(jitter.min(dur_left)).await;
+                        continue;
+                    }
                     warn!(
                         "{} dispatch remote coprocessor error {:?}, retry {}, consecutive remote network errors {}/{}, {:?} until deadline",
                         self.tag,
@@ -2553,6 +2598,24 @@ mod tests {
         assert!(!should_fallback_to_local(&Error::Other(
             "remote execution failed".to_owned()
         )));
+    }
+
+    #[test]
+    fn test_only_marked_permit_rejections_consume_fast_retries() {
+        let mut state = RemoteDispatchRetryState::default();
+        let mut headers = HeaderMap::new();
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(!is_permit_rejection(unavailable, &headers));
+        headers.insert("x-tikv-coprocessor-busy", "permits".parse().unwrap());
+        assert!(!is_permit_rejection(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &headers
+        ));
+        assert!(is_permit_rejection(unavailable, &headers));
+        assert!(state.take_permit_retry(true));
+        assert!(!state.take_permit_retry(false));
+        assert!(state.take_permit_retry(true));
+        assert!(!state.take_permit_retry(true));
     }
 
     #[test]

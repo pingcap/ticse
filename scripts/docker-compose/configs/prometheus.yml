@@ -32,12 +32,18 @@ scrape_configs:
           tidb_cluster: compose
 
   - job_name: coprocessor-worker
-    static_configs:
-      - targets:
-          - copr-worker:19000
-        labels:
-          k8s_cluster: local
-          tidb_cluster: compose
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    dns_sd_configs:
+      - names: [copr-worker]
+        type: A
+        port: 19000
+        refresh_interval: 5s
+    relabel_configs:
+      - target_label: k8s_cluster
+        replacement: local
+      - target_label: tidb_cluster
+        replacement: compose
 
   - job_name: tidb
     static_configs:

@@ -1,0 +1,28 @@
+services:
+  copr-router:
+    image: golang:1.25-alpine
+    command: ["go", "run", "/router.go"]
+    volumes:
+      - ./scaling/router.go:/router.go:ro
+      - ./scaling:/control:ro
+    depends_on:
+      copr-worker:
+        condition: service_healthy
+  tikv-1:
+    depends_on:
+      copr-router:
+        condition: service_started
+    volumes:
+      - ./scaling/tikv-1.toml:/etc/tikv/tikv.toml:ro
+  tikv-2:
+    depends_on:
+      copr-router:
+        condition: service_started
+    volumes:
+      - ./scaling/tikv-2.toml:/etc/tikv/tikv.toml:ro
+  tikv-3:
+    depends_on:
+      copr-router:
+        condition: service_started
+    volumes:
+      - ./scaling/tikv-3.toml:/etc/tikv/tikv.toml:ro

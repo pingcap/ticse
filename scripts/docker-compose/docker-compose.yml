@@ -197,7 +197,8 @@ services:
       minio:
         condition: service_healthy
     volumes:
-      - copr-worker-data:/var/lib/tikv-worker
+      - /var/lib/tikv-worker
+      - /var/log/tikv-worker
       - ./configs/copr-worker.toml:/etc/tikv-worker/config.toml:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/metrics >/dev/null || wget -q -O - http://127.0.0.1:19000/metrics >/dev/null"]
@@ -339,7 +340,6 @@ volumes:
   tikv-2-raft:
   tikv-3-raft:
   tikv-worker-data:
-  copr-worker-data:
   minio-data:
   prometheus-data:
   grafana-data:

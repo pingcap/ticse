@@ -393,6 +393,10 @@ fn start_server_impl(
         WorkerType::Coprocessor,
     )
     .with_lifecycle(lifecycle.clone());
+    prometheus::register(Box::new(worker_limiter::CoprocessorCapacity::new(
+        coprocessor_limiter.clone(),
+    )))
+    .unwrap();
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
         // keyspace_concurrency_factor is not supported for compaction limiter.

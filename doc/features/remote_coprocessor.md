@@ -261,9 +261,17 @@ See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.m
 OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
 responses and the tracker boundary after snapshot construction.
 
-Both modes create the deadline before waiting for a permit. ON anchors it to
-the handler start and uses the remaining budget through encoding. Permit wait
-timeout returns HTTP 503 with `wait_timeout`. After admission, ON reports deadline
+Single HTTP DAG requests try both keyspace and global permits immediately.
+If either is exhausted, the worker releases any partial acquisition and returns
+HTTP 503 with `x-tikv-coprocessor-busy: permits` before execution. Only this
+response allows TiKV to retry a DAG twice with 0–10 ms jitter against the
+configured service. Backend selection depends on the load balancer. Further
+rejections use the service backoff. All attempts share the dispatch deadline.
+
+Both modes create the deadline before admission. ON anchors it to the handler
+start and uses the remaining budget through encoding. Queued request types
+return HTTP 503 with `wait_timeout` when the permit wait expires.
+After admission, ON reports deadline
 failures, including prefetch timeouts, as HTTP 500 with `process_timeout` and
 protobuf `server_is_busy` when requested. ON request statistics include snapshot
 IA reads, while OFF starts tracking after snapshot construction.

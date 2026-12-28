@@ -94,6 +94,10 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref COP_CAPACITY_REJECTIONS: IntCounter = register_int_counter!(
+        "tikv_worker_coprocessor_capacity_rejections_total", "DAG requests rejected before execution"
+    ).unwrap();
+
     pub static ref UPLOAD_RESERVED_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_upload_reserved_bytes",
         "Bytes currently reserved by in-flight uploads.",

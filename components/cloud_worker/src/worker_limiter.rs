@@ -401,6 +401,7 @@ pub(crate) struct WorkerLimiter {
     wait_timeout: Duration,
     max_queue_size: u64,
 
+    global_limit: usize,
     global_semaphore: Arc<Semaphore>,
     keyspace_semaphores: Arc<DashMap<u32, Arc<Semaphore>>>,
     vector_index_semaphore: Arc<Semaphore>,
@@ -433,6 +434,7 @@ impl WorkerLimiter {
             keyspace_concurrency_factor,
             wait_timeout,
             max_queue_size,
+            global_limit: global_concurrency,
             global_semaphore,
             keyspace_semaphores: Arc::new(DashMap::new()),
             vector_index_semaphore,
@@ -448,6 +450,46 @@ impl WorkerLimiter {
     pub fn with_lifecycle(mut self, lifecycle: WorkerLifecycle) -> Self {
         self.lifecycle = lifecycle;
         self
+    }
+
+    fn keyspace_semaphore(&self, keyspace_id: u32) -> Arc<Semaphore> {
+        self.keyspace_semaphores
+            .entry(keyspace_id)
+            .or_insert_with(|| {
+                let keyspace_concurrency = concurrency(
+                    SysQuota::cpu_cores_quota(),
+                    self.keyspace_concurrency_factor,
+                );
+                Arc::new(Semaphore::new(keyspace_concurrency))
+            })
+            .clone()
+    }
+
+    /// Admit a DAG without joining either semaphore queue.
+    pub fn try_acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+        let _timer = WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
+            .with_label_values(&[self.worker_type.as_str()])
+            .start_timer();
+        let classify = |err| match err {
+            tokio::sync::TryAcquireError::NoPermits if self.lifecycle.is_accepting() => {
+                PermitError::QueueFull
+            }
+            _ => PermitError::Closed,
+        };
+        let keyspace = self
+            .keyspace_semaphore(keyspace_id)
+            .try_acquire_owned()
+            .map_err(classify)?;
+        let global = self
+            .global_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(classify)?;
+        Ok(Permit {
+            _keyspace_permit: keyspace,
+            _global_permit: global,
+            _work: self.lifecycle.try_admit().ok_or(PermitError::Closed)?,
+        })
     }
 
     /// Acquire a permit for the given keyspace id.
@@ -492,17 +534,7 @@ impl WorkerLimiter {
                 .dec();
         });
 
-        let semaphore = self
-            .keyspace_semaphores
-            .entry(keyspace_id)
-            .or_insert_with(|| {
-                let keyspace_concurrency = concurrency(
-                    SysQuota::cpu_cores_quota(),
-                    self.keyspace_concurrency_factor,
-                );
-                Arc::new(Semaphore::new(keyspace_concurrency))
-            })
-            .clone();
+        let semaphore = self.keyspace_semaphore(keyspace_id);
         let permits = async {
             let keyspace = semaphore.acquire_owned().await?;
             let global = self.global_semaphore.clone().acquire_owned().await?;
@@ -538,6 +570,50 @@ impl WorkerLimiter {
     }
 }
 
+/// Read semaphore state at scrape time, including permits released by
+// cancellation.
+pub(crate) struct CoprocessorCapacity {
+    limiter: WorkerLimiter,
+    gauges: [prometheus::IntGauge; 3],
+}
+
+impl CoprocessorCapacity {
+    pub(crate) fn new(limiter: WorkerLimiter) -> Self {
+        let gauges = [
+            ("global_permits_limit", "Configured global permits"),
+            ("global_available_permits", "Available global permits"),
+            ("exhausted_keyspaces", "Keyspaces with no permits available"),
+        ]
+        .map(|(name, help)| {
+            prometheus::IntGauge::with_opts(
+                prometheus::Opts::new(format!("tikv_worker_limiter_{name}"), help)
+                    .const_label("type", "coprocessor"),
+            )
+            .unwrap()
+        });
+        Self { limiter, gauges }
+    }
+}
+
+impl prometheus::core::Collector for CoprocessorCapacity {
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        self.gauges.iter().flat_map(|g| g.desc()).collect()
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let exhausted = self
+            .limiter
+            .keyspace_semaphores
+            .iter()
+            .filter(|s| s.available_permits() == 0)
+            .count();
+        self.gauges[0].set(self.limiter.global_limit as i64);
+        self.gauges[1].set(self.limiter.global_semaphore.available_permits() as i64);
+        self.gauges[2].set(exhausted as i64);
+        self.gauges.iter().flat_map(|g| g.collect()).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -553,6 +629,46 @@ mod tests {
         CompactionLimiterConfig, CoprocessorLimiterConfig, PermitError, TxnChunkLimiterConfig,
         WorkerLimiter, WorkerType, WriteSstLimiterConfig,
     };
+
+    #[test]
+    fn test_dag_permits_release_partial_acquisitions_and_report_capacity() {
+        use prometheus::core::Collector;
+
+        let limiter = WorkerLimiter::new(0.0, 0.0, 0.0, Duration::ZERO, 2, WorkerType::Coprocessor);
+        let capacity = super::CoprocessorCapacity::new(limiter.clone());
+        let snapshot = || {
+            capacity
+                .collect()
+                .iter()
+                .map(|family| family.get_metric()[0].get_gauge().get_value() as usize)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(snapshot(), [2, 2, 0]);
+        let first = limiter.try_acquire_permit(1).unwrap();
+        let second = limiter.try_acquire_permit(1).unwrap();
+        assert_eq!(snapshot(), [2, 0, 1]);
+        for id in [1, 2] {
+            assert_eq!(
+                limiter.try_acquire_permit(id).err(),
+                Some(PermitError::QueueFull)
+            );
+        }
+        assert_eq!(
+            limiter
+                .keyspace_semaphores
+                .get(&2)
+                .unwrap()
+                .available_permits(),
+            2
+        );
+        drop((first, second));
+        assert_eq!(snapshot(), [2, 2, 0]);
+        limiter.lifecycle.close();
+        assert_eq!(
+            limiter.try_acquire_permit(1).err(),
+            Some(PermitError::Closed)
+        );
+    }
 
     #[tokio::test]
     async fn test_worker_close_rejects_global_and_keyspace_waiters() {
