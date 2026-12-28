@@ -6152,19 +6152,40 @@ mod tests {
     }
 
     #[test]
-    fn test_dump_cpu_profile_rejects_overflowing_seconds() {
-        for seconds in [u64::MAX, u64::MAX - 1] {
-            let req = Request::builder()
-                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
-                .body(Body::empty())
-                .unwrap();
-            let resp =
-                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+    fn test_cpu_profile_duration_defaults_and_limits() {
+        use std::time::Instant;
 
-            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
-            let body =
-                futures::executor::block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
-            assert_eq!(body.as_ref(), b"seconds is too large");
+        use tikv::server::status_server::parse_cpu_profile_query;
+
+        for (query, seconds) in [("", 10), ("seconds=0", 0), ("seconds=300", 300)] {
+            let duration = Duration::from_secs(seconds);
+            let earliest = Instant::now() + duration;
+            let (deadline, _) = parse_cpu_profile_query(query).unwrap();
+            assert!((earliest..=Instant::now() + duration).contains(&deadline));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dump_cpu_profile_rejects_excessive_seconds_on_server_and_worker() {
+        use futures::FutureExt;
+        use tikv::server::status_server::StatusServer as WorkerStatusServer;
+
+        for seconds in [301, 5_000_000_000, u64::MAX - 1, u64::MAX] {
+            let req = || {
+                Request::get(format!("/debug/pprof/profile?seconds={seconds}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let server = StatusServer::dump_cpu_prof_to_resp(req()).now_or_never();
+            let worker = WorkerStatusServer::<u8, u8>::dump_cpu_prof_to_resp(req()).now_or_never();
+            for result in [server, worker] {
+                let resp = result
+                    .expect("invalid duration must fail immediately")
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                assert_eq!(body.as_ref(), b"seconds is too large");
+            }
         }
     }
 

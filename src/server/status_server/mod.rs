@@ -17,6 +17,10 @@ use crate::config::LogLevel;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
+// Bound the time spent holding the process-wide profiler well within the timer
+// wheel's range.
+const MAX_CPU_PROFILE_SECONDS: u64 = 300;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)]
@@ -25,12 +29,16 @@ struct LogLevelRequest {
 }
 
 /// Validates the CPU profiler's timer parameters for both HTTP frontends.
+/// Captures default to 10 seconds and may last up to five minutes.
 pub fn parse_cpu_profile_query(query: &str) -> Result<(Instant, i32), String> {
     let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let seconds = params
         .get("seconds")
         .map_or(Ok(10), |v| v.parse::<u64>())
         .map_err(|e| e.to_string())?;
+    if seconds > MAX_CPU_PROFILE_SECONDS {
+        return Err("seconds is too large".to_owned());
+    }
     // Use 99 Hz by default to avoid synchronizing with periodic work.
     let frequency = params
         .get("frequency")
