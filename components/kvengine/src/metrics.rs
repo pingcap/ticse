@@ -336,9 +336,10 @@ lazy_static! {
         "Local file reads that the page cache served while misses are deferred"
     )
     .unwrap();
-    pub static ref ENGINE_DEFERRED_READ_MISSES: IntCounter = register_int_counter!(
+    pub static ref ENGINE_DEFERRED_READ_MISSES: IntCounterVec = register_int_counter_vec!(
         "kv_engine_deferred_local_read_miss_total",
-        "Local file reads that left their thread to wait for the disk"
+        "Local file reads that left their thread to wait for the disk, as the data was not in memory or the file system refused to read from memory only",
+        &["reason"]
     )
     .unwrap();
     pub static ref ENGINE_DEFERRED_READ_DURATION: Histogram = register_histogram!(

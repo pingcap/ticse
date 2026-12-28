@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
@@ -326,8 +326,8 @@ impl LocalFile {
         self.fd_cache.get(self.id, self.path.as_path())
     }
 
-    /// Reads from the page cache only. A short read is a miss, and so is every
-    /// read on a file system that can't tell without waiting, such as tmpfs.
+    /// Reads from the page cache only. Returns false if some of the data isn't
+    /// there. An error means that the file system refused, as tmpfs does.
     #[cfg(target_os = "linux")]
     fn read_page_cache(fd: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
@@ -350,7 +350,7 @@ impl LocalFile {
         }
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EAGAIN | libc::EINTR | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
+            Some(libc::EAGAIN | libc::EINTR) => Ok(false),
             _ => Err(err),
         }
     }
@@ -420,19 +420,32 @@ impl File for LocalFile {
     }
 
     fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> table::Result<bool> {
+        let miss = |reason| {
+            ENGINE_DEFERRED_READ_MISSES
+                .with_label_values(&[reason])
+                .inc()
+        };
         fail_point!("local_file_page_cache_miss", |_| {
-            ENGINE_DEFERRED_READ_MISSES.inc();
+            miss("not_in_memory");
             Ok(false)
         });
         let fd = self.get_file()?;
-        let hit = Self::read_page_cache(&fd, buf, offset)
-            .table_ctx(self.id(), "local.try_read_cached")?;
-        if hit {
-            ENGINE_DEFERRED_READ_HITS.inc();
-        } else {
-            ENGINE_DEFERRED_READ_MISSES.inc();
+        // Whatever goes wrong here is a miss. The read that may wait follows,
+        // and it alone tells whether the disk works.
+        let hit = Self::read_page_cache(&fd, buf, offset);
+        match &hit {
+            Ok(true) => ENGINE_DEFERRED_READ_HITS.inc(),
+            Ok(false) => miss("not_in_memory"),
+            Err(err) => {
+                miss("refused");
+                static LOGGED: Once = Once::new();
+                LOGGED.call_once(|| {
+                    warn!("can't read a file from memory only; such reads use other threads and cost more";
+                        "path" => %self.path.display(), "err" => ?err);
+                });
+            }
         }
-        Ok(hit)
+        Ok(hit.unwrap_or(false))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
@@ -774,7 +787,7 @@ impl FdCache {
 
 #[cfg(test)]
 mod tests {
-    use std::{intrinsics::black_box, ops::Deref, time::Duration};
+    use std::{intrinsics::black_box, ops::Deref, sync::Arc, time::Duration};
 
     use aligned_vec::{AVec, ConstAlign};
     use bytes::Bytes;
@@ -806,6 +819,19 @@ mod tests {
         if file.try_read_cached(&mut buf, 1).unwrap() {
             assert_eq!(&buf, b"bc");
         }
+    }
+
+    #[test]
+    fn test_only_reads_that_may_wait_report_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"abcd").unwrap();
+        // Reading this file fails with an error that no file system gives for
+        // data that isn't in memory.
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path);
+        let file = LocalFile::from_file(1, path, Arc::new(write_only.unwrap())).unwrap();
+        assert!(!file.try_read_cached(&mut [0; 2], 1).unwrap());
+        file.read(1, 2).unwrap_err();
     }
 
     #[test]

@@ -646,6 +646,12 @@ fn test_trial_whole_path() {
     }
 }
 
+fn misses() -> u64 {
+    ENGINE_DEFERRED_READ_MISSES
+        .with_label_values(&["not_in_memory"])
+        .get()
+}
+
 /// Commands and point gets on the trial's workers give their thread back while
 /// a local file is read, and still see the right data.
 #[test]
@@ -670,11 +676,11 @@ fn test_trial_deferred_reads() {
         );
 
         fail::cfg("local_file_page_cache_miss", "return").unwrap();
-        let before = ENGINE_DEFERRED_READ_MISSES.get();
+        let before = misses();
         let flushed_ts = client.get_ts().into_inner();
         // Prewrites look for newer versions in the flushed file.
         client.put_kv(100..200, trial_key, |i| i_to_val(i + 1));
-        let written = ENGINE_DEFERRED_READ_MISSES.get();
+        let written = misses();
         assert!(written > before, "{} {}", pool, before);
         let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", trial.port + offset)));
         // The older version is only in the file.
@@ -688,11 +694,7 @@ fn test_trial_deferred_reads() {
             assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
             assert_eq!(resp.get_value(), i_to_val(i));
         }
-        assert!(
-            ENGINE_DEFERRED_READ_MISSES.get() >= written + 100,
-            "{}",
-            pool
-        );
+        assert!(misses() >= written + 100, "{}", pool);
         assert_eq!(client.verify_data_with_ref_store(), (100, 0));
         fail::remove("local_file_page_cache_miss");
         trial.cluster.stop();
