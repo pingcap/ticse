@@ -1223,6 +1223,14 @@ impl Config {
             return Err(box_err!("heartbeat tick must greater than 0"));
         }
 
+        // Zero stops periodic store heartbeats, and store flow control divides
+        // by this interval in milliseconds at startup.
+        if self.pd_store_heartbeat_tick_interval.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.pd-store-heartbeat-tick-interval must be at least 1ms"
+            ));
+        }
+
         if self.raft_election_timeout_ticks != 10 {
             warn!(
                 "Election timeout ticks needs to be same across all the cluster, \
@@ -2000,6 +2008,23 @@ mod tests {
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
         );
+    }
+
+    #[test]
+    fn test_validate_requires_store_heartbeat_interval_of_at_least_one_millisecond() {
+        let validate = |interval| {
+            let mut cfg = Config::new();
+            cfg.pd_store_heartbeat_tick_interval = interval;
+            cfg.validate(ReadableSize::mb(96), None, false, ReadableSize::mb(96))
+        };
+        for interval in [ReadableDuration::ZERO, ReadableDuration::micros(999)] {
+            let err = validate(interval).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("pd-store-heartbeat-tick-interval must be at least 1ms")
+            );
+        }
+        validate(ReadableDuration::millis(1)).unwrap();
     }
 
     #[test]
