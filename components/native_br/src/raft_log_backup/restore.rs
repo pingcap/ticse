@@ -130,6 +130,73 @@ mod tests {
         },
     };
 
+    #[test]
+    fn test_raft_log_backup_replays_unflushed_put_after_ingest_and_compaction() {
+        let (_path, _oss, config) = prepare_dfs("raft-group-ingest");
+        let dfs = new_dfs_from_config(config);
+        let (engine, _tasks) =
+            new_test_engine_with_dfs(dfs.clone(), false, 4096, "", |opts| opts.for_restore = true);
+        let archive = Archive::new(dfs.clone());
+        let mut region = initial_region(1, 1, 1);
+        let end = ApiV2::get_keyspace_end_by_id(0);
+        region.end_key = Key::from_raw(&end).into_encoded();
+        let mut cs = initial_change_set(region.id, region.get_region_epoch().version).change_set;
+        cs.sequence = 40;
+        let snap = cs.mut_snapshot();
+        snap.set_outer_end(end);
+        snap.data_sequence = 40;
+        snap.max_ts = 2;
+        snap.table_creates
+            .push(archive.committed_table(51, 2, b"k", 1..2, b"old"));
+        let mut meta = ShardMeta::new(1, &cs);
+
+        // The ingest and compaction leave the put at 41 unflushed.
+        let mut ingest = kvengine::new_change_set(region.id, meta.ver);
+        ingest.sequence = 42;
+        ingest.mut_ingest_files().max_ts = 6;
+        ingest
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(archive.committed_table(52, 1, b"k", 5..6, b"ingested"));
+        meta.apply_change_set(&ingest);
+        let mut compaction = engine.compact_write_tables(&meta, 52, 51, 53);
+        compaction.sequence = 43;
+        meta.apply_change_set(&compaction);
+        let (_, entries) = History::new(dfs.clone(), &region, 41, 5)
+            .put(b"pending", b"unflushed", 3..4)
+            .change_set(&ingest)
+            .change_set(&compaction)
+            .into_entries();
+        let worker = exporter(dfs.clone(), [&region]);
+        let mut manifest =
+            worker.capture(vec![worker.seed_with_meta(&region, &meta, 43, &entries)]);
+
+        // Only the compaction output is available during replay.
+        let rt = Runtime::new().unwrap();
+        for id in [51, 52] {
+            rt.block_on(dfs.permanently_remove(id, kvengine::dfs::Options::default()))
+                .unwrap();
+        }
+        manifest.backup_ts = 10;
+        let resolved = rt
+            .block_on(ResolvedBackupMeta::resolve(dfs.as_ref(), manifest, 2))
+            .unwrap();
+        Replay::run(resolved, engine.engine.clone(), 10, 2, &rt).unwrap();
+        // Restore defers loading non-lock SSTs below the MVCC cutoff.
+        engine
+            .load_unloaded_tables(region.id, meta.ver, false, file_system::IoType::Import)
+            .unwrap();
+        let snap = engine.get_snap_access(region.id).unwrap();
+        assert_eq!(
+            snap.get(WRITE_CF, b"k", 6).unwrap().get_value(),
+            b"ingested"
+        );
+        assert_eq!(
+            snap.get(WRITE_CF, b"pending", 4).unwrap().get_value(),
+            b"unflushed"
+        );
+    }
+
     #[rstest::rstest]
     #[case::default(RestoreConfig::default().restore_raft_log_concurrency)]
     #[case::zero(0)]

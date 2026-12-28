@@ -963,16 +963,21 @@ impl WorkloadStats {
         let raft_log_backup_restore_count = RAFT_LOG_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
         let raft_log_backup_packed_restore_count =
             RAFT_LOG_BACKUP_PACKED_RESTORE_COUNTER.load(Ordering::SeqCst);
-        let raft_log_backup_snapshot_counts =
-            ["initial", "state_reset", "log_gc", "forced_refresh"]
-                .iter()
-                .map(|&reason| {
-                    let count = NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
-                        .with_label_values(&[reason])
-                        .get();
-                    (reason, count)
-                })
-                .collect();
+        let raft_log_backup_snapshot_counts = [
+            "initial",
+            "state_reset",
+            "log_gc",
+            "forced_refresh",
+            "ingest",
+        ]
+        .iter()
+        .map(|&reason| {
+            let count = NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+                .with_label_values(&[reason])
+                .get();
+            (reason, count)
+        })
+        .collect();
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let online_snapshot_restore_count = ONLINE_SNAPSHOT_RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
