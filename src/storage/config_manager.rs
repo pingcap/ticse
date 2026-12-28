@@ -202,6 +202,127 @@ mod tests {
     };
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_online_async_resolve_lock_batch_interval() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime,
+                false,
+            )),
+        );
+
+        let scheduler = storage.get_scheduler();
+        let key = "storage.scheduler-async-resolve-lock-batch-interval";
+        for (value, micros) in [("1ms", 1000), ("0ms", 0), ("200us", 200)] {
+            controller.update_config(key, value).unwrap();
+            assert_eq!(
+                scheduler.get_async_resolve_lock_batch_interval(),
+                std::time::Duration::from_micros(micros)
+            );
+        }
+
+        // Reload the persisted interval after a runtime-only change.
+        controller
+            .update_without_persistence(std::collections::HashMap::from([(
+                key.to_owned(),
+                "0ms".to_owned(),
+            )]))
+            .unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(
+            scheduler.get_async_resolve_lock_batch_interval(),
+            std::time::Duration::from_micros(200)
+        );
+    }
+
+    #[test]
+    fn test_online_lock_hint_policies_validate_and_replace_together() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let original = runtime.lock_hints().snapshot();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime.clone(),
+                false,
+            )),
+        );
+
+        let mut context = kvproto::kvrpcpb::Context::default();
+        context.set_committed_locks(vec![1]);
+        context.set_resolved_locks(vec![2]);
+        let mut before = context.clone();
+        original.filter(&mut before);
+        assert!(before.get_committed_locks().is_empty());
+        assert_eq!(before.get_resolved_locks(), &[2]);
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "*".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+            ]))
+            .unwrap();
+        let mut after = context.clone();
+        runtime.lock_hints().filter(&mut after);
+        assert_eq!(after.get_committed_locks(), &[1]);
+        assert!(after.get_resolved_locks().is_empty());
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "!".to_owned(),
+                ),
+            ]))
+            .unwrap_err();
+        let mut unchanged = context.clone();
+        runtime.lock_hints().filter(&mut unchanged);
+        assert_eq!(unchanged, after);
+
+        controller
+            .update_config("storage.resolved-locks-allowed-origins", "*")
+            .unwrap();
+        runtime.lock_hints().filter(&mut context);
+        assert_eq!(context.get_committed_locks(), &[1]);
+        assert_eq!(context.get_resolved_locks(), &[2]);
+    }
+
+    #[test]
+>>>>>>> 8b00050ec8 (online_config: preserve sub-millisecond durations in online updates (#7581))
     fn test_dispatch_updates_only_its_scheduler_extra_cf_scan_mode() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .config(Config::default())
