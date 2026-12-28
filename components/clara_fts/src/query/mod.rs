@@ -801,8 +801,8 @@ mod tests {
         option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerJapaneseV1);
         option.set_enable_bm25(true);
         let index_fields = [index_field];
-        // The phrase spans the batch boundary after a long sentence.
-        let cross_batch = format!("{}。\n\t京都", "東京".repeat(100));
+        // The phrase spans multiple sentence delimiters after a long prefix.
+        let cross_sentence = format!("{}。\n\t京都", "東京".repeat(100));
         let docs = [
             "東京\u{3000}京都",
             "東京・京都",
@@ -818,7 +818,8 @@ mod tests {
             "لغة العربية",
             "カフェ・オ・レ",
             "カフェ オ レ",
-            &cross_batch,
+            &cross_sentence,
+            "カフェ",
         ];
         let mut writer =
             crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
@@ -836,9 +837,10 @@ mod tests {
             (FtsMatchWord, "（株）", &[6]),
             (FtsMatchWord, "العربية", &[7, 8, 9, 10, 11]),
             (FtsMatchWord, "العربية،", &[7, 8, 9, 10, 11]),
-            // IPADIC keeps the middle dots in this dictionary entry.
-            (FtsMatchWord, "カフェ・オ・レ", &[12]),
-            (FtsMatchWord, "カフェ", &[13]),
+            // Word matches any term. Phrase prefixes require all three in order.
+            (FtsMatchWord, "カフェ・オ・レ", &[12, 13, 15]),
+            (FtsMatchWord, "カフェ", &[12, 13, 15]),
+            (FtsMatchPrefix, "カフェ・オ・レ", &[12, 13]),
             (FtsMatchPrefix, "東京 京都", &[0, 1, 14]),
             (FtsMatchPrefix, "العربية لغة", &[9, 10]),
             (FtsMatchPrefix, "العربية،لغة", &[9, 10]),
