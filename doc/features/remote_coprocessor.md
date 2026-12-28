@@ -262,7 +262,9 @@ OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
 responses and the tracker boundary after snapshot construction.
 
 Single HTTP DAG requests try both keyspace and global permits immediately.
-If either is exhausted, the worker releases any partial acquisition and returns
+With fairness enabled, the pool also checks its per-keyspace task limit before
+enqueueing. If any check fails due to exhaustion, the worker releases acquired
+permits and returns
 HTTP 503 with `x-tikv-coprocessor-busy: permits` before execution. Only this
 response allows TiKV to retry a DAG twice with 0–10 ms jitter against the
 configured service. Backend selection depends on the load balancer. Further

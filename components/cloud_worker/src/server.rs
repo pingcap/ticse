@@ -1260,12 +1260,7 @@ async fn handle_remote_coprocessor(
         }
         Ok(Err(PermitError::QueueFull)) if dag => {
             outcome.record_failure(RemoteCopFailureType::queue_full);
-            crate::metrics::COP_CAPACITY_REJECTIONS.inc();
-            Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("x-tikv-coprocessor-busy", "permits")
-                .body(Body::from("coprocessor permits exhausted"))
-                .unwrap())
+            coprocessor_capacity_rejection("coprocessor permits exhausted")
         }
         Ok(Err(PermitError::QueueFull)) => {
             outcome.record_failure(RemoteCopFailureType::queue_full);
@@ -1280,6 +1275,18 @@ async fn handle_remote_coprocessor(
             http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
         }
     }
+}
+
+/// Mark DAG admission failures that occur before the request can run.
+fn coprocessor_capacity_rejection(
+    message: impl Into<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    crate::metrics::COP_CAPACITY_REJECTIONS.inc();
+    Ok(hyper::Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("x-tikv-coprocessor-busy", "permits")
+        .body(message.into())
+        .unwrap())
 }
 
 fn coprocessor_execution_error_response(
@@ -1320,6 +1327,14 @@ fn coprocessor_execution_error_response(
     };
     outcome.record_failure(reason);
     fail::fail_point!("worker_cop_after_record_execution_error");
+    if outcome.request_type == RemoteCopRequestType::Dag
+        && matches!(
+            err,
+            ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull)
+        )
+    {
+        return coprocessor_capacity_rejection(err.to_string());
+    }
     http_response!(status, err.to_string())
 }
 
@@ -2094,7 +2109,27 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_unavailable_errors_record_failure_and_return_503() {
+    fn test_pool_unavailable_marks_only_dag_capacity_rejections() {
+        let outcome = RemoteCopOutcomeRecorder::new(RemoteCopRequestType::Dag, true);
+        let err = ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull);
+        let message = err.to_string();
+        let rejections = crate::metrics::COP_CAPACITY_REJECTIONS.get();
+        let failures = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get();
+        let response = coprocessor_execution_error_response(err, &outcome, true).unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["x-tikv-coprocessor-busy"], "permits");
+        let body =
+            futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+        assert_eq!(body.as_ref(), message.as_bytes());
+        assert_eq!(
+            crate::metrics::COP_CAPACITY_REJECTIONS.get(),
+            rejections + 1
+        );
+        assert_eq!(
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
+            failures + 1
+        );
+
         for (err, counter) in [
             (
                 ExecutionError::Stopped,
@@ -2117,6 +2152,7 @@ mod tests {
             let outcome = RemoteCopOutcomeRecorder::new(RemoteCopRequestType::Unknown, false);
             let response = coprocessor_execution_error_response(err, &outcome, false).unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key("x-tikv-coprocessor-busy"));
             let body =
                 futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
             assert_eq!(body.as_ref(), message.as_bytes());
