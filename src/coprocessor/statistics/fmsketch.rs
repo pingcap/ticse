@@ -102,9 +102,7 @@ impl FmSketch {
         // We track the unique hashed values level by level to ensure a minimum count of
         // distinct values at each level. This way, the final estimation is less
         // likely to be skewed by outliers.
-        if self.hash_set.len() + self.multi_hash_set.as_ref().map_or(0, HashSet::len)
-            > self.max_size
-        {
+        if self.retained() > self.max_size {
             // If the size of the hashset exceeds the maximum size, move the mask to the
             // next level.
             self.mask = (self.mask << 1) | 1;
@@ -112,6 +110,11 @@ impl FmSketch {
             // than the new mask.
             self.filter();
         }
+    }
+
+    /// Returns how many hashes the sketch holds.
+    pub fn retained(&self) -> usize {
+        self.hash_set.len() + self.multi_hash_set.as_ref().map_or(0, HashSet::len)
     }
 
     /// Records a hash that was seen more than once.

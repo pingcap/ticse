@@ -9,7 +9,7 @@
 //! dispatch.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -81,6 +81,8 @@ pub struct YatpDispatchContext {
     max_slice: Option<Duration>,
     /// See [`YatpDispatchContext::record_holds`].
     holds: RefCell<Option<Holds>>,
+    /// See [`YatpDispatchContext::charge`].
+    charged: Cell<Duration>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
@@ -131,6 +133,7 @@ impl YatpDispatchContext {
             dispatch_start_time,
             max_slice,
             holds: RefCell::default(),
+            charged: Cell::default(),
             fair_queue_waited_task_slices: prepared.fair_queue_waited_task_slices,
             fair_queue_group: prepared.fair_queue_group,
         })));
@@ -225,6 +228,21 @@ impl YatpDispatchContext {
         let holds = Self::with_tls(|ctx| ctx?.holds.take())?;
         holds.record(Instant::now());
         Some(holds.longest_ns)
+    }
+
+    /// Counts `cpu_time`, which another thread spent for the task on this
+    /// thread, as the CPU time of this dispatch.
+    pub fn charge(cpu_time: Duration) {
+        Self::with_tls(|ctx| {
+            if let Some(ctx) = ctx {
+                ctx.charged.set(ctx.charged.get() + cpu_time);
+            }
+        })
+    }
+
+    /// Returns the CPU time that other threads spent for this dispatch.
+    pub fn charged() -> Duration {
+        Self::with_tls(|ctx| ctx.map_or(Duration::ZERO, |ctx| ctx.charged.get()))
     }
 
     /// Returns the time from entering the YATP queue until the worker starts

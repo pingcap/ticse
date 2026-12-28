@@ -249,6 +249,10 @@ mod tests {
             self.0.append(&mut other.0);
         }
 
+        fn estimated_size(&self) -> usize {
+            self.0.len()
+        }
+
         fn into_data(self: Box<Self>) -> super::super::Result<Vec<u8>> {
             Ok(self.0)
         }
@@ -258,6 +262,10 @@ mod tests {
 
     impl MergeableResult for FailingResult {
         fn merge(&mut self, _other: Box<dyn MergeableResult>) {}
+
+        fn estimated_size(&self) -> usize {
+            0
+        }
 
         fn into_data(self: Box<Self>) -> super::super::Result<Vec<u8>> {
             Err(Error::Other("synthetic serialization failure".to_owned()))

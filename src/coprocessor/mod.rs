@@ -30,6 +30,7 @@ pub mod dag;
 pub mod db9;
 mod endpoint;
 mod error;
+mod finisher;
 mod interceptors;
 mod keyspace_cpu;
 pub use keyspace_cpu::register_keyspace_cpu_metric;
@@ -58,6 +59,7 @@ use protobuf::Message;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use resource_control::CpuTokenHandle;
+use resource_metering::ResourceMeteringTag;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
@@ -104,6 +106,9 @@ pub(crate) trait MergeableResult: Any + Send {
     /// merge order, so implementations must produce the same logical result
     /// independent of that order.
     fn merge(&mut self, other: Box<dyn MergeableResult>);
+
+    /// Returns about how many bytes `into_data` will return, without much work.
+    fn estimated_size(&self) -> usize;
 
     /// Serializes the result into response data. The result must keep any
     /// memory it holds tracked until it is merged away or serialized.
@@ -179,24 +184,44 @@ impl HandlerOutput {
     }
 
     fn into_response(self) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
-        let Self {
-            mut response,
-            state,
-        } = self;
-        match state {
-            HandlerOutputState::Ready => Ok(response),
-            HandlerOutputState::Mergeable(result) => match result.into_data() {
-                Ok(data) => {
-                    response.set_data(data);
-                    let data_capacity = response.data.capacity();
-                    response.retrace(data_capacity);
-                    Ok(response)
-                }
-                Err(error) => Err(ResponseMaterializationFailure {
-                    error,
-                    partial_response: Box::new(response),
-                }),
-            },
+        match self.state {
+            HandlerOutputState::Ready => Ok(self.response),
+            HandlerOutputState::Mergeable(result) => {
+                Self::set_data(self.response, result.into_data())
+            }
+        }
+    }
+
+    /// Like `into_response`, but does not hold a thread that also serves other
+    /// kinds of work while it serializes a large result.
+    async fn finish(
+        self,
+        resource_tag: &ResourceMeteringTag,
+    ) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
+        match self.state {
+            HandlerOutputState::Ready => Ok(self.response),
+            HandlerOutputState::Mergeable(result) => {
+                let data = finisher::into_data(result, resource_tag).await;
+                Self::set_data(self.response, data)
+            }
+        }
+    }
+
+    fn set_data(
+        mut response: TracedResponse,
+        data: Result<Vec<u8>>,
+    ) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
+        match data {
+            Ok(data) => {
+                response.set_data(data);
+                let data_capacity = response.data.capacity();
+                response.retrace(data_capacity);
+                Ok(response)
+            }
+            Err(error) => Err(ResponseMaterializationFailure {
+                error,
+                partial_response: Box::new(response),
+            }),
         }
     }
 }

@@ -789,10 +789,7 @@ impl ActiveTrackerMetricsObserverState {
     fn record_task_finished(&mut self) {
         self.state.record_poll_end(
             true,
-            &TaskPollProfile {
-                cpu_time: self.poll_cpu_timer.elapsed(),
-                wall_time: self.poll_wall_timer.elapsed(),
-            },
+            &TaskPollProfile::new(self.poll_cpu_timer, self.poll_wall_timer),
         );
     }
 }
@@ -902,10 +899,21 @@ pub fn sync_read_pool_metrics_to_current_tracker(done: bool) {
 
 /// Execution time measured around one invocation of a task future's `poll`.
 pub struct TaskPollProfile {
-    /// Thread CPU time consumed by this poll.
+    /// CPU time consumed by this poll, including what another thread spent on
+    /// the work that this poll took back from it.
     pub cpu_time: Duration,
-    /// Wall time spent inside this poll.
+    /// Wall time spent inside this poll and on such work.
     pub wall_time: Duration,
+}
+
+impl TaskPollProfile {
+    fn new(cpu_timer: ThreadTime, wall_timer: StdInstant) -> Self {
+        let charged = YatpDispatchContext::charged();
+        Self {
+            cpu_time: cpu_timer.elapsed() + charged,
+            wall_time: wall_timer.elapsed() + charged,
+        }
+    }
 }
 
 #[pin_project(PinnedDrop)]
@@ -1022,10 +1030,7 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         on_end(
             req_tracker_observer,
             result.is_ready(),
-            TaskPollProfile {
-                cpu_time: cpu_timer.elapsed(),
-                wall_time: wall_timer.elapsed(),
-            },
+            TaskPollProfile::new(cpu_timer, wall_timer),
         );
         result
     }
@@ -2217,8 +2222,9 @@ mod tests {
     use futures::{channel::oneshot, executor::block_on};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{
-        fairness::FairnessRecorder, task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
-        yatp_pool::KeyspaceGroupKey,
+        fairness::FairnessRecorder,
+        task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        yatp_pool::{KeyspaceGroupKey, Turns},
     };
     use tracker::{
         GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, clear_tls_tracker_token,
@@ -3510,6 +3516,41 @@ mod tests {
         );
         assert!(poll_cpu_recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(poll_cpu_recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_poll_counts_cpu_time_of_other_threads() {
+        const CHARGED: Duration = Duration::from_secs(1);
+
+        let recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut f =
+            ObserveReadPoolTaskFuture::new(async { YatpDispatchContext::charge(CHARGED) }, 1);
+        f.set_poll_cpu_recorder(Some(
+            recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
+        ));
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(|task| {
+                thread::spawn(|| block_on(task));
+            }),
+        );
+        let metadata = TaskMetadata {
+            keyspace_id: 1,
+            fair_cpu_admission: None,
+        };
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            f.await;
+            tx.send(()).unwrap();
+        });
+        block_on(rx).unwrap();
+        let nanos = recorder.observed_nanos.load(Ordering::SeqCst) as u128;
+        assert!(nanos >= CHARGED.as_nanos(), "{}", nanos);
+        assert!(nanos < 2 * CHARGED.as_nanos(), "{}", nanos);
     }
 
     #[test]

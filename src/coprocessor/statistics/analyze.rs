@@ -519,6 +519,7 @@ impl<F: KvFormat> RowSampleBuilder<F> {
 }
 
 trait RowSampleCollector: Any + Send {
+    fn base(&self) -> &BaseRowSampleCollector;
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector;
     /// Merges `other`, which must have the same concrete type and the same
     /// column and group layout (the `MergeableResult::merge` contract).
@@ -759,6 +760,10 @@ impl Default for BernoulliRowSampleCollector {
 }
 
 impl RowSampleCollector for BernoulliRowSampleCollector {
+    fn base(&self) -> &BaseRowSampleCollector {
+        &self.base
+    }
+
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector {
         &mut self.base
     }
@@ -871,6 +876,10 @@ impl ReservoirRowSampleCollector {
 }
 
 impl RowSampleCollector for ReservoirRowSampleCollector {
+    fn base(&self) -> &BaseRowSampleCollector {
+        &self.base
+    }
+
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector {
         &mut self.base
     }
@@ -1287,6 +1296,14 @@ impl MergeableResult for AnalyzeSamplingResult {
             .merge_collector(other.row_sample_collector);
     }
 
+    fn estimated_size(&self) -> usize {
+        // A hash is a varint, mostly of 9 or 10 bytes.
+        const HASH_SIZE: usize = 10;
+        let base = self.row_sample_collector.base();
+        let hashes: usize = base.fm_sketches.iter().map(FmSketch::retained).sum();
+        base.memory_usage + hashes * HASH_SIZE
+    }
+
     fn into_data(self: Box<Self>) -> Result<Vec<u8>> {
         let response: tipb::AnalyzeColumnsResp = (*self).into();
         Ok(box_try!(response.write_to_bytes()))
@@ -1669,6 +1686,38 @@ mod tests {
             sorted_hashes(&collector.get_fm_sketch()[0]),
             vec![10, 20, 30]
         );
+    }
+
+    #[test]
+    fn test_estimated_size() {
+        let hash = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for (samples, hashes) in [(2000, 0), (0, 5000), (1000, 1000)] {
+            let mut reservoir = ReservoirRowSampleCollector::new(samples, 10000, 1);
+            let mut bernoulli = BernoulliRowSampleCollector::new(1.0, 10000, 1);
+            for i in 0..samples {
+                reservoir.push_weighted_sample(i as i64, vec![vec![1; 100]]);
+                bernoulli.sampling(&[vec![1; 100]]);
+            }
+            bernoulli.base.fm_sketches[0].track_duplicates();
+            for i in 1..=hashes {
+                reservoir.base.fm_sketches[0].insert_hash_value(hash(i));
+                bernoulli.base.fm_sketches[0].insert_hash_value(hash(i));
+                bernoulli.base.fm_sketches[0].insert_hash_value(hash(i));
+            }
+            let collectors: [Box<dyn RowSampleCollector>; 2] =
+                [Box::new(reservoir), Box::new(bernoulli)];
+            for collector in collectors {
+                let result = Box::new(AnalyzeSamplingResult::new(collector));
+                let estimated = result.estimated_size() as f64;
+                let size = result.into_data().unwrap().len() as f64;
+                assert!(
+                    (estimated / size - 1.0).abs() < 0.2,
+                    "{} {}",
+                    estimated,
+                    size
+                );
+            }
+        }
     }
 
     #[test]
