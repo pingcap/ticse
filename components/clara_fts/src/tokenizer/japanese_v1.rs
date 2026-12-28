@@ -49,33 +49,48 @@ impl Tokenizer for JapaneseTokenizer {
     type TokenStream<'a> = JapaneseTokenStream<'a>;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
-        let segments = JAPANESE_SEGMENTER
-            .segment(Cow::Borrowed(text))
-            .expect("embedded IPADIC should segment UTF-8 text");
         JapaneseTokenStream {
-            text,
-            segments: segments.into_iter(),
+            remaining: text,
+            batch: "",
+            batch_offset: 0,
+            segments: IntoIter::default(),
             current: Token::default(),
         }
     }
 }
 
 struct JapaneseTokenStream<'a> {
-    text: &'a str,
+    remaining: &'a str,
+    batch: &'a str,
+    batch_offset: usize,
     segments: IntoIter<LinderaToken<'a>>,
     current: Token,
 }
 
-impl TokenStream for JapaneseTokenStream<'_> {
-    fn advance(&mut self) -> bool {
+const BATCH_TARGET_BYTES: usize = 512;
+
+/// Lindera 0.43.3 scans buffers sized to the longest sentence in each segment()
+/// call. Group short sentences to amortize allocations, but stop at Lindera's
+/// first sentence boundary past the target so a long sentence ends its batch.
+fn split_batch(text: &str) -> (&str, &str) {
+    let start = text.floor_char_boundary(BATCH_TARGET_BYTES);
+    let tail_len = text[start..]
+        .split_inclusive(['。', '、', '\n', '\t'])
+        .next()
+        .map_or(0, str::len);
+    text.split_at(start + tail_len)
+}
+
+impl JapaneseTokenStream<'_> {
+    fn advance_in_batch(&mut self) -> bool {
         let categories = CodePointMapData::<GeneralCategory>::new();
         let is_separator = |ch: char| {
             ch.is_whitespace() || GeneralCategoryGroup::Punctuation.contains(categories.get(ch))
         };
         while let Some(segment) = self.segments.as_mut_slice().first_mut() {
             let rest =
-                self.text[segment.byte_start..segment.byte_end].trim_start_matches(is_separator);
-            let offset_from = segment.byte_end - rest.len();
+                self.batch[segment.byte_start..segment.byte_end].trim_start_matches(is_separator);
+            let offset_from = self.batch_offset + segment.byte_end - rest.len();
             let position_length = segment.position_length;
 
             // IPADIC can group several unknown words and their separators into
@@ -109,6 +124,23 @@ impl TokenStream for JapaneseTokenStream<'_> {
             return true;
         }
         false
+    }
+}
+
+impl TokenStream for JapaneseTokenStream<'_> {
+    fn advance(&mut self) -> bool {
+        while !self.advance_in_batch() {
+            if self.remaining.is_empty() {
+                return false;
+            }
+            self.batch_offset += self.batch.len();
+            (self.batch, self.remaining) = split_batch(self.remaining);
+            self.segments = JAPANESE_SEGMENTER
+                .segment(Cow::Borrowed(self.batch))
+                .expect("embedded IPADIC should segment UTF-8 text")
+                .into_iter();
+        }
+        true
     }
 
     fn token(&self) -> &Token {
@@ -178,6 +210,57 @@ mod tests {
             analyzer.debug_tokenize("アイ・オー・データ"),
             "アイ/オー/データ"
         );
+    }
+
+    #[test]
+    fn japanese_v1_does_not_buffer_short_sentences_after_a_long_one() {
+        let long = "東京".repeat(100);
+        let short = "京都。".repeat(1_000);
+        for delimiter in ['。', '、', '\n', '\t'] {
+            let first = format!("{long}{delimiter}");
+            let input = format!("{first}{short}");
+            let mut tokenizer = JapaneseTokenizer;
+            let mut stream = tokenizer.token_stream(&input);
+            assert!(stream.advance());
+            assert_eq!(stream.token().text, "東京");
+            let buffered = stream.segments.as_slice();
+            assert!(
+                buffered
+                    .iter()
+                    .all(|segment| segment.byte_end <= first.len()),
+                "buffered past {delimiter:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn japanese_v1_groups_short_sentences_with_an_unterminated_tail() {
+        let input = format!("京都。大阪。{}", "東京".repeat(BATCH_TARGET_BYTES));
+        assert_eq!(split_batch(&input), (input.as_str(), ""));
+    }
+
+    #[test]
+    fn japanese_v1_keeps_terms_and_offsets_across_empty_batches() {
+        // The batch target falls inside a dictionary entry. Several batches
+        // of punctuation follow it before the next two searchable terms.
+        let input = format!(
+            "{}カフェ・オ・レ{}،العربية،،لغة؟",
+            " ".repeat(BATCH_TARGET_BYTES - 1),
+            "。".repeat(BATCH_TARGET_BYTES),
+        );
+        let mut analyzer = japanese_v1();
+        let mut stream = analyzer.token_stream(&input);
+        let expected = ["カフェ・オ・レ", "العربية", "لغة"];
+        for (position, word) in expected.into_iter().enumerate() {
+            assert!(stream.advance());
+            let token = stream.token();
+            let start = input.find(word).unwrap();
+            assert_eq!(token.text, word);
+            assert_eq!(token.position, position);
+            assert_eq!(token.offset_from, start);
+            assert_eq!(token.offset_to, start + word.len());
+        }
+        assert!(!stream.advance());
     }
 
     #[test]
