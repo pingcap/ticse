@@ -176,6 +176,9 @@ impl RaftLogBackupClient {
         meta.cluster_id = self.cluster_id;
         meta.backup_ts = backup_ts;
         meta.safe_ts = safe_ts;
+        // Stores allocate segment metadata IDs with get_tso() before replying.
+        // A fresh TSO after capture bounds even segments published after backup_ts.
+        meta.segment_meta_id_upper_bound = self.pd_client.get_tso().await?.into_inner();
         meta.set_regions(regions.into());
 
         let first_region = &meta.regions[0];

@@ -1282,6 +1282,10 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .unwrap();
     assert_eq!(manifest.safe_ts, 100);
     assert!((manifest.safe_ts..manifest.backup_ts).contains(&truncate_ts.into_inner()));
+    for region in &manifest.regions {
+        let snapshot = region.get_state().get_initial_snapshot();
+        assert!(snapshot.get_in_segment().segment_meta_id < manifest.segment_meta_id_upper_bound);
+    }
     assert!(
         manifest
             .regions
