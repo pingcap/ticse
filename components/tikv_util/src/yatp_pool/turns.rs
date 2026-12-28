@@ -833,6 +833,10 @@ mod tests {
             };
             turns.spawn(keyspace(6), 0, None, polls(1, look.clone()));
             turns.spawn(keyspace(7), 0, None, polls(1, look));
+            // Any keyspace may be next while both used the same.
+            turns
+                .fairness_ledger()
+                .increase_vt(KeyspaceGroupKey::Keyspace(7), 1);
             poll_once(&mut started.take()[0]);
             let second = &mut started.take()[0];
             poll_behind(second);
