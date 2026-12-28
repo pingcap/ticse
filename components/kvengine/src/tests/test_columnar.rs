@@ -1957,6 +1957,60 @@ fn test_columnar_major_compaction_multiple_tables() {
 }
 
 #[test]
+fn test_clear_keyspace_accepts_only_new_columnar_build() {
+    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+        opts.for_restore = true;
+        opts.set_build_columnar(true);
+    });
+    let (shard, sid) = install_table_schema(&engine, &tx, &new_schema(30, false), false);
+    let build = || {
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.trigger_columnar_major_compaction_from_sst(
+                &shard,
+                (vec![30], vec![]),
+                10,
+            ))
+            .unwrap()
+            .unwrap()
+    };
+    let old = build();
+    let prefixes = DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID)
+        .merge_prefix(&keyspace_prefix(KEYSPACE_ID));
+    shard.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+    let mut meta = crate::ShardMeta::new(1, &shard.new_snap_access().display());
+    assert!(!meta.is_duplicated_columnar_compaction(old.get_columnar_compaction()));
+    let mut destroy = crate::new_change_set(shard.id, shard.ver);
+    destroy.mut_destroy_range().set_clear_keyspace(true);
+    destroy.set_property_key(DEL_PREFIXES_KEY.to_owned());
+    destroy.set_property_value(prefixes.marshal());
+    let destroy = apply_synchronously(&engine, &shard, destroy);
+    meta.apply_change_set(&destroy);
+    assert!(meta.clear_destroyed_keyspace(&destroy, 9));
+    assert_eq!(shard.get_data().col_levels.revision, destroy.sequence);
+    assert_eq!(
+        meta.to_change_set().get_snapshot().columnar_revision,
+        destroy.sequence
+    );
+
+    // Reinstall the same schema so only the cleanup revision fences the old build.
+    let mut install = crate::new_change_set(shard.id, shard.ver);
+    install.sequence = destroy.sequence + 1;
+    install.mut_update_schema_meta().set_file_id(sid);
+    install.mut_update_schema_meta().set_version(10);
+    assert!(!meta.is_duplicated_change_set(&mut install));
+    meta.apply_change_set(&apply_synchronously(&engine, &shard, install));
+    let new = build();
+    assert_eq!(
+        new.get_columnar_compaction().input_columnar_revision,
+        destroy.sequence
+    );
+    assert!(meta.is_duplicated_columnar_compaction(old.get_columnar_compaction()));
+    assert!(!meta.is_duplicated_columnar_compaction(new.get_columnar_compaction()));
+}
+
+#[test]
 fn test_columnar_destroy_range() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;

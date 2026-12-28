@@ -2182,15 +2182,14 @@ impl ShardMeta {
                 self.range,
             );
 
-            // clear all files if exists
+            // Recovery loads the parent before the merged shard's first flush.
+            // Discard pending references together with the files in both copies.
             parent.files.clear();
             parent.blob_id_map.clear();
-            parent.vector_indexes.clear();
-            parent.clear_fts();
+            parent.clear_columnar_related_meta();
             self.files.clear();
             self.blob_id_map.clear();
-            self.vector_indexes.clear();
-            self.clear_fts();
+            self.clear_columnar_related_meta();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
@@ -2234,6 +2233,10 @@ impl ShardMeta {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
             self.schema.merge_from(&self.tag(), &source.schema);
+            self.columnar_l2_snap_version = max(
+                self.columnar_l2_snap_version,
+                source.columnar_l2_snap_version,
+            );
         } else {
             info!(
                 "{} clear data of source region on merge, source: {:?}",
@@ -2262,14 +2265,14 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.data_sequence = sequence;
         self.columnar_table_ids = merge_columnar_table_ids(
-            &source.columnar_table_ids,
+            if clear_source {
+                &[]
+            } else {
+                &source.columnar_table_ids
+            },
             &self.columnar_table_ids,
             source.data_bound(),
             self.data_bound(),
-        );
-        self.columnar_l2_snap_version = max(
-            self.columnar_l2_snap_version,
-            source.columnar_l2_snap_version,
         );
         // Remove columnar and vector if related table is not in the merged
         // columnar_table_ids.
@@ -4491,6 +4494,68 @@ mod tests {
             )
         );
         assert_eq!(target.range.keyspace_id, 42);
+    }
+
+    #[test]
+    fn test_commit_merge_keeps_pending_inputs_only_for_retained_target() {
+        let mut target = new_shard_meta_for_range(42, 70, 0, 100, 20);
+        target.columnar_l2_snap_version = 10.into();
+        let mut ingest = pb::IngestFiles::new();
+        ingest.mut_table_creates().push(pb::TableCreate {
+            id: 11,
+            level: 3,
+            cf: WRITE_CF as i32,
+            smallest: encode_row_key(70, 1),
+            biggest: encode_row_key(70, 10),
+            ..Default::default()
+        });
+        ingest.mut_l0_creates().push(crate::util::new_l0_create_pb(
+            12,
+            encode_row_key(70, 11),
+            encode_row_key(70, 20),
+            512,
+        ));
+        target.apply_ingest_files(&ingest);
+
+        let mut retained = target.clone();
+        retained.commit_merge(&new_shard_meta_for_range(42, 70, 100, 200, 30), 500);
+        for meta in [retained.parent.as_deref().unwrap(), &retained] {
+            validate_pending_ingests(meta.to_change_set().get_snapshot()).unwrap();
+            assert_eq!(meta.unconverted_ingest_files, [11]);
+            assert_eq!(meta.unconverted_l0s, [12]);
+            assert_eq!(meta.columnar_table_ids, [70]);
+            assert_eq!(meta.columnar_l2_snap_version, 10.into());
+        }
+
+        // Both retired keyspaces have table 70. Table 69 belongs only to the source
+        // and falls outside the merged inner bounds.
+        let boundary = ApiV2::get_txn_keyspace_prefix(43);
+        target.range = ShardRange::new(&target.range.outer_start, &boundary);
+        let mut source = new_shard_meta_for_range(43, 70, 0, 200, 30);
+        source.range = ShardRange::new(&boundary, &source.range.outer_end);
+        source.columnar_table_ids = vec![69, 70];
+        source.columnar_l2_snap_version = 20.into();
+        for meta in [&mut target, &mut source] {
+            let id = meta.range.keyspace_id;
+            let prefixes = DeletePrefixes::new_with_keyspace_id(id)
+                .merge_prefix(&ApiV2::get_txn_keyspace_prefix(id));
+            meta.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+        }
+        target.commit_merge(&source, 500);
+
+        // Recovery prepares the parent first until the merged shard's first flush.
+        let saved = protobuf::parse_from_bytes(&target.marshal()).unwrap();
+        let merged = ShardMeta::new(1, &saved);
+        let (engine, _tx) = crate::test_engine::new_test_engine_api_v2();
+        for meta in [merged.parent.as_deref().unwrap(), &merged] {
+            engine
+                .prepare_change_set(meta.to_change_set(), Default::default())
+                .unwrap();
+            assert!(meta.files.is_empty());
+            assert!(!meta.has_pending_columnar_inputs());
+            assert!(meta.columnar_table_ids.is_empty());
+            assert!(meta.columnar_l2_snap_version.is_zero());
+        }
     }
 
     #[test]

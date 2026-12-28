@@ -1002,7 +1002,7 @@ impl EngineCore {
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
         let clear_keyspace = tc.clear_keyspace && done.covers_keyspace_shard(&shard.range);
         if clear_keyspace {
-            builder.clear_files(&mut del_files);
+            builder.clear_files(&mut del_files, cs.sequence);
         }
         shard.set_data(builder.build());
         if cs.has_fts_update() {
