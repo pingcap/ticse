@@ -47,7 +47,6 @@ use crate::{
     metrics::{
         ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY, ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE,
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
-        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
     },
     table::{Error, Result},
 };
@@ -590,8 +589,22 @@ impl S3Fifo {
                 QueueItemPos::Small
             }
             QueueReadResult::InsertMain => {
-                self.promote_to_main(ident, keyspace_id);
-                QueueItemPos::Main
+                let queue_id = self.cache_groups.queue_id(keyspace_id);
+                let small_cap = self.queue_state.small_queue.capacity();
+                if !insert_main
+                    && small_cap > 0
+                    && ident.size() <= small_cap as u64
+                    && ident.size() > self.admission_cap(queue_id).max(0) as u64
+                {
+                    // A ghost hit for a keyspace whose disk cap cannot hold
+                    // this segment still falls back to the shared memory queue.
+                    self.queue_state.insert_small(ident, queue_id);
+                    self.trim_small_queue();
+                    QueueItemPos::Small
+                } else {
+                    self.promote_to_main(ident, keyspace_id);
+                    QueueItemPos::Main
+                }
             }
         };
         Some(pos)
@@ -1191,8 +1204,6 @@ impl S3Fifo {
                 let label = keyspace_id.to_string();
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
-                let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.remove_label_values(&[&label]);
-                let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.remove_label_values(&[&label]);
             }
             keep
         });
@@ -4034,6 +4045,58 @@ mod tests {
         fifo.set_keyspace_targets(&HashMap::from([(1, 0), (2, 0)]), 4);
         assert_eq!(fifo.queue_state.main_queue_usage(1).0, 27);
         assert_eq!(fifo.queue_state.main_queue_usage(2).0, 9);
+    }
+
+    #[test]
+    fn test_ghost_hit_falls_back_to_small_queue_when_disk_cap_too_small() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let mut ctx = SegmentDataContext::new_for_test();
+        ctx.bounded_memory_store = true;
+        let (tx, rx) = crossbeam::channel::unbounded();
+        // Small queue holds 4 bytes; global disk cap is 100 bytes so ghost
+        // queue tracking is active.
+        let mut fifo = S3Fifo::new(
+            Arc::new(AtomicI64::new(4)),
+            Arc::new(AtomicI64::new(100)),
+            4,
+            Duration::ZERO,
+            tx,
+            rx,
+            worker_pool.handle(),
+            ctx.clone(),
+            None,
+        );
+        fifo.restore_keyspaces(Vec::new());
+        // Keyspace 1 has zero disk cap, keyspace 2 has disk cap 2 (< 4-byte segment),
+        // keyspace 3 has disk cap 100.
+        fifo.set_keyspace_targets(&HashMap::from([(1, 0), (2, 2), (3, 100)]), i64::MAX);
+
+        let four_byte_ident = |keyspace_id: u32, index: u64| {
+            FileSegmentIdent::new(u64::from(keyspace_id), index * 4, (index + 1) * 4)
+        };
+        for ks in [1_u32, 2_u32] {
+            let seg = four_byte_ident(ks, 0);
+            // Initial read inserts into small queue.
+            insert_in_mem_segment(&ctx, seg);
+            let pos = fifo.read(seg, ks, false, true);
+            assert_eq!(pos, Some(QueueItemPos::Small));
+
+            // Keyspace 3 fills the small queue, evicting `seg` into the ghost queue.
+            admit_keyspace_segment(&mut fifo, &ctx, 3, four_byte_ident(3, ks as u64));
+            assert!(fifo.queue_state.is_in_ghost(seg));
+            assert!(ctx.get_segment_data(seg).is_none());
+
+            // Rereading `seg` hits the ghost entry; because its disk cap cannot
+            // hold it, it falls back to the shared small queue and subsequent
+            // rereads hit in memory instead of discarding the segment.
+            insert_in_mem_segment(&ctx, seg);
+            let pos = fifo.read(seg, ks, false, true);
+            assert_eq!(pos, Some(QueueItemPos::Small));
+            assert!(ctx.get_segment_data(seg).is_some());
+            assert_eq!(fifo.read(seg, ks, false, false), Some(QueueItemPos::Small));
+            assert_eq!(fifo.read(seg, ks, false, false), Some(QueueItemPos::Small));
+        }
     }
 
     #[test]

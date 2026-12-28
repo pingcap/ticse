@@ -150,9 +150,18 @@ pub struct ObsoleteFileBuckets {
     pub overlap: [u64; 7],
 }
 
+/// An IA file of a shard with the share counted for this shard and its
+/// physical file size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IaFileSize {
+    pub file_id: u64,
+    pub size: u64,
+    pub file_size: u64,
+}
+
 /// IA files of a shard, each with the share of its size that counts toward
-/// the shard's keyspace IA size.
-pub type IaFileSizes = Arc<[(u64 /* file_id */, u64 /* size */)]>;
+/// the shard's keyspace IA size and its physical file size.
+pub type IaFileSizes = Arc<[IaFileSize]>;
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {

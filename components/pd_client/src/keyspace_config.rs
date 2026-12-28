@@ -20,7 +20,7 @@
 //! the view with its first response, then upserts the later batches.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -29,7 +29,7 @@ use std::{
 };
 
 use futures::{Stream, StreamExt, compat::Future01CompatExt};
-use kvproto::keyspacepb::KeyspaceMeta;
+use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use rand::Rng;
 use tikv_util::{info, timer::GLOBAL_TIMER_HANDLE, warn};
 use tokio::sync::watch;
@@ -46,13 +46,23 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// A watch that lasts this long resets the backoff.
 const STABLE_WATCH_DURATION: Duration = Duration::from_secs(30);
 
+#[derive(Default)]
+struct KeyspaceConfigState {
+    /// Raw non-empty config of each keyspace as reported by PD.
+    configs: HashMap<u32, HashMap<String, String>>,
+    /// Keyspace IDs currently reported as `Archived` or `Tombstone`.
+    retired: HashSet<u32>,
+}
+
 /// Keyspace config synced from PD. Each TiKV runs one provider, and components
 /// read the config through it.
 ///
-/// Only keyspaces with a non-empty config are stored.
+/// Raw non-empty configs are preserved regardless of keyspace state so
+/// consumers like Raft-log backup keep seeing configured policies until PD
+/// clears them. Retired (`Archived` or `Tombstone`) keyspace IDs are tracked
+/// separately for consumers that must exclude retired keyspaces.
 pub struct KeyspaceConfigProvider {
-    /// Config of each keyspace that has one.
-    configs: RwLock<HashMap<u32, HashMap<String, String>>>,
+    state: RwLock<KeyspaceConfigState>,
     synced: AtomicBool,
     changes: watch::Sender<()>,
 }
@@ -61,7 +71,7 @@ impl Default for KeyspaceConfigProvider {
     fn default() -> Self {
         let (changes, _) = watch::channel(());
         Self {
-            configs: RwLock::default(),
+            state: RwLock::default(),
             synced: AtomicBool::default(),
             changes,
         }
@@ -79,9 +89,10 @@ impl KeyspaceConfigProvider {
     /// Returns the value of `key` in the config of `keyspace_id`, or `None` if
     /// the keyspace does not set it.
     pub fn get(&self, keyspace_id: u32, key: &str) -> Option<String> {
-        self.configs
+        self.state
             .read()
             .unwrap()
+            .configs
             .get(&keyspace_id)?
             .get(key)
             .cloned()
@@ -89,7 +100,13 @@ impl KeyspaceConfigProvider {
 
     /// Clones the current keyspace config map.
     pub fn get_map(&self) -> HashMap<u32, HashMap<String, String>> {
-        self.configs.read().unwrap().clone()
+        self.state.read().unwrap().configs.clone()
+    }
+
+    /// Clones the raw keyspace config map together with retired keyspace IDs.
+    pub fn get_map_and_retired(&self) -> (HashMap<u32, HashMap<String, String>>, HashSet<u32>) {
+        let state = self.state.read().unwrap();
+        (state.configs.clone(), state.retired.clone())
     }
 
     /// Signals each applied PD batch. Subscribers can read the latest config
@@ -145,23 +162,33 @@ impl KeyspaceConfigProvider {
     }
 
     fn apply(&self, metas: &[KeyspaceMeta], initial: bool) {
-        let mut configs = self.configs.write().unwrap();
+        let mut state = self.state.write().unwrap();
         if initial {
-            configs.clear();
+            state.configs.clear();
+            state.retired.clear();
         }
         for meta in metas {
             let id = meta.get_id();
+            let retired = matches!(
+                meta.get_state(),
+                KeyspaceState::Archived | KeyspaceState::Tombstone
+            );
+            if retired {
+                state.retired.insert(id);
+            } else {
+                state.retired.remove(&id);
+            }
             let config = meta.get_config();
             if config.is_empty() {
-                configs.remove(&id);
+                state.configs.remove(&id);
             } else {
-                configs.insert(id, config.clone());
+                state.configs.insert(id, config.clone());
             }
         }
         if !self.synced.swap(true, Ordering::AcqRel) {
-            info!("keyspace config synced"; "keyspaces" => configs.len());
+            info!("keyspace config synced"; "keyspaces" => state.configs.len());
         }
-        drop(configs);
+        drop(state);
         self.changes.send_replace(());
     }
 }
@@ -232,7 +259,7 @@ mod tests {
         assert!(provider.is_synced());
         assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.5"));
         assert_eq!(provider.get(1, "other").as_deref(), Some("x"));
-        assert_eq!(provider.configs.read().unwrap().len(), 2);
+        assert_eq!(provider.state.read().unwrap().configs.len(), 2);
 
         // A change replaces the config of only the listed keyspaces.
         let change = vec![meta(1, &[("ratio", "0.1")]), meta(3, &[])];
@@ -240,7 +267,7 @@ mod tests {
         assert_eq!(provider.get(1, "ratio").as_deref(), Some("0.1"));
         assert_eq!(provider.get(1, "other"), None);
         assert_eq!(provider.get(3, "ratio"), None);
-        assert_eq!(provider.configs.read().unwrap().len(), 1);
+        assert_eq!(provider.state.read().unwrap().configs.len(), 1);
     }
 
     #[test]
@@ -278,6 +305,89 @@ mod tests {
         assert_eq!(provider.get(1, "ratio"), None);
         assert_eq!(provider.get(2, "ratio").as_deref(), Some("0.2"));
         assert_eq!(provider.get(3, "ratio"), None);
+    }
+
+    fn meta_with_state(id: u32, state: KeyspaceState, config: &[(&str, &str)]) -> KeyspaceMeta {
+        let mut meta = meta(id, config);
+        meta.set_state(state);
+        meta
+    }
+
+    #[test]
+    fn test_keyspace_config_tracks_retired_without_dropping_raw_config() {
+        let provider = KeyspaceConfigProvider::default();
+
+        // Initial snapshot records Archived and Tombstone keyspaces in
+        // `retired` while preserving raw configs (e.g. raft_log_backup_interval)
+        // for consumers that still need them.
+        let full = vec![
+            meta_with_state(1, KeyspaceState::Enabled, &[("ia_cache_ratio", "0")]),
+            meta_with_state(
+                2,
+                KeyspaceState::Disabled,
+                &[
+                    ("ia_cache_ratio", "0.2"),
+                    ("raft_log_backup_interval", "10s"),
+                ],
+            ),
+            meta_with_state(
+                3,
+                KeyspaceState::Archived,
+                &[
+                    ("ia_cache_ratio", "0.3"),
+                    ("raft_log_backup_interval", "10s"),
+                ],
+            ),
+            meta_with_state(
+                4,
+                KeyspaceState::Tombstone,
+                &[
+                    ("ia_cache_ratio", "0.4"),
+                    ("raft_log_backup_interval", "10s"),
+                ],
+            ),
+        ];
+        provider.apply(&full, true);
+        let (configs, retired) = provider.get_map_and_retired();
+        assert_eq!(provider.get_map(), configs);
+        assert_eq!(configs.len(), 4);
+        assert!(retired.contains(&3));
+        assert!(retired.contains(&4));
+        assert!(!retired.contains(&1));
+        assert!(!retired.contains(&2));
+        assert_eq!(
+            provider.get(3, "raft_log_backup_interval").as_deref(),
+            Some("10s")
+        );
+        assert_eq!(
+            provider.get(4, "raft_log_backup_interval").as_deref(),
+            Some("10s")
+        );
+
+        // Incremental updates track newly retired keyspaces while keeping raw
+        // configs until PD explicitly clears them.
+        provider.apply(
+            &[
+                meta_with_state(1, KeyspaceState::Tombstone, &[("ia_cache_ratio", "0")]),
+                meta_with_state(
+                    2,
+                    KeyspaceState::Archived,
+                    &[("raft_log_backup_interval", "10s")],
+                ),
+                meta_with_state(4, KeyspaceState::Tombstone, &[]),
+            ],
+            false,
+        );
+        let (_, retired) = provider.get_map_and_retired();
+        assert!(retired.contains(&1));
+        assert!(retired.contains(&2));
+        assert!(retired.contains(&3));
+        assert!(retired.contains(&4));
+        assert_eq!(
+            provider.get(2, "raft_log_backup_interval").as_deref(),
+            Some("10s")
+        );
+        assert_eq!(provider.get(4, "raft_log_backup_interval"), None);
     }
 
     #[test]

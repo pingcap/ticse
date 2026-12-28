@@ -979,11 +979,12 @@ impl Shard {
         // Preserve split-boundary estimates and the IA overlap check.
         for (&blob_id, blob_table) in &data.blob_tbl_map.files {
             engine_metrics.blob_tables_count += 1;
+            let file_size = blob_table.size();
             let size = if shard_bound.contains_bound(blob_table.data_bound()) {
-                blob_table.size()
+                file_size
             } else {
                 engine_metrics.partial_blob_count += 1;
-                blob_table.size() / 2
+                file_size / 2
             };
             engine_metrics.total_blob_size += size;
             if blob_table.is_storage_class_ia()
@@ -991,7 +992,11 @@ impl Shard {
             {
                 ia_blob_size += size;
                 if keyspace_isolation {
-                    keyspace_ia_files.push((blob_id, size));
+                    keyspace_ia_files.push(IaFileSize {
+                        file_id: blob_id,
+                        size,
+                        file_size,
+                    });
                 }
             }
         }
@@ -1024,8 +1029,13 @@ impl Shard {
             lv_stats.add(&level_stats, WRITE_CF);
             if keyspace_isolation {
                 for file in &cl.files {
-                    let size = data.size_within_shard_bound(file, file.size());
-                    keyspace_ia_files.push((file.id(), size));
+                    let file_size = file.size();
+                    let size = data.size_within_shard_bound(file, file_size);
+                    keyspace_ia_files.push(IaFileSize {
+                        file_id: file.id(),
+                        size,
+                        file_size,
+                    });
                 }
             }
             false
@@ -1035,35 +1045,55 @@ impl Shard {
         for vi in data.vector_indexes.get_all() {
             store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
-                vector_index_size += file.file_size();
+                let file_size = file.file_size();
+                vector_index_size += file_size;
                 if keyspace_isolation {
-                    let size = data.size_within_shard_bound(file, file.file_size());
-                    keyspace_ia_files.push((file.file_id(), size));
+                    let size = data.size_within_shard_bound(file, file_size);
+                    keyspace_ia_files.push(IaFileSize {
+                        file_id: file.file_id(),
+                        size,
+                        file_size,
+                    });
                 }
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
-            fts_size += file.file().size();
+            let file_size = file.file().size();
+            fts_size += file_size;
             if keyspace_isolation {
-                let size = data.size_within_shard_bound(file, file.file().size());
-                keyspace_ia_files.push((file.id(), size));
+                let size = data.size_within_shard_bound(file, file_size);
+                keyspace_ia_files.push(IaFileSize {
+                    file_id: file.id(),
+                    size,
+                    file_size,
+                });
             }
         }
         for file in data.fts_levels.l1() {
-            fts_size += file.file().size();
+            let file_size = file.file().size();
+            fts_size += file_size;
             if keyspace_isolation {
-                let size = data.size_within_shard_bound(file, file.file().size());
-                keyspace_ia_files.push((file.id(), size));
+                let size = data.size_within_shard_bound(file, file_size);
+                keyspace_ia_files.push(IaFileSize {
+                    file_id: file.id(),
+                    size,
+                    file_size,
+                });
             }
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
-                fts_size += file.file().size();
+                let file_size = file.file().size();
+                fts_size += file_size;
                 if keyspace_isolation {
-                    let size = data.size_within_shard_bound(file, file.file().size());
-                    keyspace_ia_files.push((file.id(), size));
+                    let size = data.size_within_shard_bound(file, file_size);
+                    keyspace_ia_files.push(IaFileSize {
+                        file_id: file.id(),
+                        size,
+                        file_size,
+                    });
                 }
             }
         }
@@ -1105,8 +1135,7 @@ impl Shard {
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
         // Keep the default empty Arc without allocating a new slice per refresh.
         if !keyspace_ia_files.is_empty() {
-            store_usage_stats.keyspace_ia_size =
-                keyspace_ia_files.iter().map(|&(_, size)| size).sum();
+            store_usage_stats.keyspace_ia_size = keyspace_ia_files.iter().map(|f| f.size).sum();
             store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
         }
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
@@ -4886,7 +4915,7 @@ impl ShardDataCore {
         &self,
         level: &LevelHandler,
         sc_spec: &StorageClassSpec,
-        files: &mut Vec<(u64, u64)>,
+        files: &mut Vec<IaFileSize>,
     ) {
         if !sc_spec.can_be_ia() {
             return;
@@ -4895,12 +4924,17 @@ impl ShardDataCore {
             if !sc_spec.must_be_ia() && !tbl.is_storage_class_ia() {
                 continue;
             }
+            let file_size = tbl.size();
             let size = if self.is_over_bound_table(level, i, tbl) {
-                tbl.size() / 2
+                file_size / 2
             } else {
-                tbl.size()
+                file_size
             };
-            files.push((tbl.id(), size));
+            files.push(IaFileSize {
+                file_id: tbl.id(),
+                size,
+                file_size,
+            });
         }
     }
 
@@ -6293,6 +6327,270 @@ mod tests {
         shard.refresh_states();
         let stats = shard.store_usage_stats.read().unwrap();
         assert!(Arc::ptr_eq(&files, &stats.keyspace_ia_files));
+    }
+
+    #[test]
+    fn test_split_shards_report_physical_ia_file_size() {
+        use schema::schema::StorageClass;
+
+        use crate::ia::manager::{IaManagerCore, KeyspaceCacheGroups};
+
+        let (sst, blob) = build_blob_layout(&[b'a'; 1024], NO_COMPRESSION, 300, 0..300, 0);
+        let sst_id = sst.id();
+        let sst_size = sst.size();
+
+        let make_ia_shard = |range: ShardRange| {
+            let mut opts = Options::default();
+            opts.ia.keyspace_isolation = true;
+            opts.ia.dynamic_capacity = true;
+            let shard = new_shard_with_blob_layout(range, sst.clone(), blob.clone(), opts);
+            shard.pending_ops.write().unwrap().storage_class_spec =
+                StorageClassSpec::from(StorageClass::Ia);
+            shard.refresh_states();
+            shard
+        };
+
+        // Full-range control shard reports full share and physical file size.
+        let full_shard = make_ia_shard(ShardRange::new(&[], GLOBAL_SHARD_END_KEY));
+        let full_files = full_shard
+            .store_usage_stats
+            .read()
+            .unwrap()
+            .keyspace_ia_files
+            .clone();
+        assert_eq!(
+            full_files.as_ref(),
+            &[IaFileSize {
+                file_id: sst_id,
+                size: sst_size,
+                file_size: sst_size,
+            }]
+        );
+
+        // Three over-bound split children each report half share alongside the
+        // original physical file size; reconciliation caps their sum at sst_size,
+        // while a single child keeps its half share.
+        let child_ranges = [
+            ShardRange::new(&blob_layout_key(0), &blob_layout_key(100)),
+            ShardRange::new(&blob_layout_key(100), &blob_layout_key(200)),
+            ShardRange::new(&blob_layout_key(200), &blob_layout_key(300)),
+        ];
+        let mut child_slices = Vec::with_capacity(child_ranges.len());
+        for range in child_ranges {
+            let child = make_ia_shard(range);
+            let files = child
+                .store_usage_stats
+                .read()
+                .unwrap()
+                .keyspace_ia_files
+                .clone();
+            assert_eq!(
+                files.as_ref(),
+                &[IaFileSize {
+                    file_id: sst_id,
+                    size: sst_size / 2,
+                    file_size: sst_size,
+                }]
+            );
+            child_slices.push(files);
+        }
+
+        let single_child = vec![child_slices[0].clone()];
+        let keyspace_files = HashMap::from([(1_u32, child_slices), (2_u32, single_child)]);
+        let sizes = HashMap::from([(1_u32, 3 * (sst_size / 2)), (2_u32, sst_size / 2)]);
+        let queue_sizes = IaManagerCore::queue_data_sizes(
+            &sizes,
+            &KeyspaceCacheGroups::default(),
+            &keyspace_files,
+        );
+        assert_eq!(
+            queue_sizes,
+            HashMap::from([(1_u32, sst_size), (2_u32, sst_size / 2)])
+        );
+    }
+
+    fn build_ia_blob_table() -> BlobTable {
+        use schema::schema::StorageClass;
+
+        use crate::table::file::{File, FileMmapGuard, MmapData};
+
+        #[derive(Debug)]
+        struct IaInMemFile(InMemFile);
+
+        #[async_trait::async_trait]
+        impl File for IaInMemFile {
+            fn id(&self) -> u64 {
+                self.0.id()
+            }
+
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+
+            fn read(&self, off: u64, length: usize) -> crate::table::Result<Bytes> {
+                self.0.read(off, length)
+            }
+
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> crate::table::Result<()> {
+                self.0.read_at(buf, offset)
+            }
+
+            fn mmap(&self) -> crate::table::Result<MmapData> {
+                self.0.mmap()
+            }
+
+            fn mmap2(&self) -> crate::table::Result<Bytes> {
+                self.0.mmap2()
+            }
+
+            async fn mmap_range(
+                &self,
+                offset: u64,
+                length: usize,
+            ) -> crate::table::Result<(Bytes, FileMmapGuard)> {
+                self.0.mmap_range(offset, length).await
+            }
+
+            fn storage_class(&self) -> StorageClass {
+                StorageClass::Ia
+            }
+
+            fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let mut blob_builder = BlobTableBuilder::new(101, NO_COMPRESSION, 0, 0, 1024, None);
+        blob_builder
+            .add_blob(
+                InnerKey::from_inner_buf(&blob_layout_key(0)),
+                10,
+                &[b'b'; 512],
+                None,
+            )
+            .unwrap();
+        BlobTable::new(Arc::new(IaInMemFile(InMemFile::new(
+            101,
+            blob_builder.finish(),
+        ))))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_refresh_states_reports_physical_ia_file_size_for_all_file_types() {
+        use tidb_query_datatype::{
+            FieldTypeTp,
+            codec::{data_type::VectorFloat32, mysql::VectorFloat32Encoder},
+        };
+
+        use crate::table::{
+            columnar::{Block, ColumnarLevels},
+            fts::{
+                FtsLevels, IntPk,
+                test_util::{SchemaBuilder, new_columnar, new_ded, new_packed},
+            },
+            vector_index::{VectorIndexBuilder, VectorIndexFile, VectorIndexes},
+        };
+
+        let ia_blob = build_ia_blob_table();
+        let blob_size = ia_blob.size();
+
+        let col_schema = SchemaBuilder::<IntPk>::new(42)
+            .column(1, FieldTypeTp::VarString)
+            .schema();
+        let col_file = new_columnar(102, 1)
+            .table::<IntPk>(&col_schema, |row| {
+                row(1, 10, false, |datum| {
+                    datum("hello");
+                });
+            })
+            .finish_as_file();
+        let col_size = col_file.size();
+        let mut col_levels = ColumnarLevels::new();
+        col_levels.add_file(0, col_file);
+
+        let vec_schema = SchemaBuilder::<IntPk>::new(42)
+            .column(1, FieldTypeTp::TiDbVectorFloat32)
+            .schema();
+        let mut vec_builder =
+            VectorIndexBuilder::new(3, "cosine", 1.into(), 42, 1, 1, false).unwrap();
+        let mut vec_block = Block::new(&vec_schema);
+        for i in 0i64..4 {
+            vec_block.handles.push_value(&i.to_le_bytes());
+            vec_block.versions.push_version(1, false);
+            let v = VectorFloat32::copy_from_f32(&[i as f32, (i + 1) as f32, (i + 2) as f32]);
+            let mut buf = vec![];
+            buf.write_vector_float32(v.as_ref()).unwrap();
+            vec_block.columns[0].push_value(&buf);
+        }
+        vec_builder.add_block(&vec_block, 0).unwrap();
+        let vec_data = Bytes::from(vec_builder.build().unwrap());
+        let vec_file =
+            VectorIndexFile::new(Arc::new(InMemFile::new(103, vec_data)), 0, None).unwrap();
+        let vec_size = vec_file.file_size();
+        let mut vec_indexes = VectorIndexes::default();
+        vec_indexes.add_index_file(vec_file);
+
+        let fts_l0 = new_packed(104, 1)
+            .lp(42, 1, |d| {
+                d(1, 10, false, "fts l0");
+            })
+            .finish_as_file();
+        let fts_l0_size = fts_l0.file().size();
+        let fts_l1 = new_packed(105, 2)
+            .lp(42, 1, |d| {
+                d(2, 20, false, "fts l1");
+            })
+            .finish_as_file();
+        let fts_l1_size = fts_l1.file().size();
+        let fts_l2 = new_ded(106)
+            .lp(42, 1, |d| {
+                d(3, 30, false, "fts l2");
+            })
+            .finish_as_file();
+        let fts_l2_size = fts_l2.file().size();
+        let mut fts_levels = FtsLevels::default();
+        fts_levels.track_index(42, 1);
+        fts_levels.mut_l0(|files| files.push(fts_l0));
+        fts_levels.mut_l1(|files| files.push(fts_l1));
+        fts_levels.insert_l2_file(fts_l2);
+
+        let mut opts = Options::default();
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+        let shard = Shard::new(
+            1,
+            &pb::Properties::new(),
+            1,
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            0,
+            Arc::new(opts),
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_blob_tbls(HashMap::from([(ia_blob.id(), ia_blob)]).into());
+        builder.set_columnar_levels(col_levels);
+        builder.set_vector_indexes(vec_indexes);
+        builder.set_fts_levels(fts_levels);
+        shard.set_data(builder.build());
+        shard.refresh_states();
+
+        let expected = [
+            (101, blob_size),
+            (102, col_size),
+            (103, vec_size),
+            (104, fts_l0_size),
+            (105, fts_l1_size),
+            (106, fts_l2_size),
+        ]
+        .map(|(file_id, size)| IaFileSize {
+            file_id,
+            size,
+            file_size: size,
+        });
+        let stats = shard.store_usage_stats.read().unwrap();
+        assert_eq!(stats.keyspace_ia_files.as_ref(), expected.as_slice());
     }
 
     #[test]

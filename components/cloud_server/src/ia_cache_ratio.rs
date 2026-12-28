@@ -50,7 +50,8 @@ impl IaKeyspaceCacheConfigs {
         let mut changes = self.provider.subscribe();
         loop {
             if self.provider.is_synced() {
-                let map = self.provider.get_map();
+                let (mut map, retired) = self.provider.get_map_and_retired();
+                map.retain(|id, _| !retired.contains(id));
                 let groups = build_cache_groups(&map);
                 let current = self.cache_groups();
                 let groups = if *current == groups {
@@ -72,6 +73,12 @@ impl IaKeyspaceCacheConfigs {
                             "keyspace_id" => id, "value" => value, "err" => err)
                         }
                     }
+                }
+                // Retired keyspaces may still have local shards before GC
+                // finishes; pin their ratio to 0 so they do not fall back to
+                // the global ratio and steal disk budget from active keyspaces.
+                for id in retired {
+                    ratios.insert(id, 0.0);
                 }
                 // Drop the old map outside the admission lock.
                 let old = self
@@ -111,8 +118,8 @@ impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
 /// cluster ID. A keyspace whose cluster ID is not a non-zero u64 stays
 /// ungrouped. The queue is the instance's keyspace, or the smallest member
 /// keyspace once the instance is gone. A lone instance stays ungrouped. A
-/// group caches at the ratio of its queue keyspace, so branches must not set
-/// their own ratio.
+/// group caches at the ratio of its current queue owner, so branches should not
+/// set their own ratio.
 fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> KeyspaceCacheGroups {
     // Group key -> (instance keyspace, member keyspaces).
     let mut members_by_key: HashMap<u64, (Option<u32>, Vec<u32>)> = HashMap::new();
@@ -434,6 +441,122 @@ mod tests {
         assert_eq!(groups.queue_ids, expected_queue_ids);
         let expected_group_keys = HashMap::from([(10, 100), (40, 400), (50, 500)]);
         assert_eq!(groups.group_keys, expected_group_keys);
+    }
+
+    #[test]
+    fn test_retired_parent_hands_off_queue_owner_and_ratio_to_branches() {
+        use futures::{FutureExt, StreamExt, stream};
+        use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
+        use pd_client::{KeyspacesStream, PdClient, PdFuture};
+
+        struct Batches(Vec<Vec<KeyspaceMeta>>);
+        impl security::GetSecurityManager for Batches {}
+        impl PdClient for Batches {
+            fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+                let items: Vec<_> = self.0.iter().cloned().map(Ok).collect();
+                let s = stream::iter(items).chain(stream::pending()).boxed();
+                Box::pin(async move { Ok(s) })
+            }
+        }
+
+        let make_meta = |id: u32, state: KeyspaceState, cfg: &[(&str, &str)]| {
+            let mut m = KeyspaceMeta::default();
+            m.set_id(id);
+            m.set_state(state);
+            m.set_config(keyspace_config(cfg));
+            m
+        };
+        let parent_cfg = [
+            (KEYSPACE_CONFIG_CLUSTER_ID, "100"),
+            (KEYSPACE_CONFIG_IA_CACHE_RATIO, "0.8"),
+        ];
+        let branch_a_cfg = [
+            (KEYSPACE_CONFIG_CLUSTER_ID, "101"),
+            (KEYSPACE_CONFIG_IS_BRANCH, "True"),
+            (KEYSPACE_CONFIG_MAIN_CLUSTER_ID, "100"),
+            (KEYSPACE_CONFIG_IA_CACHE_RATIO, "0.25"),
+        ];
+        let branch_b_cfg = [
+            (KEYSPACE_CONFIG_CLUSTER_ID, "102"),
+            (KEYSPACE_CONFIG_IS_BRANCH, "True"),
+            (KEYSPACE_CONFIG_MAIN_CLUSTER_ID, "100"),
+        ];
+
+        let configs = Arc::new(IaKeyspaceCacheConfigs::new(Arc::default()));
+        let mut publisher = Box::pin(configs.clone().run());
+        assert!(publisher.as_mut().now_or_never().is_none());
+
+        // Live incremental transition: first publish parent 10 as group owner
+        // with ratio 0, then tombstone parent 10 while PD retains its cluster
+        // ID and ratio.
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        struct ChannelPd(Mutex<Option<KeyspacesStream>>);
+        impl security::GetSecurityManager for ChannelPd {}
+        impl PdClient for ChannelPd {
+            fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+                let stream = self.0.lock().unwrap().take().unwrap();
+                Box::pin(async move { Ok(stream) })
+            }
+        }
+        let mut watch = Box::pin(
+            configs
+                .provider
+                .clone()
+                .run(Arc::new(ChannelPd(Mutex::new(Some(rx.boxed()))))),
+        );
+        tx.unbounded_send(Ok(vec![
+            make_meta(10, KeyspaceState::Enabled, &parent_cfg),
+            make_meta(20, KeyspaceState::Enabled, &branch_a_cfg),
+            make_meta(30, KeyspaceState::Enabled, &branch_b_cfg),
+        ]))
+        .unwrap();
+        assert!(watch.as_mut().now_or_never().is_none());
+        assert!(publisher.as_mut().now_or_never().is_none());
+        let before_tombstone = configs.snapshot().unwrap();
+        assert_eq!(before_tombstone.groups.queue_ids[&10], 10);
+        assert_eq!(before_tombstone.groups.queue_ids[&20], 10);
+        assert_eq!(before_tombstone.groups.queue_ids[&30], 10);
+        assert_eq!(before_tombstone.ratios[&10], 0.8);
+
+        tx.unbounded_send(Ok(vec![
+            make_meta(10, KeyspaceState::Tombstone, &parent_cfg),
+            make_meta(40, KeyspaceState::Tombstone, &[]),
+        ]))
+        .unwrap();
+        assert!(watch.as_mut().now_or_never().is_none());
+        assert!(publisher.as_mut().now_or_never().is_none());
+        let after_tombstone = configs.snapshot().unwrap();
+        assert_eq!(after_tombstone.groups.queue_ids.get(&10), None);
+        assert_eq!(after_tombstone.groups.queue_ids[&20], 20);
+        assert_eq!(after_tombstone.groups.queue_ids[&30], 20);
+        assert_eq!(after_tombstone.ratios.get(&10), Some(&0.0));
+        assert_eq!(after_tombstone.ratios.get(&40), Some(&0.0));
+        assert_eq!(after_tombstone.ratios[&20], 0.25);
+
+        // Reconnect snapshot: Archived parent retaining config and a configless
+        // archived keyspace are both excluded from grouping and pinned to 0.
+        let reconnect = Arc::new(Batches(vec![vec![
+            make_meta(10, KeyspaceState::Archived, &parent_cfg),
+            make_meta(20, KeyspaceState::Enabled, &branch_a_cfg),
+            make_meta(30, KeyspaceState::Enabled, &branch_b_cfg),
+            make_meta(40, KeyspaceState::Archived, &[]),
+        ]]));
+        assert!(
+            configs
+                .provider
+                .clone()
+                .run(reconnect)
+                .now_or_never()
+                .is_none()
+        );
+        assert!(publisher.as_mut().now_or_never().is_none());
+        let after_reconnect = configs.snapshot().unwrap();
+        assert_eq!(after_reconnect.groups.queue_ids.get(&10), None);
+        assert_eq!(after_reconnect.groups.queue_ids[&20], 20);
+        assert_eq!(after_reconnect.groups.queue_ids[&30], 20);
+        assert_eq!(after_reconnect.ratios.get(&10), Some(&0.0));
+        assert_eq!(after_reconnect.ratios.get(&40), Some(&0.0));
+        assert_eq!(after_reconnect.ratios[&20], 0.25);
     }
 
     #[test]

@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::TryFrom,
     io::{Read, Write},
     ops,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -181,20 +181,28 @@ impl<'a> ReadAt<'a> {
 }
 
 #[must_use]
-struct ReadSegmentStatsCollector {
+struct ReadSegmentStatsCollector<'a> {
     ident: FileSegmentIdent,
     /// Keyspace label of the hit and miss counters; `None` without keyspace
     /// isolation.
     keyspace_id: Option<u32>,
+    /// Shared tracker serialized with `prune_reader_cache_metrics` so an
+    /// in-flight read finishing after a prune cannot leave an untracked series.
+    reader_metric_keyspaces: Option<&'a RwLock<HashSet<u32>>>,
     start_time: Instant,
     cache_hit: Option<bool>,
 }
 
-impl ReadSegmentStatsCollector {
-    fn new(ident: FileSegmentIdent, keyspace_id: Option<u32>) -> Self {
+impl<'a> ReadSegmentStatsCollector<'a> {
+    fn new(
+        ident: FileSegmentIdent,
+        keyspace_id: Option<u32>,
+        reader_metric_keyspaces: Option<&'a RwLock<HashSet<u32>>>,
+    ) -> Self {
         Self {
             ident,
             keyspace_id,
+            reader_metric_keyspaces,
             start_time: Instant::now_coarse(),
             cache_hit: None,
         }
@@ -209,25 +217,44 @@ impl ReadSegmentStatsCollector {
     }
 }
 
-impl Drop for ReadSegmentStatsCollector {
+impl Drop for ReadSegmentStatsCollector<'_> {
     fn drop(&mut self) {
         let Some(cache_hit) = self.cache_hit else {
             return;
         };
 
         let elapsed = self.start_time.saturating_elapsed();
-        let keyspace_label = self
-            .keyspace_id
-            .map_or_else(String::new, |id| id.to_string());
-        if cache_hit {
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
-                .with_label_values(&[&keyspace_label])
-                .inc();
-        } else {
-            ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
-                .with_label_values(&[&keyspace_label])
-                .inc();
+        let record_counter = |keyspace_label: &str| {
+            if cache_hit {
+                ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
+                    .with_label_values(&[keyspace_label])
+                    .inc();
+            } else {
+                ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+                ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
+                    .with_label_values(&[keyspace_label])
+                    .inc();
+            }
+        };
+        match (self.keyspace_id, &self.reader_metric_keyspaces) {
+            (Some(ks), Some(tracked)) => {
+                let keyspace_label = ks.to_string();
+                let guard = tracked.read().unwrap();
+                if guard.contains(&ks) {
+                    record_counter(&keyspace_label);
+                } else {
+                    drop(guard);
+                    let mut guard = tracked.write().unwrap();
+                    guard.insert(ks);
+                    record_counter(&keyspace_label);
+                }
+            }
+            _ => {
+                let keyspace_label = self
+                    .keyspace_id
+                    .map_or_else(String::new, |id| id.to_string());
+                record_counter(&keyspace_label);
+            }
         }
         debug!(
             "read segment finished";
@@ -616,6 +643,7 @@ impl IaManager {
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
             restored_segments: Mutex::new(Vec::new()),
+            reader_metric_keyspaces: RwLock::new(HashSet::new()),
         });
 
         let mgr = Self { core };
@@ -714,6 +742,9 @@ pub struct IaManagerCore {
 
     /// Restored main-store segments waiting for keyspace attribution.
     restored_segments: Mutex<Vec<FileSegmentIdent>>,
+
+    /// Reader keyspace IDs that have emitted per-keyspace hit/miss counters.
+    reader_metric_keyspaces: RwLock<HashSet<u32>>,
 }
 
 impl IaManagerCore {
@@ -905,10 +936,13 @@ impl IaManagerCore {
             )));
         }
 
+        let metric_keyspace_id = self
+            .keyspace_isolation_enabled()
+            .then_some(cache_keyspace_id);
         let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(
             ident,
-            self.keyspace_isolation_enabled()
-                .then_some(cache_keyspace_id),
+            metric_keyspace_id,
+            metric_keyspace_id.map(|_| &self.reader_metric_keyspaces),
         );
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
         if let Some(()) = self.read_segment_from_cache(ident, cache_keyspace_id, read_at)? {
@@ -1272,10 +1306,13 @@ impl IaManagerCore {
         cache_keyspace_id: u32,
         read_at: &mut ReadAt<'_>,
     ) -> Result<bool> {
+        let metric_keyspace_id = self
+            .keyspace_isolation_enabled()
+            .then_some(cache_keyspace_id);
         let stats = ReadSegmentStatsCollector::new(
             ident,
-            self.keyspace_isolation_enabled()
-                .then_some(cache_keyspace_id),
+            metric_keyspace_id,
+            metric_keyspace_id.map(|_| &self.reader_metric_keyspaces),
         );
         let hit = self
             .read_segment_from_cache(ident, cache_keyspace_id, read_at)?
@@ -1645,8 +1682,30 @@ impl IaManagerCore {
             shrink_step,
             main_queue_max_cap,
         )?;
+        self.prune_reader_cache_metrics(data_sizes);
         self.persist_manifest();
         Ok(())
+    }
+
+    /// Prunes exported per-keyspace hit/miss counters for reader keyspaces
+    /// absent from the latest complete sample. Leaves the non-isolated empty
+    /// label untouched.
+    fn prune_reader_cache_metrics(&self, active_keyspaces: &HashMap<u32, u64>) {
+        let mut tracked = self.reader_metric_keyspaces.write().unwrap();
+        let mut stale = Vec::new();
+        tracked.retain(|&id| {
+            if active_keyspaces.contains_key(&id) {
+                true
+            } else {
+                stale.push(id);
+                false
+            }
+        });
+        for id in stale {
+            let label = id.to_string();
+            let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.remove_label_values(&[&label]);
+            let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.remove_label_values(&[&label]);
+        }
     }
 
     /// Returns `size * ratio` of each main queue. A queue whose keyspace has no
@@ -1666,37 +1725,60 @@ impl IaManagerCore {
             .collect()
     }
 
-    /// Returns the IA data size of each main queue. A keyspace outside groups
-    /// keeps its size. A group counts each file once, at the largest size of
-    /// its members, where a member's size of a file sums its shards' shares.
-    fn queue_data_sizes(
+    /// Returns the IA data size of each main queue. Each keyspace sums its
+    /// shards' shares per file ID, capped at the physical file size so
+    /// multi-way splits cannot inflate the quota. A group counts each file
+    /// once, at the largest capped size of its members. Ungrouped keyspaces
+    /// without file-level samples fall back to `data_sizes`.
+    pub(crate) fn queue_data_sizes(
         data_sizes: &HashMap<u32, u64>,
         groups: &KeyspaceCacheGroups,
         keyspace_files: &HashMap<u32, Vec<IaFileSizes>>,
     ) -> HashMap<u32, u64> {
         let mut queue_sizes: HashMap<u32, u64> = data_sizes
             .iter()
-            .filter(|&(keyspace_id, _)| !groups.queue_ids.contains_key(keyspace_id))
+            .filter(|&(keyspace_id, _)| {
+                !groups.queue_ids.contains_key(keyspace_id)
+                    && !keyspace_files.contains_key(keyspace_id)
+            })
             .map(|(&keyspace_id, &size)| (keyspace_id, size))
             .collect();
-        // Queue ID -> file ID -> largest member size.
+        // Queue ID -> file ID -> largest capped member size.
         let mut group_files: HashMap<u32, HashMap<u64, u64>> = HashMap::new();
         for (&keyspace_id, shard_files) in keyspace_files {
-            let Some(&queue_id) = groups.queue_ids.get(&keyspace_id) else {
-                continue;
-            };
-            let mut member_files: HashMap<u64, u64> = HashMap::new();
-            for &(file_id, size) in shard_files.iter().flat_map(|files| files.iter()) {
-                *member_files.entry(file_id).or_default() += size;
+            let mut member_files: HashMap<u64, (u64, u64)> = HashMap::new();
+            for entry in shard_files.iter().flat_map(|files| files.iter()) {
+                let (sum, physical) = member_files
+                    .entry(entry.file_id)
+                    .or_insert((0, entry.file_size));
+                *sum = sum.saturating_add(entry.size);
+                *physical = (*physical).max(entry.file_size);
             }
-            let files = group_files.entry(queue_id).or_default();
-            for (file_id, size) in member_files {
-                let max_size = files.entry(file_id).or_default();
-                *max_size = (*max_size).max(size);
+            if let Some(&queue_id) = groups.queue_ids.get(&keyspace_id) {
+                let files = group_files.entry(queue_id).or_default();
+                for (file_id, (sum, physical)) in member_files {
+                    let capped = sum.min(physical);
+                    let max_size = files.entry(file_id).or_default();
+                    *max_size = (*max_size).max(capped);
+                }
+            } else {
+                let total = member_files
+                    .into_values()
+                    .fold(0_u64, |acc, (sum, physical)| {
+                        acc.saturating_add(sum.min(physical))
+                    });
+                if total > 0 {
+                    queue_sizes.insert(keyspace_id, total);
+                }
             }
         }
         for (queue_id, files) in group_files {
-            queue_sizes.insert(queue_id, files.values().sum());
+            let total = files
+                .into_values()
+                .fold(0_u64, |acc, size| acc.saturating_add(size));
+            if total > 0 {
+                queue_sizes.insert(queue_id, total);
+            }
         }
         queue_sizes
     }
@@ -6314,23 +6396,339 @@ pub mod tests {
             queue_ids: HashMap::from([(1, 1), (2, 1)]),
             group_keys: HashMap::from([(1, 100)]),
         };
-        let files = |list: &[(u64, u64)]| -> IaFileSizes { list.to_vec().into() };
+        let files = |list: &[(u64, u64, u64)]| -> IaFileSizes {
+            list.iter()
+                .map(|&(file_id, size, file_size)| crate::stats::IaFileSize {
+                    file_id,
+                    size,
+                    file_size,
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
         let keyspace_files = HashMap::from([
             (
                 1,
                 vec![
-                    files(&[(10, 60 * GIB), (11, 40 * GIB)]),
-                    files(&[(10, 40 * GIB)]),
+                    files(&[(10, 60 * GIB, 100 * GIB), (11, 40 * GIB, 40 * GIB)]),
+                    files(&[(10, 40 * GIB, 100 * GIB)]),
                 ],
             ),
-            (2, vec![files(&[(10, 100 * GIB), (12, 60 * GIB)])]),
-            (3, vec![files(&[(13, 10 * GIB)])]),
+            (
+                2,
+                vec![files(&[
+                    (10, 100 * GIB, 100 * GIB),
+                    (12, 60 * GIB, 60 * GIB),
+                ])],
+            ),
+            (3, vec![files(&[(13, 10 * GIB, 10 * GIB)])]),
         ]);
         let sizes = HashMap::from([(1, 140 * GIB), (2, 160 * GIB), (3, 10 * GIB)]);
 
         // Queue 1 holds the 200 GiB of distinct files of the group.
         let queue_sizes = IaManagerCore::queue_data_sizes(&sizes, &groups, &keyspace_files);
         assert_eq!(queue_sizes, HashMap::from([(1, 200 * GIB), (3, 10 * GIB)]));
+    }
+
+    #[test]
+    fn test_queue_data_sizes_caps_three_way_split_per_file_id() {
+        let groups = KeyspaceCacheGroups {
+            queue_ids: HashMap::from([(1, 1), (2, 1)]),
+            group_keys: HashMap::from([(1, 100)]),
+        };
+        let files = |list: &[(u64, u64, u64)]| -> IaFileSizes {
+            list.iter()
+                .map(|&(file_id, size, file_size)| crate::stats::IaFileSize {
+                    file_id,
+                    size,
+                    file_size,
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let file_size = 19_552_u64;
+        let half = file_size / 2;
+        // Three local children of a single split SST each report half the file
+        // size; both grouped (1/2) and ungrouped (3) keyspaces cap at physical
+        // file size, while a single over-bound child (4) keeps its half share.
+        let keyspace_files = HashMap::from([
+            (
+                1,
+                vec![
+                    files(&[(10, half, file_size)]),
+                    files(&[(10, half, file_size)]),
+                    files(&[(10, half, file_size)]),
+                ],
+            ),
+            (2, vec![files(&[(10, half, file_size)])]),
+            (
+                3,
+                vec![
+                    files(&[(20, half, file_size)]),
+                    files(&[(20, half, file_size)]),
+                    files(&[(20, half, file_size)]),
+                ],
+            ),
+            (4, vec![files(&[(30, half, file_size)])]),
+        ]);
+        let sizes = HashMap::from([(1, 3 * half), (2, half), (3, 3 * half), (4, half)]);
+
+        let queue_sizes = IaManagerCore::queue_data_sizes(&sizes, &groups, &keyspace_files);
+        assert_eq!(
+            queue_sizes,
+            HashMap::from([(1, file_size), (3, file_size), (4, half)])
+        );
+    }
+
+    #[test]
+    fn test_prune_reader_cache_metrics_cleans_branch_and_zero_cap_keyspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        let parent = 9701_u32;
+        let branch = 9702_u32;
+        let zero_cap = 9703_u32;
+        let configs = Arc::new(TestCacheConfigs {
+            synced: AtomicBool::new(true),
+            groups: Arc::new(KeyspaceCacheGroups {
+                queue_ids: HashMap::from([(parent, parent), (branch, parent)]),
+                group_keys: HashMap::from([(parent, 9700)]),
+            }),
+            ratios: Mutex::new(HashMap::from([(zero_cap, 0.0)])),
+        });
+        mgr.set_keyspace_cache_configs(configs).unwrap();
+
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            for file_id in [97_u64, 98_u64] {
+                fs.create(
+                    file_id,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        // Both branch and zero-cap keyspaces read their own file twice (miss +
+        // hit) without ever owning a main queue of their own.
+        for (ks, file_id) in [(branch, 97_u64), (zero_cap, 98_u64)] {
+            let inner = Arc::new(IaFileInner {
+                id: file_id,
+                size: 2,
+                ftype: FileType::Sst,
+                table_meta_off: 2,
+                segment_offsets: vec![0, 2],
+                table_meta_file: Arc::new(InMemFile::new(file_id, Bytes::new())),
+                mgr: mgr.clone(),
+            });
+            let file = IaFile::from_inner(inner, true, ks);
+            for _ in 0..2 {
+                let file = file.clone();
+                let data = mgr
+                    .runtime_handle()
+                    .block_on(async move { file.read_async(0, 2).await })
+                    .unwrap();
+                assert_eq!(data.as_ref(), b"ab");
+            }
+        }
+        let has_label = |counter: &IntCounterVec, ks: u32| -> bool {
+            let want = ks.to_string();
+            counter.collect().into_iter().any(|mf| {
+                mf.get_metric()
+                    .iter()
+                    .any(|m| m.get_label().first().is_some_and(|l| l.get_value() == want))
+            })
+        };
+        assert!(has_label(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, branch));
+        assert!(has_label(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, branch));
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            zero_cap
+        ));
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            zero_cap
+        ));
+
+        // While active in complete samples, both labels stay exported.
+        let mut active_stats = StoreUsageStats::default();
+        active_stats.ia_data_size_by_keyspace.extend([
+            (parent, GIB),
+            (branch, GIB),
+            (zero_cap, GIB),
+        ]);
+        mgr.notify_data_sizes(&active_stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        assert!(has_label(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, branch));
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            zero_cap
+        ));
+
+        // An incomplete empty sample must not prune them.
+        let incomplete_stats = StoreUsageStats {
+            incomplete_shard_sample: true,
+            ..Default::default()
+        };
+        mgr.notify_data_sizes(&incomplete_stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        assert!(has_label(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, branch));
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            zero_cap
+        ));
+
+        // A complete empty sample prunes both branch and zero-cap series.
+        mgr.notify_data_sizes(&StoreUsageStats::default(), 0, 0)
+            .unwrap();
+        flush_fifo(&mgr);
+        assert!(!has_label(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, branch));
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            branch
+        ));
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            zero_cap
+        ));
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            zero_cap
+        ));
+
+        // An in-flight read that finishes after a prune must re-register its
+        // label so the next complete sample cleans it up.
+        let delayed_ks = 99_304;
+        let in_flight = ReadSegmentStatsCollector::new(
+            FileSegmentIdent::new(1, 0, 1024),
+            Some(delayed_ks),
+            Some(&mgr.core.reader_metric_keyspaces),
+        );
+        // Prune runs while the read is still in flight.
+        mgr.core.prune_reader_cache_metrics(&HashMap::new());
+        // The delayed read finishes and emits a miss counter.
+        in_flight.miss();
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            delayed_ks
+        ));
+        // The next complete empty sample must prune the recreated series.
+        mgr.core.prune_reader_cache_metrics(&HashMap::new());
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            delayed_ks
+        ));
+    }
+
+    #[test]
+    fn test_prune_reader_cache_metrics_tracks_try_read_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        let owner = 9710_u32;
+        let cache_only_ks = 9711_u32;
+        let configs = Arc::new(TestCacheConfigs {
+            synced: AtomicBool::new(true),
+            groups: Arc::new(KeyspaceCacheGroups::default()),
+            ratios: Mutex::new(HashMap::new()),
+        });
+        mgr.set_keyspace_cache_configs(configs).unwrap();
+        flush_fifo(&mgr);
+
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            for file_id in [197_u64, 198_u64] {
+                fs.create(
+                    file_id,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let make_file = |file_id: u64, ks: u32| {
+            let inner = Arc::new(IaFileInner {
+                id: file_id,
+                size: 2,
+                ftype: FileType::Sst,
+                table_meta_off: 2,
+                segment_offsets: vec![0, 2],
+                table_meta_file: Arc::new(InMemFile::new(file_id, Bytes::new())),
+                mgr: mgr.clone(),
+            });
+            IaFile::from_inner(inner, true, ks)
+        };
+        // Warm file 197 via owner so a subsequent try_read_cached hits the cache.
+        let owner_file = make_file(197, owner);
+        let data = mgr
+            .runtime_handle()
+            .block_on(async move { owner_file.read_async(0, 2).await })
+            .unwrap();
+        assert_eq!(data.as_ref(), b"ab");
+
+        let has_label = |counter: &IntCounterVec, ks: u32| -> bool {
+            let want = ks.to_string();
+            counter.collect().into_iter().any(|mf| {
+                mf.get_metric()
+                    .iter()
+                    .any(|m| m.get_label().first().is_some_and(|l| l.get_value() == want))
+            })
+        };
+
+        // Cache-only miss on uncached file 198 must not emit a remote miss label.
+        let mut buf = [0u8; 2];
+        assert!(
+            !make_file(198, cache_only_ks)
+                .try_read_cached(&mut buf, 0)
+                .unwrap()
+        );
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            cache_only_ks
+        ));
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            cache_only_ks
+        ));
+
+        // Cache-only hit on warmed file 197 registers and emits a hit label.
+        assert!(
+            make_file(197, cache_only_ks)
+                .try_read_cached(&mut buf, 0)
+                .unwrap()
+        );
+        assert_eq!(&buf, b"ab");
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            cache_only_ks
+        ));
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
+            cache_only_ks
+        ));
+
+        // An incomplete empty sample retains the cache-only hit label.
+        let incomplete_stats = StoreUsageStats {
+            incomplete_shard_sample: true,
+            ..Default::default()
+        };
+        mgr.notify_data_sizes(&incomplete_stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        assert!(has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            cache_only_ks
+        ));
+
+        // A complete empty sample prunes the cache-only hit label.
+        mgr.notify_data_sizes(&StoreUsageStats::default(), 0, 0)
+            .unwrap();
+        flush_fifo(&mgr);
+        assert!(!has_label(
+            &ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+            cache_only_ks
+        ));
     }
 
     #[test]
