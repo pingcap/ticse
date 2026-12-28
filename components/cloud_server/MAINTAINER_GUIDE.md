@@ -1316,9 +1316,8 @@ Before either cache check, compare the requested record ranges with the
 snapshot's schema and built table IDs. An intersecting first build returns
 HTTP 503 even while its pending list is empty. A failed lock scan must also
 stop the response before cache reuse or payload construction.
-A snapshot with pending ingest SSTs bypasses both cache-hit paths. Readers
-that merge these SSTs into columnar scans advertise `x-cse-unconverted-ingest-files: 1`.
-Other readers receive HTTP 503 until conversion finishes.
+Pending ingest SSTs block snapshot export for the entire shard. Both cache
+protocols return HTTP 503 until conversion finishes.
 Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
 `DelegateResponse`. Other Raft errors use a non-success status with a bare
 `errorpb::Error` so older clients stop before decoding a snapshot payload.

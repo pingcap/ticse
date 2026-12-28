@@ -3660,7 +3660,7 @@ impl Engine {
         if result.target_level != target
             || result.snap_version != version
             || result.row_l0s != l0s
-            || result.base_ssts != inputs
+            || result.row_ssts != inputs
             || result.columnar_table_ids != added
             || result.columnar_table_ids_to_clear != removed
             || (target == 0
@@ -3676,9 +3676,9 @@ impl Engine {
         }
         if target == 0 {
             // The request groups SSTs by level, while the persisted queue is FIFO.
-            result.converted_ingest_files =
-                data.col_levels.unconverted_ingest_files[..inputs.len()].to_vec();
-            result.base_ssts.clear();
+            result
+                .row_ssts
+                .copy_from_slice(&data.col_levels.unconverted_ingest_files[..inputs.len()]);
             result.columnar_table_ids.clear();
         }
         stamp_conversion(result, data);
@@ -4248,8 +4248,7 @@ impl Engine {
         table_ids: (Vec<i64>, Vec<i64>),
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (mut tables_to_add, tables_to_clear) = table_ids;
-        tables_to_add.sort_unstable();
+        let (tables_to_add, tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !data.col_levels.unconverted_ingest_files.is_empty() {
@@ -4274,7 +4273,7 @@ impl Engine {
             );
             return None;
         }
-        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        let schema_file_id = schema_file.get_file_id();
         info!(
             "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
             shard.tag(),
@@ -4322,12 +4321,18 @@ impl Engine {
                 });
         });
 
+        let unconverted_l0s: HashSet<_> = data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|t| t.id())
+            .collect();
         let l0_tbls = data
             .l0_tbls
             .iter()
             .filter(|t| {
-                overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add)
-                    && !data.get_unconverted_l0s().contains(&t.id())
+                !unconverted_l0s.contains(&t.id())
+                    && overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add)
             })
             .collect::<Vec<_>>();
 
@@ -8211,7 +8216,7 @@ async fn columnar_major_compact(
         };
 
     // Acknowledge only after every iterator and output upload completed.
-    ret.base_ssts = major_compaction
+    ret.row_ssts = major_compaction
         .ln_tables
         .iter()
         .flat_map(|(_, ids)| ids.iter().copied())
@@ -10094,46 +10099,29 @@ mod tests {
 
     #[test]
     fn test_columnar_split_after_int_handle_owns_row_on_left_only() {
-        let table_id = 33;
-        let mut split = ApiV2::get_txn_keyspace_prefix(1);
-        split.extend_from_slice(&encode_row_key(table_id, 10));
-        split.push(0);
-
         let prefix = ApiV2::get_txn_keyspace_prefix(1);
         let next_prefix = ApiV2::get_txn_keyspace_prefix(2);
-        assert_eq!(
-            shard_table_handle_range(table_id, &prefix, &split, false),
-            Some(TableHandleRange::Int {
-                start: i64::MIN,
-                end: Some(11),
-            })
-        );
-        assert_eq!(
-            shard_table_handle_range(table_id, &split, &next_prefix, false),
-            Some(TableHandleRange::Int {
-                start: 11,
-                end: None,
-            })
-        );
-    }
-
-    #[test]
-    fn test_columnar_int_handle_successor_at_extremes() {
-        let key = |h| encode_row_key(33, h);
-        let next = |h| [key(h), vec![0]].concat();
-        for h in [i64::MIN, i64::MAX] {
+        for handle in [i64::MIN, 10, i64::MAX] {
+            let mut row = prefix.clone();
+            row.extend_from_slice(&encode_row_key(33, handle));
+            let split = [row.as_slice(), &[0]].concat();
+            let end = handle.checked_add(1);
             assert_eq!(
-                shard_table_handle_range(33, &key(h), &next(h), false),
+                shard_table_handle_range(33, &row, &split, false),
+                Some(TableHandleRange::Int { start: handle, end })
+            );
+            assert_eq!(
+                shard_table_handle_range(33, &prefix, &split, false),
                 Some(TableHandleRange::Int {
-                    start: h,
-                    end: h.checked_add(1),
+                    start: i64::MIN,
+                    end
                 })
             );
+            assert_eq!(
+                shard_table_handle_range(33, &split, &next_prefix, false),
+                end.map(|start| TableHandleRange::Int { start, end: None })
+            );
         }
-        assert_eq!(
-            shard_table_handle_range(33, &next(i64::MAX), &encode_row_key(34, 0), false),
-            None
-        );
     }
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {

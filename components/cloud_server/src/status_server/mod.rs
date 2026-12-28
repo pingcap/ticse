@@ -1673,22 +1673,14 @@ impl StatusServer {
                         "retry after first columnar build".to_owned(),
                     ));
                 }
-                // An old reader would ignore the pending ordinary SSTs and
-                // return an incomplete scan. Require explicit support before
-                // serving either a snapshot or a cache hit for this state.
-                let pending = snap_access.has_unconverted_ingest_files();
-                if pending
-                    && req
-                        .headers()
-                        .get("x-cse-unconverted-ingest-files")
-                        .is_none_or(|value| value != "1")
-                {
+                // Only local readers merge pending SSTs into columnar scans.
+                if snap_access.has_unconverted_ingest_files() {
                     return Ok(make_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "retry after columnar ingest conversion".to_owned(),
                     ));
                 }
-                if !for_new_snapshot_cache && !pending {
+                if !for_new_snapshot_cache {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
@@ -1745,7 +1737,7 @@ impl StatusServer {
                         ));
                     }
                 }
-                if for_new_snapshot_cache && !pending {
+                if for_new_snapshot_cache {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();

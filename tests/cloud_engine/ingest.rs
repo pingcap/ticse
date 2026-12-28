@@ -612,9 +612,11 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     });
     ingest_sst(cluster, &[node], &files[0], &probe);
     verify_data(&mut cluster.new_client(), &data);
+    // Retrying the first request must not enqueue the same SST twice.
+    let applied = shard.new_snap_access().display();
     assert_eq!(
-        shard.new_snap_access().has_unconverted_ingest_files(),
-        built
+        applied.get_snapshot().unconverted_ingest_files.len(),
+        if built { files.len() } else { 0 }
     );
     if stale {
         // NULL in a NOT NULL column triggers SchemaOutOfDate. With 33
@@ -677,7 +679,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         assert!(err.to_string().contains("not ready"));
     }
 
-    // The legacy delegate RPC cannot negotiate pending SST support.
+    // Delegate reads must also retry until the columnar snapshot is ready.
     let mut client = cluster.new_client();
     let mut req = kvproto::coprocessor::DelegateRequest::default();
     req.set_context(client.new_rpc_ctx(region.id, &key(0)).unwrap());
@@ -705,46 +707,39 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
             snap.get_meta_seq(),
             snap.get_write_sequence()
         );
-        let send = |req: http::request::Builder| {
+        let status = |req: http::request::Builder| {
             runtime
                 .block_on(Client::new().request(req.body(Body::empty()).unwrap()))
                 .unwrap()
+                .status()
         };
-        assert_eq!(
-            send(Request::get(&uncached)).status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            send(Request::get(&uri)).status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        let response = send(Request::get(&uri).header("x-cse-unconverted-ingest-files", "1"));
-        if !pending {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            // A range ending at the record prefix contains only indexes.
-            let prefix = key(0);
-            let index_range = format!(
-                "{uncached}&end_key={}",
-                hex::encode(&prefix[..prefix.len() - 8])
-            );
-            let other = gen_row_key(KEYSPACE_ID, table_id + 1, 0);
-            let row_range = format!("{uncached}&start_key={}", hex::encode(other));
-            for range in [index_range, row_range] {
-                assert_eq!(send(Request::get(range)).status(), StatusCode::OK);
+        for url in [&uncached, &uri] {
+            for request in [
+                Request::get(url),
+                Request::get(url).header("x-cse-unconverted-ingest-files", "1"),
+            ] {
+                assert_eq!(status(request), StatusCode::SERVICE_UNAVAILABLE);
             }
-            continue;
         }
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = runtime
-            .block_on(hyper::body::to_bytes(response.into_body()))
-            .unwrap();
-        let resp: kvproto::coprocessor::DelegateResponse =
-            protobuf::parse_from_bytes(&body).unwrap();
-        let cs: kvenginepb::ChangeSet = protobuf::parse_from_bytes(resp.get_snapshot()).unwrap();
-        assert_eq!(
-            cs.get_snapshot().unconverted_ingest_files.len(),
-            files.len()
-        );
+        // Only the first-build gate is range-specific. Try an index-only
+        // range and the adjacent row-only table in the same shard.
+        let prefix = key(0);
+        let indexes = hex::encode(&prefix[..prefix.len() - 8]);
+        let neighbor = hex::encode(gen_row_key(KEYSPACE_ID, table_id + 1, 0));
+        let expected = if pending {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        for query in [
+            format!("end_key={indexes}"),
+            format!("start_key={neighbor}"),
+        ] {
+            assert_eq!(
+                status(Request::get(format!("{uncached}&{query}"))),
+                expected
+            );
+        }
     }
 
     // The next leader must build or drain the queue on its own.
@@ -884,38 +879,36 @@ fn check_ingest_dag(
         assert!(batch.is_drained.unwrap().stop());
         return;
     }
-    let scan = |start, end, columnar, first: i64| {
-        let mut executor = build(snap, table.clone(), vec![range(start, end)], columnar).unwrap();
-        let mut count = 0;
-        loop {
-            let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));
-            for row in batch.logical_rows {
-                if columnar {
-                    let value = batch.physical_columns[0].decoded().get_scalar_ref(row);
-                    assert_eq!(value.to_owned(), ScalarValue::Int(Some(first + count)));
-                }
-                count += 1;
-            }
-            if batch.is_drained.unwrap().stop() {
-                break;
-            }
-        }
-        count
-    };
     let next_key = |i| [key(i), vec![0]].concat();
     let mut partial = key(256);
     partial.pop();
-    let counts = [false, true].map(|columnar| {
-        [
-            scan(key(0), key(10), columnar, 0),
-            scan(key(0), next_key(9), columnar, 0),
-            scan(next_key(0), key(10), columnar, 1),
-            scan(key(250), partial.clone(), columnar, 250),
-            scan(partial.clone(), key(260), columnar, 256),
-        ]
-    });
-    assert_eq!(counts[0], [10, 10, 9, 6, 4]);
-    assert_eq!(counts[1], counts[0]);
+    for (start, end, expected) in [
+        (key(0), key(10), 0..10),
+        (key(0), next_key(9), 0..10),
+        (next_key(0), key(10), 1..10),
+        (key(250), partial.clone(), 250..256),
+        (partial, key(260), 256..260),
+    ] {
+        let ranges = vec![range(start, end)];
+        for columnar in [false, true] {
+            let mut executor = build(snap, table.clone(), ranges.clone(), columnar).unwrap();
+            let mut handles = expected.clone();
+            loop {
+                let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));
+                for row in batch.logical_rows {
+                    let handle = handles.next().unwrap();
+                    if columnar {
+                        let value = batch.physical_columns[0].decoded().get_scalar_ref(row);
+                        assert_eq!(value.to_owned(), ScalarValue::Int(Some(handle)));
+                    }
+                }
+                if batch.is_drained.unwrap().stop() {
+                    break;
+                }
+            }
+            assert_eq!(handles.next(), None);
+        }
+    }
 }
 
 /// Test "Compact on Ingest Overlap" workflow when ingest would go to L0.

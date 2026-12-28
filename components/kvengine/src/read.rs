@@ -1440,7 +1440,6 @@ impl SnapAccessCore {
             // FIXME: Overlap check
             snap.mut_blob_creates().push(v.to_blob_create());
         }
-        let pending = &self.data.col_levels.unconverted_ingest_files;
         snap.columnar_revision = self.data.col_levels.revision;
         self.data.for_each_level(|cf, lh| {
             if write_cf_only && cf != WRITE_CF {
@@ -1467,14 +1466,10 @@ impl SnapAccessCore {
             }
             false
         });
-        if !pending.is_empty() {
-            let selected: HashSet<_> = snap.get_table_creates().iter().map(|t| t.id).collect();
-            snap.unconverted_ingest_files = pending
-                .iter()
-                .filter(|id| selected.contains(id))
-                .copied()
-                .collect();
-        }
+        snap.unconverted_ingest_files = crate::meta::snapshot_pending_ingests(
+            snap,
+            &self.data.col_levels.unconverted_ingest_files,
+        );
         self.data.for_each_columnar_level(|cl| {
             for col_file in cl.files.iter() {
                 count += 1;
@@ -6071,7 +6066,7 @@ mod tests {
         GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
         SnapAccess, TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
-        context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+        context::{PrepareType, SnapCtx},
         dfs::{self, Dfs, FileType, InMemFs},
         read::{MEM_DATA_FORMAT_V2, ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION},
         shard::{
@@ -6082,9 +6077,8 @@ mod tests {
             PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
             TxnFileId,
             blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
-            columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
+            columnar::{new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
-            fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
             memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
             sstable::{
@@ -6619,27 +6613,7 @@ mod tests {
         assert_eq!(txn_file_ref.get_chunk_ids(), &[chunk_id]);
         assert_eq!(txn_file_ref.get_lock_val_prefix(), lock_value);
 
-        let snap_ctx = SnapCtx {
-            dfs,
-            master_key: MasterKey::new(&[1u8; 32]),
-            block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
-            fts_cache: FtsCache::disabled(),
-            fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
-            schema_files: None,
-            txn_chunk_manager,
-            ia_ctx: IaCtx::disabled(&Default::default()),
-            prepare_type: PrepareType::All,
-            prepare_on_caller: false,
-            read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024),
-            columnar_meta_cache: ColumnarMetaCache::default(),
-            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
-            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
-        };
+        let snap_ctx = SnapCtx::for_test(dfs, txn_chunk_manager);
         let restored_snapshot = block_on(SnapAccess::from_change_set(
             "test-online-snapshot-txn-file-lock",
             &snap_ctx,
@@ -6711,27 +6685,7 @@ mod tests {
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
-        let snap_ctx = SnapCtx {
-            dfs,
-            master_key: MasterKey::new(&[1u8; 32]),
-            block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
-            fts_cache: FtsCache::disabled(),
-            fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
-            schema_files: None,
-            txn_chunk_manager,
-            ia_ctx: IaCtx::disabled(&Default::default()),
-            prepare_type: PrepareType::All,
-            prepare_on_caller: false,
-            read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024),
-            columnar_meta_cache: ColumnarMetaCache::default(),
-            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
-            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
-        };
+        let snap_ctx = SnapCtx::for_test(dfs, txn_chunk_manager);
         let storage_class_specs = [
             StorageClassSpec::default(),
             StorageClass::Standard.into(),
@@ -7492,25 +7446,8 @@ mod tests {
 
             // Deserialize
             let snap_ctx = SnapCtx {
-                dfs,
                 master_key,
-                block_cache: BlockCache::None,
-                vector_index_cache: None,
-                columnar_file_cache: None,
-                fts_cache: FtsCache::disabled(),
-                fts_delta_cache: FtsDeltaCache::disabled(),
-                fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
-                schema_files: None,
-                txn_chunk_manager,
-                ia_ctx: IaCtx::disabled(&Default::default()),
-                prepare_type: PrepareType::All,
-                prepare_on_caller: false,
-                read_columnar: true,
-                meta_file_cache: new_meta_file_cache(1024),
-                columnar_meta_cache: ColumnarMetaCache::default(),
-                encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
-                strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-                strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+                ..SnapCtx::for_test(dfs, txn_chunk_manager)
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
@@ -7833,33 +7770,18 @@ mod tests {
         });
         // Release any abandoned reads if the regression assertions fail.
         tikv_util::defer! { dfs.gate.close() }
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
         let mut snap_ctx = SnapCtx {
-            dfs: dfs.clone(),
-            master_key: MasterKey::new(&[1u8; 32]),
-            block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
-            fts_cache: FtsCache::disabled(),
-            fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
-            schema_files: None,
-            txn_chunk_manager: TxnChunkManager::new(
-                vec![],
-                dfs.clone(),
-                BlockCache::None,
-                None,
-                with_pool_size(2),
-                TxnChunkManagerConfig::default(),
-            ),
-            ia_ctx: IaCtx::disabled(&Default::default()),
-            prepare_type: PrepareType::All,
-            prepare_on_caller: false,
-            read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024),
-            columnar_meta_cache: ColumnarMetaCache::default(),
-            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(128)),
             strict_file_memory_quota_wait_timeout: Duration::from_secs(3),
+            ..SnapCtx::for_test(dfs.clone(), txn_chunk_manager)
         };
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.set_shard_id(1);
@@ -7930,28 +7852,7 @@ mod tests {
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
-        let master_key = MasterKey::new(&[1u8; 32]);
-        let snap_ctx = SnapCtx {
-            dfs,
-            master_key,
-            block_cache: BlockCache::None,
-            vector_index_cache: None,
-            columnar_file_cache: None,
-            fts_cache: FtsCache::disabled(),
-            fts_delta_cache: FtsDeltaCache::disabled(),
-            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
-            schema_files: None,
-            txn_chunk_manager,
-            ia_ctx: IaCtx::disabled(&Default::default()),
-            prepare_type: PrepareType::All,
-            prepare_on_caller: false,
-            read_columnar: true,
-            meta_file_cache: new_meta_file_cache(1024),
-            columnar_meta_cache: ColumnarMetaCache::default(),
-            encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
-            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
-        };
+        let snap_ctx = SnapCtx::for_test(dfs, txn_chunk_manager);
 
         let mut snap_pb = kvenginepb::Snapshot::default();
         let mut l0 = kvenginepb::L0Create::default();

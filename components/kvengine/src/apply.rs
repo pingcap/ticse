@@ -291,15 +291,8 @@ pub(crate) fn create_snapshot_tables(
     }
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
 
-    if prepare_sst || !snap.unconverted_ingest_files.is_empty() {
-        let pending = (!prepare_sst).then(|| pending_snapshot_files(snap));
+    if prepare_sst {
         for blob_create in blob_creates {
-            if pending
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&blob_create.id))
-            {
-                continue;
-            }
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
                 blob_tbl_map.files.insert(blob_create.id, blob_tbl.clone());
             } else {
@@ -310,21 +303,12 @@ pub(crate) fn create_snapshot_tables(
                 );
             }
         }
-        if let Some(ids) = &pending {
-            blob_tbl_map.id_map.retain(|_, id| ids.contains(id));
-        }
 
         for cf in 0..NUM_CFS {
             let scf = ShardCfBuilder::new(cf);
             scf_builders.push(scf);
         }
         for table_create in snap.get_table_creates() {
-            if pending
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&table_create.id))
-            {
-                continue;
-            }
             if let Some(tbl) = tables.ln_tables.get(&table_create.id) {
                 let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
                 scf.add_table(tbl.clone(), table_create.level as usize);
@@ -468,18 +452,15 @@ pub(crate) fn estimate_tables_size_from_snapshot(
         }
         tables_size += l0_create.size as usize;
     }
-    if prepare_sst || !snap.unconverted_ingest_files.is_empty() {
-        let pending = (!prepare_sst).then(|| pending_snapshot_files(snap));
+    if prepare_sst {
         tables_size += snap
             .get_table_creates()
             .iter()
-            .filter(|t| pending.as_ref().is_none_or(|ids| ids.contains(&t.id)))
             .map(|t| t.meta_offset as usize)
             .sum::<usize>();
         tables_size += snap
             .get_blob_creates()
             .iter()
-            .filter(|t| pending.as_ref().is_none_or(|ids| ids.contains(&t.id)))
             .map(|t| t.meta_offset as usize)
             .sum::<usize>();
     }

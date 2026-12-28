@@ -283,21 +283,7 @@ impl ShardMeta {
             meta.add_file(col.get_id(), FileMeta::from_columnar_table(col));
         }
         if cs.has_parent() {
-            let mut parent = Box::new(Self::new(engine_id, cs.get_parent()));
-            // Earlier splits pruned the parent's WRITE_CF SSTs but serialized
-            // their IDs. Only repair a pruned parent of a strictly smaller range.
-            if !parent.unconverted_ingest_files.is_empty()
-                && parent.ver < meta.ver
-                && parent.range != meta.range
-                && parent.range.outer_start <= meta.range.outer_start
-                && (parent.range.outer_end.is_empty()
-                    || (!meta.range.outer_end.is_empty()
-                        && meta.range.outer_end <= parent.range.outer_end))
-                && parent.files.values().all(FileMeta::is_split_parent_file)
-            {
-                parent.unconverted_ingest_files.clear();
-            }
-            meta.parent = Some(parent);
+            meta.parent = Some(Box::new(Self::new(engine_id, cs.get_parent())));
         }
         if snap.has_schema_meta() {
             meta.schema = SchemaFileMeta::from_snapshot(snap);
@@ -750,6 +736,7 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
+        let change = comp.get_columnar_change();
         // New ingests and flushes do not advance the revision. A competing
         // conversion, schema replacement, or a clear invalidates the result.
         if comp.has_input_schema() {
@@ -762,7 +749,6 @@ impl ShardMeta {
                 return true;
             }
             if comp.snap_version == 0 {
-                let change = comp.get_columnar_change();
                 if comp.target_level != 2
                     || !change.get_columnar_creates().is_empty()
                     || change.get_columnar_deletes().len()
@@ -772,24 +758,21 @@ impl ShardMeta {
                 }
             } else if comp.target_level == 0 {
                 if self.columnar_table_ids.is_empty()
-                    || (comp.converted_ingest_files.is_empty() && comp.row_l0s.is_empty())
-                    || !comp.get_columnar_change().get_columnar_deletes().is_empty()
+                    || (comp.row_ssts.is_empty() && comp.row_l0s.is_empty())
+                    || !change.get_columnar_deletes().is_empty()
                     || !comp.columnar_table_ids.is_empty()
                     || !comp.columnar_table_ids_to_clear.is_empty()
-                    || !self
-                        .unconverted_ingest_files
-                        .starts_with(&comp.converted_ingest_files)
+                    || !self.unconverted_ingest_files.starts_with(&comp.row_ssts)
                     || comp.snap_version <= self.fts_l0_snap_version.into_inner()
                     || comp.snap_version <= self.columnar_l2_snap_version.into_inner()
-                    || comp
-                        .get_columnar_change()
+                    || change
                         .get_columnar_creates()
                         .iter()
                         .any(|c| c.level != 0 || c.snap_version != comp.snap_version)
                 {
                     return true;
                 }
-            } else if comp.base_ssts.iter().any(|id| {
+            } else if comp.row_ssts.iter().any(|id| {
                 !self
                     .files
                     .get(id)
@@ -805,7 +788,7 @@ impl ShardMeta {
             {
                 return true;
             }
-        } else if !comp.converted_ingest_files.is_empty() || !comp.columnar_table_ids.is_empty() {
+        } else if !comp.row_ssts.is_empty() || !comp.columnar_table_ids.is_empty() {
             // A legacy first build has no frozen set to distinguish late SSTs.
             return true;
         }
@@ -818,38 +801,17 @@ impl ShardMeta {
         {
             return true;
         }
-        match comp.get_target_level() {
+        match comp.target_level {
             0 => {
-                // L0 to columnar compaction.
                 let unconverted_l0s = self.unconverted_l0s.iter().collect::<HashSet<_>>();
-                if comp
-                    .get_row_l0s()
-                    .iter()
-                    .any(|l0| !unconverted_l0s.contains(l0))
-                {
-                    return true;
-                }
+                comp.row_l0s.iter().any(|l0| !unconverted_l0s.contains(l0))
             }
-            1 | 2 => {
-                // L0/L1 or major columnar compaction.
-                let col_already_deleted = comp
-                    .get_columnar_change()
-                    .get_columnar_deletes()
-                    .iter()
-                    .any(|delete| {
-                        !self.has_file_at_level(
-                            delete.get_id(),
-                            delete.get_level(),
-                            FileType::Columnar,
-                        )
-                    });
-                if col_already_deleted {
-                    return true;
-                }
-            }
-            _ => {}
+            1 | 2 => change
+                .get_columnar_deletes()
+                .iter()
+                .any(|delete| !self.has_file_at_level(delete.id, delete.level, FileType::Columnar)),
+            _ => false,
         }
-        false
     }
 
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
@@ -2588,38 +2550,17 @@ pub fn validate_pending_ingests(snap: &pb::Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// Extra row files needed by ColumnarOnly. Blob ranges refer to physical
-/// keys even when a restore mapped the blob IDs. Collapse overlapping SST
-/// intervals across levels before looking up the candidate blobs.
-pub(crate) fn pending_snapshot_files(snap: &pb::Snapshot) -> HashSet<u64> {
-    let mut files: HashSet<_> = snap.unconverted_ingest_files.iter().copied().collect();
-    if files.is_empty() || snap.get_blob_creates().is_empty() {
-        return files;
+/// Project the pending queue onto the SSTs included in a range snapshot.
+pub(crate) fn snapshot_pending_ingests(snap: &pb::Snapshot, pending: &[u64]) -> Vec<u64> {
+    if pending.is_empty() {
+        return Vec::new();
     }
-    let mut ranges: Vec<_> = snap
-        .get_table_creates()
+    let selected: HashSet<_> = snap.get_table_creates().iter().map(|t| t.id).collect();
+    pending
         .iter()
-        .filter(|t| files.contains(&t.id))
-        .map(|t| t.data_bound())
-        .collect();
-    ranges.sort_unstable_by_key(|range| range.lower_bound);
-    ranges.dedup_by(|next, prev| {
-        if !prev.overlap_bound(*next) {
-            return false;
-        }
-        prev.upper_bound = prev.upper_bound.max(next.upper_bound);
-        true
-    });
-    for blob in snap.get_blob_creates() {
-        let pos = ranges.partition_point(|range| range.less_than_key(blob.lower_bound()));
-        if ranges
-            .get(pos)
-            .is_some_and(|range| blob.overlap_bound(*range))
-        {
-            files.insert(blob.id);
-        }
-    }
-    files
+        .copied()
+        .filter(|id| selected.contains(id))
+        .collect()
 }
 
 /// A work item always covers all built tables within one shard. Files remain
@@ -2651,14 +2592,15 @@ pub(crate) fn finish_ingest_conversion<'a>(
     shard: DataBound<'_>,
     files: impl Iterator<Item = (u64, DataBound<'a>)>,
 ) {
-    if !comp.converted_ingest_files.is_empty() {
-        pending.retain(|id| !comp.converted_ingest_files.contains(id));
+    if comp.target_level == 0 {
+        pending.retain(|id| !comp.row_ssts.contains(id));
+        return;
     }
     if !comp.has_input_schema() || comp.columnar_table_ids.is_empty() {
         return;
     }
     let known: HashSet<_> = comp
-        .base_ssts
+        .row_ssts
         .iter()
         .chain(pending.iter())
         .copied()
@@ -4056,10 +3998,6 @@ mod tests {
             assert_eq!(parent.unconverted_l0s, [l0.id]);
             validate_pending_ingests(saved.get_snapshot()).unwrap();
 
-            // Earlier writers kept both IDs on the pruned parent, even on
-            // the left where file 11 is entirely outside the child's range.
-            saved.mut_parent().mut_snapshot().unconverted_ingest_files =
-                meta.unconverted_ingest_files.clone();
             for cs in snapshots(&ShardMeta::new(1, &saved)) {
                 let parent = cs.get_parent().get_snapshot();
                 validate_pending_ingests(parent).unwrap();
