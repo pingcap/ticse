@@ -969,9 +969,11 @@ impl Default for MaxTsConfig {
 
 impl MaxTsConfig {
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.max_drift <= self.cache_sync_interval {
+        // The concurrency manager stores drift in whole milliseconds.
+        let effective_drift = ReadableDuration::millis(self.max_drift.as_millis());
+        if effective_drift <= self.cache_sync_interval {
             let msg = format!(
-                "storage.max-ts.max-drift {:?} is smaller than or equal to storage.max-ts.cache-sync-interval {:?}",
+                "storage.max-ts.max-drift {:?} rounded down to milliseconds must exceed storage.max-ts.cache-sync-interval {:?}",
                 self.max_drift, self.cache_sync_interval,
             );
             error!("{}", msg);
@@ -998,6 +1000,84 @@ mod tests {
     use super::*;
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_max_ts_effective_drift_exceeds_sync_interval() {
+        let mut cfg = MaxTsConfig {
+            max_drift: ReadableDuration::micros(15_000_200),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.max_drift = ReadableDuration::millis(15_001);
+        cfg.validate().unwrap();
+        cfg.cache_sync_interval = ReadableDuration::micros(15_000_999);
+        cfg.validate().unwrap();
+        cfg.max_drift = cfg.cache_sync_interval;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_configuration_roundtrip() {
+        let mut config = FlowControlConfig::default();
+        assert_eq!(config.tenant_aware_mode, "legacy");
+        assert_eq!(
+            config.tenant_aware_burst_window,
+            ReadableDuration::millis(10)
+        );
+        let defaults: FlowControlConfig = toml::from_str("").unwrap();
+        assert_eq!(defaults, config);
+        assert!(
+            !toml::to_string(&config)
+                .unwrap()
+                .contains("tenant-aware-metrics-keyspaces")
+        );
+        for mode in ["legacy", "observe", "enforce"] {
+            config.tenant_aware_mode = mode.to_owned();
+            config.validate().unwrap();
+            let decoded: FlowControlConfig =
+                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded, config);
+        }
+    }
+
+    #[test]
+    fn test_tenant_store_limiter_rejects_invalid_configuration() {
+        let valid = FlowControlConfig {
+            tenant_aware_mode: "enforce".to_owned(),
+            soft_store_mem_limit: Some(ReadableSize(100)),
+            hard_store_mem_limit: Some(ReadableSize(200)),
+            ..Default::default()
+        };
+        for mode in ["off", "auto", "", "ENFORCE"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.validate().unwrap_err();
+        }
+        for burst in [Duration::ZERO, Duration::from_millis(1001)] {
+            let mut config = valid.clone();
+            config.tenant_aware_burst_window = ReadableDuration(burst);
+            config.validate().unwrap_err();
+        }
+        for mode in ["observe", "enforce"] {
+            let mut config = valid.clone();
+            config.tenant_aware_mode = mode.to_owned();
+            config.enable = false;
+            config.validate().unwrap_err();
+            config.enable = true;
+            config.soft_store_mem_limit = Some(ReadableSize(0));
+            config.validate().unwrap_err();
+        }
+        let mut config = valid.clone();
+        config.hard_store_mem_limit = Some(ReadableSize(99));
+        config.validate().unwrap_err();
+        config.tenant_aware_mode = "legacy".to_owned();
+        config.enable = false;
+        config.soft_store_mem_limit = Some(ReadableSize(0));
+        config.validate().unwrap();
+    }
+
+    #[test]
+>>>>>>> 8b00050ec8 (online_config: preserve sub-millisecond durations in online updates (#7581))
     fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {
         assert!(!Config::default().scheduler_enable_yatp_keyspace_metrics);
         for fairness in [false, true] {

@@ -2694,6 +2694,14 @@ fn test_maintenance_tick_active_resolve_skips_without_eligible_work() {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
 
+    fsm.peer.raft_group.raft.state = Leader;
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::millis(1);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    resolve_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .unwrap()
+        .unwrap();
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
