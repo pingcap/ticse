@@ -44,6 +44,7 @@ use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Tagging, try_parse_sst_file_
 use kvproto::metapb::Store;
 use native_br::gc::RetainedRootCollector;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
+use rfstore::store::{DfsGcRoots, DfsGcSnapshot};
 use security::SecurityManager;
 use slog_global::{error, info};
 use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
@@ -168,6 +169,7 @@ pub(crate) fn spawn(
     pd: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     lifecycle: WorkerLifecycle,
+    online_pack_gc_lock: Arc<tokio::sync::RwLock<()>>,
 ) {
     if !config.dfs_gc.enabled {
         return;
@@ -176,10 +178,16 @@ pub(crate) fn spawn(
     std::thread::Builder::new()
         .name("dfs-gc".into())
         .spawn_wrapper(move || match Worker::open(gc_config, pd, dfs) {
-            Ok(mut worker) => worker.run(&lifecycle),
+            Ok(mut worker) => worker.run(&lifecycle, &online_pack_gc_lock),
             Err(err) => error!("DFS GC disabled: setup failed"; "error" => ?err),
         })
         .unwrap();
+}
+
+struct LiveRoots {
+    files: HashSet<u64>,
+    snapshots: HashSet<DfsGcSnapshot>,
+    topology: Vec<(u64, String, i32)>,
 }
 
 struct Worker {
@@ -221,7 +229,7 @@ impl Worker {
 
     /// Runs serial rounds until the worker stops. The delay starts after each
     /// round, avoiding overlap and catch-up bursts after slow rounds.
-    fn run(&mut self, lifecycle: &WorkerLifecycle) {
+    fn run(&mut self, lifecycle: &WorkerLifecycle, online_pack_gc_lock: &tokio::sync::RwLock<()>) {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("dfs-gc-io")
@@ -241,7 +249,18 @@ impl Worker {
             let timeout = self.config.round_timeout.0;
             // A timed-out round is dropped before it advances history or,
             // after that, part way through reclaiming; both are safe to retry.
-            let result = match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
+            // Online packs must publish their manifests before we scan the roots.
+            let Some(outcome) = runtime.block_on(async {
+                let _guard = tokio::select! {
+                    _ = lifecycle.closed() => return None,
+                    guard = online_pack_gc_lock.write() => guard,
+                };
+                let _work = lifecycle.try_admit()?;
+                Some(tokio::time::timeout(timeout, self.round()).await)
+            }) else {
+                return;
+            };
+            let result = match outcome {
                 Ok(Ok(summary)) => {
                     summary.publish();
                     if summary.delete_errors == 0 {
@@ -284,12 +303,12 @@ impl Worker {
         let mut summary = RoundSummary::default();
         let mut phase = Instant::now();
 
-        let (live, topology) = self
+        let live = self
             .collect_live_roots()
             .await
             .map_err(|e| (Stage::StoreRoots, e))?;
-        summary.stores = topology.len();
-        summary.store_file_ids = live.len();
+        summary.stores = live.topology.len();
+        summary.store_file_ids = live.files.len();
         observe_phase("store_roots", &mut phase);
 
         let durable = self
@@ -298,6 +317,7 @@ impl Worker {
                 self.dfs.as_ref(),
                 self.cluster_id,
                 NonZeroUsize::new(self.config.concurrency).unwrap(),
+                live.snapshots,
             )
             .await
             .map_err(|e| (Stage::BackupRoots, e.into()))?;
@@ -311,12 +331,12 @@ impl Worker {
         observe_phase("backup_roots", &mut phase);
 
         let (absent, recycled_roots) = self
-            .list_inventory(started, &live, &durable_keys, &mut summary)
+            .list_inventory(started, &live.files, &durable_keys, &mut summary)
             .await
             .map_err(|e| (Stage::Listing, e))?;
         observe_phase("listing", &mut phase);
 
-        self.check_topology(&topology)
+        self.check_topology(&live.topology)
             .await
             .map_err(|e| (Stage::TopologyChanged, e))?;
         let lost = self
@@ -394,29 +414,37 @@ impl Worker {
         Ok(())
     }
 
-    /// Returns every Store's file IDs and the PD topology they came from.
-    async fn collect_live_roots(&self) -> Result<(HashSet<u64>, Vec<(u64, String, i32)>)> {
+    /// Resolve shared snapshot locations once across replicas, outside the
+    /// time limit on collecting Store references.
+    async fn collect_live_roots(&self) -> Result<LiveRoots> {
         let stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
         ensure!(
             !stores.is_empty(),
             "PD returned no CSE stores; refusing an empty root set"
         );
-        let topology = store_topology(&stores);
+        let mut live = LiveRoots {
+            files: HashSet::new(),
+            snapshots: HashSet::new(),
+            topology: store_topology(&stores),
+        };
         let collected_at = Instant::now();
-        let roots: Vec<HashSet<u64>> = stream::iter(stores)
+        let mut roots = stream::iter(stores)
             .map(|store| {
                 let security = self.pd.get_security_mgr().clone();
                 async move { collect_store_roots(store, security).await }
             })
-            .buffer_unordered(self.config.concurrency)
-            .try_collect()
-            .await?;
+            .buffer_unordered(self.config.concurrency);
+        while let Some(store) = roots.try_next().await? {
+            live.files
+                .extend(store.files.into_iter().flat_map(|(_, files)| files));
+            live.snapshots.extend(store.snapshots);
+        }
         // Preserve the existing collector's bound on cross-store peer movement.
         ensure!(
             collected_at.elapsed() < Duration::from_secs(30),
             "store root collection exceeded 30 seconds"
         );
-        Ok((roots.into_iter().flatten().collect(), topology))
+        Ok(live)
     }
 
     /// Lists the whole namespace and classifies every canonical SST. Returns
@@ -828,9 +856,12 @@ fn store_topology(stores: &[Store]) -> Vec<(u64, String, i32)> {
     result
 }
 
-async fn collect_store_roots(store: Store, security: Arc<SecurityManager>) -> Result<HashSet<u64>> {
+async fn collect_store_roots(store: Store, security: Arc<SecurityManager>) -> Result<DfsGcRoots> {
     let id = store.id;
-    let uri = security.build_uri(format!("{}/kvengine/files", store.status_address))?;
+    let uri = security.build_uri(format!(
+        "{}/kvengine/files?dfs_gc_roots=2",
+        store.status_address
+    ))?;
     let client = security.http_client(hyper::Client::builder())?;
     let response = client
         .get(uri)
@@ -845,12 +876,10 @@ async fn collect_store_roots(store: Store, security: Arc<SecurityManager>) -> Re
         .headers()
         .get("x-cse-dfs-gc-roots")
         .and_then(|v| v.to_str().ok())
-        != Some("1")
+        != Some("2")
     {
         bail!("store {id} does not report complete DFS GC roots; upgrade it before collecting");
     }
     let bytes = hyper::body::to_bytes(response.into_body()).await?;
-    let roots: Vec<(u64, Vec<u64>)> =
-        serde_json::from_slice(&bytes).with_context(|| format!("decode roots from store {id}"))?;
-    Ok(roots.into_iter().flat_map(|(_, files)| files).collect())
+    serde_json::from_slice(&bytes).with_context(|| format!("decode roots from store {id}"))
 }

@@ -22,13 +22,16 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use engine_traits::ListObjectContent;
+use engine_traits::{GetObjectOptions, ListObjectContent};
 use hyper::{
     Body, Response, StatusCode,
     service::{make_service_fn, service_fn},
 };
 use kvengine::dfs::{self, Options, Tagging};
 use pd_client::PdFuture;
+use protobuf::Message;
+use rfenginepb::{InitialSnapshot, RaftLogBackupMeta, RaftLogSegmentMeta};
+use rfstore::store::{peer_storage::encode_snap_data, raft_log_backup::format::SegmentMeta};
 use security::GetSecurityManager;
 
 use super::*;
@@ -61,6 +64,9 @@ struct TestDfs {
     /// `None` keeps the source's tags.
     copies: Mutex<Vec<(String, String, Option<String>)>>,
     deletes: Mutex<Vec<String>>,
+    raft_manifest: Option<Bytes>,
+    segment: Option<Bytes>,
+    segment_reads: AtomicUsize,
     fail_second_page: bool,
     fail_backup_listing: bool,
     fail_copy: bool,
@@ -99,8 +105,16 @@ impl Dfs for TestDfs {
         unexpected_dfs_call("size")
     }
 
-    async fn read_file(&self, _: u64, _: Options) -> dfs::Result<Bytes> {
-        unexpected_dfs_call("read_file")
+    async fn read_file(&self, id: u64, opts: Options) -> dfs::Result<Bytes> {
+        assert_eq!(opts.file_type, FileType::RaftLogSegmentMeta);
+        assert_eq!(id, 101);
+        self.segment_reads.fetch_add(1, Ordering::Relaxed);
+        self.segment.clone().ok_or(dfs::Error::NotExists(id))
+    }
+
+    async fn get_object(&self, key: String, _: String, _: GetObjectOptions) -> dfs::Result<Bytes> {
+        assert_eq!(key, RAFT_MANIFEST);
+        Ok(self.raft_manifest.clone().unwrap())
     }
 
     async fn create(&self, _: u64, _: Bytes, _: Options) -> dfs::Result<()> {
@@ -144,6 +158,17 @@ impl Dfs for TestDfs {
             }
             Some(_) if self.fail_backup_listing => {
                 return Err(dfs::Error::Other("backup listing failed".into()));
+            }
+            Some("raft_log_backup/") if self.raft_manifest.is_some() => {
+                return Ok((
+                    vec![ListObjectContent {
+                        key: RAFT_MANIFEST.into(),
+                        etag: "immutable".into(),
+                        ..Default::default()
+                    }],
+                    false,
+                    None,
+                ));
             }
             Some(_) => return Ok((vec![], false, None)),
             None => {}
@@ -211,15 +236,28 @@ impl Drop for RootServer {
 }
 
 async fn root_server(status: StatusCode, complete: bool, roots: &[u64]) -> (Store, RootServer) {
-    let body = serde_json::to_string(&vec![(1u64, roots.to_vec())]).unwrap();
+    let body = serde_json::to_string(&DfsGcRoots {
+        files: vec![(1, roots.to_vec())],
+        snapshots: Vec::new(),
+    })
+    .unwrap();
+    root_response(status, complete.then_some("2"), body).await
+}
+
+async fn root_response(
+    status: StatusCode,
+    version: Option<&'static str>,
+    body: String,
+) -> (Store, RootServer) {
     let service = make_service_fn(move |_| {
         let body = body.clone();
         async move {
             Ok::<_, Infallible>(service_fn(move |request| {
                 assert_eq!(request.uri().path(), "/kvengine/files");
+                assert_eq!(request.uri().query(), Some("dfs_gc_roots=2"));
                 let mut response = Response::builder().status(status);
-                if complete {
-                    response = response.header("x-cse-dfs-gc-roots", "1");
+                if let Some(version) = version {
+                    response = response.header("x-cse-dfs-gc-roots", version);
                 }
                 let response = response.body(Body::from(body.clone())).unwrap();
                 async move { Ok::<_, Infallible>(response) }
@@ -298,6 +336,190 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
         },
         backups: RetainedRootCollector::default(),
         halted: false,
+    }
+}
+
+#[tokio::test]
+async fn test_gc_thread_waits_for_online_pack_and_releases_lock_after_round() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
+    let dfs = Arc::new(TestDfs::default());
+    *dfs.objects.lock().unwrap() = vec![object(&dfs, LIVE), object(&dfs, 11)];
+    let mut worker = worker(dfs.clone(), store, false);
+    let lifecycle = WorkerLifecycle::default();
+    let _shutdown = lifecycle.close_on_drop();
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let online_pack = gate.read().await;
+    let job = tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        let lifecycle = lifecycle.clone();
+        move || worker.run(&lifecycle, &gate)
+    });
+    // Once GC is queued, Tokio will not admit another reader ahead of it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while gate.try_read().is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+    drop(online_pack);
+    let _next_pack = tokio::time::timeout(Duration::from_secs(10), gate.read())
+        .await
+        .unwrap();
+    lifecycle.close();
+    job.await.unwrap();
+    assert_eq!(*dfs.deletes.lock().unwrap(), [object(&dfs, 11).key]);
+}
+
+#[tokio::test]
+async fn test_store_roots_require_snapshot_inventory_and_current_version() {
+    let snapshot = DfsGcSnapshot {
+        region_id: 7,
+        segment_meta_id: 101,
+        ordinal: 0,
+        index: 42,
+    };
+    let body = serde_json::to_string(&DfsGcRoots {
+        files: vec![(7, vec![LIVE])],
+        snapshots: vec![snapshot, snapshot],
+    })
+    .unwrap();
+    let (store, _server) = root_response(StatusCode::OK, Some("2"), body.clone()).await;
+    let worker = worker(Arc::new(TestDfs::default()), store, false);
+    let live = worker.collect_live_roots().await.unwrap();
+    assert_eq!(live.files, HashSet::from([LIVE]));
+    assert_eq!(live.snapshots, HashSet::from([snapshot]));
+
+    // A legacy Store or a partial response must stop GC before the first move.
+    for (version, body) in [("1", body), ("2", r#"{"files":[[7,[99]]}"#.into())] {
+        let (store, _server) = root_response(StatusCode::OK, Some(version), body).await;
+        collect_store_roots(store, worker.pd.get_security_mgr().clone())
+            .await
+            .unwrap_err();
+    }
+}
+
+const RAFT_MANIFEST: &str = "cluster/raft_log_backup/k0000000000000001/0000000000000064.meta";
+
+fn initial_snapshot(region_id: u64, file: u64) -> InitialSnapshot {
+    let mut region = kvproto::metapb::Region::new();
+    region.id = region_id;
+    region.mut_region_epoch().version = 1;
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.shard_id = region_id;
+    cs.shard_ver = 1;
+    cs.mut_snapshot().data_sequence = 5;
+    cs.mut_snapshot().l0_creates.push(kvenginepb::L0Create {
+        id: file,
+        ..Default::default()
+    });
+    let mut snapshot = InitialSnapshot::new();
+    snapshot.index = 5;
+    snapshot.set_snapshot_data(encode_snap_data(&region, &cs));
+    snapshot
+}
+
+#[tokio::test]
+async fn test_raft_log_roots_protect_live_and_retained_snapshots_and_dependencies() {
+    // An ingest can refresh the layout without advancing the snapshot index.
+    // Both ordinals for the same Region and index must remain protected.
+    let body = serde_json::to_string(&DfsGcRoots {
+        files: vec![(1, vec![LIVE])],
+        snapshots: vec![DfsGcSnapshot {
+            region_id: 1,
+            segment_meta_id: 101,
+            ordinal: 0,
+            index: 5,
+        }],
+    })
+    .unwrap();
+    let (store, _server) = root_response(StatusCode::OK, Some("2"), body).await;
+    let mut segment = RaftLogSegmentMeta::new();
+    segment.initial_snapshots.push(initial_snapshot(1, 11));
+    segment.initial_snapshots.push(initial_snapshot(1, 12));
+    let mut manifest = RaftLogBackupMeta::new();
+    manifest.cluster_id = 7;
+    manifest.backup_ts = 100;
+    let mut region = rfenginepb::RegionMeta::new();
+    region.region_id = 1;
+    let state = region.mut_state();
+    state.exported_index = 8;
+    state.nop_after_index = 7;
+    let snapshot = state.mut_initial_snapshot();
+    snapshot.index = 5;
+    snapshot.mut_in_segment().segment_meta_id = 101;
+    snapshot.mut_in_segment().index = 1;
+    // A file can also be needed before its recorded last use.
+    state.dependency_objects.push(rfenginepb::FileDependency {
+        file_type: FileType::Sst as u32,
+        file_id: 13,
+        index: 8,
+        ..Default::default()
+    });
+    manifest.regions.push(region);
+    let mut region = rfenginepb::RegionMeta::new();
+    region.region_id = 3;
+    region.mut_state().exported_index = 5;
+    region.mut_state().nop_after_index = 5;
+    region
+        .mut_state()
+        .set_initial_snapshot(initial_snapshot(3, 14));
+    manifest.regions.push(region);
+
+    let dfs = Arc::new(TestDfs {
+        raft_manifest: Some(manifest.write_to_bytes().unwrap().into()),
+        segment: Some(SegmentMeta::encode(segment).unwrap()),
+        ..Default::default()
+    });
+    *dfs.objects.lock().unwrap() = [LIVE, 11, 12, 13, 14, 15]
+        .map(|id| object(&dfs, id))
+        .to_vec();
+    let mut worker = worker(dfs.clone(), store, false);
+    let summary = worker.round().await.unwrap();
+    assert_eq!(summary.backup_manifests, 1);
+    assert_eq!(summary.backup_only_ref.objects, 4);
+    assert_eq!(dfs.segment_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(*dfs.deletes.lock().unwrap(), [object(&dfs, 15).key]);
+}
+
+#[tokio::test]
+async fn test_unresolvable_active_snapshot_aborts_before_reclaim_without_a_manifest() {
+    let body = serde_json::to_string(&DfsGcRoots {
+        files: vec![(1, vec![LIVE])],
+        snapshots: vec![DfsGcSnapshot {
+            region_id: 1,
+            segment_meta_id: 101,
+            ordinal: 0,
+            index: 5,
+        }],
+    })
+    .unwrap();
+    let (store, _server) = root_response(StatusCode::OK, Some("2"), body).await;
+    for snapshot in [
+        None,
+        Some(initial_snapshot(2, 11)),
+        Some({
+            let mut snapshot = initial_snapshot(1, 11);
+            snapshot.index += 1;
+            snapshot
+        }),
+    ] {
+        let dfs = Arc::new(TestDfs {
+            segment: snapshot.map(|snapshot| {
+                let mut segment = RaftLogSegmentMeta::new();
+                segment.initial_snapshots.push(snapshot);
+                SegmentMeta::encode(segment).unwrap()
+            }),
+            ..Default::default()
+        });
+        *dfs.objects.lock().unwrap() = vec![object(&dfs, 11), object(&dfs, LIVE)];
+        let mut worker = worker(dfs.clone(), store.clone(), false);
+        let last = worker.state.last_completed_at;
+        assert_eq!(worker.round().await.unwrap_err().0, Stage::BackupRoots);
+        assert_eq!(worker.state.last_completed_at, last);
+        assert!(dfs.copies.lock().unwrap().is_empty());
+        assert!(dfs.deletes.lock().unwrap().is_empty());
     }
 }
 
@@ -634,6 +856,15 @@ fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
         toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
     assert_eq!(config.dfs_gc.mode, DfsGcMode::Dryrun);
     config.validate().unwrap();
+    config.dfsgc.interval = ReadableDuration::hours(1);
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("dfsgc.interval")
+    );
+    config.dfsgc.interval = ReadableDuration::ZERO;
     // Backup manifests are listed under the prefix as written, so a
     // slash-wrapped prefix would hide them.
     for prefix in ["", "/", "/cluster", "cluster/"] {

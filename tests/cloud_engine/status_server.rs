@@ -339,3 +339,85 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
     });
     cluster.stop();
 }
+
+#[test]
+fn test_dfs_gc_inventory_includes_published_export_only_on_versioned_request() {
+    use kvproto::raft_cmdpb::RaftCmdRequest;
+    use rfstore::store::{
+        CustomBuilder, DfsGcRoots, DfsGcSnapshot, peer_storage::load_engine_meta,
+    };
+
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    let mut client = cluster.new_client();
+    client.put_kv(0..1, i_to_key, i_to_val);
+    let region_id = client.get_region_id(&i_to_key(0));
+    let ctx = client.new_rpc_ctx(region_id, b"").unwrap();
+    let peer = ctx.get_peer();
+    let meta = load_engine_meta(&cluster.get_rfengine(node_id), peer.store_id, peer.id).unwrap();
+
+    // Publish a snapshot location and an SST that the online shard does not own.
+    let mut update = rfenginepb::RaftLogBackupStateUpdate::new();
+    update.previous_revision = meta.raft_log_backup_revision;
+    let export = update.mut_state();
+    export.epoch_version = meta.ver;
+    export.exported_index = meta.data_sequence;
+    export.nop_after_index = meta.data_sequence;
+    let snapshot = export.mut_initial_snapshot();
+    snapshot.index = meta.data_sequence;
+    snapshot.mut_in_segment().segment_meta_id = 101;
+    snapshot.mut_in_segment().index = 2;
+    let file_id = 123456789;
+    export.dependency_objects.push(rfenginepb::FileDependency {
+        file_type: kvengine::dfs::FileType::Sst as u32,
+        file_id,
+        index: meta.data_sequence,
+        ..Default::default()
+    });
+    let mut builder = CustomBuilder::new();
+    builder.set_raft_log_backup_state_update(&update);
+    let mut request = RaftCmdRequest::new();
+    request.mut_header().region_id = region_id;
+    request.mut_header().set_peer(peer.clone());
+    request
+        .mut_header()
+        .set_region_epoch(ctx.get_region_epoch().clone());
+    request.set_custom_request(builder.build());
+    let response = cluster.send_raft_command(request).unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+
+    let url = format!("http://{}/kvengine/files", cluster.status_addr(node_id));
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = Client::new();
+        let response = client.get(url.parse().unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-cse-dfs-gc-roots"));
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let files: Vec<(u64, Vec<u64>)> = serde_json::from_slice(&body).unwrap();
+        assert!(!files.iter().any(|(_, ids)| ids.contains(&file_id)));
+
+        let url = format!("{url}?dfs_gc_roots=2");
+        let response = client.get(url.parse().unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-cse-dfs-gc-roots"], "2");
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let roots: DfsGcRoots = serde_json::from_slice(&body).unwrap();
+        assert!(
+            roots
+                .files
+                .iter()
+                .any(|(id, ids)| *id == region_id && ids.contains(&file_id))
+        );
+        assert_eq!(
+            roots.snapshots,
+            [DfsGcSnapshot {
+                region_id,
+                segment_meta_id: 101,
+                ordinal: 2,
+                index: meta.data_sequence,
+            }]
+        );
+    });
+    cluster.stop();
+}

@@ -862,7 +862,10 @@ impl Dfs for AzureFs {
                     .properties
                     .ok_or_else(|| Error::Other("Azure list missing blob properties".into()))?;
                 Ok(ListObjectContent {
-                    etag: properties.etag.map(|etag| etag.to_string()).unwrap_or_default(),
+                    etag: properties
+                        .etag
+                        .map(|etag| etag.to_string())
+                        .unwrap_or_default(),
                     key: blob
                         .name
                         .ok_or_else(|| Error::Other("Azure list missing blob name".into()))?,

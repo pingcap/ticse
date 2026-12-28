@@ -1519,6 +1519,12 @@ failure logs an error and disables only DFS GC. A panic still exits the whole
 process through the global panic hook, so its parsing paths must return errors
 instead.
 
+Set `dfsgc.interval` to zero when enabling this collector. It takes the same
+exclusive lock as scheduled GC, so local online packs finish publishing before
+a round begins. Each Store must return the v2 file and snapshot inventories.
+Pass the deduplicated snapshot locations to native BR along with the namespace
+so active exports are protected even before the first manifest appears.
+
 Candidate history is kept only in memory, so nothing but the deployment makes
 GC single-instance, and a restart times every object again. This is safe
 because each process observes a full grace period on its own and a move is

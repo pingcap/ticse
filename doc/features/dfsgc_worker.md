@@ -17,10 +17,21 @@ the grace period:
 - `delete` deletes the SST. Nothing can restore it, so use this mode only after
   `move` has run long enough to trust root collection.
 
-The process reuses `/kvengine/files` on every TiKV store discovered through PD.
-That endpoint includes applied files, persisted shard metadata, pending apply
-files, and blacklist entries. The response must advertise
-`x-cse-dfs-gc-roots: 1`; a mixed-version cluster cannot complete a GC round.
+TiBR requests `/kvengine/files?dfs_gc_roots=2` from every TiKV store discovered
+through PD. Each Store reports applied files, persisted shard metadata, pending
+apply files, blacklist entries and active Raft-log exports. The Store also
+checks committed entries still needed for recovery or export, including
+publication commands awaiting preprocessing. Without the response header
+`x-cse-dfs-gc-roots: 2` and both inventories, GC skips the round.
+
+For Raft-log PITR, TiBR scans every retained `.meta` under `raft_log_backup/`,
+including keyspace subdirectories. Each Region protects its initial snapshot,
+parent layouts and all SST dependencies. A dependency's index records its last
+use, so earlier replay targets can still need it. TiBR groups snapshot
+locations from the Stores and manifests by segment ID. It reads each
+referenced segment metadata object once per round and verifies the snapshot
+ordinal, Region and index. A missing or invalid snapshot stops the round before
+candidate history changes or SSTs are reclaimed.
 
 Packed backups protect their exact bucket and object keys; unpacked backups
 protect rewritten shard snapshots. Every existing manifest is retained. Backup
@@ -32,13 +43,6 @@ only recoverable by replaying the WAL, which DFS GC does not do, so GC runs
 alongside them. A restore to an old point in time may therefore need an SST that
 GC has already moved; see
 [Restoring an old restore point](#restoring-an-old-restore-point).
-
-Raft-group backup is not covered yet. After it lands, Store roots must also
-include the active export state and the file references in committed Raft
-entries that recovery or export still replays, and backup roots must include
-`raft_group_backup/*.meta` manifests through
-`native_br::raft_group_backup::collect_backup_references`. The corresponding
-TODOs are in `collect_dfs_gc_file_ids` and `RetainedRootCollector::collect`.
 
 ## Run
 
@@ -59,6 +63,9 @@ prefix = "your-cluster-prefix"
 s3-bucket = "your-bucket"
 s3-region = "us-west-2"
 
+[dfsgc]
+interval = "0s"
+
 [dfs-gc]
 enabled = true
 round-interval = "1h"
@@ -76,6 +83,12 @@ or end with a slash: backup manifests are written under the prefix without
 surrounding slashes, so GC would not find them. Do not share a prefix among
 independent clusters. With `mode = "dryrun"` the process only records
 candidates.
+
+Disable the older tagging collector throughout this namespace before enabling
+DFS GC. With `dfs-gc.enabled = true`, the worker requires `dfsgc.interval = "0s"`.
+Check for and clear any old `deleted=true` tags on SSTs that must be retained.
+A bucket lifecycle rule can still expire those objects independently of GC.
+Keep the rule for other file types that use it.
 
 Before setting `mode = "move"`:
 
@@ -168,6 +181,10 @@ duplicate the work.
 
 ## Round and move semantics
 
+A round holds the local online pack lock exclusively from root collection
+through reclamation. An online pack holds a shared guard through manifest
+publication. Run them in the same TiBR process so this ordering applies.
+
 Each non-overlapping round collects every store, reads retained manifests, and
 completes the entire object listing before it updates candidate history. Store
 collection must finish within 30 seconds, and PD store membership is checked
@@ -220,10 +237,6 @@ candidate can be trusted. Every later round fails with the same result until
 the object is restored and the worker is restarted. This catches a file that
 was missing from the roots when it was moved and is reported later. A file that
 the roots never report shows up only as read errors.
-
-Disable the old DFS GC tagging loop in a namespace before enabling moves; it
-does not read backup manifests. Keep the `deleted=true` lifecycle rule: other
-file types still rely on it.
 
 Archived packages, lightweight backup manifests, WAL, Raft segments, blobs,
 columnar files and vector/FTS files are outside this SST reclamation scope; DFS

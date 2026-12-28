@@ -321,9 +321,12 @@ impl<'a> CustomRaftLog<'a> {
         Ok(cs)
     }
 
-    /// Iterates over direct KV engine file references for archive export.
-    /// Initial snapshots carry ingested files.
+    /// Lists direct file references for recovery and export. The exporter
+    /// handles ingest separately by refreshing the initial snapshot.
     pub fn referenced_files(&self) -> crate::Result<impl Iterator<Item = (FileType, u64)>> {
+        if self.data.len() < HEADER_SIZE {
+            return Err(tikv_util::box_err!("truncated custom log header"));
+        }
         let (chunk_ids, change_set) = if self.is_txn_file_ref() {
             (self.get_txn_file_ref()?.take_chunk_ids(), None)
         } else if is_engine_meta_log(self.get_raw()) {
@@ -968,6 +971,7 @@ macro_rules! file_refs {
 
 fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (FileType, u64)> {
     let flush = cs.take_flush();
+    let ingest = cs.take_ingest_files();
     let compaction = cs.take_compaction();
     let mut major = cs.take_major_compaction();
     let fts = cs.take_fts_update();
@@ -999,6 +1003,9 @@ fn change_set_files(mut cs: kvenginepb::ChangeSet) -> impl Iterator<Item = (File
         .map(|file| (FileType::Sst, file.id));
     file_refs! {
         Sst => flush.l0_creates,
+        Sst => ingest.l0_creates,
+        Sst => ingest.table_creates,
+        Blob => ingest.blob_creates,
         Sst => compaction.table_creates,
         Blob => compaction.blob_tables,
         Blob => major.new_blob_tables,

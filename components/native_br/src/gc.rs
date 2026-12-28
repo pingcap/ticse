@@ -15,7 +15,7 @@
 //! Immutable backup references used by DFS GC.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -23,12 +23,18 @@ use std::{
 use engine_traits::{GetObjectOptions, ListObjectContent};
 use futures::{StreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
-use kvenginepb::{ChangeSet, PackedBackup};
+use kvenginepb::PackedBackup;
 use protobuf::Message;
+use rfenginepb::{InitialSnapshot, RaftLogBackupMeta};
+use rfstore::store::{
+    DfsGcSnapshot, collect_dfs_gc_export_files, dfs_gc_change_set_sst_ids, dfs_gc_snapshot_sst_ids,
+    raft_log_backup::format::SegmentMeta,
+};
 
 use crate::error::{Error, Result};
 
 const LIST_PAGE_SIZE: u32 = 1_000;
+const RAFT_LOG_PREFIX: &str = "raft_log_backup/";
 
 /// An SST reference preserves its storage location, including copied backups
 /// whose file IDs coincide with files in the source cluster.
@@ -43,10 +49,56 @@ struct CachedManifest {
     etag: String,
     last_modified: String,
     size: u64,
-    roots: Arc<HashSet<RetainedSstObject>>,
+    roots: Arc<ManifestRoots>,
+}
+
+#[derive(Debug, Default)]
+struct ManifestRoots {
+    objects: HashSet<RetainedSstObject>,
+    snapshots: Vec<DfsGcSnapshot>,
 }
 
 impl CachedManifest {
+    async fn load(
+        dfs: &dyn Dfs,
+        cluster_id: u64,
+        prefix: &str,
+        object: ListObjectContent,
+        cached: Option<&HashMap<String, Self>>,
+    ) -> Result<(String, Self)> {
+        if let Some(hit) = cached
+            .and_then(|cache| cache.get(&object.key))
+            .filter(|hit| hit.matches(&object))
+        {
+            return Ok((object.key, hit.clone()));
+        }
+        let data = dfs
+            .get_object(
+                object.key.clone(),
+                object.key.clone(),
+                GetObjectOptions::default(),
+            )
+            .await?;
+        let roots = if prefix == RAFT_LOG_PREFIX {
+            raft_log_roots(dfs, cluster_id, &object.key, &data)
+        } else {
+            packed_backup_roots(dfs, cluster_id, &data).map(|objects| ManifestRoots {
+                objects,
+                snapshots: Vec::new(),
+            })
+        }
+        .map_err(|err| invalid(format!("{}: {err}", object.key)))?;
+        Ok((
+            object.key,
+            Self {
+                etag: object.etag,
+                last_modified: object.last_modified,
+                size: object.size,
+                roots: Arc::new(roots),
+            },
+        ))
+    }
+
     fn matches(&self, object: &ListObjectContent) -> bool {
         !object.etag.is_empty()
             && self.etag == object.etag
@@ -55,9 +107,9 @@ impl CachedManifest {
     }
 }
 
-/// Collects every existing packed-backup manifest. Expiration belongs to the
-/// backup owner; this collector never infers expiration from age. Parsed roots
-/// are reused only when a nonempty ETag and listing metadata match.
+/// Collects every retained packed and Raft-log manifest. Expiration belongs to
+/// the backup owner; this collector never infers expiration from age. Parsed
+/// roots are reused only when a nonempty ETag and listing metadata match.
 #[derive(Default)]
 pub struct RetainedRootCollector {
     namespace: Option<(String, String, u64)>,
@@ -77,6 +129,7 @@ impl RetainedRootCollector {
         dfs: &dyn Dfs,
         cluster_id: u64,
         concurrency: NonZeroUsize,
+        mut snapshots: HashSet<DfsGcSnapshot>,
     ) -> Result<HashSet<RetainedSstObject>> {
         let namespace = (dfs.get_storage_name(), dfs.get_prefix(), cluster_id);
         if namespace.0.is_empty() || cluster_id == 0 {
@@ -84,56 +137,31 @@ impl RetainedRootCollector {
                 "backup root collection needs a bucket and cluster ID",
             ));
         }
-        // TODO: After raft-group backup lands, also retain every
-        // `raft_group_backup/*.meta` manifest through
-        // `native_br::raft_group_backup::collect_backup_references`. This
-        // collector must validate each manifest's cluster ID itself because
-        // that API leaves identity checks to its caller.
         let cached = (self.namespace.as_ref() == Some(&namespace)).then_some(&self.manifests);
         let mut manifests = HashMap::new();
         let mut roots = HashSet::new();
-        let prefix = "packed_backup/";
-        let mut start_after = String::new();
-        loop {
-            let (objects, has_more, next_start_after) = dfs
-                .list(&start_after, Some(prefix), Some(LIST_PAGE_SIZE))
-                .await?;
-            check_page_progress(&start_after, has_more, next_start_after.as_deref())?;
-            let mut reads = stream::iter(objects.into_iter().filter(|o| o.key.ends_with(".meta")))
-                .map(|object| async move {
-                    if let Some(hit) = cached.and_then(|cache| cache.get(&object.key)) {
-                        if hit.matches(&object) {
-                            return Ok((object.key, hit.clone()));
-                        }
-                    }
-                    let data = dfs
-                        .get_object(
-                            object.key.clone(),
-                            object.key.clone(),
-                            GetObjectOptions::default(),
-                        )
-                        .await?;
-                    let parsed = packed_backup_roots(dfs, cluster_id, &data)
-                        .map_err(|err| invalid(format!("{}: {err}", object.key)))?;
-                    Ok::<_, Error>((
-                        object.key,
-                        CachedManifest {
-                            etag: object.etag,
-                            last_modified: object.last_modified,
-                            size: object.size,
-                            roots: Arc::new(parsed),
-                        },
-                    ))
-                })
-                .buffer_unordered(concurrency.get());
-            while let Some(result) = reads.next().await {
-                let (key, manifest) = result?;
-                roots.extend(manifest.roots.iter().cloned());
-                manifests.insert(key, manifest);
+        for prefix in ["packed_backup/", RAFT_LOG_PREFIX] {
+            let mut start_after = String::new();
+            loop {
+                let (objects, has_more, next_start_after) = dfs
+                    .list(&start_after, Some(prefix), Some(LIST_PAGE_SIZE))
+                    .await?;
+                check_page_progress(&start_after, has_more, next_start_after.as_deref())?;
+                let mut reads =
+                    stream::iter(objects.into_iter().filter(|o| o.key.ends_with(".meta")))
+                        .map(|object| CachedManifest::load(dfs, cluster_id, prefix, object, cached))
+                        .buffer_unordered(concurrency.get());
+                while let Some(result) = reads.next().await {
+                    let (key, manifest) = result?;
+                    roots.extend(manifest.roots.objects.iter().cloned());
+                    snapshots.extend(manifest.roots.snapshots.iter().copied());
+                    manifests.insert(key, manifest);
+                }
+                let Some(next) = next_start_after else { break };
+                start_after = next;
             }
-            let Some(next) = next_start_after else { break };
-            start_after = next;
         }
+        resolve_snapshots(dfs, snapshots, concurrency, &mut roots).await?;
         // A failed scan never publishes partial cache contents. Removed manifests
         // disappear only after the complete replacement listing succeeds.
         self.namespace = Some(namespace);
@@ -165,28 +193,6 @@ fn known_fields(message: &impl Message) -> Result<()> {
     Ok(())
 }
 
-fn snapshot_sst_ids(change_set: &ChangeSet) -> Result<HashSet<u64>> {
-    known_fields(change_set)?;
-    if !change_set.has_snapshot() {
-        return Err(invalid("backup shard has no full snapshot"));
-    }
-    let snapshot = change_set.get_snapshot();
-    known_fields(snapshot)?;
-    let mut ids = snapshot
-        .l0_creates
-        .iter()
-        .map(|file| file.id)
-        .chain(snapshot.table_creates.iter().map(|file| file.id))
-        .collect::<HashSet<_>>();
-    if ids.contains(&0) {
-        return Err(invalid("snapshot contains a zero SST file ID"));
-    }
-    if let Some(parent) = change_set.parent.as_ref() {
-        ids.extend(snapshot_sst_ids(parent)?);
-    }
-    Ok(ids)
-}
-
 fn local_sst(dfs: &dyn Dfs, id: u64) -> RetainedSstObject {
     RetainedSstObject {
         bucket: dfs.get_storage_name(),
@@ -199,6 +205,100 @@ fn checked_file_type(value: u32) -> Result<FileType> {
         .ok()
         .and_then(FileType::from_u8)
         .ok_or_else(|| invalid(format!("unsupported file type {value}")))
+}
+
+// The manifest names immutable initial snapshots and the files used by
+// archived entries. A dependency's index records its last use, so filtering
+// by the replay target could drop a file also used by an earlier entry.
+fn raft_log_roots(dfs: &dyn Dfs, cluster_id: u64, key: &str, data: &[u8]) -> Result<ManifestRoots> {
+    let meta: RaftLogBackupMeta = protobuf::parse_from_bytes(data)
+        .map_err(|err| invalid(format!("invalid Raft-log manifest: {err}")))?;
+    // Field 5 is the optional segment listing upper bound. GC resolves
+    // snapshot objects directly and does not need to scan the log history.
+    for (number, values) in meta.get_unknown_fields() {
+        if number != 5 || values.varint.len() != 1 || values.iter().count() != 1 {
+            return Err(invalid("unsupported Raft-log manifest fields"));
+        }
+    }
+    if meta.cluster_id != cluster_id
+        || meta.backup_ts == 0
+        || meta.regions.is_empty()
+        || !key.ends_with(&format!("/{:016X}.meta", meta.backup_ts))
+    {
+        return Err(invalid(
+            "invalid Raft-log manifest identity or empty Region inventory",
+        ));
+    }
+    let mut files = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    for region in &meta.regions {
+        known_fields(region)?;
+        collect_dfs_gc_export_files(
+            region.region_id,
+            region.get_state(),
+            &mut files,
+            &mut snapshots,
+        )
+        .map_err(|err| invalid(err.to_string()))?;
+    }
+    Ok(ManifestRoots {
+        objects: files.into_iter().map(|id| local_sst(dfs, id)).collect(),
+        snapshots,
+    })
+}
+
+fn add_snapshot_roots(
+    dfs: &dyn Dfs,
+    region_id: u64,
+    snapshot: &InitialSnapshot,
+    roots: &mut HashSet<RetainedSstObject>,
+) -> Result<()> {
+    let ids = dfs_gc_snapshot_sst_ids(region_id, snapshot)
+        .map_err(|err| invalid(format!("Region {region_id} snapshot: {err}")))?;
+    roots.extend(ids.into_iter().map(|id| local_sst(dfs, id)));
+    Ok(())
+}
+
+/// Store replicas and successive backups often point at the same snapshot.
+/// Read each referenced segment once per round, including segments referenced
+/// only by active exports whose first manifest has yet to be published.
+async fn resolve_snapshots(
+    dfs: &dyn Dfs,
+    snapshots: HashSet<DfsGcSnapshot>,
+    concurrency: NonZeroUsize,
+    roots: &mut HashSet<RetainedSstObject>,
+) -> Result<()> {
+    let mut by_segment = HashMap::<_, Vec<_>>::new();
+    for snapshot in snapshots {
+        by_segment
+            .entry(snapshot.segment_meta_id)
+            .or_default()
+            .push(snapshot);
+    }
+    let mut reads = stream::iter(by_segment)
+        .map(|(id, refs)| async move { (id, refs, SegmentMeta::read(dfs, id).await) })
+        .buffer_unordered(concurrency.get());
+    while let Some((id, refs, segment)) = reads.next().await {
+        let segment = segment.map_err(|err| invalid(format!("segment {id}: {err}")))?;
+        for reference in refs {
+            let mut snapshot = InitialSnapshot::new();
+            snapshot.index = reference.index;
+            let position = snapshot.mut_in_segment();
+            position.segment_meta_id = id;
+            position.index = reference.ordinal;
+            let selected = segment
+                .resolve_snapshot(&snapshot)
+                .map_err(|err| invalid(format!("segment {id}: {err}")))?;
+            if selected.index != reference.index {
+                return Err(invalid(format!(
+                    "segment {id} snapshot index mismatch for Region {}",
+                    reference.region_id
+                )));
+            }
+            add_snapshot_roots(dfs, reference.region_id, selected, roots)?;
+        }
+    }
+    Ok(())
 }
 
 fn packed_backup_roots(
@@ -216,7 +316,7 @@ fn packed_backup_roots(
     }
     let mut expected = HashSet::new();
     for shard in &meta.shards {
-        expected.extend(snapshot_sst_ids(shard)?);
+        expected.extend(dfs_gc_change_set_sst_ids(shard).map_err(|err| invalid(err.to_string()))?);
     }
     if meta.unpacked {
         if meta.cluster_id != cluster_id || !meta.content_file_refs.is_empty() {
@@ -251,7 +351,7 @@ fn packed_backup_roots(
 #[cfg(test)]
 mod tests {
     use kvengine::dfs::InMemFs;
-    use kvenginepb::{FileRef, L0Create, Snapshot, TableCreate};
+    use kvenginepb::{ChangeSet, FileRef, L0Create, Snapshot, TableCreate};
 
     use super::*;
 
@@ -339,6 +439,49 @@ mod tests {
     }
 
     #[test]
+    fn test_raft_log_manifest_checks_identity_and_rejects_unknown_dependencies() {
+        let dfs = InMemFs::default();
+        let key = "cluster/raft_log_backup/k0000000000000001/0000000000000064.meta";
+        let parse = |meta: &RaftLogBackupMeta| {
+            raft_log_roots(&dfs, 7, key, &meta.write_to_bytes().unwrap())
+        };
+        let mut meta = RaftLogBackupMeta::new();
+        meta.cluster_id = 7;
+        meta.backup_ts = 100;
+        let mut region = rfenginepb::RegionMeta::new();
+        region.region_id = 1;
+        let state = region.mut_state();
+        state.exported_index = 5;
+        state.nop_after_index = 5;
+        state.mut_initial_snapshot().index = 5;
+        state
+            .mut_initial_snapshot()
+            .mut_in_segment()
+            .segment_meta_id = 1;
+        meta.regions.push(region);
+        meta.mut_unknown_fields().add_varint(5, 11);
+        assert_eq!(parse(&meta).unwrap().snapshots.len(), 1);
+        meta.cluster_id = 8;
+        parse(&meta).unwrap_err();
+        meta.cluster_id = 7;
+        meta.backup_ts = 101;
+        parse(&meta).unwrap_err();
+        meta.backup_ts = 100;
+        meta.regions[0]
+            .mut_state()
+            .dependency_objects
+            .push(rfenginepb::FileDependency {
+                file_id: 11,
+                file_type: 256 + FileType::Sst as u32,
+                ..Default::default()
+            });
+        parse(&meta).unwrap_err();
+        meta.regions[0].mut_state().dependency_objects.clear();
+        meta.mut_unknown_fields().add_varint(6, 1);
+        parse(&meta).unwrap_err();
+    }
+
+    #[test]
     fn test_manifest_cache_requires_matching_nonempty_etag() {
         let mut object = ListObjectContent {
             etag: "first".to_owned(),
@@ -349,7 +492,7 @@ mod tests {
             etag: object.etag.clone(),
             last_modified: object.last_modified.clone(),
             size: object.size,
-            roots: Arc::new(HashSet::new()),
+            roots: Arc::new(ManifestRoots::default()),
         };
         assert!(cached.matches(&object));
         object.etag = "second".to_owned();

@@ -1318,12 +1318,16 @@ GC worker behavior.
 
 DFS GC roots.
 - [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
-  `/kvengine/files` for the cluster DFS GC: current, pending-apply, and
-  persisted-metadata files, plus the blacklist. A peer whose metadata cannot be
-  read fails the request instead of returning partial roots. The scan is not
-  atomic across peers: a peer created mid-scan may be missing and a peer
-  destroyed mid-scan is skipped. The GC tolerates both because a file reported
-  by any later round loses its unreferenced history.
+  `/kvengine/files?dfs_gc_roots=2` for DFS GC. It includes current, pending-apply, and
+  persisted-metadata files, plus the blacklist. The GC response also protects
+  the active Raft-log export and file references from the earlier of recovery
+  and export progress through commit. If Raft GC passed the export boundary,
+  the next export needs a fresh snapshot. Keep scanning the recovery suffix.
+  The worker resolves segment-backed snapshots across Stores, so the Store
+  scan requires no archive reads. Missing metadata for a live peer or missing
+  log entries fail the scan. A peer created mid-scan may be missing. A peer
+  destroyed before its metadata is read is skipped. Any later round that
+  reports a file clears its unreferenced history.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.

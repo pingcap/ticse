@@ -361,7 +361,13 @@ fn start_server_impl(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
-    dfs_gc::spawn(&config, pd.clone(), dfs.clone(), lifecycle.clone(), br_manager.context.online_pack_gc_lock.clone());
+    dfs_gc::spawn(
+        &config,
+        pd.clone(),
+        dfs.clone(),
+        lifecycle.clone(),
+        br_manager.context.online_pack_gc_lock.clone(),
+    );
     native_br::start_packed_backup_scheduler(br_manager.clone(), lifecycle.clone());
     native_br::start_dfs_gc_worker(
         br_manager.context.clone(),
@@ -1481,7 +1487,10 @@ impl Config {
             .map_err(|err| format!("invalid dfs-gc config: {err:#}"))?;
         self.dfsgc.validate()?;
         if self.dfs_gc.enabled && !self.dfsgc.interval.0.is_zero() {
-            return Err("dfs-gc.enabled requires dfsgc.interval = 0s to avoid overlapping collectors".into());
+            return Err(
+                "dfs-gc.enabled requires dfsgc.interval = 0s to avoid overlapping collectors"
+                    .into(),
+            );
         }
         // Zero permits means `acquire().await` never returns, so every streaming
         // compaction would hang on its first segment.
@@ -1974,6 +1983,29 @@ report-wru = false
                 "config: {toml}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_rejects_overlapping_dfs_gc_workers() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [dfs]
+            prefix = "cluster"
+            [dfsgc]
+            interval = "1h"
+            [dfs-gc]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("dfsgc.interval")
+        );
+        cfg.dfsgc.interval = Default::default();
+        cfg.validate().unwrap();
     }
 
     #[test]

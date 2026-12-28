@@ -389,7 +389,13 @@ conflicting references.
 
 ### Durable SST roots for DFS GC
 
-`gc::RetainedRootCollector` treats every existing packed manifest as retained.
+`gc::RetainedRootCollector` treats every packed and Raft-log manifest as retained.
+Raft-log roots include all Region SST dependencies and initial snapshot layouts,
+including parents. Reuse the Store's export decoder so live and published
+references agree. Resolve segment-backed snapshots from both sources together,
+reading each segment metadata object once per round. Missing segments and
+mismatched snapshot identities fail the entire collection.
+
 Packed roots retain their exact content bucket and object key; unpacked roots
 use the target cluster's rewritten IDs, including parent snapshots. Only
 unchanged nonempty ETags permit parsed-manifest cache reuse. Listing or metadata

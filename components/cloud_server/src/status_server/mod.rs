@@ -1964,16 +1964,15 @@ impl StatusServer {
         } else if path.starts_with("/kvengine/files_with_type") {
             let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
             res = serde_json::to_string(&files_with_type);
-        } else if path.starts_with("/kvengine/files") {
-            // NOTE: Must be the last for /kvengine/files... paths.
+        } else if path == "/kvengine/files" && req.uri().query() == Some("dfs_gc_roots=2") {
             let engine = engine.clone();
             let raft = raft.clone();
-            let files = tokio::task::spawn_blocking(move || {
+            let roots = tokio::task::spawn_blocking(move || {
                 rfstore::store::collect_dfs_gc_file_ids(&raft, &engine)
             })
             .await;
-            let files = match files {
-                Ok(Ok(files)) => files,
+            let roots = match roots {
+                Ok(Ok(roots)) => roots,
                 Ok(Err(err)) => {
                     return Ok(make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1987,14 +1986,33 @@ impl StatusServer {
                     ));
                 }
             };
-            return Ok(match serde_json::to_string(&files) {
-                Ok(json) => Response::builder()
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-cse-dfs-gc-roots", "1")
-                    .body(Body::from(json))
-                    .unwrap(),
-                Err(err) => make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-            });
+            let mut response = json_response(StatusCode::OK, &roots);
+            if response.status().is_success() {
+                response
+                    .headers_mut()
+                    .insert("x-cse-dfs-gc-roots", HeaderValue::from_static("2"));
+            }
+            return Ok(response);
+        } else if path.starts_with("/kvengine/files") {
+            // NOTE: Must be the last for /kvengine/files... paths.
+            let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
+                .get_all_shard_id_vers()
+                .iter()
+                .filter_map(|id_ver| {
+                    engine
+                        .get_shard(id_ver.id)
+                        .map(|shard| (shard.id, shard.get_all_files()))
+                })
+                .collect();
+            // add blacklist files to the collection of files in use,
+            // for simplicity, zero shard id represents the blacklist files
+            let blacklist_file_ids = engine
+                .get_files_in_blacklist()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            all_shard_files.push((0, blacklist_file_ids));
+            res = serde_json::to_string(&all_shard_files);
         } else if path.starts_with("/kvengine/compactor") {
             let remote_urls = engine.comp_client.get_remote_compactors();
             res = serde_json::to_string_pretty(&remote_urls);
