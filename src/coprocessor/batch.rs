@@ -13,6 +13,7 @@ use super::{
     HandlerOutput, HandlerOutputState, MergeableResult, ResponseMaterializationFailure,
     TracedResponse,
     endpoint::{make_error_batch_response, make_error_response},
+    interceptors::CatchCopPanic,
 };
 
 /// A batched task response with an optional unserialized result. While the
@@ -83,27 +84,32 @@ pub(super) async fn merge_batch_task_responses(
     mut output: HandlerOutput,
     batch_outputs: Vec<BatchTaskOutput>,
 ) -> TracedResponse {
-    let merge_batch_results = matches!(&output.state, HandlerOutputState::Mergeable(_))
-        && !unary_response_has_error(&output.response);
-    let mut batch_responses = Vec::with_capacity(batch_outputs.len());
+    // Once merging begins, a panic invalidates all data and acknowledgments.
+    CatchCopPanic(async move {
+        let merge_batch_results = matches!(&output.state, HandlerOutputState::Mergeable(_))
+            && !unary_response_has_error(&output.response);
+        let mut batch_responses = Vec::with_capacity(batch_outputs.len());
 
-    for mut batch_output in batch_outputs {
-        let can_merge = merge_batch_results
-            && !batch_response_has_error(&batch_output.response)
-            && batch_output.mergeable_result.is_some();
-        if can_merge {
-            debug_assert!(batch_output.response.get_data().is_empty());
-            let HandlerOutputState::Mergeable(result) = &mut output.state else {
-                unreachable!("batch merging requires a mergeable top result");
-            };
-            result.merge(batch_output.mergeable_result.take().unwrap());
-            batch_output.response.set_data_merged_into_response(true);
+        for mut batch_output in batch_outputs {
+            let can_merge = merge_batch_results
+                && !batch_response_has_error(&batch_output.response)
+                && batch_output.mergeable_result.is_some();
+            if can_merge {
+                debug_assert!(batch_output.response.get_data().is_empty());
+                let HandlerOutputState::Mergeable(result) = &mut output.state else {
+                    unreachable!("batch merging requires a mergeable top result");
+                };
+                result.merge(batch_output.mergeable_result.take().unwrap());
+                batch_output.response.set_data_merged_into_response(true);
+            }
+            batch_responses.push(batch_output.into_response());
+            yield_now().await;
         }
-        batch_responses.push(batch_output.into_response());
-        yield_now().await;
-    }
 
-    finalize_batch_merge_response(output, batch_responses)
+        Ok(finalize_batch_merge_response(output, batch_responses))
+    })
+    .await
+    .unwrap_or_else(|error| make_error_response(error).into())
 }
 
 /// Attaches already executed store tasks without merging their data.
@@ -275,6 +281,7 @@ mod tests {
             vec![
                 (7, Err(Error::Locked(lock))),
                 (8, Err(Error::Other("child error".to_owned()))),
+                (9, Err(Error::Panicked)),
             ],
         ));
 
@@ -282,7 +289,7 @@ mod tests {
             response.get_region_error().get_message(),
             "top region error"
         );
-        assert_eq!(response.get_batch_responses().len(), 2);
+        assert_eq!(response.get_batch_responses().len(), 3);
         assert_eq!(response.get_batch_responses()[0].get_task_id(), 7);
         assert_eq!(
             response.get_batch_responses()[0].get_locked().get_key(),
@@ -293,6 +300,9 @@ mod tests {
             response.get_batch_responses()[1].get_other_error(),
             "child error"
         );
+        let failed = &response.get_batch_responses()[2];
+        assert_eq!(failed.get_task_id(), 9);
+        assert_eq!(failed.get_other_error(), "coprocessor request panicked");
     }
 
     #[test]
@@ -359,6 +369,27 @@ mod tests {
             response.data.capacity() + children[0].data.capacity() + children[1].data.capacity()
         );
         drop(response);
+        assert_eq!(trace.sum(), 0);
+    }
+
+    #[test]
+    fn test_merge_panic_discards_already_merged_children() {
+        let trace = mem_trace!(worker_batch_merge_panic);
+        // The second child fails BytesResult's downcast after the first merge.
+        let mut partial = coppb::Response::default();
+        partial.set_data(Vec::with_capacity(16));
+        let wrong_type = mergeable_output(partial, Box::new(FailingResult), &trace);
+        assert!(trace.sum() > 0);
+        let response = block_on(merge_batch_task_responses(
+            bytes_output(vec![1], &trace),
+            vec![
+                BatchTaskOutput::from_handler_output(7, bytes_output(vec![2], &trace)),
+                BatchTaskOutput::from_handler_output(8, wrong_type),
+            ],
+        ));
+        assert_eq!(response.get_other_error(), "coprocessor request panicked");
+        assert!(response.get_data().is_empty());
+        assert!(response.get_batch_responses().is_empty());
         assert_eq!(trace.sum(), 0);
     }
 

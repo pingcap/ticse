@@ -1548,7 +1548,7 @@ async fn handle_remote_coprocessor_internal(
                     .body(body)
                     .unwrap());
             }
-            if !matches!(err, tikv::coprocessor::Error::DagPanicked) {
+            if !matches!(err, tikv::coprocessor::Error::Panicked) {
                 error!("{} remote coprocessor failed, error {:?}", tag, err);
             }
             let reason = if matches!(&err, tikv::coprocessor::Error::DeadlineExceeded) {
@@ -1679,12 +1679,12 @@ fn set_topn_paging_size(
     // This compatibility check decodes the DAG before the worker's normal
     // execution boundary. Leave parse errors to the canonical request parser.
     let data = cop_req.get_data();
-    let paging_size = tikv_util::catch_dag_panic(|| {
+    let paging_size = tikv_util::catch_cop_panic(|| {
         let mut dag = DagRequest::default();
         dag.merge_from_bytes(data).ok()?;
         large_topn_paging_size(&dag, max_pushdown_rows)
     })
-    .map_err(|_| tikv::coprocessor::Error::DagPanicked)?;
+    .map_err(|_| tikv::coprocessor::Error::Panicked)?;
     if let Some(paging_size) = paging_size {
         cop_req.set_paging_size(paging_size);
         return Ok(true);
@@ -2088,15 +2088,15 @@ mod tests {
     }
 
     #[test]
-    fn test_dag_panic_response_is_a_non_retryable_coprocessor_error() {
-        let response = coprocessor_error_response(tikv::coprocessor::Error::DagPanicked, true);
+    fn test_cop_panic_response_is_a_non_retryable_coprocessor_error() {
+        let response = coprocessor_error_response(tikv::coprocessor::Error::Panicked, true);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(response.headers().is_content_type_protobuf());
         let body =
             futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
         let mut error = kvproto::coprocessor::Response::default();
         error.merge_from_bytes(&body).unwrap();
-        assert_eq!(error.get_other_error(), "coprocessor DAG panicked");
+        assert_eq!(error.get_other_error(), "coprocessor request panicked");
         assert!(!error.has_region_error());
         assert!(error.get_data().is_empty());
     }

@@ -16,41 +16,29 @@ use pin_project::pin_project;
 pub use self::{deadline::check_deadline, tracker::track};
 use super::{Error, Result};
 
-/// Only TiDB DAG requests opt into recovery. The caller must discard all
-/// request-local state touched by the operation if it unwinds.
-pub fn catch_dag_panic<T>(is_dag: bool, operation: impl FnOnce() -> T) -> Result<T> {
-    if !is_dag {
-        return Ok(operation());
-    }
-    // Panic payloads may contain keys, values, or internal diagnostics.
-    tikv_util::catch_dag_panic(AssertUnwindSafe(operation)).map_err(|_| Error::DagPanicked)
+/// Discard all request state affected by a panic and hide the payload.
+pub fn catch_cop_panic<T>(operation: impl FnOnce() -> T) -> Result<T> {
+    tikv_util::catch_cop_panic(AssertUnwindSafe(operation)).map_err(|_| Error::Panicked)
 }
 
-/// Own the entire execution so a failed handler is never polled again or
-/// queried for statistics. Keep the hook scope strictly inside each poll,
-/// including when the task migrates or is cancelled while pending.
-pub fn catch_dag_future<T>(
-    is_dag: bool,
-    future: impl Future<Output = Result<T>>,
-) -> impl Future<Output = Result<T>> {
-    DagPanicGuard { is_dag, future }
-}
-
-// The read pool charges the entire future against the request quota. Keep a
-// single copy of the execution state, including for non-DAG requests.
+/// Own the execution so a failed handler is never polled again. Limit the
+/// hook exception to each poll, even if the task migrates or is cancelled.
 #[pin_project]
-struct DagPanicGuard<F> {
-    is_dag: bool,
-    #[pin]
-    future: F,
-}
+pub struct CatchCopPanic<F>(#[pin] pub F);
 
-impl<T, F: Future<Output = Result<T>>> Future for DagPanicGuard<F> {
+impl<T, F: Future<Output = Result<T>>> Future for CatchCopPanic<F> {
     type Output = Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        catch_dag_panic(*this.is_dag, || this.future.poll(cx))?
+        // Keep the large output out of catch_unwind's return value. A pending
+        // poll only needs to return the discriminant.
+        let mut result = Poll::Pending;
+        catch_cop_panic(|| {
+            if let Poll::Ready(output) = self.project().0.poll(cx) {
+                result = Poll::Ready(output);
+            }
+        })?;
+        result
     }
 }
 
@@ -63,41 +51,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dag_panic_guard_keeps_one_copy_of_request_state() {
-        let future = std::future::ready(Ok([0u8; 8192]));
+    fn test_cop_panic_guard_keeps_one_copy_of_request_state() {
+        let future = std::future::ready(Ok::<_, Error>([0u8; 8192]));
         let size = size_of_val(&future);
-        assert!(size_of_val(&catch_dag_future(true, future)) <= size + 16);
+        assert_eq!(size_of_val(&CatchCopPanic(future)), size);
     }
 
     #[test]
-    fn test_dag_panic_recovery_follows_only_the_polled_future() {
-        const CHILD_DIR: &str = "TIKV_TEST_DAG_RECOVERY_DIR";
+    fn test_cop_panic_recovery_follows_only_the_polled_future() {
+        const CHILD_DIR: &str = "TIKV_TEST_COP_RECOVERY_DIR";
         const REGION: u64 = 123;
         if let Ok(dir) = std::env::var(CHILD_DIR) {
             tikv_util::set_panic_hook(false, &dir);
-            let mut dag = Box::pin(catch_dag_future::<()>(true, async {
+            let mut task = Box::pin(CatchCopPanic(async {
                 tokio::task::yield_now().await;
-                panic!("DAG resumed on another thread");
+                panic!("coprocessor resumed on another thread");
             }));
             let mut cx = Context::from_waker(std::task::Waker::noop());
-            assert!(dag.as_mut().poll(&mut cx).is_pending());
-            let result = thread::spawn(move || block_on(dag)).join().unwrap();
-            assert!(matches!(result, Err(Error::DagPanicked)));
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            let result: Result<()> = thread::spawn(move || block_on(task)).join().unwrap();
+            assert!(matches!(result, Err(Error::Panicked)));
             let panics =
-                tikv_util::metrics::CRITICAL_ERROR.with_label_values(&["coprocessor_dag_panic"]);
+                tikv_util::metrics::CRITICAL_ERROR.with_label_values(&["coprocessor_panic"]);
             assert_eq!(panics.get(), 1);
 
-            // The original thread must still take the fatal path for other
-            // work, even though the DAG returned Pending on this thread.
+            // Pending must have restored the fatal hook on this thread.
             tikv_util::set_current_region_thread_local(REGION);
-            let _ = block_on(catch_dag_future::<()>(false, async {
-                panic!("non-DAG failure");
-            }));
-            return;
+            panic!("unrelated failure");
         }
         let dir = tempfile::tempdir().unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .arg("test_dag_panic_recovery_follows_only_the_polled_future")
+            .arg("test_cop_panic_recovery_follows_only_the_polled_future")
             .arg("--nocapture")
             .env(CHILD_DIR, dir.path())
             .output()

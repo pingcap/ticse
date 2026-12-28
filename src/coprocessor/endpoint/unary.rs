@@ -87,9 +87,6 @@ impl<E: Engine> Endpoint<E> {
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         };
-        // Recovery must run on the read pool, inside the submission's
-        // tracker, memory charge and result channel.
-        let future = catch_dag_future(matches!(req_tag, ReqTag::select | ReqTag::index), future);
         let future = submission.spawn(future, options);
         async move {
             let HandlerOutput { response, state } = future.await?;
@@ -486,7 +483,9 @@ impl ReadPoolSubmission {
         let memory_quota_guard = Arc::clone(&self.memory_quota_guard);
         // Send outside the tag: the send can poll the waiting future on this
         // thread, and that future can attach its own tag.
-        let future = future
+        // Recover inside the read-pool task so both unary and Analyze batch
+        // requests still deliver their error and release the memory charge.
+        let future = CatchCopPanic(future)
             .in_resource_metering_tag(self.resource_tag)
             .map(move |result| {
                 sync_read_pool_metrics_to_current_tracker(true);

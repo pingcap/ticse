@@ -77,7 +77,6 @@ page_size = "0.4"
 procfs = { version = "0.12", default-features = false }
 
 [dev-dependencies]
-gag = { workspace = true }
 panic_hook = { workspace = true }
 protobuf = { workspace = true }
 regex = { workspace = true }
