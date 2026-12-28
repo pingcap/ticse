@@ -826,7 +826,7 @@ mod tests {
         );
         ia_change.insert(
             "ia_to_standard_transition_wait_timeout".to_owned(),
-            ConfigValue::Duration(120_000),
+            ConfigValue::Duration(std::time::Duration::from_millis(120_000)),
         );
 
         manager.dispatch(change_ia(ia_change)).unwrap();
@@ -866,7 +866,7 @@ mod tests {
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_wait_timeout".to_owned(),
-            ConfigValue::Duration(0),
+            ConfigValue::Duration(std::time::Duration::ZERO),
         );
         let err = manager
             .dispatch(change_ia(ia_change))

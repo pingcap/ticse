@@ -4169,9 +4169,10 @@ impl ConfigController {
     /// remaining difference from `candidate` as requiring a restart, and must
     /// find it before applying anything: apply the returned changes to a copy
     /// of the current config and compare that copy with `candidate`. Comparing
-    /// field names is not enough, as online values can lose precision (a
-    /// duration is encoded in whole milliseconds). The result holds only while
-    /// no other config update happens in between.
+    /// field names alone can miss differences in values. The snapshot retains
+    /// full duration precision, so managers must validate that their runtime
+    /// representation can apply the requested values. The result holds only
+    /// while no other config update happens in between.
     pub fn dry_run(&self, candidate: &TikvConfig) -> CfgResult<ConfigChange> {
         let mut candidate = candidate.clone();
         candidate.adjust_cpu_limited_worker_counts();
@@ -4709,7 +4710,7 @@ mod tests {
     #[test]
     fn test_to_config_change() {
         assert_eq!(
-            to_change_value("10h", &ConfigValue::Duration(0)).unwrap(),
+            to_change_value("10h", &ConfigValue::Duration(std::time::Duration::ZERO)).unwrap(),
             ConfigValue::from(ReadableDuration::hours(10))
         );
         assert_eq!(
@@ -5320,6 +5321,503 @@ mod tests {
         assert_eq!(cfg_controller.get_current(), current);
     }
 
+<<<<<<< HEAD
+=======
+    /// Records what it dispatches. Its dry run accepts every change except the
+    /// `rejected` fields.
+    #[derive(Clone, Default)]
+    struct RecordingCfgMgr {
+        dispatched: Arc<Mutex<Vec<ConfigChange>>>,
+        rejected: Vec<&'static str>,
+        fail: bool,
+    }
+
+    impl ConfigManager for RecordingCfgMgr {
+        fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
+            if self.fail {
+                return Err("injected dispatch failure".into());
+            }
+            self.dispatched.lock().unwrap().push(change);
+            Ok(())
+        }
+
+        fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+            let mut change = change.clone();
+            change.retain(|name, _| !self.rejected.contains(&name.as_str()));
+            change
+        }
+    }
+
+    /// Registers `split`, plus managers for modules whose real managers only
+    /// queue some or all of the changes they accept.
+    fn reload_fixture(split: RecordingCfgMgr) -> (ConfigController, TikvConfig, tempfile::TempDir) {
+        let (mut current, dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        let cfg_controller = ConfigController::new(current.clone());
+        cfg_controller.register(Module::Split, Box::new(split));
+        for module in [
+            Module::Cdc,
+            Module::Raftstore,
+            Module::ResourceMetering,
+            Module::ResourceControl,
+        ] {
+            cfg_controller.register(module, Box::new(RecordingCfgMgr::default()));
+        }
+        (cfg_controller, current, dir)
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn test_reload_active_resolve_threshold() {
+        use rfstore::store::config_manager::test_util::build_manager;
+
+        let (controller, current, _dir) = reload_fixture(RecordingCfgMgr::default());
+        let (manager, _limiter, pool) = build_manager(1);
+        controller.register(Module::Raftstore, Box::new(manager));
+        let mut candidate = current.clone();
+        candidate.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::micros(200);
+        assert_eq!(
+            controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::Invalid)
+        );
+        assert_eq!(controller.get_current(), current);
+        assert!(candidate.validate().is_err());
+        for threshold in [ReadableDuration::ZERO, ReadableDuration::millis(1)] {
+            candidate.raft_store.txn_file_lock_active_resolve.threshold = threshold;
+            candidate.validate().unwrap();
+            controller
+                .lock_updates()
+                .reload(&candidate, vec![])
+                .unwrap();
+            assert_eq!(controller.get_current(), candidate);
+        }
+        pool.shutdown();
+    }
+
+    #[test]
+    fn test_reload_preserves_raftstore_ticks_on_invalid_interval() {
+        use rfstore::store::config_manager::test_util::build_manager;
+
+        for heartbeat in [true, false] {
+            let (controller, current, _dir) = reload_fixture(RecordingCfgMgr::default());
+            let (manager, _limiter, pool) = build_manager(1);
+            controller.register(Module::Raftstore, Box::new(manager));
+            let mut candidate = current.clone();
+            let minimum = if heartbeat {
+                ReadableDuration::millis(1)
+            } else {
+                current.raft_store.raft_base_tick_interval
+            };
+            for interval in [
+                ReadableDuration::micros(200),
+                ReadableDuration::ZERO,
+                minimum,
+            ] {
+                if heartbeat {
+                    candidate.raft_store.pd_store_heartbeat_tick_interval = interval;
+                } else {
+                    candidate.raft_store.file_gc_compaction_check_tick_interval = interval;
+                }
+                let result = controller.lock_updates().reload(&candidate, vec![]);
+                if interval < ReadableDuration::millis(1) && interval != ReadableDuration::ZERO {
+                    assert_eq!(result, Err(ReloadError::Invalid));
+                    assert_eq!(controller.get_current(), current);
+                } else {
+                    result.unwrap();
+                    assert_eq!(controller.get_current(), candidate);
+                }
+            }
+            pool.shutdown();
+        }
+    }
+
+    #[test]
+    fn test_reload_outcome_for_each_candidate() {
+        struct Case {
+            name: &'static str,
+            /// Fields the split manager's dry run leaves out.
+            rejected: Vec<&'static str>,
+            change: fn(&mut TikvConfig),
+            /// Restart-only changes the caller found outside the online diff.
+            restart_only: Vec<&'static str>,
+            expected: Result<Vec<String>, ReloadError>,
+        }
+        let case = |name, change: fn(&mut TikvConfig), expected| Case {
+            name,
+            change,
+            expected,
+            rejected: vec![],
+            restart_only: vec![],
+        };
+        let restart = |fields: &[&str]| Err(ReloadError::RestartRequired(names(fields)));
+        let cases = [
+            case("unchanged candidate", |_| {}, Ok(vec![])),
+            case(
+                "test-only raft backoffs are ignored",
+                |cfg| {
+                    cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
+                    cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7);
+                },
+                Ok(vec![]),
+            ),
+            case(
+                "serde-omitted runtime bookkeeping",
+                |cfg| cfg.server.cluster_id += 1,
+                Ok(vec![]),
+            ),
+            case(
+                "accepted change",
+                |cfg| cfg.split.qps_threshold += 1,
+                Ok(names(&["split.qps-threshold"])),
+            ),
+            case(
+                "change that its manager only queues for a worker",
+                |cfg| cfg.cdc.incremental_scan_speed_limit = ReadableSize::mb(73),
+                restart(&["cdc.incremental-scan-speed-limit"]),
+            ),
+            case(
+                "raftstore change that its manager only queues for the IO worker",
+                |cfg| cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(73),
+                restart(&["raftstore.io-worker-min-write-duration"]),
+            ),
+            case(
+                "resource metering change that its manager only queues",
+                |cfg| cfg.resource_metering.max_resource_groups += 1,
+                restart(&["resource-metering.max-resource-groups"]),
+            ),
+            case(
+                "resource control change that its manager only queues",
+                |cfg| cfg.resource_control.debug = !cfg.resource_control.debug,
+                restart(&["resource-control.debug"]),
+            ),
+            Case {
+                rejected: vec!["byte_threshold"],
+                ..case(
+                    // A field the dry run leaves out, one whose module has no
+                    // manager, and one outside the online diff.
+                    "accepted change mixed with rejected ones",
+                    |cfg| {
+                        cfg.split.qps_threshold += 1;
+                        cfg.split.byte_threshold += 1;
+                        cfg.gc.batch_keys += 1;
+                        cfg.raft_store.raft_log_gc_threshold += 1;
+                    },
+                    restart(&[
+                        "gc.batch-keys",
+                        "raftstore.raft-log-gc-threshold",
+                        "split.byte-threshold",
+                    ]),
+                )
+            },
+            Case {
+                restart_only: vec!["memory-usage-limit"],
+                ..case(
+                    "restart-only change found by the caller",
+                    |_| {},
+                    restart(&["memory-usage-limit"]),
+                )
+            },
+            case(
+                "invalid candidate",
+                |cfg| cfg.readpool.unified.min_thread_count = 0,
+                Err(ReloadError::Invalid),
+            ),
+        ];
+
+        for case in cases {
+            let split = RecordingCfgMgr {
+                rejected: case.rejected,
+                ..Default::default()
+            };
+            let (cfg_controller, current, _dir) = reload_fixture(split.clone());
+            std::fs::write(&current.cfg_path, "published = 'bytes'").unwrap();
+            let mut candidate = current.clone();
+            (case.change)(&mut candidate);
+
+            let result = cfg_controller
+                .lock_updates()
+                .reload(&candidate, names(&case.restart_only));
+            assert_eq!(result, case.expected, "{}", case.name);
+
+            // A reload applies all of an accepted candidate or nothing.
+            let (live, dispatches) = match &case.expected {
+                Ok(changed) if !changed.is_empty() => (&candidate, 1),
+                _ => (&current, 0),
+            };
+            assert_eq!(&cfg_controller.get_current(), live, "{}", case.name);
+            assert_eq!(
+                split.dispatched.lock().unwrap().len(),
+                dispatches,
+                "{}",
+                case.name
+            );
+            // A reload never writes the config file.
+            assert_eq!(
+                std::fs::read_to_string(&current.cfg_path).unwrap(),
+                "published = 'bytes'",
+                "{}",
+                case.name
+            );
+            // None of these outcomes makes the runtime state uncertain.
+            assert_eq!(
+                cfg_controller.lock_updates().reload(live, vec![]),
+                Ok(vec![]),
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_reload_compares_against_earlier_online_updates() {
+        let split = RecordingCfgMgr::default();
+        let (cfg_controller, current, _dir) = reload_fixture(split.clone());
+        let mut candidate = current.clone();
+        candidate.split.qps_threshold += 1;
+        cfg_controller
+            .lock_updates()
+            .reload(&candidate, vec![])
+            .unwrap();
+
+        // A later `POST /config` update makes the same candidate a change again.
+        cfg_controller
+            .update_config(
+                "split.qps-threshold",
+                &current.split.qps_threshold.to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Ok(vec!["split.qps-threshold".to_owned()])
+        );
+        assert_eq!(split.dispatched.lock().unwrap().len(), 3);
+        assert_eq!(cfg_controller.get_current(), candidate);
+    }
+
+    #[test]
+    fn test_reload_reports_uncertain_state_after_unmanaged_online_change() {
+        let split = RecordingCfgMgr::default();
+        let (controller, current, _dir) = reload_fixture(split.clone());
+        let value = current.gc.batch_keys;
+        controller
+            .update_config("gc.batch-keys", &value.to_string())
+            .unwrap();
+        assert_eq!(
+            controller.lock_updates().reload(&current, vec![]),
+            Ok(vec![])
+        );
+
+        controller
+            .update_config("gc.batch-keys", &(value + 1).to_string())
+            .unwrap();
+        let recorded = controller.get_current();
+        assert_eq!(recorded.gc.batch_keys, value + 1);
+        let mut mixed = recorded.clone();
+        mixed.split.qps_threshold += 1;
+        for candidate in [&recorded, &mixed] {
+            assert_eq!(
+                controller.lock_updates().reload(candidate, vec![]),
+                Err(ReloadError::RuntimeStateUncertain)
+            );
+        }
+        assert_eq!(controller.get_current(), recorded);
+        assert!(split.dispatched.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_reload_remains_available_after_queued_online_updates() {
+        let (cfg_controller, _, _dir) = reload_fixture(RecordingCfgMgr::default());
+        for (name, value) in [
+            ("cdc.incremental-scan-speed-limit", "73MB"),
+            ("raftstore.io-worker-min-write-duration", "73ms"),
+            ("resource-metering.max-resource-groups", "73"),
+            ("resource-control.debug", "true"),
+        ] {
+            let current = cfg_controller.get_current();
+            cfg_controller.update_config(name, value).unwrap();
+            assert_ne!(cfg_controller.get_current(), current, "{}", name);
+            assert_eq!(
+                cfg_controller
+                    .lock_updates()
+                    .reload(&cfg_controller.get_current(), vec![]),
+                Ok(vec![]),
+                "{}",
+                name
+            );
+        }
+
+        let mut candidate = cfg_controller.get_current();
+        candidate.split.qps_threshold += 1;
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Ok(names(&["split.qps-threshold"]))
+        );
+    }
+
+    #[test]
+    fn test_reload_reports_uncertain_runtime_state_after_failed_apply() {
+        let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
+            fail: true,
+            ..Default::default()
+        });
+        let server = RecordingCfgMgr::default();
+        cfg_controller.register(Module::Server, Box::new(server.clone()));
+        let mut candidate = current.clone();
+        candidate.server.max_grpc_send_msg_len += 1;
+        candidate.split.qps_threshold += 1;
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::ApplyFailed)
+        );
+        // Modules dispatch in name order, so server applied before split failed.
+        assert_eq!(cfg_controller.get_current().server, candidate.server);
+        let dispatched = server.dispatched.lock().unwrap().len();
+
+        // Neither the live config, nor the earlier config, nor a new change
+        // can prove convergence, and none of them is applied.
+        let mut changed = current.clone();
+        changed.server.max_grpc_send_msg_len += 2;
+        for candidate in [cfg_controller.get_current(), current, changed] {
+            assert_eq!(
+                cfg_controller.lock_updates().reload(&candidate, vec![]),
+                Err(ReloadError::RuntimeStateUncertain)
+            );
+        }
+        assert_eq!(server.dispatched.lock().unwrap().len(), dispatched);
+    }
+
+    #[test]
+    fn test_reload_admits_changes_once_before_applying() {
+        /// Accepts every change in its first dry run only, so a reload that
+        /// admitted its changes twice would find nothing left to apply.
+        #[derive(Clone, Default)]
+        struct FlakyAdmissionCfgMgr {
+            dry_runs: Arc<AtomicUsize>,
+            dispatched: Arc<Mutex<Vec<ConfigChange>>>,
+        }
+
+        impl ConfigManager for FlakyAdmissionCfgMgr {
+            fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
+                self.dispatched.lock().unwrap().push(change);
+                Ok(())
+            }
+
+            fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+                if self.dry_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    change.clone()
+                } else {
+                    ConfigChange::new()
+                }
+            }
+        }
+
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        let cfg_controller = ConfigController::new(current.clone());
+        let split = FlakyAdmissionCfgMgr::default();
+        cfg_controller.register(Module::Split, Box::new(split.clone()));
+        let mut candidate = current;
+        candidate.split.qps_threshold += 1;
+        // The reload applies what its single admission accepted.
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Ok(vec!["split.qps-threshold".to_owned()])
+        );
+        assert_eq!(split.dry_runs.load(Ordering::SeqCst), 1);
+        // Exactly the admitted field is dispatched, once.
+        let dispatched = split.dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(
+            dispatched[0].keys().collect::<Vec<_>>(),
+            [&"qps_threshold".to_owned()]
+        );
+        assert_eq!(cfg_controller.get_current(), candidate);
+    }
+
+    #[test]
+    fn test_online_update_waits_for_a_reload_between_its_checks_and_dispatch() {
+        /// Blocks its first dry run until the test releases it, and records
+        /// the split changes it dispatches.
+        struct BlockingCfgMgr {
+            checking: std::sync::mpsc::Sender<()>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            dispatched: Arc<Mutex<Vec<ConfigChange>>>,
+        }
+
+        impl ConfigManager for BlockingCfgMgr {
+            fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
+                self.dispatched.lock().unwrap().push(change);
+                Ok(())
+            }
+
+            fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+                // Later dry runs, such as the ones an online update makes, pass.
+                let release = self.release.lock().unwrap().take();
+                if let Some(release) = release {
+                    self.checking.send(()).unwrap();
+                    release.recv().unwrap();
+                }
+                change.clone()
+            }
+        }
+
+        let (checking_tx, checking_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        let cfg_controller = ConfigController::new(current.clone());
+        cfg_controller.register(
+            Module::Split,
+            Box::new(BlockingCfgMgr {
+                checking: checking_tx,
+                release: Mutex::new(Some(release_rx)),
+                dispatched: dispatched.clone(),
+            }),
+        );
+
+        let mut candidate = current.clone();
+        candidate.split.qps_threshold += 1;
+        let reload = {
+            let cfg_controller = cfg_controller.clone();
+            let candidate = candidate.clone();
+            std::thread::spawn(move || cfg_controller.lock_updates().reload(&candidate, vec![]))
+        };
+        checking_rx.recv().unwrap();
+
+        // The reload holds the update lock while it checks, so an online
+        // update cannot dispatch in between.
+        let update = {
+            let cfg_controller = cfg_controller.clone();
+            std::thread::spawn(move || {
+                cfg_controller
+                    .update_config("split.qps-threshold", "1")
+                    .is_ok()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(dispatched.lock().unwrap().is_empty());
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            reload.join().unwrap(),
+            Ok(vec!["split.qps-threshold".to_owned()])
+        );
+        assert!(update.join().unwrap());
+
+        // The reload dispatched first, then the update ran against its result.
+        let dispatched = dispatched.lock().unwrap();
+        assert_eq!(dispatched.len(), 2);
+        assert_eq!(
+            dispatched[0].get("qps_threshold"),
+            Some(&ConfigValue::Usize(candidate.split.qps_threshold))
+        );
+        assert_eq!(cfg_controller.get_current().split.qps_threshold, 1);
+    }
+
+>>>>>>> 8b00050ec8 (online_config: preserve sub-millisecond durations in online updates (#7581))
     #[test]
     fn test_change_server_config() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();

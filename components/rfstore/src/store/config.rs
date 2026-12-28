@@ -1126,6 +1126,67 @@ impl Config {
         }
     }
 
+    /// Positive durations must survive conversion to whole milliseconds.
+    pub(super) fn validate_durations(&self) -> Result<()> {
+        for (name, interval) in [
+            (
+                "split_region_check_tick_interval",
+                self.split_region_check_tick_interval,
+            ),
+            (
+                "pd_heartbeat_tick_interval",
+                self.pd_heartbeat_tick_interval,
+            ),
+            ("maintenance_tick_interval", self.maintenance_tick_interval),
+            ("raft_log_gc_tick_interval", self.raft_log_gc_tick_interval),
+            ("peer_long_check_interval", self.peer_long_check_interval),
+            (
+                "reactive_memory_lock_tick_interval",
+                self.reactive_memory_lock_tick_interval,
+            ),
+            (
+                "pd_store_heartbeat_tick_interval",
+                self.pd_store_heartbeat_tick_interval,
+            ),
+            (
+                "update_gc_safe_point_interval",
+                self.update_gc_safe_point_interval,
+            ),
+            (
+                "local_file_gc_tick_interval",
+                self.local_file_gc_tick_interval,
+            ),
+            (
+                "file_gc_compaction_check_tick_interval",
+                self.file_gc_compaction_check_tick_interval,
+            ),
+            // A threshold truncated to zero milliseconds disables active resolution.
+            (
+                "txn-file-lock-active-resolve.threshold",
+                self.txn_file_lock_active_resolve.threshold,
+            ),
+        ] {
+            if interval != ReadableDuration::ZERO && interval.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.{} must be at least 1ms when enabled",
+                    name.replace('_', "-")
+                ));
+            }
+        }
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can run.
+        if self.file_gc_compaction_check_tick_interval != ReadableDuration::ZERO
+            && self.file_gc_compaction_check_tick_interval < self.raft_base_tick_interval
+        {
+            return Err(box_err!(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
+            ));
+        }
+
+        Ok(())
+    }
+
     pub fn validate(
         &mut self,
         region_split_size: ReadableSize,
@@ -1133,6 +1194,7 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        self.validate_durations()?;
         if self.raft_base_tick_interval.as_millis() == 0 {
             return Err(box_err!("raft base tick interval must greater than 0"));
         }
@@ -1328,19 +1390,6 @@ impl Config {
         if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
             return Err(box_err!(
                 "local_file_gc_tick_interval should be at least than raft_base_tick_interval"
-            ));
-        }
-
-        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
-        // `raft_base_tick_interval` floor so the tick can run.
-        let file_gc_compaction_check_tick_interval_ms =
-            self.file_gc_compaction_check_tick_interval.as_millis();
-        if file_gc_compaction_check_tick_interval_ms > 0
-            && file_gc_compaction_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
-        {
-            return Err(box_err!(
-                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
-                 raft_base_tick_interval"
             ));
         }
 
@@ -2000,7 +2049,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_file_gc_compaction_check_tick_interval_below_raft_base() {
         let mut cfg = Config::new();
-        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.raft_base_tick_interval = ReadableDuration::micros(1_000_001);
         cfg.file_gc_compaction_check_tick_interval = ReadableDuration::secs(1);
 
         let err = cfg

@@ -527,14 +527,14 @@ impl From<ReadableDuration> for Duration {
 
 impl From<ReadableDuration> for ConfigValue {
     fn from(duration: ReadableDuration) -> ConfigValue {
-        ConfigValue::Duration(duration.0.as_millis() as u64)
+        ConfigValue::Duration(duration.0)
     }
 }
 
 impl From<ConfigValue> for ReadableDuration {
     fn from(d: ConfigValue) -> ReadableDuration {
         if let ConfigValue::Duration(d) = d {
-            ReadableDuration(Duration::from_millis(d))
+            ReadableDuration(d)
         } else {
             panic!("expect: ConfigValue::Duration, got: {:?}", d);
         }
@@ -2022,6 +2022,19 @@ mod tests {
                 ConfigValue::from(AbsoluteOrPercentSize::Percent(42.0)),
                 ConfigValue::String("42%".to_owned())
             );
+        }
+    }
+
+    #[test]
+    fn test_duration_online_config_round_trip() {
+        for input in ["0ms", "200us", "1ms", "1ms200us"] {
+            let duration = input.parse::<ReadableDuration>().unwrap();
+            let value = online_config::ConfigValue::from(duration);
+            assert_eq!(
+                value.to_string().parse::<ReadableDuration>().unwrap(),
+                duration
+            );
+            assert_eq!(ReadableDuration::from(value), duration);
         }
     }
 

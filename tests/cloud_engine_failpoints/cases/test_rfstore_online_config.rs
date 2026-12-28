@@ -135,7 +135,10 @@ fn test_rfstore_online_config() {
 
     for cfg in [
         ("raft_worker_max_batch_size", ConfigValue::Size(10240)),
-        ("io_worker_min_write_duration", ConfigValue::Duration(100)),
+        (
+            "io_worker_min_write_duration",
+            ConfigValue::Duration(std::time::Duration::from_millis(100)),
+        ),
     ] {
         update_config(&mut rfstore_cfg_mgr, cfg.0, cfg.1);
         recv_config_update(&raft_receiver, "raft worker");
@@ -195,13 +198,17 @@ fn test_change_ticker_interval(
     let _ = notify_receiver.try_recv();
     notify_receiver.recv_timeout(tick_timeout).unwrap();
 
-    update_config(rfstore_cfg_mgr, cfg_name, ConfigValue::Duration(100000));
+    update_config(
+        rfstore_cfg_mgr,
+        cfg_name,
+        ConfigValue::Duration(std::time::Duration::from_millis(100000)),
+    );
     let _ = notify_receiver.recv_timeout(default_dur * 2);
     notify_receiver.recv_timeout(default_dur * 5).unwrap_err();
     update_config(
         rfstore_cfg_mgr,
         cfg_name,
-        ConfigValue::Duration(default_dur.as_millis() as u64),
+        ConfigValue::Duration(default_dur),
     );
     notify_receiver.recv_timeout(tick_timeout).unwrap();
     fail::remove(fp);
