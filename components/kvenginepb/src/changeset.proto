@@ -53,7 +53,12 @@ message ChangeSet {
 }
 
 // A set of small changesets of the same peer.
-message ChangeSets { repeated ChangeSet change_sets = 1; }
+message ChangeSets {
+  repeated ChangeSet change_sets = 1;
+  // Format boundary for persisted KV_ENGINE_META_DIFF_KEY entries.
+  // 0 indicates pre-upgrade history replayed with legacy columnar/ingest rules.
+  uint32 format_version = 2;
+}
 
 message Compaction {
   int32 cf = 1;

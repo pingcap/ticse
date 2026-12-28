@@ -1155,6 +1155,8 @@ pub fn write_engine_meta_bytes(
     );
 }
 
+const ENGINE_META_DIFF_FORMAT_VERSION: u32 = 1;
+
 pub fn write_engine_meta_diff(
     raft: &rfengine::RfEngine,
     raft_wb: &mut rfengine::WriteBatch,
@@ -1185,21 +1187,34 @@ pub fn write_engine_meta_diff(
     let diffs = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY);
     let snap_diff =
         get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_SNAP_DIFF_KEY);
-    let mut merged_diffs = decode_engine_meta_diffs(diffs.as_deref(), snap_diff.as_deref());
+    let persisted_diffs = decode_persisted_engine_meta_diffs(diffs.as_deref());
+    let has_legacy_diffs =
+        persisted_diffs.format_version == 0 && !persisted_diffs.change_sets.is_empty();
+    let last_seq = persisted_diffs
+        .change_sets
+        .last()
+        .map_or(0, kvenginepb::ChangeSet::get_sequence);
+    let snap_diff = decode_snapshot_diff(snap_diff.as_deref(), last_seq);
+
+    let mut merged_diffs = persisted_diffs.clone();
+    if let Some(snap_diff) = &snap_diff {
+        merged_diffs.change_sets.push(snap_diff.clone());
+    }
     merged_diffs.change_sets.push(cs.clone());
+    merged_diffs.format_version = ENGINE_META_DIFF_FORMAT_VERSION;
+
     let shard_meta_bin = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_KEY)
         .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
-    let need_rewrite =
-        merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
+    let need_rewrite = has_legacy_diffs
+        || merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
     if need_rewrite {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-        let mut shard_meta = ShardMeta::new(store_id, &change_set);
-        for cs in merged_diffs.change_sets.iter() {
-            shard_meta.apply_change_set(cs);
-        }
-        write_engine_meta(raft_wb, peer_id, &shard_meta);
+        let mut rebuilt = ShardMeta::new(store_id, &change_set);
+        replay_engine_meta_diffs(&mut rebuilt, &persisted_diffs, snap_diff.as_ref());
+        rebuilt.apply_change_set(cs);
+        write_engine_meta(raft_wb, peer_id, &rebuilt);
     } else if !cs.has_snapshot_diff() && !cs.has_update_schema_meta() {
         raft_wb.set_state(
             peer_id,
@@ -1224,28 +1239,38 @@ fn get_states_from_wb_or_engine(
     }
 }
 
-fn decode_engine_meta_diffs(
-    diffs: Option<&[u8]>,
-    snap_diff: Option<&[u8]>,
-) -> kvenginepb::ChangeSets {
-    let mut merged_diffs = kvenginepb::ChangeSets::default();
-    if let Some(diffs) = diffs {
-        merged_diffs.merge_from_bytes(diffs).unwrap();
+fn decode_persisted_engine_meta_diffs(diffs: Option<&[u8]>) -> kvenginepb::ChangeSets {
+    let mut persisted_diffs = kvenginepb::ChangeSets::default();
+    if let Some(diffs) = diffs.filter(|bytes| !bytes.is_empty()) {
+        persisted_diffs.merge_from_bytes(diffs).unwrap();
     }
+    persisted_diffs
+}
 
-    if let Some(snap_diff) = snap_diff.filter(|bytes| !bytes.is_empty()) {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(snap_diff).unwrap();
-        let last_seq = merged_diffs
-            .change_sets
-            .last()
-            .map_or(0, kvenginepb::ChangeSet::get_sequence);
-        if cs.get_sequence() >= last_seq {
-            merged_diffs.change_sets.push(cs);
+fn decode_snapshot_diff(snap_diff: Option<&[u8]>, last_seq: u64) -> Option<kvenginepb::ChangeSet> {
+    let snap_diff = snap_diff.filter(|bytes| !bytes.is_empty())?;
+    let mut cs = kvenginepb::ChangeSet::default();
+    cs.merge_from_bytes(snap_diff).unwrap();
+    (cs.get_sequence() >= last_seq).then_some(cs)
+}
+
+fn replay_engine_meta_diffs(
+    shard_meta: &mut ShardMeta,
+    diffs: &kvenginepb::ChangeSets,
+    snap_diff: Option<&kvenginepb::ChangeSet>,
+) -> bool {
+    let legacy = diffs.format_version == 0;
+    for cs in &diffs.change_sets {
+        if legacy {
+            shard_meta.apply_legacy_change_set(cs);
+        } else {
+            shard_meta.apply_change_set(cs);
         }
     }
-
-    merged_diffs
+    if let Some(snap_diff) = snap_diff {
+        shard_meta.apply_change_set(snap_diff);
+    }
+    !diffs.change_sets.is_empty() || snap_diff.is_some()
 }
 
 pub(crate) fn write_raft_state(
@@ -1318,11 +1343,13 @@ pub(crate) fn decode_engine_meta(
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(base).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let meta_diffs = decode_engine_meta_diffs(diffs, snap_diff);
-    if !meta_diffs.change_sets.is_empty() {
-        for cs in meta_diffs.change_sets.iter() {
-            shard_meta.apply_change_set(cs);
-        }
+    let persisted_diffs = decode_persisted_engine_meta_diffs(diffs);
+    let last_seq = persisted_diffs
+        .change_sets
+        .last()
+        .map_or(0, kvenginepb::ChangeSet::get_sequence);
+    let snap_diff = decode_snapshot_diff(snap_diff, last_seq);
+    if replay_engine_meta_diffs(&mut shard_meta, &persisted_diffs, snap_diff.as_ref()) {
         shard_meta.rebuild_txn_file_locks_from_properties();
     }
     shard_meta
@@ -1565,5 +1592,379 @@ mod tests {
         // older metadata still visible in the write batch.
         storage.shard_meta.as_mut().unwrap().parent = None;
         assert_eq!(storage.recovery_parent_id(&pending), None);
+    }
+
+    fn encoded_table_row_key(table_id: i64, handle: i64) -> Vec<u8> {
+        tidb_query_datatype::codec::table::encode_row_key(table_id, handle)
+    }
+
+    fn new_legacy_table_create(
+        id: u64,
+        table_id: i64,
+        start_handle: i64,
+        end_handle: i64,
+    ) -> kvenginepb::TableCreate {
+        let mut tbl = kvenginepb::TableCreate::default();
+        tbl.set_id(id);
+        tbl.set_cf(kvengine::WRITE_CF as i32);
+        tbl.set_level(3);
+        tbl.set_smallest(encoded_table_row_key(table_id, start_handle));
+        tbl.set_biggest(encoded_table_row_key(table_id, end_handle));
+        tbl
+    }
+
+    fn new_legacy_base_meta(store_id: u64, shard_id: u64, keyspace_id: u32) -> ShardMeta {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(shard_id);
+        cs.set_shard_ver(1);
+        cs.set_sequence(100);
+        let snap = cs.mut_snapshot();
+        let start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut end = start.clone();
+        *end.last_mut().unwrap() += 1;
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(api_version::api_v2::KEYSPACE_PREFIX_LEN as u32);
+        snap.set_data_sequence(100);
+        snap.set_columnar_table_ids(vec![31]);
+        snap.set_columnar_l2_snap_version(10);
+        let schema = snap.mut_schema_meta();
+        schema.set_keyspace_id(keyspace_id);
+        schema.set_file_id(700);
+        schema.set_version(10);
+        for i in 0..80u64 {
+            snap.mut_table_creates().push(new_legacy_table_create(
+                1000 + i,
+                99,
+                (i * 10 + 1) as i64,
+                (i * 10 + 5) as i64,
+            ));
+        }
+        ShardMeta::new(store_id, &cs)
+    }
+
+    fn encode_unmarked_diffs(diffs: &[kvenginepb::ChangeSet]) -> Vec<u8> {
+        let mut change_sets = kvenginepb::ChangeSets::default();
+        change_sets.set_change_sets(diffs.to_vec().into());
+        // Pre-upgrade ChangeSets leave format_version unset (0).
+        assert_eq!(change_sets.format_version, 0);
+        change_sets.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn test_legacy_meta_diff_replay_matches_full_snapshot_and_upgrades() {
+        let store_id = 1;
+        let peer_id = 10;
+        let shard_id = 10;
+        let keyspace_id = 42;
+
+        let base = new_legacy_base_meta(store_id, shard_id, keyspace_id);
+        let base_bytes = base.marshal();
+
+        // Seq 101: pre-upgrade columnar build adds table 30 alongside 31.
+        let mut cs_build = kvenginepb::ChangeSet::default();
+        cs_build.set_shard_id(shard_id);
+        cs_build.set_shard_ver(1);
+        cs_build.set_sequence(101);
+        {
+            let comp = cs_build.mut_columnar_compaction();
+            comp.set_target_level(2);
+            comp.set_snap_version(20);
+            comp.set_columnar_table_ids(vec![30]);
+        }
+
+        // Seq 102: pre-upgrade ingest adds WRITE_CF L3 SST 901 and L0 905 into table
+        // 30.
+        let mut cs_ingest_legacy = kvenginepb::ChangeSet::default();
+        cs_ingest_legacy.set_shard_id(shard_id);
+        cs_ingest_legacy.set_shard_ver(1);
+        cs_ingest_legacy.set_sequence(102);
+        {
+            let ingest = cs_ingest_legacy.mut_ingest_files();
+            ingest
+                .mut_table_creates()
+                .push(new_legacy_table_create(901, 30, 1, 10));
+            let mut l0 = kvenginepb::L0Create::default();
+            l0.set_id(905);
+            l0.set_smallest(encoded_table_row_key(30, 11));
+            l0.set_biggest(encoded_table_row_key(30, 20));
+            ingest.mut_l0_creates().push(l0);
+        }
+
+        // Seq 103: pre-upgrade row major compaction replaces SST 901 with SST 902.
+        let mut cs_major_legacy = kvenginepb::ChangeSet::default();
+        cs_major_legacy.set_shard_id(shard_id);
+        cs_major_legacy.set_shard_ver(1);
+        cs_major_legacy.set_sequence(103);
+        {
+            let tc = cs_major_legacy.mut_major_compaction().mut_sstable_change();
+            let mut del = kvenginepb::TableDelete::default();
+            del.set_id(901);
+            del.set_level(3);
+            del.set_cf(kvengine::WRITE_CF as i32);
+            tc.mut_table_deletes().push(del);
+            tc.mut_table_creates()
+                .push(new_legacy_table_create(902, 30, 1, 10));
+        }
+
+        // Seq 101 comparison: full legacy checkpoint vs unmarked base + diff.
+        let mut expected_101 = base.clone();
+        expected_101.apply_legacy_change_set(&cs_build);
+        let full_101 = decode_engine_meta(store_id, &expected_101.marshal(), None, None);
+        let diff_101 = decode_engine_meta(
+            store_id,
+            &base_bytes,
+            Some(&encode_unmarked_diffs(&[cs_build.clone()])),
+            None,
+        );
+        assert_eq!(full_101.columnar_table_ids, vec![30, 31]);
+        assert_eq!(diff_101.columnar_table_ids, vec![30, 31]);
+        assert_eq!(full_101.to_change_set().get_snapshot().columnar_revision, 0);
+        assert_eq!(diff_101.to_change_set().get_snapshot().columnar_revision, 0);
+
+        // Apply the same post-upgrade ingest and check one stamped L0 conversion on
+        // both.
+        let mut cs_post_ingest = kvenginepb::ChangeSet::default();
+        cs_post_ingest.set_shard_id(shard_id);
+        cs_post_ingest.set_shard_ver(1);
+        cs_post_ingest.set_sequence(105);
+        cs_post_ingest
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(new_legacy_table_create(910, 30, 21, 30));
+        let mut full_101_next = full_101.clone();
+        let mut diff_101_next = diff_101.clone();
+        full_101_next.apply_change_set(&cs_post_ingest);
+        diff_101_next.apply_change_set(&cs_post_ingest);
+
+        let mut stamped_l0 = kvenginepb::ColumnarCompaction::default();
+        stamped_l0.set_target_level(0);
+        stamped_l0.set_snap_version(30);
+        stamped_l0.set_row_ssts(vec![910]);
+        stamped_l0.set_input_columnar_revision(0);
+        let input_schema = stamped_l0.mut_input_schema();
+        input_schema.set_keyspace_id(keyspace_id);
+        input_schema.set_file_id(700);
+        input_schema.set_version(10);
+        assert!(!full_101_next.is_duplicated_columnar_compaction(&stamped_l0));
+        assert!(!diff_101_next.is_duplicated_columnar_compaction(&stamped_l0));
+
+        // Seq 102 comparison: legacy ingest invalidates table 30 without queuing
+        // pending inputs.
+        let mut expected_102 = expected_101.clone();
+        expected_102.apply_legacy_change_set(&cs_ingest_legacy);
+        let full_102 = decode_engine_meta(store_id, &expected_102.marshal(), None, None);
+        let diff_102 = decode_engine_meta(
+            store_id,
+            &base_bytes,
+            Some(&encode_unmarked_diffs(&[
+                cs_build.clone(),
+                cs_ingest_legacy.clone(),
+            ])),
+            None,
+        );
+        for meta in [&full_102, &diff_102] {
+            assert_eq!(meta.columnar_table_ids, vec![31]);
+            assert!(meta.unconverted_ingest_files.is_empty());
+            assert!(meta.unconverted_l0s.is_empty());
+            kvengine::validate_pending_ingests(meta.to_change_set().get_snapshot()).unwrap();
+        }
+
+        // Seq 103 comparison: replacing 901 with 902 in unmarked diffs leaves no
+        // dangling SST.
+        let mut expected_103 = expected_102.clone();
+        expected_103.apply_legacy_change_set(&cs_major_legacy);
+        let full_103 = decode_engine_meta(store_id, &expected_103.marshal(), None, None);
+        let legacy_diffs_103 = encode_unmarked_diffs(&[
+            cs_build.clone(),
+            cs_ingest_legacy.clone(),
+            cs_major_legacy.clone(),
+        ]);
+        let diff_103 = decode_engine_meta(store_id, &base_bytes, Some(&legacy_diffs_103), None);
+        for meta in [&full_103, &diff_103] {
+            assert_eq!(meta.columnar_table_ids, vec![31]);
+            assert!(meta.unconverted_ingest_files.is_empty());
+            let cs = meta.to_change_set();
+            let snap = cs.get_snapshot();
+            assert!(!snap.get_table_creates().iter().any(|t| t.id == 901));
+            assert!(snap.get_table_creates().iter().any(|t| t.id == 902));
+            kvengine::validate_pending_ingests(snap).unwrap();
+        }
+
+        // Legacy DestroyRange and ClearColumnar in unmarked diffs also keep
+        // columnar_revision = 0.
+        let mut cs_clear_legacy = kvenginepb::ChangeSet::default();
+        cs_clear_legacy.set_shard_id(shard_id);
+        cs_clear_legacy.set_shard_ver(1);
+        cs_clear_legacy.set_sequence(108);
+        cs_clear_legacy
+            .mut_clear_columnar_with_restore_version()
+            .set_restore_version(2);
+        let diff_clear = decode_engine_meta(
+            store_id,
+            &base_bytes,
+            Some(&encode_unmarked_diffs(&[cs_clear_legacy])),
+            None,
+        );
+        assert!(diff_clear.columnar_table_ids.is_empty());
+        assert_eq!(
+            diff_clear.to_change_set().get_snapshot().columnar_revision,
+            0
+        );
+
+        // Cross the upgrade boundary in a real RfEngine: first new edit forces a
+        // checkpoint, subsequent edits persist under format_version = 1 and
+        // survive restarts & rewrites.
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let mut wb = rfengine::WriteBatch::new();
+        wb.set_state(
+            peer_id,
+            shard_id,
+            keyspace_id,
+            KV_ENGINE_META_KEY,
+            &base_bytes,
+        );
+        wb.set_state(
+            peer_id,
+            shard_id,
+            keyspace_id,
+            KV_ENGINE_META_DIFF_KEY,
+            &legacy_diffs_103,
+        );
+        engines.raft.write(wb).unwrap();
+
+        let mut loaded = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+        assert_eq!(loaded.columnar_table_ids, vec![31]);
+        assert!(loaded.unconverted_ingest_files.is_empty());
+        assert_eq!(loaded.to_change_set().get_snapshot().columnar_revision, 0);
+
+        // First post-upgrade ingest for table 31 must rewrite legacy diffs even with
+        // high threshold.
+        let mut cs_new_1 = kvenginepb::ChangeSet::default();
+        cs_new_1.set_shard_id(shard_id);
+        cs_new_1.set_shard_ver(1);
+        cs_new_1.set_sequence(104);
+        cs_new_1
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(new_legacy_table_create(903, 31, 1, 10));
+        loaded.apply_change_set(&cs_new_1);
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta_diff(
+            &engines.raft,
+            &mut wb,
+            peer_id,
+            &loaded,
+            Some(&cs_new_1),
+            100,
+        );
+        assert_eq!(
+            wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY),
+            Some(&[][..])
+        );
+        engines.raft.write(wb).unwrap();
+
+        let mut reloaded = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+        assert_eq!(reloaded.unconverted_ingest_files, vec![903]);
+        assert_eq!(reloaded.columnar_table_ids, vec![31]);
+        kvengine::validate_pending_ingests(reloaded.to_change_set().get_snapshot()).unwrap();
+
+        // Second post-upgrade ingest stays in KV_ENGINE_META_DIFF_KEY stamped with
+        // format_version = 1.
+        let mut cs_new_2 = kvenginepb::ChangeSet::default();
+        cs_new_2.set_shard_id(shard_id);
+        cs_new_2.set_shard_ver(1);
+        cs_new_2.set_sequence(105);
+        cs_new_2
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(new_legacy_table_create(904, 31, 11, 20));
+        reloaded.apply_change_set(&cs_new_2);
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta_diff(
+            &engines.raft,
+            &mut wb,
+            peer_id,
+            &reloaded,
+            Some(&cs_new_2),
+            100,
+        );
+        let raw_diffs = wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY).unwrap();
+        let mut persisted = kvenginepb::ChangeSets::default();
+        persisted.merge_from_bytes(raw_diffs).unwrap();
+        assert_eq!(persisted.format_version, ENGINE_META_DIFF_FORMAT_VERSION);
+        engines.raft.write(wb).unwrap();
+
+        let mut reloaded_2 = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+        assert_eq!(reloaded_2.unconverted_ingest_files, vec![903, 904]);
+        kvengine::validate_pending_ingests(reloaded_2.to_change_set().get_snapshot()).unwrap();
+
+        // Post-upgrade columnar conversion in format v1 diff advances columnar_revision
+        // and survives rewrite.
+        let mut cs_conv = kvenginepb::ChangeSet::default();
+        cs_conv.set_shard_id(shard_id);
+        cs_conv.set_shard_ver(1);
+        cs_conv.set_sequence(106);
+        {
+            let comp = cs_conv.mut_columnar_compaction();
+            comp.set_target_level(0);
+            comp.set_snap_version(30);
+            comp.set_row_ssts(vec![903]);
+            comp.set_input_columnar_revision(0);
+            let input_schema = comp.mut_input_schema();
+            input_schema.set_keyspace_id(keyspace_id);
+            input_schema.set_file_id(700);
+            input_schema.set_version(10);
+        }
+        assert!(!reloaded_2.is_duplicated_columnar_compaction(cs_conv.get_columnar_compaction()));
+        reloaded_2.apply_change_set(&cs_conv);
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta_diff(
+            &engines.raft,
+            &mut wb,
+            peer_id,
+            &reloaded_2,
+            Some(&cs_conv),
+            100,
+        );
+        engines.raft.write(wb).unwrap();
+
+        let mut reloaded_3 = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+        assert_eq!(reloaded_3.unconverted_ingest_files, vec![904]);
+        assert_eq!(
+            reloaded_3.to_change_set().get_snapshot().columnar_revision,
+            106
+        );
+        assert!(reloaded_3.is_duplicated_columnar_compaction(cs_conv.get_columnar_compaction()));
+
+        // Threshold rewrite after upgrade preserves format v1 columnar_revision and
+        // pending queue.
+        let mut cs_new_3 = kvenginepb::ChangeSet::default();
+        cs_new_3.set_shard_id(shard_id);
+        cs_new_3.set_shard_ver(1);
+        cs_new_3.set_sequence(107);
+        cs_new_3
+            .mut_ingest_files()
+            .mut_table_creates()
+            .push(new_legacy_table_create(906, 31, 21, 30));
+        reloaded_3.apply_change_set(&cs_new_3);
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta_diff(
+            &engines.raft,
+            &mut wb,
+            peer_id,
+            &reloaded_3,
+            Some(&cs_new_3),
+            1,
+        );
+        engines.raft.write(wb).unwrap();
+
+        let reloaded_4 = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+        assert_eq!(reloaded_4.unconverted_ingest_files, vec![904, 906]);
+        assert_eq!(
+            reloaded_4.to_change_set().get_snapshot().columnar_revision,
+            106
+        );
+        kvengine::validate_pending_ingests(reloaded_4.to_change_set().get_snapshot()).unwrap();
     }
 }

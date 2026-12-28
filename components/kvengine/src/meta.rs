@@ -34,7 +34,10 @@ use crate::{
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
     },
-    table_id::{get_table_id_from_data_bound, merge_columnar_table_ids, overlaps_records},
+    table_id::{
+        get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
+        overlaps_records,
+    },
     util::{TxnFileLocks, TxnFileRefPropertyHelper, is_matched_vector_index, is_same_vector_index},
 };
 
@@ -561,6 +564,16 @@ impl ShardMeta {
     }
 
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
+        self.apply_change_set_with_mode(cs, false);
+    }
+
+    /// Replays a persisted pre-upgrade metadata diff entry using the legacy
+    /// ingest invalidation and columnar revision rules.
+    pub fn apply_legacy_change_set(&mut self, cs: &pb::ChangeSet) {
+        self.apply_change_set_with_mode(cs, true);
+    }
+
+    fn apply_change_set_with_mode(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         self.seq = cs.sequence;
@@ -578,19 +591,19 @@ impl ShardMeta {
             return;
         }
         if cs.has_destroy_range() {
-            self.apply_destroy_range(cs);
+            self.apply_destroy_range(cs, legacy);
             return;
         }
         if cs.has_truncate_ts() {
-            self.apply_truncate_ts(cs);
+            self.apply_truncate_ts(cs, legacy);
             return;
         }
         if cs.has_trim_over_bound() {
-            self.apply_trim_over_bound(cs);
+            self.apply_trim_over_bound(cs, legacy);
             return;
         }
         if cs.has_ingest_files() {
-            self.apply_ingest_files(cs.get_ingest_files());
+            self.apply_ingest_files_with_mode(cs.get_ingest_files(), legacy);
             return;
         }
         if cs.has_restore_shard() {
@@ -606,7 +619,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_columnar_compaction() {
-            self.apply_columnar_compaction(cs.get_columnar_compaction());
+            self.apply_columnar_compaction_with_mode(cs.get_columnar_compaction(), legacy);
             return;
         }
         if cs.has_update_vector_index() {
@@ -618,7 +631,7 @@ impl ShardMeta {
             return;
         }
         if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            self.clear_columnar(cs);
+            self.clear_columnar_with_mode(cs, legacy);
             return;
         }
         // NOTE: Used for shard meta persist by diff.
@@ -1275,9 +1288,11 @@ impl ShardMeta {
         }
     }
 
-    fn apply_table_change_to_unconverted_l0s(&mut self, tc: &pb::TableChange) {
-        self.columnar_revision = self.seq;
-        remap_pending_ingests(&mut self.unconverted_ingest_files, tc);
+    fn apply_table_change_to_unconverted_l0s(&mut self, tc: &pb::TableChange, legacy: bool) {
+        if !legacy {
+            self.columnar_revision = self.seq;
+            remap_pending_ingests(&mut self.unconverted_ingest_files, tc);
+        }
         if self.unconverted_l0s.is_empty() {
             return;
         }
@@ -1344,10 +1359,10 @@ impl ShardMeta {
         true
     }
 
-    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
+    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
-        self.apply_table_change_to_unconverted_l0s(cs.get_destroy_range());
+        self.apply_table_change_to_unconverted_l0s(cs.get_destroy_range(), legacy);
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
@@ -1366,30 +1381,35 @@ impl ShardMeta {
         }
     }
 
-    fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
+    fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
         self.apply_table_change(cs.get_truncate_ts());
         // During keyspace restoration, truncate_ts will be triggered. We also need
         // manipulate the unconverted_l0s.
-        self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts());
+        self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts(), legacy);
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
     }
 
-    fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet) {
+    fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         debug!("apply changeset.trim_over_bound in meta {:?}", self.id);
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
-        self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound());
+        self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound(), legacy);
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
+    #[cfg(test)]
     fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
+        self.apply_ingest_files_with_mode(ingest_files, false);
+    }
+
+    fn apply_ingest_files_with_mode(&mut self, ingest_files: &pb::IngestFiles, legacy: bool) {
         self.max_ts = std::cmp::max(self.max_ts, ingest_files.max_ts);
         self.apply_properties(ingest_files.get_properties());
         for tbl in ingest_files.get_table_creates() {
@@ -1400,6 +1420,12 @@ impl ShardMeta {
         }
         for blob_tbl in ingest_files.get_blob_creates() {
             self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
+        }
+        if legacy {
+            if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
+                self.columnar_table_ids.retain(|id| *id != table_id);
+            }
+            return;
         }
         track_ingest_files(
             ingest_files,
@@ -1663,16 +1689,22 @@ impl ShardMeta {
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
-        self.columnar_revision = self.seq;
-        finish_ingest_conversion(
-            &mut self.unconverted_ingest_files,
-            comp,
-            self.range.data_bound(),
-            self.files
-                .iter()
-                .filter(|(_, f)| f.is_sst_file() && f.cf == WRITE_CF as i8 && f.level > 0)
-                .map(|(&id, f)| (id, f.data_bound())),
-        );
+        self.apply_columnar_compaction_with_mode(comp, false);
+    }
+
+    fn apply_columnar_compaction_with_mode(&mut self, comp: &pb::ColumnarCompaction, legacy: bool) {
+        if !legacy {
+            self.columnar_revision = self.seq;
+            finish_ingest_conversion(
+                &mut self.unconverted_ingest_files,
+                comp,
+                self.range.data_bound(),
+                self.files
+                    .iter()
+                    .filter(|(_, f)| f.is_sst_file() && f.cf == WRITE_CF as i8 && f.level > 0)
+                    .map(|(&id, f)| (id, f.data_bound())),
+            );
+        }
         if comp.target_level == 2 {
             self.columnar_l2_snap_version = comp.snap_version.into();
         }
@@ -1703,7 +1735,7 @@ impl ShardMeta {
         if comp.snap_version == 0 {
             // A clear with a validated input schema keeps the record ranges
             // that require a new baseline, including across snapshot replay.
-            if !comp.has_input_schema() {
+            if legacy || !comp.has_input_schema() {
                 self.schema.clear(self.schema.restore_ver());
             }
             self.columnar_table_ids.clear();
@@ -1866,6 +1898,10 @@ impl ShardMeta {
     }
 
     pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
+        self.clear_columnar_with_mode(cs, false);
+    }
+
+    fn clear_columnar_with_mode(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
             cs.get_clear_columnar_with_restore_version()
                 .get_restore_version()
@@ -1878,7 +1914,9 @@ impl ShardMeta {
             restore_version
         );
         self.schema.clear(restore_version);
-        self.columnar_revision = cs.sequence;
+        if !legacy {
+            self.columnar_revision = cs.sequence;
+        }
         self.columnar_table_ids.clear();
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();

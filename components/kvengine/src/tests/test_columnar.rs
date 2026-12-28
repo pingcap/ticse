@@ -2011,6 +2011,123 @@ fn test_clear_keyspace_accepts_only_new_columnar_build() {
 }
 
 #[test]
+fn test_stale_schema_wait_allows_only_eligible_whole_keyspace_destroy_range() {
+    let (engine, shard, ..) = setup_l2_gc(30, false, false);
+    shard.set_active(false);
+    shard.set_outdated_schema_ver(10);
+
+    let mut ingest = crate::new_change_set(shard.id, shard.ver);
+    let sst = ingest_sst(&engine, 0..2, 100);
+    ingest
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(sst.to_table_create(WRITE_CF, 3));
+    apply_synchronously(&engine, &shard, ingest);
+    assert_eq!(
+        shard.get_data().col_levels.unconverted_ingest_files.len(),
+        1
+    );
+    assert!(shard.get_compaction_priority().is_none());
+
+    let set_del_prefixes = |prefix: &[u8], schedule_at: u64| {
+        let mut del_prefixes =
+            DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID).merge_prefix(prefix);
+        shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
+        del_prefixes.schedule_at = schedule_at;
+        shard.pending_ops.write().unwrap().del_prefixes = Arc::new(del_prefixes);
+        shard.refresh_states();
+    };
+
+    // Partial prefix (table-only) keeps pending SSTs and blobs pinned even when
+    // ready.
+    let mut table_prefix = keyspace_prefix(KEYSPACE_ID);
+    table_prefix.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key_prefix(
+        30,
+    ));
+    set_del_prefixes(&table_prefix, 0);
+    assert!(!shard.get_del_prefixes().covers_keyspace_shard(&shard.range));
+    assert!(
+        crate::Shard::ready_to_destroy_range(&shard.get_del_prefixes(), &shard.get_data()).unwrap()
+    );
+    assert!(shard.get_compaction_priority().is_none());
+
+    // Covering whole-keyspace delete that has not reached its scheduled time stays
+    // blocked.
+    let ks_prefix = keyspace_prefix(KEYSPACE_ID);
+    set_del_prefixes(&ks_prefix, u64::MAX);
+    assert!(shard.get_del_prefixes().covers_keyspace_shard(&shard.range));
+    assert!(
+        !crate::Shard::ready_to_destroy_range(&shard.get_del_prefixes(), &shard.get_data())
+            .unwrap()
+    );
+    assert!(shard.get_compaction_priority().is_none());
+
+    // Expired covering delete is still blocked while a memtable holds keys in the
+    // range.
+    let mut wb = WriteBatch::new(shard.id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    let mut row_key = ks_prefix.clone();
+    row_key.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key(30, 99));
+    wb.put(WRITE_CF, &row_key, b"v", 0, &[], 200);
+    engine.write(&mut wb, &[]);
+    assert!(shard.get_data().mem_tbls.iter().any(|m| !m.is_empty()));
+    set_del_prefixes(&ks_prefix, 0);
+    assert!(shard.get_del_prefixes().covers_keyspace_shard(&shard.range));
+    assert!(shard.get_del_prefixes().after_scheduled_time());
+    assert!(
+        !crate::Shard::ready_to_destroy_range(&shard.get_del_prefixes(), &shard.get_data())
+            .unwrap()
+    );
+    assert!(shard.get_compaction_priority().is_none());
+
+    // Once memtables have no overlapping keys, the eligible whole-keyspace cleanup
+    // runs.
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    let empty_mems = shard
+        .get_data()
+        .mem_tbls
+        .iter()
+        .map(|m| m.new_empty_like())
+        .collect();
+    builder.set_mem_tbls(empty_mems);
+    shard.set_data(builder.build());
+    set_del_prefixes(&ks_prefix, 0);
+    assert!(
+        crate::Shard::ready_to_destroy_range(&shard.get_del_prefixes(), &shard.get_data()).unwrap()
+    );
+    assert!(matches!(
+        shard.get_compaction_priority(),
+        Some(CompactionPriority::DestroyRange)
+    ));
+
+    shard.set_active(true);
+    let destroy = engine
+        .fs
+        .get_runtime()
+        .block_on(engine.compact(shard.clone()))
+        .unwrap()
+        .unwrap();
+    assert!(destroy.get_destroy_range().clear_keyspace);
+    let destroy = apply_synchronously(&engine, &shard, destroy);
+    assert!(
+        shard
+            .get_data()
+            .col_levels
+            .unconverted_ingest_files
+            .is_empty()
+    );
+    assert_eq!(shard.get_data().col_levels.revision, destroy.sequence);
+    assert!(
+        shard
+            .get_data()
+            .get_cf(WRITE_CF)
+            .levels
+            .iter()
+            .all(|l| l.tables.is_empty())
+    );
+}
+
+#[test]
 fn test_columnar_destroy_range() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;

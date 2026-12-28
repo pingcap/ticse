@@ -1867,9 +1867,15 @@ impl Shard {
         }
 
         // An outdated schema can temporarily suspend conversion. Keep both
-        // SSTs and their blobs pinned until schema refresh or columnar clear.
+        // SSTs and their blobs pinned until schema refresh or columnar clear,
+        // unless an eligible whole-keyspace deletion covers the entire shard.
         if !data.col_levels.unconverted_ingest_files.is_empty() {
-            *self.compaction_priority.write().unwrap() = None;
+            let pending_ops = self.pending_ops.read().unwrap();
+            let priority = (pending_ops.del_prefixes.covers_keyspace_shard(&self.range)
+                && Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                    .expect("check destroy-range readiness"))
+            .then_some(CompactionPriority::DestroyRange);
+            *self.compaction_priority.write().unwrap() = priority;
             return;
         }
         let pending_ops = self.pending_ops.read().unwrap();
