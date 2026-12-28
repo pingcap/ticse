@@ -603,7 +603,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_ingest_files() {
-            self.apply_ingest_files_with_mode(cs.get_ingest_files(), legacy);
+            self.apply_ingest_files(cs.get_ingest_files(), legacy);
             return;
         }
         if cs.has_restore_shard() {
@@ -619,7 +619,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_columnar_compaction() {
-            self.apply_columnar_compaction_with_mode(cs.get_columnar_compaction(), legacy);
+            self.apply_columnar_compaction(cs.get_columnar_compaction(), legacy);
             return;
         }
         if cs.has_update_vector_index() {
@@ -631,7 +631,7 @@ impl ShardMeta {
             return;
         }
         if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            self.clear_columnar_with_mode(cs, legacy);
+            self.clear_columnar(cs, legacy);
             return;
         }
         // NOTE: Used for shard meta persist by diff.
@@ -689,11 +689,7 @@ impl ShardMeta {
         false
     }
 
-    pub fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction) -> bool {
-        self.is_duplicated_major_with_mode(comp, false)
-    }
-
-    fn is_duplicated_major_with_mode(&self, comp: &mut pb::MajorCompaction, legacy: bool) -> bool {
+    fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction, legacy: bool) -> bool {
         let ssts_already_deleted =
             comp.get_sstable_change()
                 .get_table_deletes()
@@ -879,7 +875,7 @@ impl ShardMeta {
         }
         if cs.has_major_compaction() {
             let comp = cs.mut_major_compaction();
-            if self.is_duplicated_major_with_mode(comp, legacy) {
+            if self.is_duplicated_major_compaction(comp, legacy) {
                 return true;
             }
         }
@@ -1449,12 +1445,7 @@ impl ShardMeta {
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
-    #[cfg(test)]
-    fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
-        self.apply_ingest_files_with_mode(ingest_files, false);
-    }
-
-    fn apply_ingest_files_with_mode(&mut self, ingest_files: &pb::IngestFiles, legacy: bool) {
+    fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles, legacy: bool) {
         self.max_ts = std::cmp::max(self.max_ts, ingest_files.max_ts);
         self.apply_properties(ingest_files.get_properties());
         for tbl in ingest_files.get_table_creates() {
@@ -1733,11 +1724,7 @@ impl ShardMeta {
         new_shard.fts_pending_l0_ids.dedup();
     }
 
-    pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
-        self.apply_columnar_compaction_with_mode(comp, false);
-    }
-
-    fn apply_columnar_compaction_with_mode(&mut self, comp: &pb::ColumnarCompaction, legacy: bool) {
+    fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction, legacy: bool) {
         if !legacy {
             self.columnar_revision = self.seq;
             finish_ingest_conversion(
@@ -1942,11 +1929,7 @@ impl ShardMeta {
         }
     }
 
-    pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
-        self.clear_columnar_with_mode(cs, false);
-    }
-
-    fn clear_columnar_with_mode(&mut self, cs: &pb::ChangeSet, legacy: bool) {
+    fn clear_columnar(&mut self, cs: &pb::ChangeSet, legacy: bool) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
             cs.get_clear_columnar_with_restore_version()
                 .get_restore_version()
@@ -4143,7 +4126,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        meta.apply_ingest_files(&ingest);
+        meta.apply_ingest_files(&ingest, false);
         assert_eq!(meta.unconverted_ingest_files, [2, 3]);
     }
 
@@ -4598,7 +4581,7 @@ mod tests {
             encode_row_key(70, 20),
             512,
         ));
-        target.apply_ingest_files(&ingest);
+        target.apply_ingest_files(&ingest, false);
 
         let mut retained = target.clone();
         retained.commit_merge(&new_shard_meta_for_range(42, 70, 100, 200, 30), 500);
