@@ -6,7 +6,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     },
 };
 
@@ -77,6 +77,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_started: self.core.write_started.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -97,6 +98,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_started: self.core.write_started.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -109,6 +111,8 @@ impl CfTable {
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     implementation: MemTableImplementation,
+    // Derived wrappers share skiplists and must observe the same writes.
+    write_started: Arc<AtomicSnapVersion>,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
@@ -136,6 +140,7 @@ impl CfTableCore {
                 SkipListExt::new(SkipList::with_implementation(implementation, arena)),
             ],
             implementation,
+            write_started: Arc::new(AtomicSnapVersion::new(SnapVersion::zero())),
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -145,6 +150,19 @@ impl CfTableCore {
 
     pub fn get_cf(&self, cf: usize) -> &SkipListExt {
         &self.tbls[cf]
+    }
+
+    /// Publish the batch version before modifying any shared skiplist.
+    pub(crate) fn begin_write(&self, version: SnapVersion) {
+        self.write_started.store(version);
+    }
+
+    /// Check after scanning locks to detect a concurrent lock resolution.
+    pub fn has_write_started_after(&self, version: SnapVersion) -> bool {
+        // Crossbeam may observe lock removal through relaxed loads. Acquire
+        // that publication before reading the preceding write marker.
+        fence(Ordering::Acquire);
+        self.write_started.load() > version
     }
 
     pub fn is_empty(&self) -> bool {
@@ -250,6 +268,26 @@ impl CfTableCore {
 mod tests {
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
+
+    #[test]
+    fn test_derived_memtables_share_write_start() {
+        for implementation in [
+            MemTableImplementation::Arena,
+            MemTableImplementation::Crossbeam,
+        ] {
+            let table = CfTable::with_implementation(implementation);
+            let derived = table.new_split().add_write_cf_txn_files(&[]);
+            let version = SnapVersion::new(100, 7);
+            derived.begin_write(version);
+            assert!(table.has_write_started_after(SnapVersion::zero()));
+            assert!(!table.has_write_started_after(version));
+            assert!(
+                !table
+                    .new_empty_like()
+                    .has_write_started_after(SnapVersion::zero())
+            );
+        }
+    }
 
     #[test]
     fn test_memtable_implementation_selection_and_split() {

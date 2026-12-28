@@ -13,10 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    sync::{Mutex, mpsc},
-    time::Duration,
-};
+use std::time::Duration;
 
 use api_version::ApiV2;
 use http::StatusCode;
@@ -26,26 +23,7 @@ use protobuf::Message;
 use test_cloud_server::{ServerCluster, alloc_node_id, util::Mutation};
 use tikv_util::{config::ReadableDuration, http::CONTENT_TYPE_PROTOBUF};
 
-use super::FailpointGuard;
-
-fn pause_once(name: &'static str) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
-    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
-    let resume_rx = Mutex::new(Some(resume_rx));
-    let guard = FailpointGuard::new().cfg_callback(name, move || {
-        let Some(resume_rx) = resume_rx.lock().unwrap().take() else {
-            return;
-        };
-        if entered_tx.send(()).is_ok() {
-            // Dropping the sender also releases the worker on test failure.
-            match resume_rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out resuming {}", name),
-            }
-        }
-    });
-    (entered_rx, resume_tx, guard)
-}
+use super::{FailpointGuard, pause_once};
 
 fn snapshot_leader_check_fixture() -> (ServerCluster, String, u64, u64) {
     let node_id = alloc_node_id();
@@ -81,6 +59,7 @@ fn test_snapshot_read_index_error_uses_http_error() {
     let query = format!("shard_ver={shard_ver}");
     let endpoints = [
         format!("snapshot/{shard_id}?{query}&start_ts={}", u64::MAX),
+        format!("snapshot/{shard_id}?{query}&start_ts=1"),
         format!("online-snapshot/capture/{shard_id}?{query}&branch_ts=1"),
         format!("online-snapshot/file-refs/{shard_id}?{query}"),
     ];

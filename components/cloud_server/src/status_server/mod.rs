@@ -89,11 +89,7 @@ use tikv::{
     config::{ConfigController, LogLevel},
     coprocessor::Error as CopError,
     server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
-<<<<<<< HEAD
-    storage::CloudStore,
-=======
-    storage::{CloudStore, config::StorageRuntimeConfig, mvcc},
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
+    storage::{CloudStore, mvcc},
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
@@ -1524,7 +1520,7 @@ impl StatusServer {
     }
 
     async fn confirm_snapshot_max_ts(
-        ctx: &StatusContextInner,
+        ctx: &StatusContext,
         read_ts: TimeStamp,
     ) -> std::result::Result<(), CopError> {
         let tso = tokio::time::timeout(SNAPSHOT_TSO_TIMEOUT, ctx.pd_client.get_tso())
@@ -1543,7 +1539,7 @@ impl StatusServer {
     }
 
     fn check_snapshot_memory_locks(
-        ctx: &StatusContextInner,
+        ctx: &StatusContext,
         read_ts: TimeStamp,
         start: &[u8],
         end: &[u8],
@@ -1558,10 +1554,8 @@ impl StatusServer {
                         key,
                         read_ts,
                         &TsSet::Empty,
-                        &TsSet::Empty,
                         IsolationLevel::Si,
                     )
-                    .map(|_| ())
                 },
             )
             .map_err(mvcc::Error::from)?;
@@ -1762,74 +1756,20 @@ impl StatusServer {
                         ));
                     }
                 };
-<<<<<<< HEAD
-                let outer_start = if query_pairs.contains_key("start_key") {
-                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "start_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_start.clone()
-                };
-                let outer_end = if query_pairs.contains_key("end_key") {
-                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "end_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_end.clone()
-                };
+                fail::fail_point!("snapshot_cache_before_check_locks");
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 let cloud_store =
                     CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
-=======
-                fail::fail_point!("snapshot_cache_before_check_locks");
-                let cloud_store = CloudStore::new(
-                    snap_access.clone(),
-                    start_ts,
-                    TsSet::default(),
-                    TsSet::default(),
-                    true,
-                    false,
-                    StorageRuntimeConfig::default(),
-                );
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-<<<<<<< HEAD
                     .check_locks_in_range(&outer_start, &outer_end, false)
-                    .map_err(tikv::coprocessor::Error::from);
-                let lock_check_result = match &lock_check_res {
-                    Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
-                    Err(tikv::coprocessor::Error::Locked(_)) => SNAPSHOT_LOCK_CHECK_LOCKED,
-                    Err(_) => SNAPSHOT_LOCK_CHECK_ERROR,
-                };
-                observe_snapshot_lock_check(lock_check_result, lock_check_start);
-                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
-                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
-                    delegate_resp.set_locked(lock_info);
-                    let body = delegate_resp.write_to_bytes().unwrap();
-                    return Ok(make_ok_response(body));
-=======
-                    .check_locks_in_range(&outer_start, &outer_end, false, false)
                     .map_err(CopError::from);
                 let elapsed = memory_elapsed + lock_check_start.saturating_elapsed();
                 if let Err(err) = lock_check_res {
                     return Ok(lock_error(err, elapsed));
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
                 }
                 observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_OK, elapsed);
                 if for_new_snapshot_cache {
@@ -1837,8 +1777,12 @@ impl StatusServer {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
 
+                        // Read the live start watermark after checking locks.
+                        // The snapshot's completed sequence can predate a
+                        // resolve that has already removed its lock.
                         if client_meta_seq == server_meta_seq
                             && client_write_seq == server_write_seq
+                            && !snap_access.has_memtable_write_started_after_snapshot()
                         {
                             debug!(
                                 "cache hit for shard {} with meta_seq={}, write_seq={}",

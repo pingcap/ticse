@@ -443,6 +443,13 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- `SnapAccess` retries capture if `write_sequence` changes while acquiring
+  `ShardData`. Each writable memtable publishes the batch `SnapVersion`
+  before modifying any CF. Wrappers sharing skiplists share this marker.
+  After scanning locks, a timestamped snapshot can reuse a cached payload
+  only if the captured generation's marker is at or below the captured
+  apply boundary. A concurrent resolve can remove the lock before publishing
+  its completed sequence, and a switch can install a fresh generation.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
 - `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
   scheduler while entering the DFS runtime for each poll. Otherwise preparation

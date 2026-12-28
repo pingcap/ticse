@@ -1322,8 +1322,6 @@ Design note.
 - Expensive operations run on blocking threads or via worker tasks.
 
 ### Concurrency control in status server
-<<<<<<< HEAD
-=======
 For real-timestamp `/kvengine/snapshot` reads, advancing the store-wide
 `max_ts` must leave room for a fast commit below the maximum sentinel.
 Check the live drift allowance against local time. On a local miss, check
@@ -1347,7 +1345,7 @@ snapshot construction cannot pair an old sequence with that new generation.
 `u64::MAX` reads skip timestamp publication. A matching legacy cache version
 still returns 304 for rolling upgrades. Every fresh snapshot must check both
 memory and persisted locks, including 1PC or async commit writes awaiting apply.
->>>>>>> 567c146d55 (status_server: preserve columnar snapshot isolation during 1PC and async commit (#7515))
+
 Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
 `DelegateResponse`. Other Raft errors use a non-success status with a bare
 `errorpb::Error` so older clients stop before decoding a snapshot payload.
