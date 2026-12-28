@@ -326,7 +326,8 @@ impl LocalFile {
         self.fd_cache.get(self.id, self.path.as_path())
     }
 
-    /// Reads from the page cache only. A short read is a miss.
+    /// Reads from the page cache only. A short read is a miss, and so is every
+    /// read on a file system that can't tell without waiting, such as tmpfs.
     #[cfg(target_os = "linux")]
     fn read_page_cache(fd: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
@@ -349,7 +350,7 @@ impl LocalFile {
         }
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(false),
+            Some(libc::EAGAIN | libc::EINTR | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
             _ => Err(err),
         }
     }
@@ -791,6 +792,20 @@ mod tests {
             file.read(1, usize::MAX),
             Err(crate::table::Error::InvalidFileSize)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_try_read_cached_on_tmpfs() {
+        // Linux 6.8, for one, refuses to read only from memory there.
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"abcd").unwrap();
+        let file = LocalFile::open(1, path).unwrap();
+        let mut buf = [0; 2];
+        if file.try_read_cached(&mut buf, 1).unwrap() {
+            assert_eq!(&buf, b"bc");
+        }
     }
 
     #[test]
