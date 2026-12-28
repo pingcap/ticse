@@ -117,6 +117,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    config_reload,
     ia_cache_ratio::IaKeyspaceCacheConfigs,
     memory::MemoryTraceManager,
     node::*,
