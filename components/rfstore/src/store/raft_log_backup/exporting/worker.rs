@@ -168,6 +168,9 @@ impl LogTail {
                 return Ok(());
             }
         }
+        // TODO: Skip dependencies of flushes at or below the initial snapshot's
+        // ShardMeta.seq. The tail starts after data_sequence, so it can include
+        // flushes whose SSTs the snapshot already references. Replay skips them.
         for (file_type, id) in custom.referenced_files()? {
             self.record(file_type, id, entry.index);
         }
