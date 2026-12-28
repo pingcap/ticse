@@ -570,15 +570,41 @@ impl WorkerLimiter {
     }
 }
 
+/// Registration follows server lifetime so tests can restart workers in one
+/// process.
+pub(crate) struct CapacityRegistration(CoprocessorCapacity);
+
+impl CapacityRegistration {
+    pub(crate) fn register(limiter: WorkerLimiter) -> Option<Self> {
+        let capacity = CoprocessorCapacity::new(limiter);
+        match prometheus::register(Box::new(capacity.clone())) {
+            Ok(()) => Some(Self(capacity)),
+            Err(err) => {
+                warn!("failed to register coprocessor capacity"; "error" => ?err);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for CapacityRegistration {
+    fn drop(&mut self) {
+        if let Err(err) = prometheus::unregister(Box::new(self.0.clone())) {
+            warn!("failed to unregister coprocessor capacity"; "error" => ?err);
+        }
+    }
+}
+
 /// Read semaphore state at scrape time, including permits released by
-// cancellation.
-pub(crate) struct CoprocessorCapacity {
+/// cancellation.
+#[derive(Clone)]
+struct CoprocessorCapacity {
     limiter: WorkerLimiter,
     gauges: [prometheus::IntGauge; 3],
 }
 
 impl CoprocessorCapacity {
-    pub(crate) fn new(limiter: WorkerLimiter) -> Self {
+    fn new(limiter: WorkerLimiter) -> Self {
         let gauges = [
             ("global_permits_limit", "Configured global permits"),
             ("global_available_permits", "Available global permits"),

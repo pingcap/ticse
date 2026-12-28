@@ -393,10 +393,8 @@ fn start_server_impl(
         WorkerType::Coprocessor,
     )
     .with_lifecycle(lifecycle.clone());
-    prometheus::register(Box::new(worker_limiter::CoprocessorCapacity::new(
-        coprocessor_limiter.clone(),
-    )))
-    .unwrap();
+    let capacity_registration =
+        worker_limiter::CapacityRegistration::register(coprocessor_limiter.clone());
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
         // keyspace_concurrency_factor is not supported for compaction limiter.
@@ -631,6 +629,7 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        _capacity_registration: capacity_registration,
         compactor_registration,
         memory_pressure_observer,
         io_capacity_observer: cloud_server::spawn_io_capacity_observer(
@@ -1556,6 +1555,7 @@ impl Config {
 }
 
 struct ServiceHandles {
+    _capacity_registration: Option<worker_limiter::CapacityRegistration>,
     compactor_registration: Option<tokio::task::JoinHandle<()>>,
     memory_pressure_observer: Option<tokio::task::JoinHandle<()>>,
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
