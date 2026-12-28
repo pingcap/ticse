@@ -91,7 +91,10 @@ use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
     coprocessor::Error as CopError,
-    server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
+    server::{
+        config::Config as ServerConfig,
+        status_server::{parse_cpu_profile_query, start_one_cpu_profile},
+    },
     storage::{CloudStore, config::StorageRuntimeConfig, mvcc},
 };
 use tikv_util::{
@@ -680,12 +683,17 @@ impl StatusServer {
                 None => false,
             };
         }
+        // Redact only the response snapshot. The full view includes hidden
+        // settings but must never include credentials or wrapped key material.
+        let mut config = cfg_controller.get_current();
+        config.dfs = config.dfs.redacted_for_logging();
+        if !config.security.master_key.cipher_text.is_empty() {
+            config.security.master_key.cipher_text = "[REDACTED]".to_owned();
+        }
         let encode_res = if full {
-            // Get all config
-            serde_json::to_string(&cfg_controller.get_current())
+            serde_json::to_string(&config)
         } else {
-            // Filter hidden config
-            serde_json::to_string(&cfg_controller.get_current().get_encoder())
+            serde_json::to_string(&config.get_encoder())
         };
         Ok(match encode_res {
             Ok(json) => Response::builder()
@@ -867,40 +875,17 @@ impl StatusServer {
             .unwrap())
     }
 
-    /// Collects a CPU profile, rejecting durations that overflow the deadline.
+    /// Collects a CPU profile with validated sampling frequency and duration.
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-        let seconds: u64 = match query_pairs.get("seconds") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 10,
-        };
-
-        let frequency: i32 = match query_pairs.get("frequency") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 99, /* Default frequency of sampling. 99Hz to avoid coincide with special
-                         * periods */
+        let (deadline, frequency) = match parse_cpu_profile_query(req.uri().query().unwrap_or("")) {
+            Ok(params) => params,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
         };
 
         let prototype_content_type: hyper::http::HeaderValue =
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        // A panic here terminates the process through the global panic hook.
-        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(seconds))
-        else {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "seconds is too large".to_owned(),
-            ));
-        };
         let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
@@ -6107,6 +6092,63 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[tokio::test]
+    async fn test_get_config_redacts_credentials_in_both_views() {
+        use tikv::config::{ConfigController, TikvConfig};
+
+        let mut config = TikvConfig::default();
+        config.dfs.s3_bucket = "test-bucket".to_owned();
+        config.dfs.s3_key_id = "test-s3-id".to_owned();
+        config.dfs.s3_secret_key = "test-s3-secret".to_owned();
+        config.dfs.azure.connection_string = "test-connection".to_owned();
+        config.dfs.azure.account_key = "test-azure-key".to_owned();
+        config.security.master_key.cipher_text = "test-wrapped-key".to_owned();
+        let controller = ConfigController::new(config.clone());
+
+        for uri in ["/config", "/config?full=true"] {
+            let req = Request::get(uri).body(Body::empty()).unwrap();
+            let resp = StatusServer::get_config(req, &controller).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let dfs = &json["dfs"];
+            assert_eq!(dfs["s3-key-id"], "[REDACTED]");
+            assert_eq!(dfs["s3-secret-key"], "[REDACTED]");
+            assert_eq!(dfs["azure"]["connection-string"], "[REDACTED]");
+            assert_eq!(dfs["azure"]["account-key"], "[REDACTED]");
+            assert_eq!(json["security"]["master-key"]["cipher-text"], "[REDACTED]");
+            assert_eq!(dfs["s3-bucket"], "test-bucket");
+            assert_eq!(json.get("metric").is_some(), uri.ends_with("full=true"));
+        }
+        assert_eq!(controller.get_current(), config);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_profile_validates_frequency_on_server_and_worker() {
+        use tikv::server::status_server::{
+            StatusServer as WorkerStatusServer, parse_cpu_profile_query,
+        };
+
+        assert_eq!(parse_cpu_profile_query("").unwrap().1, 99);
+        for frequency in [1, 1000] {
+            let query = format!("frequency={frequency}");
+            assert_eq!(parse_cpu_profile_query(&query).unwrap().1, frequency);
+        }
+        for frequency in ["0", "-1", "1001", "invalid"] {
+            let req = || {
+                Request::get(format!("/debug/pprof/profile?frequency={frequency}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let server = StatusServer::dump_cpu_prof_to_resp(req()).await.unwrap();
+            let worker = WorkerStatusServer::<u8, u8>::dump_cpu_prof_to_resp(req())
+                .await
+                .unwrap();
+            assert_eq!(server.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(worker.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]

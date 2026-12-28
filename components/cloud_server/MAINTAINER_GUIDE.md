@@ -1227,9 +1227,10 @@ Endpoints allowed without cert (GET only).
 - /metrics
 - /status
 
-Why gating exists.
-- Status endpoints can mutate config or expose key ranges.
-- Certificate checks prevent unintended access.
+Configuration reads.
+- `GET /config` redacts DFS credentials and the wrapped master key on a copy
+  before encoding either view. `full=true` includes hidden settings. The
+  controller retains the original values for reload and persistence.
 
 ### Request dispatch
 Requests are matched by method and path.
