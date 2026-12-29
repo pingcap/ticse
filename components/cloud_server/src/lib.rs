@@ -27,6 +27,7 @@ pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
+mod ia_cache_ratio;
 mod memory;
 #[cfg(feature = "testexport")]
 pub mod mock_kv_engine;

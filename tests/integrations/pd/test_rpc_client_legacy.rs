@@ -389,6 +389,21 @@ fn test_not_retry_sync() {
 }
 
 #[test]
+fn test_watch_keyspaces_reports_unsupported_pd() {
+    use futures::StreamExt;
+
+    // The legacy mock serves PD RPCs but has no Keyspace service.
+    let server = MockServer::new(1);
+    let client = new_client(server.bind_addrs(), None);
+    assert_ne!(client.get_cluster_id().unwrap(), 0);
+    let mut stream = block_on(client.watch_keyspaces()).unwrap();
+    assert!(matches!(
+        block_on(stream.next()),
+        Some(Err(PdError::Incompatible))
+    ));
+}
+
+#[test]
 fn test_incompatible_version() {
     let incompatible = Arc::new(Incompatible);
     let server = MockServer::with_case(1, incompatible);

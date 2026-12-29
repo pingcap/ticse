@@ -2573,6 +2573,88 @@ fn test_approx_split_uses_loaded_l0() {
     }
 }
 
+pub(crate) fn collect_during_local_split() -> (u64, stats::StoreUsageStats, u64) {
+    use kvenginepb as pb;
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    let split = |id: u64, child: u64, at: usize| {
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(id);
+        cs.set_shard_ver(engine.get_shard(id).unwrap().ver);
+        cs.set_sequence(10 * child);
+        let mut split = pb::Split::new();
+        split.mut_keys().push(engine.key_builder.i_to_outer_key(at));
+        for shard_id in [child, id] {
+            let mut props = pb::Properties::new();
+            props.set_shard_id(shard_id);
+            split.mut_new_shards().push(props);
+        }
+        cs.set_split(split);
+        engine.engine.split(cs, 1, &[]).unwrap();
+    };
+    split(1, 2, 1000);
+    let ids = engine.get_all_shard_id_vers();
+    let first = engine.get_shard(ids[0].id).unwrap();
+    let target = engine.get_shard(ids[1].id).unwrap();
+    let base = if target.id == 2 { 0 } else { 1000 };
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    for offset in [100, 600] {
+        let start = base + offset;
+        cf.add_table(
+            new_table(
+                &engine,
+                offset as u64,
+                start,
+                start + 100,
+                1,
+                false,
+                &mut Vec::new(),
+            ),
+            1,
+        );
+    }
+    target.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let mut data = ShardDataBuilder::new(target.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    target.set_data(data.build());
+    engine.refresh_shard_states(&target);
+    let key = target.keyspace_id;
+    let full = engine.collect_store_usage_stats().ia_data_size_by_keyspace[&key];
+    assert!(full > 0);
+    // T1: Block the real collector on its first shard after enumeration.
+    let guard = first.store_usage_stats.write().unwrap();
+    let refs = Arc::strong_count(&first);
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let started = Instant::now();
+    while Arc::strong_count(&first) <= refs {
+        assert!(started.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Split the other shard between its SSTs before the collector gets it.
+    split(target.id, 3, base + 500);
+    let fresh = engine.get_shard(target.id).unwrap();
+    assert!(fresh.ver > target.ver);
+    assert_eq!(fresh.get_all_files().len(), 1);
+    assert_eq!(engine.get_shard(3).unwrap().get_all_files().len(), 1);
+    // T3: Resume the same collection and compare with a complete traversal.
+    drop(guard);
+    let sample = task.join().unwrap();
+    let correct = engine.collect_store_usage_stats();
+    assert_eq!(sample.num_shards + 1, correct.num_shards);
+    assert!(sample.incomplete_shard_sample);
+    assert!(!correct.incomplete_shard_sample);
+    assert!(sample.ia_data_size_by_keyspace[&key] < full);
+    (full, sample, correct.ia_data_size_by_keyspace[&key])
+}
+
 #[test]
 fn test_approx_split_uses_ia_sst_index() {
     ::test_util::init_log_for_test();
@@ -4142,4 +4224,107 @@ pub(crate) fn generate_encryption_key() -> EncryptionKey {
     let master_key_plain_text = thread_rng().gen::<[u8; 32]>().to_vec();
     let master_key = MasterKey::new(&master_key_plain_text);
     master_key.generate_encryption_key()
+}
+
+#[test]
+fn test_collect_store_usage_stats_rejects_removal_after_enumeration() {
+    let (engine, _tx) = new_test_engine();
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(10);
+    cs.mut_split().mut_keys().push(b"k50000".to_vec());
+    for id in [2, 1] {
+        let mut props = kvenginepb::Properties::new();
+        props.set_shard_id(id);
+        cs.mut_split().mut_new_shards().push(props);
+    }
+    engine.engine.split(cs, 1, &[]).unwrap();
+    // T1: Hold both locks so either traversal order blocks after enumeration.
+    let a = engine.get_shard(1).unwrap();
+    let b = engine.get_shard(2).unwrap();
+    let first = a.store_usage_stats.write().unwrap();
+    let second = b.store_usage_stats.write().unwrap();
+    let refs = (Arc::strong_count(&a), Arc::strong_count(&b));
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let start = Instant::now();
+    while Arc::strong_count(&a) <= refs.0 && Arc::strong_count(&b) <= refs.1 {
+        assert!(start.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Remove the shard which the reader has yet to visit.
+    let other = if Arc::strong_count(&a) > refs.0 { 2 } else { 1 };
+    assert!(engine.remove_shard(other));
+    drop((first, second));
+    let sample = task.join().unwrap();
+    assert_eq!(sample.num_shards, 1);
+    assert!(sample.incomplete_shard_sample);
+    let next = engine.collect_store_usage_stats();
+    assert!(!next.incomplete_shard_sample);
+    assert_eq!(next.num_shards, 1);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn test_collect_store_usage_stats_at_ingest_publication() {
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    // T1: Replace an existing shard with a snapshot containing one IA file.
+    let parent = engine.get_shard(1).unwrap();
+    parent.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let table = new_table(&engine, 100, 100, 140, 1, false, &mut Vec::new());
+    let expected = table.size();
+    assert!(expected > 0);
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(2);
+    cs.set_sequence(2);
+    let snap = cs.mut_snapshot();
+    snap.set_outer_start(parent.outer_start.to_vec());
+    snap.set_outer_end(parent.outer_end.to_vec());
+    snap.set_inner_key_off(parent.get_data().inner_key_off as u32);
+    snap.set_properties(parent.properties.to_pb(1));
+    snap.mut_table_creates()
+        .push(table.to_table_create(WRITE_CF, 1));
+    let mut prepared = apply::ChangeSet::new(cs);
+    prepared.ln_tables.insert(table.id(), table);
+
+    // T2: Run the collector immediately after publication, before scheduling.
+    let reader = engine.engine.clone();
+    let writer = thread::current().id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fail::cfg_callback("after_ingest_shard_publish", move || {
+        if thread::current().id() == writer {
+            tx.send((
+                reader.get_shard(1).unwrap().ver,
+                reader.collect_store_usage_stats(),
+            ))
+            .unwrap();
+        }
+    })
+    .unwrap();
+    tikv_util::defer!(fail::remove("after_ingest_shard_publish"));
+    engine.ingest(prepared, false).unwrap();
+
+    // T3: The first visible version must already agree with the settled one.
+    let (version, sample) = rx.try_recv().unwrap();
+    let settled = engine.collect_store_usage_stats();
+    assert_eq!(version, 2);
+    assert_eq!(
+        settled.ia_data_size_by_keyspace[&parent.keyspace_id],
+        expected
+    );
+    assert!(!sample.incomplete_shard_sample);
+    assert_eq!(
+        sample.ia_data_size_by_keyspace,
+        settled.ia_data_size_by_keyspace
+    );
 }

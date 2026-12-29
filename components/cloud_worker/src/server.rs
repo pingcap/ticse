@@ -34,6 +34,7 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
+    ia::ia_file::IaFileInner,
     local_compact,
     metrics::{
         ENGINE_COMPACTION_STREAMING_DECISION_TOTAL,
@@ -43,7 +44,6 @@ use kvengine::{
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
-        file::File,
         fts::{FtsCache, FtsDeltaCache},
         schema_file::SchemaFile,
         sstable::BlockCache,
@@ -136,7 +136,8 @@ pub(crate) struct Context {
     /// whole-file reads under `strict_file_memory_quota` either way.
     pub segment_fetcher: SegmentFetcher,
     pub read_columnar: bool,
-    pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    pub meta_file_cache:
+        Arc<quick_cache::sync::Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
     pub write_sst_manager: WriteSstManager,
@@ -1860,6 +1861,7 @@ mod tests {
                             .get_segment_handle(
                                 FileSegmentIdent::new(id, 0, 1),
                                 FileType::Sst,
+                                0,
                                 None,
                                 true,
                                 true,
@@ -1941,6 +1943,7 @@ mod tests {
                 .get_segment_handle(
                     FileSegmentIdent::new(1, 0, 1),
                     FileType::Sst,
+                    0,
                     None,
                     true,
                     true,

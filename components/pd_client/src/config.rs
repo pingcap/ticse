@@ -52,6 +52,17 @@ pub struct Config {
     /// and billing intact; Premium deployments set it to true. Startup-only:
     /// switching requires a tikv-server restart.
     pub report_store_size_with_keyspace_name: bool,
+    /// Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
+    /// Each subscription makes PD load all keyspace metadata, and PD then
+    /// pushes every keyspace metadata change, so the cost grows with the number
+    /// of keyspaces in the cluster. Components that depend on keyspace config,
+    /// such as IA keyspace isolation, start the watch even when this is false.
+    /// When nothing starts it, components that read keyspace config use their
+    /// defaults. TiKV panics if PD does not support `WatchKeyspaces`.
+    /// Startup-only.
+    ///
+    /// Default is false.
+    pub watch_keyspace_config: bool,
 }
 
 impl Default for Config {
@@ -66,6 +77,7 @@ impl Default for Config {
             force_legacy_tso: false,
             load_all_keyspaces_on_start: false,
             report_store_size_with_keyspace_name: false,
+            watch_keyspace_config: false,
         }
     }
 }

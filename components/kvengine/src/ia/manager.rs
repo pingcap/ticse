@@ -1,13 +1,14 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
+    collections::HashMap,
     convert::TryFrom,
     io::{Read, Write},
     ops,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -16,8 +17,9 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use prometheus::{IntCounterVec, core::Collector};
 use tikv_util::{
-    codec::number::{I64_SIZE, U8_SIZE},
+    codec::number::{I64_SIZE, U8_SIZE, U32_SIZE, U64_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
     memory::{MemoryLimiter, MemoryLimiterGuard},
@@ -35,7 +37,7 @@ use crate::{
     ia::{
         flow_control::IaIoRateLimiter,
         memory::{SegmentMemoryBudget, SegmentReadReservation},
-        queue::S3FifoHandle,
+        queue::{ReconciledKeyspaceQueues, S3FifoHandle, SHARED_MAIN_QUEUE},
         transition::TransitionLimiter,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
@@ -49,6 +51,7 @@ use crate::{
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
+    stats::{IaFileSizes, StoreUsageStats},
     table::{Error, Result, file::FdCache},
     try_some,
 };
@@ -67,7 +70,7 @@ const CACHE_CAPACITY_GRANULARITY: i64 = GIB as i64;
 const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
-const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
+pub(crate) const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
 
 /// Return the dynamic small-queue capacity floor for the given segment size.
@@ -76,7 +79,8 @@ pub(crate) fn small_queue_capacity_floor(segment_size: i64) -> i64 {
     segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT
 }
 
-pub(crate) fn validate_cache_capacity_ratio(ratio: f64) -> Result<()> {
+/// Validate an IA cache ratio: it must be finite and non-negative.
+pub fn validate_cache_capacity_ratio(ratio: f64) -> Result<()> {
     if !ratio.is_finite() || ratio < 0.0 {
         return Err(Error::IaMgr(format!(
             "ia.cache-cap-to-total-data-size-ratio must be finite and non-negative, got {ratio}"
@@ -168,14 +172,18 @@ impl<'a> ReadAt<'a> {
 #[must_use]
 struct ReadSegmentStatsCollector {
     ident: FileSegmentIdent,
+    /// Keyspace label of the hit and miss counters; `None` without keyspace
+    /// isolation.
+    keyspace_id: Option<u32>,
     start_time: Instant,
     cache_hit: Option<bool>,
 }
 
 impl ReadSegmentStatsCollector {
-    fn new(ident: FileSegmentIdent) -> Self {
+    fn new(ident: FileSegmentIdent, keyspace_id: Option<u32>) -> Self {
         Self {
             ident,
+            keyspace_id,
             start_time: Instant::now_coarse(),
             cache_hit: None,
         }
@@ -197,11 +205,18 @@ impl Drop for ReadSegmentStatsCollector {
         };
 
         let elapsed = self.start_time.saturating_elapsed();
+        let keyspace_label = self
+            .keyspace_id
+            .map_or_else(String::new, |id| id.to_string());
         if cache_hit {
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
+                .with_label_values(&[&keyspace_label])
+                .inc();
         } else {
             ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.inc();
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
+                .with_label_values(&[&keyspace_label])
+                .inc();
         }
         debug!(
             "read segment finished";
@@ -287,9 +302,17 @@ pub struct IaManagerOptions {
     /// changes and dynamic capacity is enabled.
     pub cache_cap_to_total_data_size_ratio: AtomicCell<f64>,
 
-    /// Maximum main-queue capacity decrease per periodic reconciliation.
+    /// Maximum main-queue capacity decrease per periodic reconciliation. With
+    /// keyspace isolation, each shrinking keyspace queue adds up to this much
+    /// to a node-wide allowance split by excess, so one queue may drop more.
     /// The small queue uses a proportional step.
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
+
+    /// Give each keyspace its own main queue and capacity. Takes effect only
+    /// with dynamic capacity; see
+    /// [`IaManagerCore::keyspace_isolation_enabled`]. Changing it requires
+    /// a restart.
+    pub keyspace_isolation: bool,
 
     pub disable_sync_read: bool,
     pub sync_read_concurrency: usize,
@@ -301,6 +324,53 @@ pub struct IaManagerOptions {
     pub transition_max_throughput: ReadableSize,
     pub transition_max_regions: usize,
     pub transition_wait_timeout: Duration,
+}
+
+/// Groups and valid ratio overrides from one complete PD update.
+#[derive(Clone, Default)]
+pub struct KeyspaceCacheSnapshot {
+    pub groups: Arc<KeyspaceCacheGroups>,
+    pub ratios: Arc<HashMap<u32, f64>>,
+}
+
+pub trait KeyspaceCacheConfigs: Send + Sync {
+    /// None until the first complete update.
+    fn snapshot(&self) -> Option<KeyspaceCacheSnapshot>;
+
+    /// Keyspaces that share one main queue, such as an instance and its
+    /// branches, which read the same files.
+    fn cache_groups(&self) -> Arc<KeyspaceCacheGroups>;
+}
+
+/// Keyspaces that share one main queue. A grouped keyspace caches its
+/// segments in the queue of its group. The group's cap counts each file once,
+/// at the ratio of the queue keyspace. Keyspaces not in a group use their own
+/// queues.
+#[derive(Debug, Default, PartialEq)]
+pub struct KeyspaceCacheGroups {
+    /// Main queue ID of each grouped keyspace. It is the keyspace ID of one
+    /// member, which may change when members leave.
+    pub queue_ids: HashMap<u32, u32>,
+    /// Key of each group by its queue ID: the instance's cluster ID. It never
+    /// changes, so it identifies a group across queue ID changes.
+    pub group_keys: HashMap<u32, u64>,
+}
+
+impl KeyspaceCacheGroups {
+    /// Main queue that caches the segments of `keyspace_id`.
+    pub(crate) fn queue_id(&self, keyspace_id: u32) -> u32 {
+        self.queue_ids
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or(keyspace_id)
+    }
+
+    /// Queue ID of the group with `group_key`, if the group exists.
+    pub(crate) fn group_queue_id(&self, group_key: u64) -> Option<u32> {
+        self.group_keys
+            .iter()
+            .find_map(|(&queue_id, &key)| (key == group_key).then_some(queue_id))
+    }
 }
 
 impl IaManagerOptions {
@@ -431,14 +501,16 @@ impl IaManager {
             }
         }
         let small_queue_max_cap = opts.mem_cap.load();
+        let (total, available) = match opts.disk_cap.load() {
+            AbsoluteOrPercentSize::Percent(_) if memory_budget.is_none() => {
+                disk::get_disks_stats(&opts.main_store_paths)
+                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?
+            }
+            _ => (0, 0),
+        };
         let main_queue_max_cap = if memory_budget.is_some() {
             opts.memory_main_queue_max_cap()?
         } else {
-            let (total, available) = match opts.disk_cap.load() {
-                AbsoluteOrPercentSize::Abs(_) => (0, 0),
-                AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
-                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
-            };
             opts.main_queue_max_cap(total, available, None)?
         };
         let main_queue_max_cap = match &memory_budget {
@@ -532,10 +604,11 @@ impl IaManager {
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
+            restored_segments: Mutex::new(Vec::new()),
         });
 
         let mgr = Self { core };
-        mgr.init(main_queue_max_cap)?;
+        mgr.init(main_queue_max_cap, total, available)?;
         Ok(mgr)
     }
 
@@ -608,6 +681,8 @@ pub struct IaManagerCore {
 
     // Live S3-FIFO queue capacities after periodic reconciliation.
     small_queue_cap: Arc<AtomicI64>,
+    // With keyspace isolation, only the FIFO thread writes this after restore,
+    // as the sum of keyspace caps; a `set_queue_caps` here is overwritten.
     main_queue_cap: Arc<AtomicI64>,
     fifo: S3FifoHandle,
 
@@ -625,6 +700,9 @@ pub struct IaManagerCore {
     last_persist_manifest_time: AtomicI64,
 
     sync_read_counter: Arc<()>,
+
+    /// Restored main-store segments waiting for keyspace attribution.
+    restored_segments: Mutex<Vec<FileSegmentIdent>>,
 }
 
 impl IaManagerCore {
@@ -648,11 +726,13 @@ impl IaManagerCore {
         self.opts.segment_size
     }
 
-    fn init(&self, main_queue_max_cap: i64) -> Result<()> {
+    /// `total` and `available` are the disk sample that sized
+    /// `main_queue_max_cap`.
+    fn init(&self, main_queue_max_cap: i64, total: u64, available: u64) -> Result<()> {
         if let Some(path) = self.main_store.main_paths().first() {
             match Manifest::read_from_path(path) {
                 Ok(Some(manifest)) => {
-                    self.init_from_manifest(&manifest, main_queue_max_cap);
+                    self.init_from_manifest(&manifest, main_queue_max_cap)?;
                 }
                 Ok(None) => {}
                 Err(err) => warn!("open manifest failed: {:?}", err),
@@ -665,7 +745,21 @@ impl IaManagerCore {
             self.init_segments(segments)?;
         }
 
-        self.fifo.finish_restore()?;
+        // With keyspace isolation, restore finishes after shards are loaded and
+        // `restore_segment_keyspaces` attributes the restored segments.
+        if self.keyspace_isolation_enabled() {
+            let unrestored_size: u64 = (self.restored_segments.lock().unwrap())
+                .iter()
+                .map(|ident| ident.size())
+                .sum();
+            let main_queue_max_cap =
+                self.opts
+                    .main_queue_max_cap(total, available, Some(unrestored_size))?;
+            self.fifo
+                .start_restore(unrestored_size as i64, main_queue_max_cap)?;
+        } else {
+            self.fifo.finish_restore()?;
+        }
 
         ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
         ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
@@ -677,35 +771,115 @@ impl IaManagerCore {
         Ok(())
     }
 
-    fn init_from_manifest(&self, manifest: &Manifest, main_queue_max_cap: i64) {
+    fn init_from_manifest(&self, manifest: &Manifest, main_queue_max_cap: i64) -> Result<()> {
         info!("init from manifest: {:?}", manifest);
         if self.opts.dynamic_capacity {
-            let (small_cap, main_cap) = self.calc_queue_caps(
-                manifest.main_queue_cap,
-                self.opts.mem_cap.load(),
-                main_queue_max_cap,
-            );
+            let mem_cap = self.opts.mem_cap.load();
+            let (small_cap, main_cap) =
+                self.calc_queue_caps(manifest.main_queue_cap, mem_cap, main_queue_max_cap);
+            // With keyspace isolation the header holds the sum of keyspace
+            // caps, which can derive a small queue far below the one in use.
+            let small_cap = match &manifest.keyspace_isolation {
+                Some(tail) => tail
+                    .small_queue_cap
+                    .clamp(self.small_queue_min_cap(mem_cap), mem_cap),
+                None => small_cap,
+            };
             self.set_queue_caps(small_cap, main_cap);
         }
-    }
-
-    // TODO: take snapshot for queue & restore from it.
-    fn init_segments(&self, keys: Vec<String>) -> Result<()> {
-        for k in keys {
-            if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
-                self.segments
-                    .set_segment_data(ident, FileSegmentData::InStore);
-                self.fifo.read(ident, true)?;
+        if let Some(tail) = &manifest.keyspace_isolation {
+            if self.keyspace_isolation_enabled() {
+                self.fifo
+                    .load_keyspace_queues(tail.keyspace_queues.clone())?;
             }
         }
         Ok(())
     }
 
+    // TODO: take snapshot for queue & restore from it.
+    fn init_segments(&self, keys: Vec<String>) -> Result<()> {
+        let mut restored = Vec::new();
+        for k in keys {
+            if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
+                self.segments
+                    .set_segment_data(ident, FileSegmentData::InStore);
+                // Local filenames carry no keyspace, so keyspace queues wait
+                // for shard metadata. Reads still hit the indexed segments.
+                if self.keyspace_isolation_enabled() {
+                    restored.push(ident);
+                } else {
+                    self.fifo.read(ident, true)?;
+                }
+            }
+        }
+        *self.restored_segments.lock().unwrap() = restored;
+        Ok(())
+    }
+
+    /// Whether each keyspace has its own main queue and capacity. It needs
+    /// dynamic capacity, which memory stores reject, and is ignored otherwise.
+    pub fn keyspace_isolation_enabled(&self) -> bool {
+        self.opts.keyspace_isolation && self.opts.dynamic_capacity
+    }
+
+    /// Put restored segments into the main queues of their keyspaces after all
+    /// local shards are loaded. A file may be referenced by several keyspaces.
+    pub fn restore_segment_keyspaces(
+        &self,
+        files: impl IntoIterator<Item = (u64, u32)>,
+    ) -> Result<()> {
+        if !self.keyspace_isolation_enabled() {
+            return Ok(());
+        }
+        let restored = std::mem::take(&mut *self.restored_segments.lock().unwrap());
+        let total = restored.len();
+        let mut owners: HashMap<_, Option<u32>> =
+            restored.iter().map(|id| (id.file_id, None)).collect();
+        let mut alternatives = HashMap::<u64, Vec<u32>>::new();
+        for (file, keyspace) in files {
+            let Some(owner) = owners.get_mut(&file) else {
+                continue;
+            };
+            if *owner.get_or_insert(keyspace) != keyspace {
+                // Split shards can reference the same file within one keyspace.
+                let others = alternatives.entry(file).or_default();
+                if !others.contains(&keyspace) {
+                    others.push(keyspace);
+                }
+            }
+        }
+        let segments: Vec<_> = restored
+            .into_iter()
+            .map(|ident| (ident, owners[&ident.file_id]))
+            .collect();
+        let orphans = segments
+            .iter()
+            .filter(|(_, keyspace_id)| keyspace_id.is_none())
+            .count();
+        info!("restore IA segment keyspaces"; "segments" => total, "orphans" => orphans);
+        self.fifo.restore_keyspaces(segments, alternatives)?;
+        self.fifo.finish_restore()
+    }
+
+    /// Set the source of keyspace cache configs. Keyspace capacities are
+    /// reconciled only after it is synced. It can be set once.
+    pub fn set_keyspace_cache_configs(&self, configs: Arc<dyn KeyspaceCacheConfigs>) -> Result<()> {
+        self.fifo
+            .keyspace_cache_configs
+            .set(configs)
+            .map_err(|_| Error::IaMgr("keyspace cache configs are already set".into()))
+    }
+
     /// Offset in `read_at` are absolute offsets of the file.
+    ///
+    /// `cache_keyspace_id` is the keyspace of the file, which owns a newly
+    /// cached segment. `keyspace_id` enables the per-keyspace remote-read
+    /// concurrency limit.
     pub(crate) async fn read_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
+        cache_keyspace_id: u32,
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         read_at: &mut ReadAt<'_>,
@@ -725,9 +899,13 @@ impl IaManagerCore {
             )));
         }
 
-        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(ident);
+        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(
+            ident,
+            self.keyspace_isolation_enabled()
+                .then_some(cache_keyspace_id),
+        );
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
+        if let Some(()) = self.read_segment_from_cache(ident, cache_keyspace_id, read_at)? {
             collect_ia_remote_read_stats.hit();
             return Ok(());
         }
@@ -740,7 +918,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
+            if let Some(()) = self.read_segment_from_cache(ident, cache_keyspace_id, read_at)? {
                 collect_ia_remote_read_stats.hit();
                 return Ok(());
             }
@@ -780,7 +958,11 @@ impl IaManagerCore {
                     let cached = reservation.cached;
                     let data = reservation.into_bytes(data);
                     if cached {
-                        self.cache_segment(ident, FileSegmentData::accounted_memory(data.clone()))?;
+                        self.cache_segment(
+                            ident,
+                            cache_keyspace_id,
+                            FileSegmentData::accounted_memory(data.clone()),
+                        )?;
                     } else {
                         crate::metrics::ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL
                             .with_label_values(&["cache_bypass"])
@@ -789,7 +971,11 @@ impl IaManagerCore {
                     data
                 }
                 RemoteSegmentReservation::Disk(permit) => {
-                    self.cache_segment(ident, FileSegmentData::in_memory(data.clone(), permit))?;
+                    self.cache_segment(
+                        ident,
+                        cache_keyspace_id,
+                        FileSegmentData::in_memory(data.clone(), permit),
+                    )?;
                     data
                 }
             };
@@ -812,9 +998,19 @@ impl IaManagerCore {
         Ok(())
     }
 
-    fn cache_segment(&self, ident: FileSegmentIdent, data: FileSegmentData) -> Result<()> {
+    fn cache_segment(
+        &self,
+        ident: FileSegmentIdent,
+        keyspace_id: u32,
+        data: FileSegmentData,
+    ) -> Result<()> {
         self.segments.set_segment_data(ident, data);
-        if let Err(err) = self.fifo.admit(ident) {
+        let queue_keyspace_id = if self.keyspace_isolation_enabled() {
+            keyspace_id
+        } else {
+            SHARED_MAIN_QUEUE
+        };
+        if let Err(err) = self.fifo.admit(ident, queue_keyspace_id) {
             self.segments.remove(ident);
             return Err(err);
         }
@@ -1060,6 +1256,7 @@ impl IaManagerCore {
     fn read_segment_from_cache(
         &self,
         ident: FileSegmentIdent,
+        keyspace_id: u32,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         if let Some(data) = self.memory_budget.as_ref().and_then(|b| b.retained(ident)) {
@@ -1067,7 +1264,11 @@ impl IaManagerCore {
                 && self.memory_budget.as_ref().unwrap().can_retain()
                 && !self.segments.contains(ident)
             {
-                self.cache_segment(ident, FileSegmentData::accounted_memory(data.clone()))?;
+                self.cache_segment(
+                    ident,
+                    keyspace_id,
+                    FileSegmentData::accounted_memory(data.clone()),
+                )?;
             }
             read_at.read_from_segment_bytes(ident, &data, self.memory_budget.as_ref());
             self.fifo.read(ident, false)?;
@@ -1175,6 +1376,7 @@ impl IaManagerCore {
         self.read_segment(
             ident,
             ftype,
+            keyspace_id,
             Some(keyspace_id),
             Some(deadline),
             &mut read_at,
@@ -1195,6 +1397,7 @@ impl IaManagerCore {
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
+        keyspace_id: u32,
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
         wait_for_memory: bool,
@@ -1205,6 +1408,7 @@ impl IaManagerCore {
         self.read_segment(
             ident,
             ftype,
+            keyspace_id,
             None,
             None,
             &mut read_at,
@@ -1237,8 +1441,15 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
-        let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();
+        let sum_keyspaces = |counter: &IntCounterVec| -> u64 {
+            counter.collect()[0]
+                .get_metric()
+                .iter()
+                .map(|m| m.get_counter().get_value() as u64)
+                .sum()
+        };
+        let hit = sum_keyspaces(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT);
+        let miss = sum_keyspaces(&ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS);
         let total = hit + miss;
         if total > 0 {
             hit as f64 / total as f64
@@ -1292,11 +1503,33 @@ impl IaManagerCore {
     }
 
     /// Reconcile live queue capacities using one fresh filesystem sample and
-    /// the current IA data size. Dynamic managers subtract non-IA usage only
-    /// after queue restoration. Fixed-capacity disk managers use the raw disk
-    /// limit and ignore the data size and cache ratio. Invalid samples
-    /// leave live capacities unchanged. Memory-store capacities remain
-    /// fixed at startup.
+    /// the current IA data sizes: per keyspace with keyspace isolation, the
+    /// total otherwise. A partial sample can permanently transfer a share.
+    pub fn notify_data_sizes(
+        &self,
+        stats: &StoreUsageStats,
+        total: u64,
+        available: u64,
+    ) -> Result<()> {
+        if !self.keyspace_isolation_enabled() {
+            return self.notify_total_data_size(stats.ia.data_size, total, available);
+        }
+        if stats.incomplete_shard_sample {
+            return Ok(());
+        }
+        self.notify_keyspace_data_sizes(
+            &stats.ia_data_size_by_keyspace,
+            &stats.ia_files_by_keyspace,
+            total,
+            available,
+        )
+    }
+
+    /// Reconcile live queue capacities from the total IA data size. Dynamic
+    /// managers subtract non-IA usage only after queue restoration.
+    /// Fixed-capacity disk managers use the raw disk limit and ignore the
+    /// data size and cache ratio. Invalid samples leave live capacities
+    /// unchanged. Memory-store capacities remain fixed at startup.
     pub fn notify_total_data_size(
         &self,
         total_data_size: u64,
@@ -1319,6 +1552,118 @@ impl IaManagerCore {
         self.apply_cache_capacity(desired_main_queue_cap, main_queue_max_cap)?;
         self.persist_manifest();
         Ok(())
+    }
+
+    /// Reconcile main-queue capacities with keyspace isolation. Each queue in
+    /// the wanted caps gets up to its wanted bytes; other queues shrink to
+    /// zero. The FIFO splits the wanted total, capped by the disk budget, so
+    /// one queue's growth never shrinks another. Skipped until restore
+    /// finishes and keyspace configs are synced.
+    fn notify_keyspace_data_sizes(
+        &self,
+        data_sizes: &HashMap<u32, u64>,
+        keyspace_files: &HashMap<u32, Vec<IaFileSizes>>,
+        total: u64,
+        available: u64,
+    ) -> Result<()> {
+        let Some(cache_size) = self.fifo.main_queue_size() else {
+            return Ok(());
+        };
+        let Some(KeyspaceCacheSnapshot { groups, ratios }) = self
+            .fifo
+            .keyspace_cache_configs
+            .get()
+            .and_then(|c| c.snapshot())
+        else {
+            return Ok(());
+        };
+        let main_queue_max_cap =
+            self.opts
+                .main_queue_max_cap(total, available, Some(cache_size))?;
+        let queue_sizes = Self::queue_data_sizes(data_sizes, &groups, keyspace_files);
+        let wanted = Self::wanted_keyspace_caps(
+            &queue_sizes,
+            |queue_id| ratios.get(&queue_id).copied(),
+            self.opts.cache_cap_to_total_data_size_ratio.load(),
+        );
+        let wanted_total = wanted
+            .values()
+            .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
+        // Size the shared small queue from all keyspaces' IA data and the
+        // global ratio, so one keyspace's ratio never changes another's hit rate.
+        let small_queue_basis = Self::desired_main_queue_cap(
+            queue_sizes
+                .values()
+                .fold(0_u64, |sum, &size| sum.saturating_add(size)),
+            self.opts.cache_cap_to_total_data_size_ratio.load(),
+        );
+        let target_total = self.apply_keyspace_isolation_capacity(
+            wanted_total,
+            small_queue_basis,
+            main_queue_max_cap,
+        )?;
+        let shrink_step = Self::shrink_step_as_i64(self.opts.cache_capacity_shrink_step.load());
+        self.fifo.reconcile_keyspace_caps(
+            groups,
+            wanted,
+            target_total,
+            shrink_step,
+            main_queue_max_cap,
+        )?;
+        self.persist_manifest();
+        Ok(())
+    }
+
+    /// Returns `size * ratio` of each main queue. A queue whose keyspace has no
+    /// ratio of its own uses `global_ratio`. There is no floor, so a queue's
+    /// cache never exceeds what its ratio pays for.
+    fn wanted_keyspace_caps(
+        data_sizes: &HashMap<u32, u64>,
+        ratio_of: impl Fn(u32) -> Option<f64>,
+        global_ratio: f64,
+    ) -> HashMap<u32, i64> {
+        data_sizes
+            .iter()
+            .map(|(&keyspace_id, &size)| {
+                let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
+                (keyspace_id, Self::desired_cache_bytes(size, ratio))
+            })
+            .collect()
+    }
+
+    /// Returns the IA data size of each main queue. A keyspace outside groups
+    /// keeps its size. A group counts each file once, at the largest size of
+    /// its members, where a member's size of a file sums its shards' shares.
+    fn queue_data_sizes(
+        data_sizes: &HashMap<u32, u64>,
+        groups: &KeyspaceCacheGroups,
+        keyspace_files: &HashMap<u32, Vec<IaFileSizes>>,
+    ) -> HashMap<u32, u64> {
+        let mut queue_sizes: HashMap<u32, u64> = data_sizes
+            .iter()
+            .filter(|&(keyspace_id, _)| !groups.queue_ids.contains_key(keyspace_id))
+            .map(|(&keyspace_id, &size)| (keyspace_id, size))
+            .collect();
+        // Queue ID -> file ID -> largest member size.
+        let mut group_files: HashMap<u32, HashMap<u64, u64>> = HashMap::new();
+        for (&keyspace_id, shard_files) in keyspace_files {
+            let Some(&queue_id) = groups.queue_ids.get(&keyspace_id) else {
+                continue;
+            };
+            let mut member_files: HashMap<u64, u64> = HashMap::new();
+            for &(file_id, size) in shard_files.iter().flat_map(|files| files.iter()) {
+                *member_files.entry(file_id).or_default() += size;
+            }
+            let files = group_files.entry(queue_id).or_default();
+            for (file_id, size) in member_files {
+                let max_size = files.entry(file_id).or_default();
+                *max_size = (*max_size).max(size);
+            }
+        }
+        for (queue_id, files) in group_files {
+            queue_sizes.insert(queue_id, files.values().sum());
+        }
+        queue_sizes
     }
 
     /// Publish IA cache queue capacity limits for the next data-size report.
@@ -1414,11 +1759,15 @@ impl IaManagerCore {
 
     #[inline]
     fn desired_main_queue_cap(total_data_size: u64, ratio: f64) -> i64 {
+        Self::desired_cache_bytes(total_data_size, ratio) / CACHE_CAPACITY_GRANULARITY
+            * CACHE_CAPACITY_GRANULARITY
+    }
+
+    fn desired_cache_bytes(total_data_size: u64, ratio: f64) -> i64 {
         let ratio_units = (ratio * CACHE_CAPACITY_RATIO_SCALE as f64).floor() as u128;
-        let desired_gib = u128::from(total_data_size).saturating_mul(ratio_units)
-            / (GIB as u128 * CACHE_CAPACITY_RATIO_SCALE);
-        let desired_gib = desired_gib.min(i64::MAX as u128 / CACHE_CAPACITY_GRANULARITY as u128);
-        (desired_gib * CACHE_CAPACITY_GRANULARITY as u128) as i64
+        let bytes =
+            u128::from(total_data_size).saturating_mul(ratio_units) / CACHE_CAPACITY_RATIO_SCALE;
+        bytes.min(i64::MAX as u128) as i64
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -1453,6 +1802,47 @@ impl IaManagerCore {
             Self::next_queue_cap(current_main_cap, target_main_cap, main_shrink_step);
         self.set_queue_caps(next_small_cap, next_main_cap);
         Ok(())
+    }
+
+    /// Apply the small-queue capacity sized from `small_queue_basis` and return
+    /// the node target of the main queues for `desired_main_queue_cap`. The
+    /// FIFO owns keyspace capacities and publishes their sum as the live
+    /// main cap.
+    fn apply_keyspace_isolation_capacity(
+        &self,
+        desired_main_queue_cap: i64,
+        small_queue_basis: i64,
+        main_queue_max_cap: i64,
+    ) -> Result<i64> {
+        let mem_cap = self.opts.mem_cap.load();
+        self.grow_local_segment_memory_cap(mem_cap)?;
+        let (target_small_cap, _) =
+            self.calc_queue_caps(small_queue_basis, mem_cap, main_queue_max_cap);
+        let (_, target_main_cap) =
+            self.calc_queue_caps(desired_main_queue_cap, mem_cap, main_queue_max_cap);
+        let small_shrink_step = self.small_queue_shrink_step(
+            mem_cap,
+            main_queue_max_cap,
+            self.opts.cache_capacity_shrink_step.load(),
+        );
+        let current_small_cap = self.small_queue_cap.load(Ordering::Relaxed);
+        let next_small_cap =
+            Self::next_queue_cap(current_small_cap, target_small_cap, small_shrink_step);
+        if next_small_cap != current_small_cap {
+            self.small_queue_cap
+                .store(next_small_cap, Ordering::Relaxed);
+            if next_small_cap < current_small_cap {
+                if let Err(err) = self.fifo.trim_to_capacity() {
+                    error!("schedule queue capacity trim failed"; "err" => ?err);
+                }
+            }
+            ENGINE_IA_SMALL_QUEUE_CAPACITY.set(next_small_cap);
+            info!(
+                "adjust small queue cap: {}->{}",
+                current_small_cap, next_small_cap
+            );
+        }
+        Ok(target_main_cap)
     }
 
     #[inline]
@@ -1571,6 +1961,13 @@ impl IaManagerCore {
         {
             return;
         }
+        // Until the FIFO applies the first reconcile there is no tail, and a
+        // manifest without it would restore a small queue derived from the
+        // header; wait for the next notify instead of starting a new interval.
+        let keyspace_queues = self.fifo.reconciled_keyspace_queues();
+        if self.keyspace_isolation_enabled() && keyspace_queues.is_none() {
+            return;
+        }
         if self
             .last_persist_manifest_time
             .compare_exchange_weak(
@@ -1585,7 +1982,14 @@ impl IaManagerCore {
         }
 
         let main_queue_cap = self.main_queue_cap.load(Ordering::Relaxed);
-        let manifest = Manifest { main_queue_cap };
+        let keyspace_isolation = keyspace_queues.map(|keyspace_queues| KeyspaceIsolationManifest {
+            small_queue_cap: self.small_queue_cap.load(Ordering::Relaxed),
+            keyspace_queues,
+        });
+        let manifest = Manifest {
+            main_queue_cap,
+            keyspace_isolation,
+        };
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
         }
@@ -1736,18 +2140,53 @@ impl SegmentDataContext {
 
 const MANIFEST_FORMAT_VER: u8 = 1;
 const MANIFEST_FILE_NAME: &str = "manifest";
+/// Queue ID, cap, and group key of one keyspace main queue.
+const MANIFEST_KEYSPACE_QUEUE_SIZE: usize = U32_SIZE + I64_SIZE + U64_SIZE;
 
 #[derive(Debug, PartialEq)]
 struct Manifest {
+    /// The sum of keyspace caps with keyspace isolation.
     main_queue_cap: i64,
+    /// Follows `main_queue_cap` only with keyspace queues to persist, so the
+    /// format stays unchanged without isolation and older versions, which
+    /// ignore trailing bytes, can still read it.
+    keyspace_isolation: Option<KeyspaceIsolationManifest>,
     // TODO: main queue snapshot
+}
+
+#[derive(Debug, PartialEq)]
+struct KeyspaceIsolationManifest {
+    /// The small queue is sized from all IA data, not from `main_queue_cap`.
+    small_queue_cap: i64,
+    keyspace_queues: ReconciledKeyspaceQueues,
 }
 
 impl Manifest {
     fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(U8_SIZE /* ver */ + I64_SIZE /* main_queue_cap */);
+        let keyspace_count = self
+            .keyspace_isolation
+            .as_ref()
+            .map_or(0, |tail| tail.keyspace_queues.caps.len());
+        let mut buf = Vec::with_capacity(
+            U8_SIZE /* ver */
+                + I64_SIZE /* main_queue_cap */
+                + I64_SIZE /* small_queue_cap */
+                + U32_SIZE /* keyspace count */
+                + keyspace_count * MANIFEST_KEYSPACE_QUEUE_SIZE,
+        );
         buf.put_u8(MANIFEST_FORMAT_VER);
         buf.put_i64_le(self.main_queue_cap);
+        if let Some(tail) = &self.keyspace_isolation {
+            buf.put_i64_le(tail.small_queue_cap);
+            let queues = &tail.keyspace_queues;
+            buf.put_u32_le(queues.caps.len() as u32);
+            for (&queue_id, &cap) in &queues.caps {
+                buf.put_u32_le(queue_id);
+                buf.put_i64_le(cap);
+                // A cluster ID is never 0, so 0 marks a queue of no group.
+                buf.put_u64_le(queues.group_keys.get(&queue_id).copied().unwrap_or(0));
+            }
+        }
         buf
     }
 
@@ -1762,7 +2201,39 @@ impl Manifest {
         }
 
         let main_queue_cap = data.get_i64_le();
-        Ok(Self { main_queue_cap })
+        let mut keyspace_isolation = None;
+        if data.has_remaining() {
+            if data.len() < I64_SIZE + U32_SIZE {
+                return Err(Error::IaMgr(
+                    "manifest keyspace queues too small".to_string(),
+                ));
+            }
+            let small_queue_cap = data.get_i64_le();
+            let mut keyspace_queues = ReconciledKeyspaceQueues::default();
+            let count = data.get_u32_le() as usize;
+            // Future versions may append fields after the declared queues.
+            if count > data.len() / MANIFEST_KEYSPACE_QUEUE_SIZE {
+                return Err(Error::IaMgr(
+                    "manifest keyspace queues size mismatch".to_string(),
+                ));
+            }
+            for _ in 0..count {
+                let queue_id = data.get_u32_le();
+                keyspace_queues.caps.insert(queue_id, data.get_i64_le());
+                let group_key = data.get_u64_le();
+                if group_key != 0 {
+                    keyspace_queues.group_keys.insert(queue_id, group_key);
+                }
+            }
+            keyspace_isolation = Some(KeyspaceIsolationManifest {
+                small_queue_cap,
+                keyspace_queues,
+            });
+        }
+        Ok(Self {
+            main_queue_cap,
+            keyspace_isolation,
+        })
     }
 
     fn persist_to_path(&self, path: &Path) -> std::io::Result<()> {
@@ -1803,9 +2274,11 @@ pub mod tests {
     use crate::{
         dfs::{InMemFs, Options},
         ia::{
-            queue::QueueItemPos,
+            ia_file::{IaFile, IaFileInner},
+            queue::{QueueItem, QueueItemPos},
             util::{IaCapacity, IaManagerOptionsBuilder},
         },
+        table::file::{File, InMemFile},
     };
 
     fn memory_store_manager(runtime: &tokio::runtime::Runtime, fs: Arc<dyn Dfs>) -> IaManager {
@@ -1854,7 +2327,7 @@ pub mod tests {
         mgr: &IaManager,
         ident: FileSegmentIdent,
     ) -> Result<SegmentHandle> {
-        mgr.get_segment_handle(ident, FileType::Sst, None, true, true)
+        mgr.get_segment_handle(ident, FileType::Sst, 0, None, true, true)
             .await
     }
 
@@ -1918,7 +2391,7 @@ pub mod tests {
             // even though FIFO and the first request have released it.
             let mut buf = [0];
             let mut read = ReadAt::new(&mut buf, 0, false);
-            mgr.read_segment(ident, FileType::Sst, None, None, &mut read, None, true)
+            mgr.read_segment(ident, FileType::Sst, 0, None, None, &mut read, None, true)
                 .await
                 .unwrap();
             assert_eq!(buf, [b'x']);
@@ -1992,6 +2465,7 @@ pub mod tests {
                 mgr.get_segment_handle(
                     FileSegmentIdent::new(1105, 0, 1),
                     FileType::Sst,
+                    0,
                     None,
                     true,
                     false,
@@ -2024,6 +2498,7 @@ pub mod tests {
             mgr.read_segment(
                 FileSegmentIdent::new(id, 0, SEGMENT_BYTES),
                 FileType::Sst,
+                0,
                 None,
                 None,
                 &mut ReadAt::new(&mut out, 0, false),
@@ -2160,7 +2635,7 @@ pub mod tests {
                 for _ in 0..3 {
                     let mut buf = [0];
                     let mut read = ReadAt::new(&mut buf, 0, true);
-                    mgr.read_segment(ident, FileType::Sst, None, None, &mut read, None, true)
+                    mgr.read_segment(ident, FileType::Sst, 0, None, None, &mut read, None, true)
                         .await
                         .unwrap();
                     if id == 1 && pinned.is_none() {
@@ -2178,19 +2653,19 @@ pub mod tests {
                         mgr.fifo.get_item(hot).await.unwrap().unwrap().pos,
                         QueueItemPos::Main
                     );
-                    let file = crate::ia::ia_file::IaFile {
-                        id: 1,
-                        size: 1,
-                        ftype: FileType::Sst,
-                        table_meta_off: 1,
-                        segment_offsets: vec![0, 1],
-                        table_meta_file: Arc::new(crate::table::file::InMemFile::new(
-                            1,
-                            Bytes::new(),
-                        )),
-                        mgr: mgr.clone(),
-                        from_ia_region: true,
-                    };
+                    let file = IaFile::from_inner(
+                        Arc::new(IaFileInner {
+                            id: 1,
+                            size: 1,
+                            ftype: FileType::Sst,
+                            table_meta_off: 1,
+                            segment_offsets: vec![0, 1],
+                            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+                            mgr: mgr.clone(),
+                        }),
+                        true,
+                        0,
+                    );
                     let (data, guard) = file.mmap_range(0, 1).await.unwrap();
                     assert_eq!(&data[..], b"x");
                     assert!(guard.is_valid());
@@ -2319,6 +2794,7 @@ pub mod tests {
                 mgr.get_segment_handle(
                     FileSegmentIdent::new(3, 0, 1),
                     FileType::Sst,
+                    0,
                     Some(fs.as_ref()),
                     true,
                     false,
@@ -2666,6 +3142,7 @@ pub mod tests {
                 let mut read = Box::pin(mgr.read_segment(
                     ident,
                     FileType::Sst,
+                    0,
                     Some(9),
                     None,
                     &mut read_at,
@@ -2714,6 +3191,7 @@ pub mod tests {
                 let mut retry = Box::pin(mgr.read_segment(
                     ident,
                     FileType::Sst,
+                    0,
                     Some(9),
                     None,
                     &mut read_at,
@@ -2752,6 +3230,7 @@ pub mod tests {
                 mgr.read_segment(
                     ident,
                     FileType::Sst,
+                    0,
                     Some(9),
                     None,
                     &mut read_at,
@@ -2797,6 +3276,7 @@ pub mod tests {
             let mut read = Box::pin(mgr.read_segment(
                 ident,
                 FileType::Sst,
+                0,
                 None,
                 None,
                 &mut read_at,
@@ -2844,7 +3324,16 @@ pub mod tests {
             fs.gate.add_permits(1);
             tokio::time::timeout(
                 Duration::from_secs(5),
-                mgr.read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true),
+                mgr.read_segment(
+                    ident,
+                    FileType::Sst,
+                    0,
+                    None,
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                ),
             )
             .await
             .unwrap()
@@ -2876,6 +3365,7 @@ pub mod tests {
             let mut read = Box::pin(mgr.read_segment(
                 ident,
                 FileType::Sst,
+                0,
                 None,
                 None,
                 &mut read_at,
@@ -2909,7 +3399,7 @@ pub mod tests {
         if insert_main {
             mgr.core.fifo.read(ident, true).unwrap();
         } else {
-            mgr.core.fifo.admit(ident).unwrap();
+            mgr.core.fifo.admit(ident, SHARED_MAIN_QUEUE).unwrap();
         }
     }
 
@@ -2947,6 +3437,7 @@ pub mod tests {
 
         let manifest = Manifest {
             main_queue_cap: 1024,
+            keyspace_isolation: None,
         };
         manifest
             .persist_to_path(dir.path())
@@ -2954,6 +3445,51 @@ pub mod tests {
 
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+        // Without keyspace caps the bytes match the format before they existed.
+        assert_eq!(manifest.marshal().len(), U8_SIZE + I64_SIZE);
+
+        // Queue 1 is the queue of group 100; queue 2 is in no group.
+        let manifest = Manifest {
+            main_queue_cap: 1024,
+            keyspace_isolation: Some(KeyspaceIsolationManifest {
+                small_queue_cap: 64,
+                keyspace_queues: ReconciledKeyspaceQueues {
+                    caps: HashMap::from([(1, 768), (2, 256)]),
+                    group_keys: HashMap::from([(1, 100)]),
+                },
+            }),
+        };
+        manifest
+            .persist_to_path(dir.path())
+            .expect("persist manifest");
+        let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest1, manifest);
+        assert_eq!(
+            manifest.marshal().len(),
+            U8_SIZE + I64_SIZE + I64_SIZE + U32_SIZE + 2 * MANIFEST_KEYSPACE_QUEUE_SIZE
+        );
+
+        // A truncated queue list must still fail even if extensions are allowed.
+        let mut encoded = manifest.marshal();
+        for len in U8_SIZE + I64_SIZE + 1..encoded.len() {
+            assert!(Manifest::unmarshal(&encoded[..len]).is_err(), "len={}", len);
+        }
+
+        encoded.extend_from_slice(&[0xAB; MANIFEST_KEYSPACE_QUEUE_SIZE + 6]);
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
+
+        // A tail without keyspace queues still keeps the small queue cap.
+        let manifest = Manifest {
+            main_queue_cap: 0,
+            keyspace_isolation: Some(KeyspaceIsolationManifest {
+                small_queue_cap: 64,
+                keyspace_queues: ReconciledKeyspaceQueues::default(),
+            }),
+        };
+        let mut encoded = manifest.marshal();
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
+        encoded.extend_from_slice(b"future");
+        assert_eq!(Manifest::unmarshal(&encoded).unwrap(), manifest);
     }
 
     #[test]
@@ -2967,6 +3503,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 256,
+            keyspace_isolation: None,
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -2999,6 +3536,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 500,
+            keyspace_isolation: None,
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -3083,6 +3621,7 @@ pub mod tests {
                 .read_segment(
                     remote_ident,
                     FileType::Sst,
+                    0,
                     None,
                     None,
                     &mut read_at,
@@ -3148,6 +3687,7 @@ pub mod tests {
                 .read_segment(
                     ident,
                     FileType::Sst,
+                    0,
                     None,
                     Some(Deadline::from_now(Duration::from_millis(50))),
                     &mut read_at,
@@ -3200,7 +3740,7 @@ pub mod tests {
         mgr.runtime_handle()
             .block_on(async move {
                 mgr_for_read
-                    .get_segment_handle(ident, FileType::Sst, None, false, true)
+                    .get_segment_handle(ident, FileType::Sst, 0, None, false, true)
                     .await
             })
             .unwrap();
@@ -3247,7 +3787,16 @@ pub mod tests {
         let mut buf = [0; 110];
         let mut read_at = ReadAt::new(&mut buf, 0, false);
         tikv_util::future::block_on_timeout(
-            mgr.read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true),
+            mgr.read_segment(
+                ident,
+                FileType::Sst,
+                0,
+                None,
+                None,
+                &mut read_at,
+                None,
+                true,
+            ),
             Duration::from_secs(5),
         )
         .expect("remote IA read timed out")
@@ -3263,6 +3812,7 @@ pub mod tests {
             mgr.read_segment(
                 ident,
                 FileType::Sst,
+                0,
                 None,
                 None,
                 &mut cached_read_at,
@@ -3472,7 +4022,10 @@ pub mod tests {
             cached_ident,
             FileSegmentData::in_memory(Bytes::from(vec![3; 200]), cached_permit),
         );
-        mgr.core.fifo.admit(cached_ident).unwrap();
+        mgr.core
+            .fifo
+            .admit(cached_ident, SHARED_MAIN_QUEUE)
+            .unwrap();
         let mgr_for_flush = mgr.clone();
         mgr.runtime_handle()
             .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
@@ -3495,7 +4048,16 @@ pub mod tests {
                 let mut buf = [0; 200];
                 let mut read_at = ReadAt::new(&mut buf, 0, false);
                 mgr_for_first
-                    .read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true)
+                    .read_segment(
+                        ident,
+                        FileType::Sst,
+                        0,
+                        None,
+                        None,
+                        &mut read_at,
+                        None,
+                        true,
+                    )
                     .await?;
                 Ok::<_, Error>(buf)
             };
@@ -3504,7 +4066,16 @@ pub mod tests {
                 let mut buf = [0; 200];
                 let mut read_at = ReadAt::new(&mut buf, 0, false);
                 mgr_for_second
-                    .read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true)
+                    .read_segment(
+                        ident,
+                        FileType::Sst,
+                        0,
+                        None,
+                        None,
+                        &mut read_at,
+                        None,
+                        true,
+                    )
                     .await?;
                 Ok::<_, Error>(buf)
             };
@@ -3627,7 +4198,16 @@ pub mod tests {
             let mut buf = [0; 65];
             let mut read_at = ReadAt::new(&mut buf, 0, false);
             mgr_for_read
-                .read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true)
+                .read_segment(
+                    ident,
+                    FileType::Sst,
+                    0,
+                    None,
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                )
                 .await
                 .unwrap();
             buf
@@ -3713,6 +4293,7 @@ pub mod tests {
             .core
             .cache_segment(
                 ident,
+                0,
                 FileSegmentData::in_memory(Bytes::from(vec![1; 10]), memory_permit),
             )
             .unwrap_err();
@@ -3784,7 +4365,16 @@ pub mod tests {
             let mut buf = [0; 65];
             let mut read_at = ReadAt::new(&mut buf, 0, false);
             mgr_for_read
-                .read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true)
+                .read_segment(
+                    ident,
+                    FileType::Sst,
+                    0,
+                    None,
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                )
                 .await
                 .unwrap();
             buf
@@ -3895,7 +4485,10 @@ pub mod tests {
 
         // Fixed-capacity mode ignores the reported IA data size and applies
         // the latest configured small and main queue capacities.
-        mgr.core.notify_total_data_size(10 * GIB, 0, 0).unwrap();
+        let mut sample = StoreUsageStats::default();
+        sample.ia.data_size = 10 * GIB;
+        sample.incomplete_shard_sample = true;
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);
 
@@ -4080,6 +4673,7 @@ pub mod tests {
                 .read_segment(
                     FileSegmentIdent::new(1, 0, 1),
                     FileType::Sst,
+                    0,
                     None,
                     None,
                     &mut read_at,
@@ -4193,6 +4787,7 @@ pub mod tests {
             let dir = tempfile::tempdir().unwrap();
             Manifest {
                 main_queue_cap: GIB as i64,
+                keyspace_isolation: None,
             }
             .persist_to_path(dir.path())
             .unwrap();
@@ -4233,7 +4828,7 @@ pub mod tests {
                     }
                     let file = tokio::time::timeout(
                         Duration::from_secs(5),
-                        mgr.get_segment_handle(ident, FileType::Sst, None, true, true),
+                        mgr.get_segment_handle(ident, FileType::Sst, 0, None, true, true),
                     )
                     .await
                     .unwrap()
@@ -4263,7 +4858,7 @@ pub mod tests {
                 assert_eq!(mgr.cache_queue_capacities().0, mem_cap as i64);
                 fs.permanently_remove(42, Options::default()).await.unwrap();
                 buf.fill(0);
-                mgr.get_segment_handle(ident, FileType::Sst, None, true, true)
+                mgr.get_segment_handle(ident, FileType::Sst, 0, None, true, true)
                     .await
                     .unwrap()
                     .into_inner()
@@ -4902,5 +5497,832 @@ pub mod tests {
             ReadableSize::mb(32).0 as f64
         );
         assert_eq!(mgr.core.io_limiter.local_write_speed_limit(), f64::INFINITY);
+    }
+
+    fn new_keyspace_isolation_test_manager(
+        dir: &Path,
+        disk_cap: AbsoluteOrPercentSize,
+        keyspace_isolation: bool,
+    ) -> IaManager {
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                100_u64.into(),
+                vec![dir.to_path_buf()],
+                disk_cap,
+            ))
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .keyspace_isolation(keyspace_isolation)
+            .cache_cap_to_total_data_size_ratio(0.1)
+            .cache_capacity_shrink_step(ReadableSize(1000 * GIB))
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
+    }
+
+    /// Leave cached segments on disk, as a previous process would.
+    fn save_segments_from_previous_process(dir: &Path, idents: &[FileSegmentIdent]) {
+        let mgr = new_keyspace_isolation_test_manager(dir, GIB.into(), false);
+        for ident in idents {
+            mgr.main_store
+                .save(
+                    ident.file_id,
+                    &ident.local_filename(),
+                    Bytes::from(vec![0; ident.size() as usize]),
+                )
+                .unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct TestCacheConfigs {
+        synced: AtomicBool,
+        ratios: Mutex<HashMap<u32, f64>>,
+        groups: Arc<KeyspaceCacheGroups>,
+    }
+
+    impl KeyspaceCacheConfigs for TestCacheConfigs {
+        fn snapshot(&self) -> Option<KeyspaceCacheSnapshot> {
+            self.synced
+                .load(Ordering::Relaxed)
+                .then(|| KeyspaceCacheSnapshot {
+                    groups: self.cache_groups(),
+                    ratios: Arc::new(self.ratios.lock().unwrap().clone()),
+                })
+        }
+
+        fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
+            self.groups.clone()
+        }
+    }
+
+    fn flush_fifo(mgr: &IaManager) {
+        let sync = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            sync.flush_tasks(Duration::from_secs(5)).await.unwrap();
+        });
+    }
+
+    fn get_queue_item(mgr: &IaManager, ident: FileSegmentIdent) -> Option<QueueItem> {
+        let sync = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { sync.fifo.get_item(ident).await.unwrap() })
+    }
+
+    #[test]
+    fn test_shared_ia_metadata_routes_reads_to_each_handle_keyspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle()
+            .block_on(async move {
+                fs.create(
+                    1,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+            })
+            .unwrap();
+        let inner = Arc::new(IaFileInner {
+            id: 1,
+            size: 2,
+            ftype: FileType::Sst,
+            table_meta_off: 2,
+            segment_offsets: vec![0, 1, 2],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+            mgr: mgr.clone(),
+        });
+        let first = IaFile::from_inner(inner.clone(), true, 501);
+        let second = IaFile::from_inner(inner, true, 502);
+        assert!(Arc::ptr_eq(first.inner(), second.inner()));
+        assert_eq!(
+            mgr.runtime_handle()
+                .block_on(async move { first.read_async(0, 1).await })
+                .unwrap()
+                .as_ref(),
+            b"a"
+        );
+        assert_eq!(
+            mgr.runtime_handle()
+                .block_on(async move { second.read_async(1, 1).await })
+                .unwrap()
+                .as_ref(),
+            b"b"
+        );
+        flush_fifo(&mgr);
+        assert_eq!(
+            get_queue_item(&mgr, FileSegmentIdent::new(1, 0, 1))
+                .unwrap()
+                .keyspace_id(),
+            501
+        );
+        assert_eq!(
+            get_queue_item(&mgr, FileSegmentIdent::new(1, 1, 2))
+                .unwrap()
+                .keyspace_id(),
+            502
+        );
+    }
+
+    #[test]
+    fn test_keyspace_isolation_counts_cache_hit_and_miss_by_keyspace_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        let fs = mgr.fs.clone();
+        mgr.runtime_handle()
+            .block_on(async move {
+                fs.create(
+                    1,
+                    Bytes::from_static(b"ab"),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+            })
+            .unwrap();
+        let inner = Arc::new(IaFileInner {
+            id: 1,
+            size: 2,
+            ftype: FileType::Sst,
+            table_meta_off: 2,
+            segment_offsets: vec![0, 2],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::new())),
+            mgr: mgr.clone(),
+        });
+        let file = IaFile::from_inner(inner, true, 601);
+
+        // The first read fetches the segment remotely and the second hits the
+        // local cache.
+        for _ in 0..2 {
+            let file = file.clone();
+            let data = mgr
+                .runtime_handle()
+                .block_on(async move { file.read_async(0, 2).await })
+                .unwrap();
+            assert_eq!(data.as_ref(), b"ab");
+        }
+        // Concurrent tests share the aggregate, but both outcomes are present.
+        let rate = mgr.cache_hit_rate();
+        assert!(rate > 0.0 && rate < 1.0);
+        let label = ["601"];
+        assert_eq!(
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS
+                .with_label_values(&label)
+                .get(),
+            1
+        );
+        assert_eq!(
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT
+                .with_label_values(&label)
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_keyspace_isolation_restores_segment_keyspaces_after_shards_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileSegmentIdent::new(1, 0, 10);
+        let second = FileSegmentIdent::new(2, 0, 20);
+        let orphan = FileSegmentIdent::new(3, 0, 30);
+        save_segments_from_previous_process(dir.path(), &[first, second, orphan]);
+
+        // The restart indexes the segments without queueing them, so reads
+        // hit locally and reconciliation waits for the restore.
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), GIB.into(), true);
+        for ident in [first, second, orphan] {
+            assert!(mgr.contains_segment(ident));
+            assert!(get_queue_item(&mgr, ident).is_none());
+        }
+        assert_eq!(mgr.fifo.main_queue_size(), None);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        let caps = mgr.cache_queue_capacities();
+        mgr.notify_keyspace_data_sizes(&HashMap::from([(301, GIB)]), &HashMap::new(), 0, 0)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), caps);
+
+        // After shards load, owned segments join keyspace queues and orphans
+        // are removed.
+        mgr.restore_segment_keyspaces([(1, 301), (2, 302)]).unwrap();
+        flush_fifo(&mgr);
+        for ident in [first, second] {
+            assert_eq!(get_queue_item(&mgr, ident).unwrap().pos, QueueItemPos::Main);
+        }
+        assert!(!mgr.contains_segment(orphan));
+        assert_eq!(mgr.fifo.main_queue_size(), Some(30));
+        assert_eq!(
+            crate::metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE
+                .with_label_values(&["302"])
+                .get(),
+            20
+        );
+    }
+
+    #[test]
+    fn test_keyspace_isolation_reconciles_after_ratios_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileSegmentIdent::new(1, 0, 10);
+        let second = FileSegmentIdent::new(2, 0, 20);
+        save_segments_from_previous_process(dir.path(), &[first, second]);
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
+        mgr.restore_segment_keyspaces([(1, 401), (2, 402)]).unwrap();
+        flush_fifo(&mgr);
+
+        // No reconciliation without a ratio source, or before it syncs.
+        let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
+        let caps = mgr.cache_queue_capacities();
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), caps);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), caps);
+
+        // A: 800 GiB * 0.5, B: 100 GiB * 0.2. The 420 GiB total fits disk-cap.
+        *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        flush_fifo(&mgr);
+        assert_eq!(mgr.cache_queue_capacities().1, (420 * GIB) as i64);
+
+        // A 210 GiB disk-cap halves the node total.
+        mgr.update_cache_capacity(100_u64.into(), (210 * GIB).into())
+            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        flush_fifo(&mgr);
+        assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
+        assert!(mgr.set_keyspace_cache_configs(ratios).is_err());
+    }
+
+    fn isolated_disk_manager(dir: &Path, budget: u64) -> IaManager {
+        let opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                0_u64.into(),
+                vec![dir.to_path_buf()],
+                budget.into(),
+            ))
+            .segment_size(6 << 20)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .keyspace_isolation(true)
+            .cache_cap_to_total_data_size_ratio(1.0)
+            .build()
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(opts, Arc::new(InMemFs::new()), None, rt.into()).unwrap();
+        let configs = Arc::new(TestCacheConfigs::default());
+        configs.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(configs).unwrap();
+        mgr
+    }
+
+    fn reconcile_disk_caps(mgr: &IaManager, sizes: &HashMap<u32, u64>) -> HashMap<u32, i64> {
+        mgr.notify_keyspace_data_sizes(sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        flush_fifo(mgr);
+        mgr.fifo.reconciled_keyspace_queues().unwrap().caps
+    }
+
+    fn fetch_disk_segment(mgr: &IaManager, key: u32, ident: FileSegmentIdent, create: bool) {
+        let m = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            if create {
+                m.fs.create(
+                    ident.file_id,
+                    Bytes::from(vec![1; ident.size() as usize]),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+                .unwrap();
+            }
+            m.get_segment_handle(ident, FileType::Sst, key, None, false, true)
+                .await
+                .unwrap();
+        });
+        flush_fifo(mgr);
+    }
+
+    #[test]
+    fn test_dynamic_capacity_uses_global_size_during_split_without_isolation() {
+        let (_dir, mgr) = new_disk_capacity_test_manager((4 * GIB).into(), true);
+        let mut stats = StoreUsageStats::default();
+        stats.incomplete_shard_sample = true;
+        stats.ia_data_size_by_keyspace.insert(1, 4 * GIB);
+        for size in [2 * GIB, 3 * GIB] {
+            stats.ia.data_size = size;
+            mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+            assert_eq!(mgr.cache_queue_capacities().1, size as i64);
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_resumes_shrink_after_repeated_incomplete_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = isolated_disk_manager(dir.path(), 2 * GIB);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let mut stats = StoreUsageStats::default();
+        stats.ia_data_size_by_keyspace = HashMap::from([(851, GIB), (852, GIB)]);
+        mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let before = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(before[&851], GIB as i64);
+        mgr.update_cache_capacity(0_u64.into(), GIB.into()).unwrap();
+        stats.incomplete_shard_sample = true;
+        for _ in 0..100 {
+            mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        }
+        flush_fifo(&mgr);
+        assert_eq!(mgr.fifo.reconciled_keyspace_queues().unwrap().caps, before);
+        stats.incomplete_shard_sample = false;
+        mgr.notify_data_sizes(&stats, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let after = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(after.values().sum::<i64>(), GIB as i64);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_manifest_does_not_credit_shared_bytes_twice() {
+        let mib = 1_u64 << 20;
+        let sizes = HashMap::from([(801, 60 * mib), (802, 60 * mib), (803, 40 * mib)]);
+        let expected = HashMap::from([(801, (60 * mib) as i64), (803, (40 * mib) as i64)]);
+        for (owner, shared) in [(801, true), (802, true), (802, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let files: Vec<_> = (10..15)
+                .map(|id| FileSegmentIdent::new(id, 0, 5 * mib))
+                .collect();
+            {
+                let mgr = isolated_disk_manager(dir.path(), 100 * mib);
+                mgr.restore_segment_keyspaces([]).unwrap();
+                flush_fifo(&mgr);
+                reconcile_disk_caps(&mgr, &HashMap::from([(801, 60 * mib), (803, 40 * mib)]));
+                assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);
+                // Five files are cached by A before the shared-file owner is rediscovered.
+                for &ident in &files {
+                    fetch_disk_segment(&mgr, 801, ident, true);
+                    assert!(mgr.is_segment_cached(ident));
+                }
+                mgr.core
+                    .last_persist_manifest_time
+                    .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+                mgr.core.persist_manifest();
+            }
+            let mgr = isolated_disk_manager(dir.path(), 100 * mib);
+            flush_fifo(&mgr);
+            assert_eq!(
+                mgr.fifo.reconciled_keyspace_queues().unwrap().caps,
+                expected
+            );
+            let mut owners: Vec<_> = files.iter().map(|id| (id.file_id, owner)).collect();
+            if shared {
+                for id in &files {
+                    owners.extend([(id.file_id, 801), (id.file_id, 802)]);
+                }
+            }
+            mgr.restore_segment_keyspaces(owners).unwrap();
+            flush_fifo(&mgr);
+            assert!(files.iter().all(|&id| mgr.is_segment_cached(id)));
+            mgr.update_cache_capacity_config(None, None, None, Some(ReadableSize(5 * mib)))
+                .unwrap();
+            for _ in 0..5 {
+                assert_eq!(reconcile_disk_caps(&mgr, &sizes), expected);
+            }
+            if shared {
+                // The reopened manager has an empty remote store. Both readers
+                // must hit the local segments without repopulating them.
+                for &id in &files {
+                    assert!(mgr.is_segment_cached(id));
+                    fetch_disk_segment(&mgr, 802, id, false);
+                    fetch_disk_segment(&mgr, 801, id, false);
+                }
+            } else {
+                assert!(files.iter().all(|&id| !mgr.is_segment_cached(id)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_replacement_with_free_bytes() {
+        check_replacement([811, 812], [0, 4]);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_partial_neighbor_allows_replacement() {
+        // One extra MiB in B changes the shortfall from zero to one.
+        check_replacement([813, 814], [2, 3]);
+    }
+
+    fn check_replacement([owner, neighbor]: [u32; 2], occupancies: [u64; 2]) {
+        let mib = 1_u64 << 20;
+        for occupied in occupancies {
+            let busy = occupied > 0;
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = isolated_disk_manager(dir.path(), 10 * mib);
+            mgr.restore_segment_keyspaces([]).unwrap();
+            flush_fifo(&mgr);
+            let sizes = HashMap::from([(owner, 6 * mib), (neighbor, 4 * mib)]);
+            let caps = reconcile_disk_caps(&mgr, &sizes);
+            assert_eq!(
+                (caps[&owner], caps[&neighbor]),
+                ((6 * mib) as i64, (4 * mib) as i64)
+            );
+            let a = FileSegmentIdent::new(11, 0, 2 * mib);
+            let b = FileSegmentIdent::new(12, 0, occupied.max(1) * mib);
+            let incoming = FileSegmentIdent::new(13, 0, 6 * mib);
+            fetch_disk_segment(&mgr, owner, a, true);
+            if busy {
+                fetch_disk_segment(&mgr, neighbor, b, true);
+            }
+            assert!(mgr.is_segment_cached(a));
+            assert_eq!(mgr.is_segment_cached(b), busy);
+            let misses =
+                ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.with_label_values(&[&owner.to_string()]);
+            let before = misses.get();
+            for i in 0..3 {
+                fetch_disk_segment(&mgr, owner, incoming, i == 0);
+            }
+            assert_eq!(mgr.is_segment_cached(b), busy);
+            assert!(mgr.is_segment_cached(incoming));
+            assert!(!mgr.is_segment_cached(a));
+            assert_eq!(misses.get() - before, 1);
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_split_keeps_share() {
+        use crate::tests::collect_during_local_split;
+        let (full, mut sample, restored) = collect_during_local_split();
+        assert_eq!(full, restored);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = isolated_disk_manager(dir.path(), 2 * full);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let before = reconcile_disk_caps(&mgr, &HashMap::from([(821, full), (822, full)]));
+        assert_eq!(before[&821], full as i64);
+        let steady = HashMap::from([(821, full), (822, 2 * full)]);
+        assert_eq!(reconcile_disk_caps(&mgr, &steady), before);
+        let partial = sample.ia_data_size_by_keyspace.values().copied().sum();
+        sample.ia_data_size_by_keyspace = HashMap::from([(821, partial), (822, 2 * full)]);
+        sample.ia_files_by_keyspace.clear();
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let mut last = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert_eq!(last, before);
+        for _ in 0..100 {
+            last = reconcile_disk_caps(&mgr, &steady);
+        }
+        assert_eq!(last, before, "local split must not lose capacity");
+
+        // A subsequent complete sample must still be applied.
+        sample.incomplete_shard_sample = false;
+        sample.ia_data_size_by_keyspace = HashMap::from([(822, 2 * full)]);
+        mgr.notify_data_sizes(&sample, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        let after = mgr.fifo.reconciled_keyspace_queues().unwrap().caps;
+        assert!(after.get(&821).copied().unwrap_or_default() < before[&821]);
+        assert!(after[&822] > before[&822]);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_restart_keeps_unused_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.2), (502, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        let keyspace_caps = || {
+            [501, 502].map(|keyspace_id| {
+                crate::metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                    .with_label_values(&[&keyspace_id.to_string()])
+                    .get()
+            })
+        };
+        let gib = GIB as i64;
+        // A wants 200 GiB and B 100 GiB on a 200 GiB node. A had its share
+        // first, so the first-come split gives A 150 and B 50.
+        let sizes = HashMap::from([(501, 1000 * GIB), (502, 500 * GIB)]);
+        {
+            let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+            mgr.restore_segment_keyspaces([]).unwrap();
+            flush_fifo(&mgr);
+            mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
+            mgr.notify_keyspace_data_sizes(
+                &HashMap::from([(501, 500 * GIB)]),
+                &HashMap::new(),
+                0,
+                0,
+            )
+            .unwrap();
+            mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+                .unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(keyspace_caps(), [150 * gib, 50 * gib]);
+            // Skip the persist interval so the manifest is written now.
+            mgr.core
+                .last_persist_manifest_time
+                .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+            mgr.core.persist_manifest();
+        }
+
+        // After a restart B has no cached segment, yet keeps its share.
+        for keyspace_id in ["501", "502"] {
+            crate::metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                .with_label_values(&[keyspace_id])
+                .set(0);
+        }
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        flush_fifo(&mgr);
+        assert_eq!(keyspace_caps(), [150 * gib, 50 * gib]);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_restart_keeps_small_queue_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mib = 1 << 20;
+        let new_mgr = |keyspace_isolation: bool| {
+            let options = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    GIB.into(),
+                    vec![dir.path().to_path_buf()],
+                    (90 * GIB).into(),
+                ))
+                .segment_size(mib)
+                .dfs_concurrency(1, 1)
+                .dynamic_capacity(true)
+                .keyspace_isolation(keyspace_isolation)
+                .cache_cap_to_total_data_size_ratio(0.2)
+                .build()
+                .unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
+        };
+        // A has 500 GiB of IA data at ratio 0.01 and B 1 GiB at the global
+        // 0.2. The small queue is sized from all IA data, so it reaches the
+        // 1 GiB mem-cap while the keyspace caps sum to about 5 GiB.
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.01)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        {
+            let mgr = new_mgr(true);
+            mgr.restore_segment_keyspaces([]).unwrap();
+            flush_fifo(&mgr);
+            mgr.set_keyspace_cache_configs(ratios).unwrap();
+            let sizes = HashMap::from([(501, 500 * GIB), (502, GIB)]);
+            mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+                .unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(mgr.cache_queue_capacities().0, GIB as i64);
+            // Skip the persist interval so the manifest is written now.
+            mgr.core
+                .last_persist_manifest_time
+                .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+            mgr.core.persist_manifest();
+        }
+
+        // After a restart, a cold 128 MiB read before the first
+        // reconciliation still fits the small queue, also with isolation off.
+        for keyspace_isolation in [true, false] {
+            let mgr = new_mgr(keyspace_isolation);
+            assert_eq!(mgr.cache_queue_capacities().0, GIB as i64);
+            let ident = FileSegmentIdent::new(1, 0, 128 * mib as u64);
+            assert!(!mgr.is_segment_cached(ident));
+            fetch_disk_segment(&mgr, 502, ident, true);
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_first_persist_waits_for_keyspace_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        mgr.core
+            .last_persist_manifest_time
+            .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+        let read_manifest = || Manifest::read_from_path(&mgr.main_store_paths()[0]).unwrap();
+
+        // Queue many reads so the FIFO applies the first reconcile only after
+        // the notify below has tried to persist.
+        for start_off in 0..100_000 {
+            mgr.fifo
+                .read(FileSegmentIdent::new(1, start_off, start_off + 1), false)
+                .unwrap();
+        }
+        let sizes = HashMap::from([(501, 100 * GIB)]);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert!(read_manifest().is_none_or(|m| m.keyspace_isolation.is_some()));
+
+        // Once the reconcile is applied, the next notify writes the tail.
+        flush_fifo(&mgr);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert!(read_manifest().unwrap().keyspace_isolation.is_some());
+    }
+
+    #[test]
+    fn test_keyspace_isolation_admission_before_restore_counts_scanned_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanned = FileSegmentIdent::new(1, 0, 10);
+        save_segments_from_previous_process(dir.path(), &[scanned]);
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), 10_u64.into(), true);
+
+        let admit = |ident: FileSegmentIdent| {
+            let memory_permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap();
+            mgr.segments.set_segment_data(
+                ident,
+                FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
+            );
+            mgr.fifo.admit(ident, 701).unwrap();
+            flush_fifo(&mgr);
+        };
+        // Cold reads push a segment from the small queue into the ghost
+        // history, so its next admission goes to main.
+        let ident = FileSegmentIdent::new(2, 0, 1);
+        admit(ident);
+        let mut start_off = 0;
+        while get_queue_item(&mgr, ident).is_some() {
+            assert!(start_off < 1000);
+            admit(FileSegmentIdent::new(3, start_off, start_off + 1));
+            start_off += 1;
+        }
+
+        // `init` counts the scanned 10 bytes against the 10-byte disk cap
+        // before restore, so the recovery read cannot write to disk.
+        admit(ident);
+        assert!(get_queue_item(&mgr, ident).is_none());
+        assert!(!mgr.contains_segment(ident));
+        assert!(mgr.contains_segment(scanned));
+    }
+
+    #[test]
+    fn test_keyspace_ratio_change_keeps_small_queue_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
+        let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
+        // The small queue moves toward its target one bounded step per round.
+        for _ in 0..100 {
+            mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+                .unwrap();
+        }
+        let small_cap = mgr.cache_queue_capacities().0;
+
+        // Lowering keyspace 401's ratio must not resize the small queue that
+        // keyspace 402 shares.
+        ratios.ratios.lock().unwrap().insert(401, 0.1);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert_eq!(mgr.cache_queue_capacities().0, small_cap);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_trims_small_queue_when_data_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (500 * GIB).into(), true);
+        mgr.restore_segment_keyspaces([]).unwrap();
+        flush_fifo(&mgr);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        for (size, expected) in [(5000, 100), (100, 64), (5000, 100)] {
+            mgr.notify_keyspace_data_sizes(
+                &HashMap::from([(401, size * GIB)]),
+                &HashMap::new(),
+                0,
+                0,
+            )
+            .unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(mgr.cache_queue_capacities().0, expected);
+        }
+    }
+
+    #[test]
+    fn test_keyspace_caps_preserve_sub_gib_ratio() {
+        let sizes = HashMap::from([(1, 4 * GIB), (2, GIB / 2), (3, 1)]);
+        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, |_| Some(0.2), 0.1);
+        assert_eq!(wanted[&1], (4 * GIB / 5) as i64);
+        assert_eq!(wanted[&2], (GIB / 10) as i64);
+        assert_eq!(wanted[&3], 0);
+    }
+
+    #[test]
+    fn test_wanted_keyspace_caps_use_keyspace_or_global_ratio() {
+        let gib = GIB as i64;
+        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB)]);
+        let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
+        // Keyspace 3 uses the global ratio.
+        let wanted =
+            IaManagerCore::wanted_keyspace_caps(&sizes, |id| ratios.get(&id).copied(), 0.1);
+        assert_eq!(
+            wanted,
+            HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib)])
+        );
+    }
+
+    #[test]
+    fn test_cache_group_counts_shared_files_once() {
+        // Instance 1 and branch 2 share file 10, which instance 1 splits into
+        // two shards. Keyspace 3 is not grouped.
+        let groups = KeyspaceCacheGroups {
+            queue_ids: HashMap::from([(1, 1), (2, 1)]),
+            group_keys: HashMap::from([(1, 100)]),
+        };
+        let files = |list: &[(u64, u64)]| -> IaFileSizes { list.to_vec().into() };
+        let keyspace_files = HashMap::from([
+            (
+                1,
+                vec![
+                    files(&[(10, 60 * GIB), (11, 40 * GIB)]),
+                    files(&[(10, 40 * GIB)]),
+                ],
+            ),
+            (2, vec![files(&[(10, 100 * GIB), (12, 60 * GIB)])]),
+            (3, vec![files(&[(13, 10 * GIB)])]),
+        ]);
+        let sizes = HashMap::from([(1, 140 * GIB), (2, 160 * GIB), (3, 10 * GIB)]);
+
+        // Queue 1 holds the 200 GiB of distinct files of the group.
+        let queue_sizes = IaManagerCore::queue_data_sizes(&sizes, &groups, &keyspace_files);
+        assert_eq!(queue_sizes, HashMap::from([(1, 200 * GIB), (3, 10 * GIB)]));
+    }
+
+    #[test]
+    fn test_keyspace_isolation_takes_effect_only_with_dynamic_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let new_mgr = |dynamic_capacity: bool| {
+            let options = IaManagerOptionsBuilder::default()
+                // With 1-byte segments, a 1 GiB disk cap made the fixed-capacity
+                // manager allocate 24 GiB at startup; a tiny cap is enough here.
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    100_u64.into(),
+                    vec![dir.path().to_path_buf()],
+                    1024_u64.into(),
+                ))
+                .segment_size(1)
+                .dfs_concurrency(1, 1)
+                .dynamic_capacity(dynamic_capacity)
+                .keyspace_isolation(true)
+                .build()
+                .unwrap();
+            IaManager::new(
+                options,
+                Arc::new(InMemFs::new()),
+                None,
+                runtime.handle().clone().into(),
+            )
+            .unwrap()
+        };
+
+        // Fixed capacity ignores the setting and keeps the shared queue.
+        let mgr = new_mgr(false);
+        assert!(!mgr.keyspace_isolation_enabled());
+        drop(mgr);
+
+        let mgr = new_mgr(true);
+        assert!(mgr.keyspace_isolation_enabled());
     }
 }
