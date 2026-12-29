@@ -422,6 +422,9 @@ fn lower_exact_field_match(
         ));
     }
 
+    // TiDB pushes down each non-text EXACT equality as a single-field leaf.
+    // Its query value is encoded for that column's storage type and must
+    // not be reused across fields.
     if predicate.fields.len() != 1 {
         bail!(
             "exact field for column {} requires exactly one field",
