@@ -454,9 +454,11 @@ impl CopTask {
         let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
             self.dag.clone(),
             vec![self.range.clone()],
+            None, // scan_limiter
             self.storage.clone(),
             StubAccessor::none(),
             Deadline::from_now(Duration::from_secs(300)),
+            0, // stream_row_limit (unary request)
             None,
             None,
             u64::MAX,
