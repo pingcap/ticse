@@ -223,7 +223,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 switches.enable_oss_chaos,
                 object_cache.clone(),
                 limiter.clone(),
-                switches.enable_cmek,
                 TIMEOUT,
                 cluster.tikv_worker_endpoints(),
                 pd_client.get_security_mgr(),
