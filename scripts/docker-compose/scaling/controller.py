@@ -80,7 +80,7 @@ def read_metrics(url, workers):
 
 class Compose:
     def __init__(self, project):
-        self.cmd = ["docker", "compose", "-p", project, "-f", "docker-compose.yml", "-f", "benchmark.yml"]
+        self.cmd = ["docker", "compose", "-p", project, "-f", "docker-compose.yml"]
 
     def run(self, *args):
         return subprocess.check_output(self.cmd + list(args), cwd=ROOT, text=True).strip()

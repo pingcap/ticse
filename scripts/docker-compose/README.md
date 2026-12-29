@@ -1,6 +1,6 @@
 # TiDB NextGen Local Docker Compose
 
-This directory starts a local non-TLS TiDB NextGen cluster with one PD, three TiKV stores, one default `tikv-worker`, one coprocessor worker, one `SYSTEM` TiDB, one `local_normal` TiDB, and MinIO-backed DFS/S3.
+This directory starts a local non-TLS TiDB NextGen cluster with one PD, three TiKV stores, one default `tikv-worker`, one coprocessor router, one coprocessor worker, one `SYSTEM` TiDB, one `local_normal` TiDB, and MinIO-backed DFS/S3.
 
 ## Start
 
@@ -239,19 +239,20 @@ MinIO is explicitly configured with `MINIO_REGION=us-west-2` and `MINIO_REGION_N
 
 The compose file also clears inherited proxy variables and sets `NO_PROXY`/`no_proxy` for the local service names. This is required in proxy-enabled shells because PD and gRPC clients must not route `pd:2379`, `minio:9000`, or TiKV worker URLs through a host proxy.
 
-## Benchmark remote DAG admission
+## Coprocessor routing and scaling
 
-Use an isolated project and the local image built above. Each replica has its own
-anonymous data and log volumes. Generate the three TiKV configs before startup
-to direct requests through the benchmark router. Run from scripts/docker-compose.
+The default stack starts one coprocessor worker. Each TiKV sends remote DAGs
+through the internal `copr-router:19000` endpoint. The router runs Go source
+using `golang:1.25-alpine`, so allow time for the image pull and compilation
+at startup. TiKV waits until at least one healthy worker accepts traffic.
+Each replica has private data and log volumes.
+
+Run from `scripts/docker-compose` with the local image built above.
 
 ```bash
 export COMPOSE_PROJECT_NAME=copr7564
-export COMPOSE_FILE=docker-compose.yml:benchmark.yml
 export PROMETHEUS_PORT=17564 GRAFANA_PORT=17565
-for i in 1 2 3; do
-  sed 's|http://copr-worker:19000|http://copr-router:19000|g' "configs/tikv-$i.toml" > "scaling/tikv-$i.toml"
-done
+docker compose up -d --wait
 docker compose up -d --scale copr-worker=3 --wait
 docker compose logs -f copr-router
 ```

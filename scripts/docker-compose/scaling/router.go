@@ -58,12 +58,17 @@ func (p *pool) discover() {
 	}
 }
 
+func available(ip string) bool {
+	_, err := os.Stat("/control/drain-" + ip)
+	return os.IsNotExist(err)
+}
+
 func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.Lock()
 	for range p.ready {
 		ip := p.ready[p.next%len(p.ready)]
 		p.next++
-		if _, err := os.Stat("/control/drain-" + ip); !os.IsNotExist(err) {
+		if !available(ip) {
 			continue
 		}
 		p.active[ip]++
@@ -86,6 +91,17 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func main() {
 	p := &pool{active: make(map[string]int)}
 	go p.discover()
+	http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		p.Lock()
+		defer p.Unlock()
+		for _, ip := range p.ready {
+			if available(ip) {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
 	http.HandleFunc("/idle/", func(w http.ResponseWriter, r *http.Request) {
 		p.Lock()
 		defer p.Unlock()

@@ -32,7 +32,7 @@ remote-compactor-addr = "http://tikv-worker:19000/compact"
 
 [kvengine]
 dfs-load-concurrency-per-core = 32
-remote-coprocessor-addr = "http://copr-worker:19000/coprocessor"
+remote-coprocessor-addr = "http://copr-router:19000/coprocessor"
 remote-worker-addr = "http://tikv-worker:19000/coprocessor"
 
 [backup]

@@ -1,3 +1,4 @@
 drain-*
+# Legacy generated TiKV configs from earlier checkouts.
 tikv-*.toml
 __pycache__/
