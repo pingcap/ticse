@@ -52,6 +52,7 @@ use test_cloud_server::{
     oss::{ObjectStorageService, prepare_builtin_dfs, prepare_dfs},
     tidb::TidbCluster,
     util::broadcast_schema_file_request_and_check,
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::{PdClientExt, PdWrapper, TestPdControlServer};
 use tikv::server::config::GrpcCompressionType;
@@ -165,7 +166,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     let dfs_conf = dfs_config.clone();
     let s3fs = new_dfs_from_config(dfs_conf);
 
-    let chaos = super::WorkerChaos::start(&cluster, "all");
+    let chaos = WorkerChaos::start(&cluster, "all");
     // Start workloads & schedulers.
     let running = Running::new_start();
     // Region move/merge depends on stable quorum. Pause those schedulers while a
@@ -424,7 +425,7 @@ fn prepare_cluster(
     switches: &Switches,
     oss: &ObjectStorageService,
     use_builtin_dfs: bool,
-) -> (ServerCluster, TestPdControlServer, super::WorkerPools) {
+) -> (ServerCluster, TestPdControlServer, WorkerPools) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
@@ -496,8 +497,8 @@ fn prepare_cluster(
     let enable_ia = switches.ia_table_enabled();
     let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
     let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
-    let pools = super::WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
-    let compact_url = format!("http://{}/compact", pools.tikv);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
+    let compact_url = format!("http://{}/compact", pools.tikv_workers_endpoint());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
         if switches.for_serverless {
@@ -589,7 +590,7 @@ fn prepare_cluster(
                 })
         });
     {
-        cluster.set_txn_endpoint(pools.tikv.clone());
+        cluster.set_txn_endpoint(pools.tikv_workers_endpoint().to_owned());
         let mut opts = TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),

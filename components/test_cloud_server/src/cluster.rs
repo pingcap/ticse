@@ -1949,34 +1949,40 @@ fn node_status_addr(node_id: u16) -> String {
 /// Configure independent TiKV and cop pools. The dedicated API worker owns BR.
 pub fn generate_worker_pools(
     cluster: &mut ServerCluster,
-    tikv_ids: &[u16],
-    cop_ids: &[u16],
+    tikv_workers: &[u16],
+    cop_workers: &[u16],
     mut opts: TikvWorkerOptions,
 ) {
-    assert!(!tikv_ids.is_empty(), "TiKV pool needs at least one worker");
-    assert!(!cop_ids.is_empty(), "cop pool needs at least one worker");
+    assert!(
+        !tikv_workers.is_empty(),
+        "TiKV pool needs at least one worker"
+    );
+    assert!(
+        !cop_workers.is_empty(),
+        "cop worker pool needs at least one worker"
+    );
     opts.register = false;
     opts.backup_interval = Duration::ZERO;
     opts.packed_backup_schedule_enabled = false;
     let mut tikv_opts = opts.clone();
     tikv_opts.disable_ia();
-    let tikv = cluster.build_worker_configs(tikv_ids, tikv_opts);
-    let cop = cluster.build_worker_configs(cop_ids, opts);
-    assert_eq!(tikv.len(), tikv_ids.len());
-    assert_eq!(cop.len(), cop_ids.len());
-    for (&id, config) in &tikv {
-        assert!(!cop.contains_key(&id));
+    let tikv_worker_configs = cluster.build_worker_configs(tikv_workers, tikv_opts);
+    let cop_worker_configs = cluster.build_worker_configs(cop_workers, opts);
+    assert_eq!(tikv_worker_configs.len(), tikv_workers.len());
+    assert_eq!(cop_worker_configs.len(), cop_workers.len());
+    for (&id, config) in &tikv_worker_configs {
+        assert!(!cop_worker_configs.contains_key(&id));
         assert!(!config.is_ia_enabled());
     }
-    for (&id, config) in tikv.iter().chain(&cop) {
+    for (&id, config) in tikv_worker_configs.iter().chain(&cop_worker_configs) {
         assert!(config.memory_limiter_capacity() > 0);
         assert!(!config.register);
         assert!(!config.native_br.packed_backup_schedule_enabled);
         assert_eq!(config.native_br.backup_interval, ReadableDuration::ZERO);
         info!("worker preflight"; "id" => id, "addr" => &config.addr, "capacity" => config.memory_limiter_capacity());
     }
-    cluster.tikv_worker_configs = tikv;
-    cluster.cop_worker_configs = cop;
+    cluster.tikv_worker_configs = tikv_worker_configs;
+    cluster.cop_worker_configs = cop_worker_configs;
 }
 
 fn tikv_worker_addr(idx: u16) -> String {

@@ -33,6 +33,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::*,
     tikv_bin::{TikvServers, TikvWorkers},
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::PdWrapper;
 use tikv_util::{
@@ -100,7 +101,7 @@ fn test_random_upgrade() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = pools.tikv.clone();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -155,7 +156,7 @@ fn test_random_upgrade() {
     );
 
     pools.check_routes(&cluster.borrow());
-    let chaos = super::WorkerChaos::start(&cluster.borrow(), "upgrade");
+    let chaos = WorkerChaos::start(&cluster.borrow(), "upgrade");
     // After upgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_upgrade.0 {
@@ -305,12 +306,12 @@ fn prepare_cluster(
     switches: &Switches,
     _upgrade_switches: &UpgradeTestSwitches,
     tc: &TidbCluster,
-) -> (ServerCluster, TikvServers, TikvWorkers, super::WorkerPools) {
+) -> (ServerCluster, TikvServers, TikvWorkers, WorkerPools) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
     let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
-    let pools = super::WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
     let update_conf_fn = generate_update_conf_fn(
         dfs_config,
         security_conf,

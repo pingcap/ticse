@@ -45,8 +45,12 @@ use serde_derive::Deserialize;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     IA_FREQ_UPDATE_INTERVAL_DEF, ServerCluster, ServerClusterBuilder, TikvConfigExt,
-    TikvWorkerOptions, oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url,
-    try_wait_async,
+    TikvWorkerOptions,
+    oss::prepare_dfs,
+    table::TableMeta,
+    tidb::*,
+    tikv_worker_cop_url, try_wait_async,
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv::{
@@ -188,7 +192,7 @@ fn test_random_with_tidb() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = pools.as_ref().unwrap().tikv.clone();
+    let tikv_worker_addr = pools.as_ref().unwrap().tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -197,7 +201,7 @@ fn test_random_with_tidb() {
         &runtime,
         INITIAL_KEYSPACE_COUNT,
     );
-    let chaos = super::WorkerChaos::start(&cluster, "tidb");
+    let chaos = WorkerChaos::start(&cluster, "tidb");
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -339,7 +343,7 @@ pub(crate) fn prepare_cluster(
     switches: &Switches,
     tc: &TidbCluster,
     pooled: bool,
-) -> (ServerCluster, Option<super::WorkerPools>) {
+) -> (ServerCluster, Option<WorkerPools>) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     const REPLICATION_WORKERS_COUNT: usize = 5;
@@ -353,7 +357,7 @@ pub(crate) fn prepare_cluster(
     } else {
         Vec::new()
     };
-    let pools = pooled.then(|| super::WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes));
+    let pools = pooled.then(|| WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes));
     let update_conf_fn = generate_update_conf_fn(
         dfs_config,
         security_conf,
@@ -376,7 +380,7 @@ pub(crate) fn prepare_cluster(
         ..Default::default()
     };
     if let Some(pool) = &pools {
-        cluster.set_txn_endpoint(pool.tikv.clone());
+        cluster.set_txn_endpoint(pool.tikv_workers_endpoint().to_owned());
         test_cloud_server::generate_worker_pools(
             &mut cluster,
             &tikv_worker_nodes,
@@ -443,11 +447,16 @@ pub(crate) fn generate_update_conf_fn<'a>(
     security_conf: &'a SecurityConfig,
     tikv_server_nodes_count: usize,
     tikv_worker_nodes: &'a [u16],
-    pools: Option<&super::WorkerPools>,
+    pools: Option<&WorkerPools>,
     switches: &'a Switches,
     initial_keyspace_count: usize,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
-    let pools = pools.map(|pool| (pool.tikv.clone(), pool.cop.clone()));
+    let pools = pools.map(|pool| {
+        (
+            pool.tikv_workers_endpoint().to_owned(),
+            pool.cop_workers_endpoint().to_owned(),
+        )
+    });
     let cpu_cores = SysQuota::cpu_cores_quota() as u64;
     // It's 512 for 4 cores & 4 nodes.
     let dfs_load_concurrency_per_core =
