@@ -11,7 +11,10 @@ use cloud_server::{
     signal_handler,
 };
 use serde_json::{Map, Value};
-use tikv::config::{TikvConfig, to_flatten_config_info};
+use tikv::{
+    config::{TikvConfig, to_flatten_config_info},
+    server::config::RpcWorkerTasks,
+};
 
 fn main() {
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
@@ -212,6 +215,12 @@ fn main() {
         });
 
     cloud_server::setup::overwrite_config_with_cmd_args(&mut config, &matches);
+
+    config.server.rpc_worker.tasks = RpcWorkerTasks::ALL;
+    config.readpool.unified.keyspace_fairness.enabled = true;
+    config.storage.scheduler_use_tokio = false;
+    config.storage.scheduler_keyspace_fairness.enabled = true;
+
     config.logger_compatible_adjust();
 
     if is_config_check {

@@ -194,6 +194,9 @@ fn main() {
     };
 
     override_from_args(&mut config, &matches);
+
+    config.coprocessor_fairness.enabled = true;
+
     // Convert to absolute path. Get disk capacity depends on this.
     config.data_dir = config::canonicalize_path(&config.data_dir)
         .unwrap_or_else(|e| panic!("failed to canonicalize data dir: {:?}", e));
