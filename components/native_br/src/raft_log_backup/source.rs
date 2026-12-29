@@ -519,55 +519,27 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_listing_merges_partitions_across_pages() {
+    fn test_segment_meta_listing_includes_min_id_across_pages() {
         let archive = Archive::new();
         let dfs = &archive.dfs;
+        let object_root = &archive.object_root;
 
-        // Fill one partition past a page, with interleaved IDs in other
-        // partitions. Most partitions stay empty.
-        let key = dfs.file_key(0, RaftLogSegmentMeta);
-        let partition_prefix = key.rsplit_once('/').unwrap().0;
-        let mut expected = vec![u64::MAX];
-        let mut in_partition = 0;
-        for id in 0.. {
-            let key = dfs.file_key(id, RaftLogSegmentMeta);
-            let belongs = key.starts_with(partition_prefix);
-            if belongs || id < 16 {
-                expected.push(id);
-            }
-            in_partition += u32::from(belongs);
-            if in_partition >= 1_001 {
-                break;
-            }
+        // Leave one ID below the inclusive bound and span two LIST pages.
+        let dir = object_root
+            .join(dfs.get_prefix())
+            .join("raft_log/segment_meta");
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in 0..=1_001 {
+            std::fs::write(object_root.join(dfs.file_key(id, RaftLogSegmentMeta)), []).unwrap();
         }
-        for id in &expected {
-            let path = archive
-                .object_root
-                .join(dfs.file_key(*id, RaftLogSegmentMeta));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, []).unwrap();
-        }
-        expected.sort_unstable();
 
-        dfs.get_runtime().block_on(async {
-            let actual: Vec<_> = dfs
-                .enumerate(RaftLogSegmentMeta, Default::default())
-                .try_collect()
-                .await
-                .unwrap();
-            assert_eq!(actual, expected);
-            let first = expected.len() / 2;
-            let suffix: Vec<_> = dfs
-                .enumerate(
-                    RaftLogSegmentMeta,
-                    EnumerateOptions {
-                        min_id: Some(expected[first]),
-                    },
-                )
-                .try_collect()
-                .await
-                .unwrap();
-            assert_eq!(suffix, expected[first..]);
-        });
+        let ids = dfs
+            .get_runtime()
+            .block_on(
+                dfs.enumerate(RaftLogSegmentMeta, EnumerateOptions { min_id: Some(1) })
+                    .try_collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(ids, (1..=1_001).collect::<Vec<_>>());
     }
 }

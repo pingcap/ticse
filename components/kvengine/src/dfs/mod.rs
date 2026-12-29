@@ -196,11 +196,9 @@ pub trait Dfs: Any + Sync + Send {
 
     /// Lazily enumerates saved files of this type in ascending, unique ID
     /// order. Listing consistency follows the backend; the first error ends
-    /// the stream. The default implementation merges object-store hash
-    /// partitions.
+    /// the stream.
     fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
-        let partitions = (u8::MIN..=u8::MAX).map(move |partition| {
-            let prefix = format!("{}{partition:02x}/", file_type.prefix());
+        let list_prefix = move |prefix: String| {
             // The bare hex ID sorts just before the filename with its extension.
             let cursor = opts
                 .min_id
@@ -218,7 +216,13 @@ pub trait Dfs: Any + Sync + Send {
                 Ok(Some((stream::iter(ids), (next, prefix))))
             })
             .try_flatten()
-        });
+        };
+        let prefix = file_type.prefix();
+        if !file_type.is_partitioned() {
+            return list_prefix(prefix.to_owned()).boxed();
+        }
+        let partitions = (u8::MIN..=u8::MAX)
+            .map(move |partition| list_prefix(format!("{prefix}{partition:02x}/")));
         dedup_ids(try_merge_sorted(partitions, |id| *id)).boxed()
     }
 
@@ -644,8 +648,21 @@ impl FileType {
         }
     }
 
+    // Restore scans low-volume segment metadata in ID order. Hashing it would
+    // require a LIST on every partition even for a single publication.
+    fn is_partitioned(self) -> bool {
+        self != FileType::RaftLogSegmentMeta
+    }
+
     /// Builds an object key within the given DFS namespace.
     fn file_key(self, namespace: &str, file_id: u64) -> String {
+        if !self.is_partitioned() {
+            return format!(
+                "{namespace}/{}{file_id:016x}.{}",
+                self.prefix(),
+                self.suffix()
+            );
+        }
         let partition = fingerprint64(&file_id.to_le_bytes()) as u8;
         format!(
             "{namespace}/{}{partition:02x}/{file_id:016x}.{}",

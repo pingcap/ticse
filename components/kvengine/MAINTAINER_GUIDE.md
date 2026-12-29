@@ -1984,10 +1984,10 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Segment metadata and data objects use the same hash partitions as SSTs to
-  spread object-store traffic. `Dfs::enumerate` owns discovery and returns
-  ascending, unique IDs per `FileType`. Its inclusive ID bound lets consumers
-  skip older objects across hash partitions. Raw listing serves named objects and storage properties.
+- Keep Raft log segment metadata under one prefix. Each Store writes one
+  metadata object per publication, and restore can scan from an inclusive ID
+  without listing every hash partition. Segment data stays partitioned to
+  spread traffic. [Dfs::enumerate](src/dfs/mod.rs) returns sorted, unique IDs.
 - File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
   [critical config check](../../src/config.rs) preserves both membership and
   order across restarts. Changing either would remap existing files.
