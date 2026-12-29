@@ -621,13 +621,13 @@ fn analyzed_query_terms(
     let mut token_stream = analyzer.token_stream(query_text);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
-    let mut has_token = token_stream.advance();
-    while has_token {
+    let mut has_next_token = token_stream.advance();
+    while has_next_token {
         let term = token_stream.token().text.clone();
-        has_token = token_stream.advance();
+        has_next_token = token_stream.advance();
         // A final prefix and an earlier full word are distinct predicates,
         // even when their token text is identical.
-        if (last_as_prefix && !has_token) || seen.insert(term.clone()) {
+        if (last_as_prefix && !has_next_token) || seen.insert(term.clone()) {
             terms.push(term);
         }
     }
