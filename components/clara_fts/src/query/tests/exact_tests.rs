@@ -468,9 +468,9 @@ fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()>
             Ok(_) => panic!("expected multiple native exact field rejection"),
             Err(err) => err,
         };
-    assert!(
-        err.to_string()
-            .contains("exact field for column 101 requires exactly one field")
+    assert_eq!(
+        err.to_string(),
+        "FtsMatchWord on non-text EXACT column 101 requires exactly one field"
     );
 
     let bytes_layout = crate::IndexLayout::new(vec![
@@ -481,6 +481,21 @@ fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()>
             false,
         ),
     ]);
+    let mut fuzzy_bytes = word_info(
+        &base64::encode(b"abc"),
+        vec![field_ref(101, "EXACT_VALUE_V1")],
+        serde_json::json!({"distance": 1}),
+    );
+    fuzzy_bytes.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    let err = match Query::new_with_index_layout(fuzzy_bytes, &one_index_field, &bytes_layout) {
+        Ok(_) => panic!("expected fuzzy matching on an exact bytes field to fail"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.to_string(),
+        "FtsMatchWord on non-text EXACT column 101 requires default word_options"
+    );
+
     let mut invalid_base64 = PlainFtsQueryInfo::default().as_query_info();
     invalid_base64.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     invalid_base64.mut_match_expr().push(exact_match_leaf(

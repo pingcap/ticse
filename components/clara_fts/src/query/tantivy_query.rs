@@ -425,12 +425,15 @@ fn lower_exact_field_match(
     // TiDB pushes down each non-text EXACT equality as a single-field leaf.
     if predicate.fields.len() != 1 {
         bail!(
-            "exact field for column {} requires exactly one field",
+            "FtsMatchWord on non-text EXACT column {} requires exactly one field",
             resolved.index_field.get_col_id()
         );
     }
     if predicate.word_options != FtsWordOptions::default() {
-        bail!("FtsMatchWord options require an EXACT text field");
+        bail!(
+            "FtsMatchWord on non-text EXACT column {} requires default word_options",
+            resolved.index_field.get_col_id()
+        );
     }
     let value = if field_type == crate::PhysicalFieldType::Bytes {
         let encoded = predicate.query.as_str().ok_or_else(|| {
