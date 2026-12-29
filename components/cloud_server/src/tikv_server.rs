@@ -115,6 +115,7 @@ use tokio::runtime::Builder;
 
 use crate::{
     config_reload,
+    ia_cache_ratio::IaKeyspaceCacheConfigs,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -179,6 +180,7 @@ pub struct TikvServer {
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
     pd_client: Arc<dyn PdClient>,
+    keyspace_config: Arc<KeyspaceConfigProvider>,
     system: Option<RaftBatchSystem>,
     router: RaftRouter,
     resolver: resolve::PdStoreAddrResolver,
@@ -216,6 +218,10 @@ struct Servers {
 
 #[cfg(feature = "testexport")]
 impl TikvServer {
+    /// Returns the keyspace configuration shared with rfstore.
+    pub fn keyspace_config(&self) -> &Arc<KeyspaceConfigProvider> {
+        &self.keyspace_config
+    }
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
     }
@@ -404,12 +410,24 @@ impl TikvServer {
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
-        // The one keyspace config provider of this TiKV. Components that read
-        // keyspace config take it from here instead of watching PD themselves.
-        if config.pd.watch_keyspace_config {
-            background_worker.spawn_async_task(
-                Arc::new(KeyspaceConfigProvider::default()).run(pd_client.clone()),
-            );
+        // Raft log backup and IA share one PD watch. Isolated IA queues
+        // need the watch even when it is not explicitly enabled.
+        let keyspace_config = Arc::new(KeyspaceConfigProvider::default());
+        let ia_mgr_with_keyspace_isolation = match raw_engines.kv.ia_ctx() {
+            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {
+                Some(ia_mgr)
+            }
+            _ => None,
+        };
+        if config.pd.watch_keyspace_config || ia_mgr_with_keyspace_isolation.is_some() {
+            background_worker.spawn_async_task(keyspace_config.clone().run(pd_client.clone()));
+            if let Some(ia_mgr) = ia_mgr_with_keyspace_isolation {
+                let configs = Arc::new(IaKeyspaceCacheConfigs::new(keyspace_config.clone()));
+                background_worker.spawn_async_task(configs.clone().run());
+                if let Err(err) = ia_mgr.set_keyspace_cache_configs(configs) {
+                    warn!("set IA keyspace cache configs failed"; "err" => ?err);
+                }
+            }
         }
 
         let resolver =
@@ -488,6 +506,7 @@ impl TikvServer {
 
         info!("created tikv server");
         TikvServer {
+            keyspace_config,
             config,
             reload_context: Arc::new(reload_context),
             cfg_controller: Some(cfg_controller),
@@ -1138,6 +1157,8 @@ impl TikvServer {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
+            self.keyspace_config.clone(),
+            self.region_info_accessor.clone(),
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -1373,6 +1394,7 @@ impl TikvServer {
                 self.config.server.status_thread_pool_size,
                 server_config,
                 self.cfg_controller.take().unwrap(),
+                self.reload_context.clone(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
                 self.raw_engines.kv.clone(),
@@ -1387,7 +1409,6 @@ impl TikvServer {
                     return;
                 }
             };
-            status_server.set_reload_context(self.reload_context.clone());
             // Start the status server.
             if let Err(e) = status_server.start(self.config.server.status_addr.clone()) {
                 error_unknown!(%e; "failed to bind addr for status service");
@@ -1598,6 +1619,7 @@ impl TikvServer {
             });
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
+        kv_opts.set_enable_columnar_gc(conf.kvengine.enable_columnar_gc);
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.enable_columnar_sync_keyspace_metrics =
             conf.kvengine.enable_columnar_sync_keyspace_metrics;

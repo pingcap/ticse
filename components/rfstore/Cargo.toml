@@ -62,6 +62,7 @@ rand = { workspace = true }
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rfengine = { workspace = true }
+rfenginepb = { workspace = true }
 schema = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }

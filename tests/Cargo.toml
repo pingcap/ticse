@@ -215,6 +215,7 @@ file_system = { workspace = true }
 hyper = { workspace = true }
 keys = { workspace = true }
 lazy_static = { workspace = true }
+openssl = { workspace = true }
 panic_hook = { workspace = true }
 profiler = { workspace = true }
 proptest = { workspace = true }

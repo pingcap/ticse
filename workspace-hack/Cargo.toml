@@ -37,7 +37,6 @@ futures-core = { version = "0.3" }
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
 grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
@@ -54,7 +53,7 @@ indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["
 instant = { version = "0.1", default-features = false, features = ["inaccurate", "wasm-bindgen"] }
 itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
+lindera-dictionary = { version = "0.43", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
@@ -76,7 +75,7 @@ rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.11", features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.11", features = ["blocking", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
@@ -135,7 +134,6 @@ futures-core = { version = "0.3" }
 futures-executor = { version = "0.3", features = ["thread-pool"] }
 futures-io = { version = "0.3" }
 futures-sink = { version = "0.3" }
-futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
 grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
@@ -152,7 +150,7 @@ indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["
 instant = { version = "0.1", default-features = false, features = ["inaccurate", "wasm-bindgen"] }
 itertools = { version = "0.10" }
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
-lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
+lindera-dictionary = { version = "0.43", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
@@ -175,7 +173,7 @@ rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-reqwest = { version = "0.11", features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.11", features = ["blocking", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }

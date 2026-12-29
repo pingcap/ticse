@@ -21,6 +21,7 @@ pub mod peer_fsm;
 pub mod peer_storage;
 pub mod peer_worker;
 pub mod preprocess;
+pub mod raft_log_backup;
 pub mod read;
 pub mod read_queue;
 pub mod recover;

@@ -35,6 +35,7 @@ use kvproto::{
 };
 use pd_client::{
     PdClient,
+    keyspace_config::KeyspaceConfigProvider,
     metrics::{
         STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
         store_size_gauge_vec,
@@ -43,6 +44,7 @@ use pd_client::{
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::{
+    RegionInfoAccessor,
     coprocessor::{
         BoxAdminObserver, CoprocessorHost, RegionChangeEvent, RegionChangeReason,
         split_observer::SplitObserver,
@@ -81,6 +83,7 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
+        raft_log_backup::{exporting, policy::BackupPolicy},
         worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
@@ -97,6 +100,8 @@ struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
+    raft_log_export_worker: LazyWorker<exporting::worker::Task>,
+    raft_log_backup_handler: exporting::Handler,
     read_worker: tikv_util::worker::Worker,
     split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
@@ -143,6 +148,14 @@ impl RaftBatchSystem {
         self.router.clone()
     }
 
+    /// Returns the Store's backup request handler while the export worker is
+    /// running.
+    pub fn raft_log_backup_handler(&self) -> Option<exporting::Handler> {
+        self.workers
+            .as_ref()
+            .map(|workers| workers.raft_log_backup_handler.clone())
+    }
+
     // TODO: reduce arguments
     pub fn spawn(
         &mut self,
@@ -161,6 +174,8 @@ impl RaftBatchSystem {
         mut resource_controller: ResourceController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
+        region_info: RegionInfoAccessor,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -256,6 +271,27 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let backup_policy = BackupPolicy::new(keyspace_config);
+        let raft_log_export_runner = exporting::worker::Runner::new(
+            engines.raft.clone(),
+            engines.kv.get_dfs(),
+            pd_client.clone(),
+            meta.get_id(),
+            &cfg.value(),
+            self.router.clone(),
+            backup_policy.clone(),
+            region_info,
+        )?;
+        // The scheduler counts the running flush and one waiting flush.
+        let mut raft_log_export_worker =
+            LazyWorker::new_with_pending_capacity("raft-log-export", 2);
+        raft_log_export_worker.start_with_timer(raft_log_export_runner);
+        let raft_log_backup_handler = exporting::Handler::new(
+            meta.get_id(),
+            self.router.clone(),
+            exporting::Scheduler::new(raft_log_export_worker.scheduler()),
+        );
+
         let split_check_worker = Builder::new("split-check")
             .thread_count(1)
             .pending_capacity(SPLIT_CHECK_PENDING_CAPACITY)
@@ -272,6 +308,8 @@ impl RaftBatchSystem {
             pd_worker,
             gc_worker,
             schema_worker,
+            raft_log_export_worker,
+            raft_log_backup_handler,
             read_worker,
             split_check_worker,
             disk_check_dispatch_worker,
@@ -295,6 +333,7 @@ impl RaftBatchSystem {
             schema_scheduler,
             split_check_scheduler,
             read_scheduler,
+            backup_policy,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -544,15 +583,15 @@ impl RaftBatchSystem {
     }
 
     pub fn shutdown(&mut self) {
-        if self.workers.is_none() {
+        let Some(mut workers) = self.workers.take() else {
             return;
-        }
+        };
+        workers.raft_log_export_worker.stop_worker();
         self.router.send_store(StoreMsg::Stop);
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
         self.apply_pool.as_ref().unwrap().shutdown();
-        let mut workers = self.workers.take().unwrap();
         workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
@@ -769,11 +808,8 @@ impl RaftBatchSystem {
             // Sample their physical total, without the store capacity limit.
             match disk::get_disks_stats(mgr.main_store_paths()) {
                 Ok((total, available)) => {
-                    if let Err(err) = mgr.notify_total_data_size(
-                        kv_store_usage_stats.ia.data_size,
-                        total,
-                        available,
-                    ) {
+                    if let Err(err) = mgr.notify_data_sizes(&kv_store_usage_stats, total, available)
+                    {
                         warn!("refresh IA disk cache capacity failed"; "err" => ?err);
                     }
                 }
@@ -1236,6 +1272,7 @@ pub(crate) struct GlobalContext {
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) backup_policy: BackupPolicy,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1805,6 +1842,12 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
                 self.on_generate_engine_meta_change(cs, cb);
+            }
+            StoreMsg::ColumnarGcFinished(cs, task_id) => {
+                self.ctx
+                    .global
+                    .router
+                    .send(cs.shard_id, PeerMsg::ColumnarGcFinished(cs, task_id));
             }
             StoreMsg::ProposeEngineChangeSet {
                 region_id,
