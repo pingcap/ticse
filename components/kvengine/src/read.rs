@@ -74,7 +74,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
-        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT, TxnFileScanBudget},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -2059,7 +2059,9 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(
+    /// Find the first conflicting lock, scanning the smaller side.
+    #[maybe_async::both]
+    pub async fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
     ) -> table::Result<Option<(Vec<u8>, LockOrSharedLocks)>> {
@@ -2092,6 +2094,7 @@ impl SnapAccessCore {
                     }
                     Ok(None)
                 })
+                .await
                 .expect("failed to read txn file keys for lock conflict check"));
         }
         let mut lock_iter =
@@ -2100,6 +2103,7 @@ impl SnapAccessCore {
             .expect("read table iterator");
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+        let mut budget = TxnFileScanBudget::default();
         while lock_iter.valid() {
             if lock_iter.key() >= upper_bound {
                 return Ok(None);
@@ -2113,6 +2117,7 @@ impl SnapAccessCore {
                 return Ok(Some((key, conflict_lock)));
             }
             lock_iter.next().expect("read table iterator");
+            budget.on_entry().await;
         }
         Ok(None)
     }
@@ -2135,6 +2140,7 @@ impl SnapAccessCore {
             .expect("read table iterator");
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+        let mut budget = TxnFileScanBudget::default();
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
@@ -2157,11 +2163,13 @@ impl SnapAccessCore {
             Self::next_txn_file(write_iter.as_mut())
                 .await
                 .expect("read table iterator");
+            budget.on_entry().await;
         }
-        self.get_txn_file_extra_cf_conflict_write(txn_file)
+        self.get_txn_file_extra_cf_conflict_write(txn_file).await
     }
 
-    fn get_txn_file_extra_cf_conflict_write(
+    #[maybe_async::both]
+    async fn get_txn_file_extra_cf_conflict_write(
         &self,
         txn_file: &TxnFile,
     ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
@@ -2184,7 +2192,10 @@ impl SnapAccessCore {
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
         iter.seek(lower_bound).expect("read table iterator");
+        let mut budget = TxnFileScanBudget::default();
         while iter.valid() {
+            // Include tombstones and side data skipped by the early continues.
+            budget.on_entry().await;
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
