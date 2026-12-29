@@ -1,8 +1,12 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashMap, io::Write};
+use std::{
+    collections::HashMap,
+    io::{BufWriter, Write},
+};
 
+use flate2::{Compression, write::GzEncoder};
 use kvproto::{errorpb, pdpb};
 use lazy_static::lazy_static;
 use prometheus::{proto::MetricType, *};
@@ -95,13 +99,41 @@ pub fn dump(should_simplify: bool) -> String {
 }
 
 pub fn dump_to(w: &mut impl Write, should_simplify: bool) {
+    if let Err(e) = encode_metrics(prometheus::gather(), w, should_simplify) {
+        warn!("prometheus encoding error"; "err" => ?e);
+    }
+}
+
+/// Compress a metrics scrape while batching small text writes to the
+/// compressor.
+pub fn dump_gzip(should_simplify: bool) -> prometheus::Result<Vec<u8>> {
+    encode_gzip(prometheus::gather(), Vec::new(), should_simplify)
+}
+
+const GZIP_BUFFER_SIZE: usize = 64 * 1024;
+
+fn encode_gzip<W: Write>(
+    families: Vec<proto::MetricFamily>,
+    output: W,
+    should_simplify: bool,
+) -> prometheus::Result<W> {
+    let mut encoder = GzEncoder::new(output, Compression::default());
+    {
+        let mut writer = BufWriter::with_capacity(GZIP_BUFFER_SIZE, &mut encoder);
+        encode_metrics(families, &mut writer, should_simplify)?;
+        writer.flush()?;
+    }
+    Ok(encoder.finish()?)
+}
+
+fn encode_metrics(
+    metric_families: Vec<proto::MetricFamily>,
+    w: &mut impl Write,
+    should_simplify: bool,
+) -> prometheus::Result<()> {
     let encoder = TextEncoder::new();
-    let metric_families = prometheus::gather();
     if !should_simplify {
-        if let Err(e) = encoder.encode(&metric_families, w) {
-            warn!("prometheus encoding error"; "err" => ?e);
-        }
-        return;
+        return encoder.encode(&metric_families, w);
     }
 
     // filter out mertics that has no sample values
@@ -116,11 +148,10 @@ pub fn dump_to(w: &mut impl Write, should_simplify: bool) {
         }
         if !metrics.is_empty() {
             mf.set_metric(metrics.into());
-            if let Err(e) = encoder.encode(&[mf], w) {
-                warn!("prometheus encoding error"; "err" => ?e);
-            }
+            encoder.encode(&[mf], w)?;
         }
     }
+    Ok(())
 }
 
 lazy_static! {
@@ -236,6 +267,50 @@ mod tests {
     use prometheus::*;
 
     use super::*;
+
+    #[test]
+    fn test_gzip_metrics_preserve_large_scrapes() {
+        use std::io::Read;
+
+        use flate2::read::GzDecoder;
+
+        let registry = Registry::new();
+        let counters = IntCounterVec::new(Opts::new("events", "events"), &["kind"]).unwrap();
+        counters.with_label_values(&["empty"]);
+        counters.with_label_values(&["active"]).inc();
+        registry.register(Box::new(counters)).unwrap();
+        let histograms =
+            HistogramVec::new(HistogramOpts::new("duration", "duration"), &["kind"]).unwrap();
+        histograms.with_label_values(&["empty"]);
+        histograms.with_label_values(&["active"]).observe(1.0);
+        registry.register(Box::new(histograms)).unwrap();
+        let gauges = IntGaugeVec::new(Opts::new("size", "size"), &["id"]).unwrap();
+        for id in 0..5000 {
+            gauges.with_label_values(&[&id.to_string()]).set(id);
+        }
+        registry.register(Box::new(gauges)).unwrap();
+
+        for simplify in [false, true] {
+            let mut plain = Vec::new();
+            encode_metrics(registry.gather(), &mut plain, simplify).unwrap();
+            assert!(plain.len() > GZIP_BUFFER_SIZE);
+            let compressed = encode_gzip(registry.gather(), Vec::new(), simplify).unwrap();
+            let mut decoded = String::new();
+            GzDecoder::new(&compressed[..])
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded.as_bytes(), plain);
+            assert_eq!(decoded.contains("events{kind=\"empty\"}"), !simplify);
+            assert_eq!(
+                decoded.contains("duration_count{kind=\"empty\"}"),
+                !simplify
+            );
+            assert!(decoded.contains("events{kind=\"active\"} 1"));
+            assert!(decoded.contains("duration_count{kind=\"active\"} 1"));
+            assert!(decoded.contains("size{id=\"0\"} 0"));
+            assert!(encode_metrics(registry.gather(), &mut &mut [][..], simplify).is_err());
+        }
+    }
 
     #[test]
     fn test_dump_metrics() {

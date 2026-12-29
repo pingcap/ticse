@@ -33,7 +33,6 @@ use encryption_conf_change::{
     OwnerCheckMode, StartRolloutJobRequest,
 };
 use file_system::IoType;
-use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
     self, Body, Method, Request, Response, Server, StatusCode,
@@ -103,7 +102,7 @@ use tikv_util::{
     init_task_local_sync,
     logger::get_string_by_level,
     memory::MemoryLimiterGuard,
-    metrics::{dump, dump_to},
+    metrics::{dump, dump_gzip},
     shutdown_runtimes,
     store::find_peer,
     sys::{
@@ -4642,9 +4641,16 @@ impl StatusServer {
         ctx.kvengine.gather_compaction_demand_metrics();
         let metrics = if gz_encoding {
             // gzip can reduce the body size to less than 1/10.
-            let mut encoder = GzEncoder::new(vec![], Compression::default());
-            dump_to(&mut encoder, should_simplify);
-            encoder.finish().unwrap()
+            match dump_gzip(should_simplify) {
+                Ok(metrics) => metrics,
+                Err(e) => {
+                    warn!("gzip metrics export failed"; "err" => ?e);
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Metrics export failed",
+                    ));
+                }
+            }
         } else {
             dump(should_simplify).into_bytes()
         };
