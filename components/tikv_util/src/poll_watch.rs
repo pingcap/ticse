@@ -87,22 +87,22 @@ impl Work {
 /// A poll that takes longer counts as slow.
 const SLOW_POLL: Duration = Duration::from_millis(1);
 
-/// The CPU clock is read for every read poll, as these are few and long, and
-/// for one of this many other polls. A reading needs a system call, unlike
-/// that of the wall clock.
-const CPU_CLOCK_INTERVAL: u32 = 8;
+/// Every read poll is measured, as these are few and long, and one of this many
+/// other polls. Many of those take a few microseconds only, and two clocks and
+/// a histogram would add several percent to them.
+const SAMPLE_INTERVAL: u32 = 8;
 
 lazy_static! {
     static ref POLL_DURATION: HistogramVec = register_histogram_vec!(
         "tikv_shared_worker_poll_duration_seconds",
-        "How long a task keeps a shared worker before the worker's other tasks run",
+        "How long a task keeps a shared worker before the worker's other tasks run. Has all polls of pool_read and one of 8 of the other types",
         &["type"],
         exponential_buckets(0.000004, 4.0, 10).unwrap() // 4us ~ 1s
     )
     .unwrap();
     static ref SLOW_POLLS: IntCounterVec = register_int_counter_vec!(
         "tikv_shared_worker_slow_poll_total",
-        "Polls above 1 ms on a shared worker, by what took at least half of the time: a call that waits, no_cpu (the thread was ready but did not run), or other (the task's own work). The CPU clock is not read for all polls; the rest are unmeasured",
+        "Polls above 1 ms on a shared worker, by what took at least half of the time: a call that waits, no_cpu (the thread was ready but did not run), or other (the task's own work). One of 8 polls is measured and counts for 8, except that pool_read has all",
         &["type", "cause"]
     )
     .unwrap();
@@ -176,7 +176,7 @@ impl Stopwatch {
     }
 }
 
-/// Measures every poll of a task that shares its thread.
+/// Measures the polls of a task that shares its thread.
 pub fn watch<F: Future>(work: Work, future: F) -> Watched<F> {
     Watched {
         work,
@@ -204,35 +204,38 @@ impl<F: Future> Future for Watched<F> {
             blocked: Duration::ZERO,
             blocked_total: Duration::ZERO,
         }));
-        let polls = POLLS.get();
-        POLLS.set(polls.wrapping_add(1));
-        let cpu = (*this.work == Work::Read || polls.is_multiple_of(CPU_CLOCK_INTERVAL))
-            .then(ThreadTime::now);
-        let start = Instant::now();
         // The guard also restores the outer poll when this one panics.
         let end = Restore(outer);
+        let weight = if *this.work == Work::Read {
+            1
+        } else {
+            let polls = POLLS.get();
+            POLLS.set(polls.wrapping_add(1));
+            if !polls.is_multiple_of(SAMPLE_INTERVAL) {
+                return this.future.poll(cx);
+            }
+            SAMPLE_INTERVAL
+        };
+        let cpu = ThreadTime::now();
+        let start = Instant::now();
         let result = this.future.poll(cx);
         let elapsed = start.elapsed();
         let current = CURRENT.get().unwrap();
         drop(end);
         this.duration.observe(elapsed.as_secs_f64());
-        note_poll(current.work, elapsed.saturating_sub(current.blocked_total));
+        let held = elapsed.saturating_sub(current.blocked_total);
+        note_poll(current.work, held * weight);
         if elapsed >= SLOW_POLL {
             let cause = if current.blocked >= elapsed / 2 {
                 current.cause
-            } else if let Some(cpu) = cpu {
-                let no_cpu = elapsed.saturating_sub(cpu.elapsed() + current.blocked_total);
-                if no_cpu >= elapsed / 2 {
-                    "no_cpu"
-                } else {
-                    "other"
-                }
+            } else if held.saturating_sub(cpu.elapsed()) >= elapsed / 2 {
+                "no_cpu"
             } else {
-                "unmeasured"
+                "other"
             };
             SLOW_POLLS
                 .with_label_values(&[current.work.name(), cause])
-                .inc();
+                .inc_by(weight as u64);
         }
         result
     }
@@ -299,21 +302,26 @@ mod tests {
                 .with_label_values(&["apply"])
                 .get_sample_count()
         };
-        let run = |step: fn()| futures::executor::block_on(watch(Work::Apply, async { step() }));
+        let run = |step: fn()| {
+            POLLS.set(0);
+            futures::executor::block_on(watch(Work::Apply, async { step() }))
+        };
+        // One measured poll stands for this many.
+        let all = SAMPLE_INTERVAL as u64;
 
         run(|| {});
-        assert_eq!((polls(), slow("unmeasured"), slow("disk")), (1, 0, 0));
+        assert_eq!((polls(), slow("no_cpu"), slow("disk")), (1, 0, 0));
         run(|| sleep(SLOW_POLL * 2));
-        assert_eq!((polls(), slow("unmeasured"), slow("disk")), (2, 1, 0));
+        assert_eq!((polls(), slow("no_cpu"), slow("disk")), (2, all, 0));
         run(|| {
             blocking("lock", || {});
             blocking("disk", || sleep(SLOW_POLL * 5));
         });
-        assert_eq!((polls(), slow("unmeasured"), slow("disk")), (3, 1, 1));
+        assert_eq!((polls(), slow("no_cpu"), slow("disk")), (3, all, all));
         assert_eq!(slow("lock"), 0);
         // The second poll's 2 ms at least, without the disk's 5 ms.
         let polls = thread_polls().unwrap().load();
-        assert!((2_000_000..5_000_000).contains(&polls[Work::Apply as usize]));
+        assert!((2_000_000..5_000_000).contains(&(polls[Work::Apply as usize] / all)));
 
         run(|| {
             sleep(SLOW_POLL);
@@ -340,7 +348,7 @@ mod tests {
             while cpu.elapsed() < time {}
         }
         let slow = |work: Work| {
-            ["no_cpu", "other", "unmeasured"]
+            ["no_cpu", "other"]
                 .map(|cause| SLOW_POLLS.with_label_values(&[work.name(), cause]).get())
         };
         let run = |kind, step: fn()| futures::executor::block_on(watch(kind, async { step() }));
@@ -349,20 +357,41 @@ mod tests {
             sleep(SLOW_POLL * 20);
             work(SLOW_POLL);
         });
-        assert_eq!(slow(Work::Read), [1, 0, 0]);
+        assert_eq!(slow(Work::Read), [1, 0]);
         // A busy machine may take the CPU away once.
         for _ in 0..5 {
             run(Work::Read, || work(SLOW_POLL * 2));
         }
-        let [_, other, unmeasured] = slow(Work::Read);
-        assert!(other > 0);
-        assert_eq!(unmeasured, 0);
+        assert!(slow(Work::Read)[1] > 0);
+    }
 
-        POLLS.set(0);
-        for _ in 0..CPU_CLOCK_INTERVAL * 2 {
-            run(Work::Command, || sleep(SLOW_POLL));
+    #[test]
+    fn test_one_of_the_short_polls_stands_for_its_neighbours() {
+        let polls = || {
+            POLL_DURATION
+                .with_label_values(&["scheduler_command"])
+                .get_sample_count()
+        };
+        let slow = || {
+            SLOW_POLLS
+                .with_label_values(&["scheduler_command", "no_cpu"])
+                .get()
+        };
+        let time = || thread_polls().unwrap().load()[Work::Command as usize];
+        let run = |step: fn()| futures::executor::block_on(watch(Work::Command, async { step() }));
+        let (polls_before, slow_before, time_before) = (polls(), slow(), time());
+        for i in 0..SAMPLE_INTERVAL * 2 {
+            POLLS.set(i);
+            run(|| {
+                sleep(SLOW_POLL * 2);
+                // Unmeasured polls still know their work and what blocks them.
+                assert_eq!(Stopwatch::start().unwrap().stop().0, Work::Command);
+            });
+            assert!(CURRENT.get().is_none());
         }
-        let unmeasured = CPU_CLOCK_INTERVAL as u64 * 2 - 2;
-        assert_eq!(slow(Work::Command), [2, 0, unmeasured]);
+        assert_eq!(polls() - polls_before, 2);
+        assert_eq!(slow() - slow_before, SAMPLE_INTERVAL as u64 * 2);
+        let slept = SLOW_POLL * 2 * SAMPLE_INTERVAL * 2;
+        assert!(time() - time_before >= slept.as_nanos() as u64);
     }
 }
