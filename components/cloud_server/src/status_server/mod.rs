@@ -683,12 +683,20 @@ impl StatusServer {
                 None => false,
             };
         }
-        // Redact only the response snapshot. The full view includes hidden
-        // settings but must never include credentials or wrapped key material.
+        // Fingerprint the snapshot before either encoder runs so operators can
+        // compare configured values across nodes without reading credentials.
         let mut config = cfg_controller.get_current();
-        config.dfs = config.dfs.redacted_for_logging();
-        if !config.security.master_key.cipher_text.is_empty() {
-            config.security.master_key.cipher_text = "[REDACTED]".to_owned();
+        for value in [
+            &mut config.dfs.s3_key_id,
+            &mut config.dfs.s3_secret_key,
+            &mut config.dfs.azure.connection_string,
+            &mut config.dfs.azure.account_key,
+            &mut config.security.master_key.cipher_text,
+        ] {
+            if !value.is_empty() {
+                let digest = hex::encode(openssl::sha::sha256(value.as_bytes()));
+                *value = format!("[REDACTED:sha256:{digest}]");
+            }
         }
         let encode_res = if full {
             serde_json::to_string(&config)
@@ -5610,6 +5618,7 @@ mod tests {
         service::{make_service_fn, service_fn},
     };
     use protobuf::Message;
+    use tikv::config::{ConfigController, TikvConfig};
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
@@ -6094,10 +6103,16 @@ mod tests {
         assert!(encoded_row_key >= encoded_wrong_end);
     }
 
-    #[tokio::test]
-    async fn test_get_config_redacts_credentials_in_both_views() {
-        use tikv::config::{ConfigController, TikvConfig};
+    async fn get_config_json(controller: &ConfigController, uri: &str) -> serde_json::Value {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let resp = StatusServer::get_config(req, controller).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
 
+    #[tokio::test]
+    async fn test_get_config_fingerprints_credentials_in_both_views() {
         let mut config = TikvConfig::default();
         config.dfs.s3_bucket = "test-bucket".to_owned();
         config.dfs.s3_key_id = "test-s3-id".to_owned();
@@ -6106,23 +6121,56 @@ mod tests {
         config.dfs.azure.account_key = "test-azure-key".to_owned();
         config.security.master_key.cipher_text = "test-wrapped-key".to_owned();
         let controller = ConfigController::new(config.clone());
+        let empty = ConfigController::new(TikvConfig::default());
 
         for uri in ["/config", "/config?full=true"] {
-            let req = Request::get(uri).body(Body::empty()).unwrap();
-            let resp = StatusServer::get_config(req, &controller).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let dfs = &json["dfs"];
-            assert_eq!(dfs["s3-key-id"], "[REDACTED]");
-            assert_eq!(dfs["s3-secret-key"], "[REDACTED]");
-            assert_eq!(dfs["azure"]["connection-string"], "[REDACTED]");
-            assert_eq!(dfs["azure"]["account-key"], "[REDACTED]");
-            assert_eq!(json["security"]["master-key"]["cipher-text"], "[REDACTED]");
-            assert_eq!(dfs["s3-bucket"], "test-bucket");
+            let json = get_config_json(&controller, uri).await;
+            let unset = get_config_json(&empty, uri).await;
+            let serialized = json.to_string();
+            for (path, value) in [
+                ("/dfs/s3-key-id", &config.dfs.s3_key_id),
+                ("/dfs/s3-secret-key", &config.dfs.s3_secret_key),
+                (
+                    "/dfs/azure/connection-string",
+                    &config.dfs.azure.connection_string,
+                ),
+                ("/dfs/azure/account-key", &config.dfs.azure.account_key),
+                (
+                    "/security/master-key/cipher-text",
+                    &config.security.master_key.cipher_text,
+                ),
+            ] {
+                let digest = hex::encode(openssl::sha::sha256(value.as_bytes()));
+                assert_eq!(
+                    json.pointer(path).unwrap(),
+                    &format!("[REDACTED:sha256:{digest}]")
+                );
+                assert_eq!(unset.pointer(path).unwrap(), "");
+                assert!(!serialized.contains(value));
+            }
+            assert_eq!(json["dfs"]["s3-bucket"], "test-bucket");
             assert_eq!(json.get("metric").is_some(), uri.ends_with("full=true"));
         }
         assert_eq!(controller.get_current(), config);
+    }
+
+    #[tokio::test]
+    async fn test_get_config_fingerprints_distinguish_rotated_credentials_across_nodes() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "test-s3-id".to_owned();
+        config.dfs.s3_secret_key = "original-secret".to_owned();
+        let first = ConfigController::new(config.clone());
+        config.dfs.s3_secret_key = "rotated-secret".to_owned();
+        let second = ConfigController::new(config);
+
+        let a = get_config_json(&first, "/config").await;
+        let b = get_config_json(&second, "/config?full=true").await;
+        assert_eq!(
+            a["dfs"]["s3-key-id"],
+            "[REDACTED:sha256:1d016dc17cab4f6409e26c45b9bde210a2f8a94643ebe1a79d451610fa2cafe3]"
+        );
+        assert_eq!(a["dfs"]["s3-key-id"], b["dfs"]["s3-key-id"]);
+        assert_ne!(a["dfs"]["s3-secret-key"], b["dfs"]["s3-secret-key"]);
     }
 
     #[tokio::test]

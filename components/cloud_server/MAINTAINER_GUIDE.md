@@ -1228,9 +1228,10 @@ Endpoints allowed without cert (GET only).
 - /status
 
 Configuration reads.
-- `GET /config` redacts DFS credentials and the wrapped master key on a copy
-  before encoding either view. `full=true` includes hidden settings. The
-  controller retains the original values for reload and persistence.
+- Both `GET /config` views expose SHA-256 fingerprints of nonempty DFS
+  credentials and the wrapped master key for cross-node comparisons. Empty
+  values stay empty. Only the response copy changes, so reload and persistence
+  keep the original values.
 
 ### Request dispatch
 Requests are matched by method and path.
