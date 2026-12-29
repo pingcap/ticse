@@ -90,6 +90,7 @@ const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 const REMOTE_NETWORK_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 const REMOTE_NETWORK_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
+const REMOTE_PERMIT_MAX_FAST_RETRIES: usize = 2;
 const COP_WORKER_FAILSAFE_MAX_ATTEMPTS: usize = 5;
 
 const REMOTE_LOAD_STATE_UNDECIDED: u8 = 0;
@@ -141,7 +142,7 @@ struct RemoteDispatchRetryState {
 
 impl RemoteDispatchRetryState {
     fn take_fast_retry(&mut self, busy: bool) -> bool {
-        if !busy || self.fast_retries >= 2 {
+        if !busy || self.fast_retries >= REMOTE_PERMIT_MAX_FAST_RETRIES {
             return false;
         }
         self.fast_retries += 1;
