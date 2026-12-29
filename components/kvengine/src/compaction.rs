@@ -64,7 +64,7 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF,
     compaction::prefetch::StreamedInputs,
-    compactor::UNREACHABLE_LIMIT,
+    compactor::{LOCAL_FALLBACK_AFTER, UNREACHABLE_LIMIT},
     dfs,
     dfs::FileType,
     engine::{GcStatesCache, WatchedGcState},
@@ -443,6 +443,13 @@ impl CompactionClient {
             .record_unreachable(url, started)
     }
 
+    fn all_remote_unreachable_for(&self, duration: Duration) -> bool {
+        self.remote_compactors
+            .lock()
+            .unwrap()
+            .all_unreachable_for(duration)
+    }
+
     /// Completes once neither the configured URL nor a registration provides
     /// `url`.
     async fn wait_compactor_removed(&self, url: &str) {
@@ -526,7 +533,8 @@ impl CompactionClient {
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
             // Giving up without a local fallback drops the job until the next flush or
             // periodic check. An unreachable worker may come back, so time limits these
-            // retries instead of `bo`.
+            // retries instead of `bo`. The time starts once per job, whatever other errors
+            // it meets in between.
             let mut unreachable_bo = ExponentialBackoff::new(
                 Duration::from_secs(1),
                 Duration::from_secs(10),
@@ -589,15 +597,18 @@ impl CompactionClient {
                         } else {
                             failures += 1;
                         }
-                        let delay = if unreachable && !self.allow_fallback_local {
-                            let since = unreachable_since.get_or_insert(started);
-                            if since.elapsed() < UNREACHABLE_LIMIT {
-                                unreachable_bo.next_delay().ok()
+                        let give_up = unreachable
+                            && if self.allow_fallback_local {
+                                self.all_remote_unreachable_for(LOCAL_FALLBACK_AFTER)
                             } else {
-                                None
-                            }
+                                unreachable_since.get_or_insert(started).elapsed()
+                                    >= UNREACHABLE_LIMIT
+                            };
+                        let delay = if give_up {
+                            None
+                        } else if unreachable && !self.allow_fallback_local {
+                            unreachable_bo.next_delay().ok()
                         } else {
-                            unreachable_since = None;
                             bo.next_delay().ok()
                         };
                         if let Some(delay) = delay {
@@ -664,8 +675,6 @@ impl CompactionClient {
             .unwrap()
             .request_unless_cancelled(req, cancelled, || self.record_remote_contact(remote_url))
             .await??;
-        // The worker was still there after the whole compaction.
-        self.record_remote_contact(remote_url);
         let status = response.status();
         info!("{} got response from remote compactor", tag;
             "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
@@ -10976,14 +10985,18 @@ mod tests {
     }
 
     // Serves `listener`. The first `failures` requests get an internal error, and
-    // the others a change set of shard 42.
-    fn spawn_compactor(listener: tokio::net::TcpListener, failures: usize) {
+    // the others a change set of shard 42. Returns the number of requests.
+    fn spawn_compactor(
+        listener: tokio::net::TcpListener,
+        failures: usize,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
         use hyper::{
             Body, Response, Server,
             service::{make_service_fn, service_fn},
         };
 
-        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = received.clone();
         let server = Server::from_tcp(listener.into_std().unwrap()).unwrap();
         tokio::spawn(server.serve(make_service_fn(move |_| {
             let requests = requests.clone();
@@ -11003,6 +11016,7 @@ mod tests {
                 }))
             }
         })));
+        received
     }
 
     // Runs `test` on a paused clock with a compaction client and a registered
@@ -11066,39 +11080,152 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_compaction_leaves_unreachable_worker_and_evicts_it_later() {
-        with_unreachable_compactor(true, |client, url, listener| async move {
-            // Refuses connections once dropped.
-            let _listener = listener;
-            // Without another worker, the usual retries end in a local compaction.
-            let outage = tokio::time::Instant::now();
-            let (result, elapsed) = timed_compact(&client).await;
-            assert_eq!(
-                result.unwrap().get_fts_update().get_l1_remove_files(),
-                &[123]
-            );
-            assert_between(elapsed, 77, 96);
-            assert_eq!(client.get_remote_compactors(), [url.as_str()]);
+    // Runs jobs one after another until `done`, and returns the start of those
+    // that first tried an unreachable worker.
+    async fn compact_until(
+        client: &CompactionClient,
+        done: impl Fn() -> bool,
+    ) -> Vec<tokio::time::Instant> {
+        let mut delayed = vec![];
+        while !done() {
+            let started = tokio::time::Instant::now();
+            let (result, elapsed) = timed_compact(client).await;
+            assert_eq!(result.unwrap().shard_id, 42);
+            if elapsed >= REMOTE_COMPACTOR_CONNECT_TIMEOUT {
+                // The next attempt used the other worker.
+                assert_between(elapsed, 11, 13);
+                delayed.push(started);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        delayed
+    }
 
-            // With another worker, the next attempt uses it.
+    #[rstest]
+    fn test_only_probes_try_unreachable_worker_while_another_is_available(
+        #[values(1, 8)] parallel_jobs: usize,
+        #[values(false, true)] recovers: bool,
+    ) {
+        with_unreachable_compactor(true, |client, url, listener| async move {
             let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let worker_url = format!("http://{}/compact", worker.local_addr().unwrap());
             assert!(client.add_remote_compactor(worker_url.clone()));
             spawn_compactor(worker, 0);
-            let mut switched = 0;
-            while client.get_remote_compactors().len() > 1 {
-                assert!(outage.elapsed() < UNREACHABLE_LIMIT + Duration::from_secs(30));
+            let run_jobs = async |done: &dyn Fn() -> bool| {
+                let jobs = (0..parallel_jobs).map(|_| compact_until(&client, done));
+                let mut delayed = futures::future::join_all(jobs).await.concat();
+                delayed.sort();
+                delayed
+            };
+
+            let outage = tokio::time::Instant::now();
+            let outage_limit = if recovers {
+                Duration::from_secs(200)
+            } else {
+                UNREACHABLE_LIMIT + Duration::from_secs(60)
+            };
+            let delayed = run_jobs(&|| {
+                client.get_remote_compactors().len() == 1 || outage.elapsed() >= outage_limit
+            })
+            .await;
+            // Jobs that start together before the first failure can all meet the worker.
+            let probes: Vec<_> = delayed
+                .into_iter()
+                .filter(|started| started.duration_since(outage) > Duration::from_secs(10))
+                .collect();
+            for pair in probes.windows(2) {
+                assert_between(pair[1] - pair[0], 30, 45);
+            }
+            if !recovers {
+                assert!(outage.elapsed() >= UNREACHABLE_LIMIT);
+                assert!(probes.len() >= 9, "{:?}", probes);
+                assert_eq!(client.get_remote_compactors(), [worker_url]);
+                return;
+            }
+
+            // After a probe has reached the worker, it gets every second job again.
+            assert!(probes.len() >= 4, "{:?}", probes);
+            assert_eq!(client.get_remote_compactors(), [url, worker_url]);
+            let requests = spawn_compactor(listener, 0);
+            let recovery = tokio::time::Instant::now();
+            run_jobs(&|| requests.load(Ordering::Relaxed) > 0).await;
+            assert_between(recovery.elapsed(), 0, 45);
+            requests.store(0, Ordering::Relaxed);
+            for _ in 0..10 {
+                assert_eq!(timed_compact(&client).await.0.unwrap().shard_id, 42);
+            }
+            assert_eq!(requests.load(Ordering::Relaxed), 5);
+        });
+    }
+
+    #[rstest]
+    #[case::dropped_packets(false, None)]
+    #[case::dropped_packets_until_recovery(false, Some(200))]
+    #[case::no_route(true, None)]
+    fn test_compaction_falls_back_after_one_attempt_in_long_outage(
+        #[case] no_route: bool,
+        #[case] recovers_after_secs: Option<u64>,
+    ) {
+        with_unreachable_compactor(true, |client, url, listener| async move {
+            // One attempt takes 10 s with dropped packets, and no time without a route.
+            let (attempt_secs, first_job_secs) = if no_route {
+                assert!(client.remove_registered_compactor(&url));
+                assert!(client.add_remote_compactor(NO_ROUTE_URL.into()));
+                (0, (17, 35))
+            } else {
+                (10, (77, 96))
+            };
+            let outage = tokio::time::Instant::now();
+            let recovers_after = recovers_after_secs.map(Duration::from_secs);
+            while !client.get_remote_compactors().is_empty()
+                && recovers_after.is_none_or(|limit| outage.elapsed() < limit)
+            {
+                let started = outage.elapsed();
+                let (result, elapsed) = timed_compact(&client).await;
+                assert_eq!(
+                    result.unwrap().get_fts_update().get_l1_remove_files(),
+                    &[123]
+                );
+                if started.is_zero() {
+                    assert_between(elapsed, first_job_secs.0, first_job_secs.1);
+                } else if started >= LOCAL_FALLBACK_AFTER {
+                    assert_between(elapsed, attempt_secs, attempt_secs + 1);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if recovers_after.is_some() {
+                assert_eq!(client.get_remote_compactors(), [url]);
+                spawn_compactor(listener, 0);
+                // Lets the server empty the full accept queue.
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let (result, elapsed) = timed_compact(&client).await;
                 assert_eq!(result.unwrap().shard_id, 42);
-                if elapsed >= REMOTE_COMPACTOR_CONNECT_TIMEOUT {
-                    switched += 1;
-                    assert_between(elapsed, 11, 13);
-                }
+                assert_between(elapsed, 0, 1);
+            } else {
+                assert!(outage.elapsed() >= UNREACHABLE_LIMIT);
+                drop(listener);
             }
-            assert!(outage.elapsed() >= UNREACHABLE_LIMIT);
-            assert!(switched > 1);
-            assert_eq!(client.get_remote_compactors(), [worker_url]);
+        });
+    }
+
+    #[test]
+    fn test_other_errors_do_not_extend_unreachable_limit() {
+        with_unreachable_compactor(false, |client, url, _listener| async move {
+            assert!(client.remove_registered_compactor(&url));
+            assert!(client.set_configured_compactor(NO_ROUTE_URL.into()));
+            let worker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker_url = format!("http://{}/compact", worker.local_addr().unwrap());
+            let requests = spawn_compactor(worker, usize::MAX);
+            // Shortly before the limit, a worker registers and fails three times, which
+            // removes it again.
+            let ((result, elapsed), _) = tokio::join!(timed_compact(&client), async {
+                tokio::time::sleep(Duration::from_secs(380)).await;
+                assert!(client.add_remote_compactor(worker_url));
+            });
+            assert!(matches!(result, Err(FallbackLocalCompactorDisabled)));
+            assert_eq!(requests.load(Ordering::Relaxed), 3);
+            assert_eq!(client.get_remote_compactors(), [NO_ROUTE_URL]);
+            assert_between(elapsed, 420, 441);
         });
     }
 
@@ -11124,6 +11251,8 @@ mod tests {
 
     // Linux has no route for a TCP connect to a multicast address, so every attempt
     // fails at once and only the backoff takes time.
+    const NO_ROUTE_URL: &str = "http://224.0.0.1:1/compact";
+
     #[rstest]
     #[case::fallback_after_usual_retries(true, 17, 35)]
     #[case::no_fallback_until_limit(false, 420, 431)]
@@ -11134,7 +11263,7 @@ mod tests {
     ) {
         with_unreachable_compactor(allow_fallback_local, |client, url, _listener| async move {
             assert!(client.remove_registered_compactor(&url));
-            assert!(client.add_remote_compactor("http://224.0.0.1:1/compact".into()));
+            assert!(client.add_remote_compactor(NO_ROUTE_URL.into()));
             let (result, elapsed) = timed_compact(&client).await;
             assert_eq!(result.is_ok(), allow_fallback_local, "{:?}", result);
             assert_between(elapsed, min_secs, max_secs);

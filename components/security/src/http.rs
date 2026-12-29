@@ -771,7 +771,8 @@ impl HttpClient {
     /// it completes before the request gets a connection, which includes name
     /// resolution and the TLS handshake. A connected request calls
     /// `on_connected` and runs to completion, since the server may already be
-    /// working on it.
+    /// working on it. `on_connected` also runs if the connected request fails
+    /// at once.
     pub async fn request_unless_cancelled<C>(
         &self,
         mut req: hyper::Request<Body>,
@@ -817,7 +818,13 @@ async fn cancel_before_connected<T, C>(
     tokio::select! {
         biased;
         cancellation = cancelled => return Err(cancellation),
-        response = &mut response => return Ok(response),
+        response = &mut response => {
+            // Both can happen in one poll.
+            if is_connected() {
+                on_connected();
+            }
+            return Ok(response);
+        }
         _ = connected => on_connected(),
     }
     Ok(response.await)
@@ -1564,6 +1571,20 @@ mod tests {
             }
         }
         addr
+    }
+
+    #[tokio::test]
+    async fn test_connected_callback_runs_when_request_ends_in_same_poll() {
+        for connects in [false, true] {
+            let connected = std::cell::Cell::new(false);
+            let called = std::cell::Cell::new(false);
+            let response = async { connected.set(connects) };
+            let cancelled = std::future::pending::<()>();
+            cancel_before_connected(response, cancelled, || connected.get(), || called.set(true))
+                .await
+                .unwrap();
+            assert_eq!(called.get(), connects);
+        }
     }
 
     #[tokio::test]

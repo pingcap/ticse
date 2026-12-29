@@ -25,6 +25,14 @@ pub(crate) const UNREACHABLE_LIMIT: Duration = Duration::from_secs(7 * 60);
 /// isolated failures can be `UNREACHABLE_LIMIT` apart.
 const MIN_UNREACHABLE_FAILURES: u32 = 3;
 
+/// While there are other workers, an unreachable one gets one job per interval.
+/// These jobs notice its recovery, or remove it in the end.
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Once no worker has been reachable for this long, a job falls back to a local
+/// compaction after its first failure. About as long as the retries of one job.
+pub(crate) const LOCAL_FALLBACK_AFTER: Duration = Duration::from_secs(90);
+
 /// A remote compaction endpoint selected for a request.
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
 pub struct RemoteCompactor {
@@ -52,6 +60,8 @@ struct Registration {
     unreachable_since: Option<Instant>,
     /// Failed attempts since the last contact.
     failures: u32,
+    /// When the worker may get another job if it is unreachable.
+    next_probe: Instant,
 }
 
 impl Registration {
@@ -63,6 +73,7 @@ impl Registration {
             last_result: now,
             unreachable_since: None,
             failures: 0,
+            next_probe: now,
         }
     }
 }
@@ -212,25 +223,51 @@ impl RemoteCompactors {
         }) {
             return Some(current.clone());
         }
-        let count = self.eligible().count();
-        if count == 0 {
-            return None;
-        }
-        self.index += 1;
-        if self.index >= count {
-            self.index = 0;
-        }
-        self.eligible().nth(self.index).cloned()
+        self.rotate(None)
     }
 
     /// Rotates to an endpoint other than `url`, unless it is the only one.
     pub(crate) fn select_other(&mut self, url: &str) -> Option<RemoteCompactor> {
-        let next = self.select(None)?;
-        if next.remote_url == url {
-            self.select(None)
-        } else {
-            Some(next)
+        self.rotate(Some(url))
+    }
+
+    /// Takes the next endpoint in turn. `avoided` comes last, and unreachable
+    /// workers that are not due for a probe come after the others.
+    fn rotate(&mut self, avoided: Option<&str>) -> Option<RemoteCompactor> {
+        let now = Instant::now();
+        let candidates: Vec<_> = self.eligible().collect();
+        let index = (1..=candidates.len())
+            .map(|step| (self.index + step) % candidates.len())
+            .min_by_key(|&index| {
+                let url = candidates[index].remote_url.as_str();
+                (avoided == Some(url), self.is_held_back(url, now))
+            })?;
+        let next = candidates[index].clone();
+        self.index = index;
+        // Set when handing out the worker, so that parallel jobs share one probe.
+        if let Some(entry) = self.registration(&next.remote_url) {
+            entry.next_probe = now + PROBE_INTERVAL;
         }
+        Some(next)
+    }
+
+    fn is_held_back(&self, url: &str, now: Instant) -> bool {
+        self.registered.iter().any(|entry| {
+            entry.endpoint.remote_url == url
+                && entry.unreachable_since.is_some()
+                && now < entry.next_probe
+        })
+    }
+
+    /// Whether no endpoint is left that was reachable within `duration`. A
+    /// configured endpoint has no unreachable clock and counts as reachable.
+    pub(crate) fn all_unreachable_for(&self, duration: Duration) -> bool {
+        self.configured().is_none()
+            && self.registered.iter().all(|entry| {
+                entry
+                    .unreachable_since
+                    .is_some_and(|since| since.elapsed() >= duration)
+            })
     }
 
     fn eligible(&self) -> impl Iterator<Item = &RemoteCompactor> {
@@ -327,6 +364,42 @@ mod tests {
         // The registration is still there once the address is no longer configured.
         assert!(routes.set_configured(String::new()));
         assert!(routes.is_eligible(URL));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_unreachable_worker_gets_one_job_per_probe_interval() {
+        let healthy = "http://healthy/compact";
+        let mut routes = RemoteCompactors::new(String::new());
+        assert!(routes.register(URL.into()));
+        assert!(routes.register(healthy.into()));
+        let jobs_for_worker = |routes: &mut RemoteCompactors| {
+            (0..10)
+                .filter(|_| routes.select(None).unwrap().remote_url == URL)
+                .count()
+        };
+        assert_eq!(jobs_for_worker(&mut routes), 5);
+
+        assert!(fail_attempt(&mut routes).await);
+        assert_eq!(jobs_for_worker(&mut routes), 0);
+        for _ in 0..3 {
+            advance(PROBE_INTERVAL).await;
+            assert_eq!(jobs_for_worker(&mut routes), 1);
+            assert!(fail_attempt(&mut routes).await);
+        }
+
+        // A contact ends the restriction at once.
+        routes.record_contact(URL);
+        assert_eq!(jobs_for_worker(&mut routes), 5);
+
+        // Without a reachable worker, they take turns as usual.
+        assert!(fail_attempt(&mut routes).await);
+        routes.record_unreachable(healthy, Instant::now());
+        assert_eq!(jobs_for_worker(&mut routes), 5);
+        assert!(!routes.all_unreachable_for(Duration::from_secs(1)));
+        advance(Duration::from_secs(1)).await;
+        assert!(routes.all_unreachable_for(Duration::from_secs(1)));
+        assert!(routes.set_configured("http://configured/compact".into()));
+        assert!(!routes.all_unreachable_for(Duration::from_secs(1)));
     }
 
     #[test]
