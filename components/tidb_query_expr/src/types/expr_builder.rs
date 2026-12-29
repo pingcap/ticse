@@ -24,10 +24,7 @@ use super::{
 /// Static information used to size the first chunk of rows for evaluation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpressionWorkloadHint {
-    /// Number of scalar function calls per row, excluding constants and
-    /// columns.
-    pub function_count: usize,
-    /// Whether a single function can make even one row expensive.
+    /// Whether the expression contains a LIKE or REGEXP function.
     pub has_heavy_function: bool,
 }
 
@@ -138,10 +135,11 @@ impl RpnExpressionBuilder {
             &mut expr_nodes,
             ctx,
             |node| {
-                let mut hint = workload_hint.get();
-                hint.function_count += 1;
-                hint.has_heavy_function |= is_heavy_function(node.get_sig());
-                workload_hint.set(hint);
+                if is_heavy_function(node.get_sig()) {
+                    workload_hint.set(ExpressionWorkloadHint {
+                        has_heavy_function: true,
+                    });
+                }
                 super::super::map_expr_node_to_rpn_func(node)
             },
             max_columns,
@@ -574,7 +572,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_workload_hint_counts_nested_functions_and_remembers_heavy_children() {
+    fn test_workload_hint_detects_nested_like_and_regexp() {
         let int = FieldTypeTp::LongLong;
         let eq = || {
             ExprDefBuilder::scalar_func(ScalarFuncSig::EqInt, int)
@@ -599,7 +597,6 @@ mod tests {
                 2,
             )
             .unwrap();
-            assert_eq!(hint.function_count, 3);
             assert_eq!(hint.has_heavy_function, heavy);
         }
     }
