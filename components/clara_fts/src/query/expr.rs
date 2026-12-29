@@ -772,20 +772,22 @@ mod tests {
 
     #[test]
     fn rejects_invalid_field_metadata() {
-        let field_on_logical_node = with_metadata(
-            boolean(
+        for metadata in [
+            r#"{"version":1,"fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
+            r#"{"version":1,"query":"rust"}"#,
+            r#"{"version":1,"word_options":{"distance":1}}"#,
+        ] {
+            let logical = boolean(
                 tipb::ScalarFuncSig::LogicalAnd,
                 match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
                 match_expr(tipb::ScalarFuncSig::FtsMatchWord, "search", &[BODY_COL_ID]),
-            ),
-            r#"{"version":1,"fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
-        );
-        assert!(
-            parse_match_exprs(&[field_on_logical_node])
-                .unwrap_err()
-                .to_string()
-                .contains("contains leaf-only metadata")
-        );
+            );
+            let err = parse_match_exprs(&[with_metadata(logical, metadata)]).unwrap_err();
+            assert!(
+                err.to_string().contains("contains leaf-only metadata"),
+                "{metadata}: {err}"
+            );
+        }
 
         let empty_fields = with_metadata(
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),

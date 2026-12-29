@@ -1052,6 +1052,14 @@ mod tests {
                 0,
                 Some(2.0),
             ),
+            // A repeated whole token still contributes only once.
+            (
+                "databse databse revov",
+                json!({"operator":"AND","distance":1,"last_as_prefix":true}),
+                vec![0, 2],
+                0,
+                Some(2.0),
+            ),
             (
                 "rec",
                 json!({"last_as_prefix":true}),
@@ -1077,6 +1085,21 @@ mod tests {
             (
                 "reocvery",
                 json!({"distance":2}),
+                vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
+            // Swapping adjacent characters also costs two edits in a prefix.
+            (
+                "reocver",
+                json!({"distance":1,"last_as_prefix":true}),
+                vec![],
+                0,
+                None,
+            ),
+            (
+                "reocver",
+                json!({"distance":2,"last_as_prefix":true}),
                 vec![0, 1, 2, 3],
                 0,
                 Some(1.0),
