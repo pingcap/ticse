@@ -5631,6 +5631,19 @@ mod tests {
     };
     use crate::StatusServer;
 
+    #[test]
+    fn test_decode_json_rejects_nested_raw_values_and_preserves_scalars() {
+        // Exercise serde_json's nested RawValue guard with two small objects.
+        let nested = br#"{"limit":{"$serde_json::private::RawValue":"{\"$serde_json::private::RawValue\":\"42\"}"}}"#;
+        let err = super::decode_json(nested).unwrap_err();
+        assert!(err.is::<serde_json::Error>());
+
+        let changes = super::decode_json(br#"{"limit":42,"enabled":true,"name":"hot"}"#).unwrap();
+        assert_eq!(changes["limit"], "42");
+        assert_eq!(changes["enabled"], "true");
+        assert_eq!(changes["name"], "hot");
+    }
+
     #[tokio::test]
     async fn test_change_set_requests_reject_malformed_protobuf() {
         for body in [b"\x00".as_slice(), b"\x80", b"\x0a\x02\x01"] {
