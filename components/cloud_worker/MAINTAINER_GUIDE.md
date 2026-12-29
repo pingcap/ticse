@@ -216,7 +216,8 @@ IA enablement (conceptual):
 ## Server Surface and Request Dispatch
 
 The worker exposes two servers:
-- An HTTP server (hyper) for most APIs.
+- An HTTP/1.1 server (hyper) for most APIs, over plain TCP or TLS. The shared
+  TLS acceptor advertises only HTTP/1.1, matching the status server.
 - An optional gRPC server for delegate remote coprocessor requests.
 
 Request dispatch is centralized in `server::start`.
