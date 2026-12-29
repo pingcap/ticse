@@ -163,6 +163,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     let lifecycle = WorkerLifecycle::default();
     let _lifecycle_guard = lifecycle.close_on_drop();
     let (mut server, ctx, svc_handles) = start_server(
+        None,
         config,
         config_file_path,
         thread_pool.clone(),
@@ -219,6 +220,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
 // `config_file_path`: optional path to the config file which cloud_worker will
 // periodically reload config from it.
 fn start_server(
+    supplied_dfs: Option<Arc<dyn Dfs>>,
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
@@ -230,6 +232,7 @@ fn start_server(
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
+            supplied_dfs,
             config,
             config_file_path,
             thread_pool,
@@ -243,6 +246,7 @@ fn start_server(
 }
 
 fn start_server_impl(
+    supplied_dfs: Option<Arc<dyn Dfs>>,
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
@@ -262,7 +266,7 @@ fn start_server_impl(
     });
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
-    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
+    let dfs = supplied_dfs.unwrap_or_else(|| kvengine::dfs::new_dfs_from_config(dfs_config));
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
@@ -419,25 +423,11 @@ fn start_server_impl(
     )
     .with_lifecycle(lifecycle.clone());
 
-    // `memory_upper_threshold` represents the total cop-worker memory budget;
-    // subtract block and metadata caches so the residual MemoryLimiter cap
-    // covers request, memory-store, and completed-response bytes.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
     let meta_file_cache_size = config.meta_file_cache_size();
     let ia_enabled = config.is_ia_enabled();
-    // Subtract the cop block cache only when IA is enabled: the coprocessor-
-    // worker's remote DAG reads actually fill it, so the limiter must leave
-    // room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
-    // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
-    // subtracting its 20% would just waste budget and cut memory utilization.
-    let memory_limiter_cap = if ia_enabled {
-        memory_upper_threshold
-            .saturating_sub(cop_block_cache_size)
-            .saturating_sub(meta_file_cache_size)
-    } else {
-        memory_upper_threshold
-    };
+    let memory_limiter_cap = config.memory_limiter_capacity();
     info!(
         "memory limiter cap derived";
         "ia_enabled" => ia_enabled,
@@ -799,6 +789,16 @@ pub struct CloudWorker {
 }
 
 impl CloudWorker {
+    /// Shared admission counter for embedded worker tests.
+    #[cfg(feature = "testexport")]
+    pub fn memory_limiter(&self) -> MemoryLimiter {
+        self.ctx
+            .as_ref()
+            .expect("worker has not started")
+            .memory_limiter
+            .clone()
+    }
+
     pub fn new(
         config: Config,
         config_file_path: Option<PathBuf>,
@@ -848,9 +848,20 @@ impl CloudWorker {
     }
 
     pub fn start(&mut self) {
+        self.start_inner(None);
+    }
+
+    /// Use the in-process cluster filesystem in embedded tests.
+    #[cfg(feature = "testexport")]
+    pub fn start_with_dfs(&mut self, dfs: Arc<dyn Dfs>) {
+        self.start_inner(Some(dfs));
+    }
+
+    fn start_inner(&mut self, supplied_dfs: Option<Arc<dyn Dfs>>) {
         let close_rx = self.close_rx.take().expect("already started");
 
         let (mut server, ctx, svc_handles) = start_server(
+            supplied_dfs,
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
@@ -1399,6 +1410,29 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Request budget after reserving caches populated by IA reads.
+    ///
+    /// `memory_upper_threshold` represents the total cop-worker memory budget;
+    /// subtract block and metadata caches so the residual MemoryLimiter cap
+    /// covers request, memory-store, and completed-response bytes.
+    ///
+    /// Subtract the cop block cache only when IA is enabled: the coprocessor-
+    /// worker's remote DAG reads actually fill it, so the limiter must leave
+    /// room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
+    /// worker analyze/checksum/compaction read fill_cache=false) it stays
+    /// empty; subtracting its 20% would just waste budget and cut memory
+    /// utilization.
+    pub fn memory_limiter_capacity(&self) -> u64 {
+        let threshold = self.memory_upper_threshold.as_memory_size();
+        if self.is_ia_enabled() {
+            threshold
+                .saturating_sub(self.cop_block_cache_size.0)
+                .saturating_sub(self.meta_file_cache_size())
+        } else {
+            threshold
+        }
+    }
+
     pub fn to_backup_config(&self) -> BackupConfig {
         let tolerate_err = usize::from(self.native_br.backup_tolerate_err);
         BackupConfig {
@@ -1699,6 +1733,25 @@ mod tests {
                 !is_compactor_registration_address(addr.parse().unwrap()),
                 "{}",
                 addr
+            );
+        }
+    }
+
+    #[test]
+    fn test_worker_capacity_reserves_both_ia_caches() {
+        let mut config = Config {
+            addr: "127.0.0.1:19000".into(),
+            data_dir: "worker".into(),
+            cop_block_cache_size: ReadableSize::mb(16),
+            ..Default::default()
+        };
+        for (enabled, total, expected) in [(true, 17, 0), (true, 21, 1), (false, 17, 17)] {
+            config.ia.disk_cap = ReadableSize::mb(if enabled { 32 } else { 0 }).into();
+            config.ia.mem_cap = ReadableSize::mb(if enabled { 8 } else { 0 }).into();
+            config.memory_upper_threshold = ReadableSize::mb(total).into();
+            assert_eq!(
+                config.memory_limiter_capacity(),
+                ReadableSize::mb(expected).0
             );
         }
     }

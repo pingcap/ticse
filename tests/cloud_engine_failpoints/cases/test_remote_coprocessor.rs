@@ -2266,6 +2266,38 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
 }
 
 #[test]
+fn test_http_worker_read_recovers_after_admission_window() {
+    let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let limiter = fixture
+        .cluster
+        .tikv_workers()
+        .values()
+        .next()
+        .unwrap()
+        .memory_limiter();
+    let send = || fixture.runtime.block_on(fixture.send(1)).unwrap();
+    let (status, expected) = send();
+    assert_eq!(status, http::StatusCode::OK);
+    let start = std::time::Instant::now();
+    let window = tikv_util::memory::AdmissionWindow::arm(
+        &limiter,
+        start,
+        start + Duration::from_secs(30),
+        0,
+    );
+    assert_eq!(send().0, http::StatusCode::SERVICE_UNAVAILABLE);
+    drop(window);
+    let (status, actual) = send();
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(actual, expected);
+    must_wait(
+        || limiter.used() == 0,
+        5,
+        || "read retained quota".to_owned(),
+    );
+}
+
+#[test]
 fn test_http_worker_memory_exhaustion_releases_loading_state() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::with_execution(

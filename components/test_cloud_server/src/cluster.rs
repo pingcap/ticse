@@ -119,7 +119,10 @@ pub struct ServerCluster {
     keyspace_manager: KeyspaceManager,
     nodes_count: usize,
     tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
+    cop_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
+    cop_workers: HashMap<u16 /* idx */, CloudWorker>,
+    txn_endpoint: Option<String>,
     tikv_api_worker: Option<CloudWorker>,
     schema_manager: Option<CloudWorker>,
     stopped: bool,
@@ -177,7 +180,10 @@ impl ServerCluster {
             keyspace_manager,
             nodes_count,
             tikv_worker_configs: Default::default(),
+            cop_worker_configs: Default::default(),
             tikv_workers: Default::default(),
+            cop_workers: Default::default(),
+            txn_endpoint: None,
             tikv_api_worker: None,
             schema_manager: None,
             stopped: false,
@@ -398,9 +404,7 @@ impl ServerCluster {
         for node_id in nodes {
             self.stop_node(node_id);
         }
-        for (_, worker) in self.tikv_workers.drain() {
-            worker.shutdown();
-        }
+        self.stop_tikv_workers();
         if let Some(worker) = self.tikv_api_worker.take() {
             worker.shutdown();
         }
@@ -1084,26 +1088,26 @@ impl ServerCluster {
     }
 
     pub fn generate_tikv_worker_configs(&mut self, worker_ids: Vec<u16>, opts: TikvWorkerOptions) {
-        let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
-            panic!("no tikv config found");
-        });
+        let configs = self.build_worker_configs(&worker_ids, opts);
+        self.tikv_worker_configs.extend(configs);
+    }
+
+    fn build_worker_configs(
+        &self,
+        worker_ids: &[u16],
+        opts: TikvWorkerOptions,
+    ) -> HashMap<u16, cloud_worker::Config> {
+        let mut configs = HashMap::with_capacity(worker_ids.len());
+        let tikv_config = self.confs.values().next().expect("no tikv config found");
         let pd_endpoints = opts
             .pd_control_endpoints
             .clone()
             .unwrap_or_else(|| self.pd_endpoints().to_vec());
-        let worker_count = worker_ids.len();
         let first_worker_idx = worker_ids[0];
-        let last_worker_idx = worker_ids[worker_count - 1];
-        for idx in worker_ids {
+        for &idx in worker_ids {
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
-
-            let memory_upper_threshold = tikv_worker_memory_upper_threshold(
-                worker_count > 1 && idx == last_worker_idx,
-                opts.kv_target_file_size,
-                opts.cop_block_cache_size,
-            );
 
             // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
             // unhealthy. Reset to normal values for tikv workers.
@@ -1167,7 +1171,7 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
-                memory_upper_threshold,
+                memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
                 ..Default::default()
             };
             if let Some((global, keyspace)) = opts.coprocessor_concurrency_factors {
@@ -1192,12 +1196,18 @@ impl ServerCluster {
                 .merged_engine
                 .block_cache_size = (1024 * 1024).into();
 
-            self.tikv_worker_configs.insert(idx, tikv_worker_conf);
+            configs.insert(idx, tikv_worker_conf);
         }
+        configs
     }
 
     pub fn tikv_worker_configs(&self) -> &HashMap<u16 /* idx */, cloud_worker::Config> {
         &self.tikv_worker_configs
+    }
+
+    /// Cop-only configs for remote DAG reads.
+    pub fn cop_worker_configs(&self) -> &HashMap<u16, cloud_worker::Config> {
+        &self.cop_worker_configs
     }
 
     pub fn start_tikv_workers(&mut self, worker_ids: Vec<u16>, opts: TikvWorkerOptions) {
@@ -1207,17 +1217,42 @@ impl ServerCluster {
     }
 
     pub fn start_tikv_workers_on_existed_configs(&mut self, threads_cnt: usize) {
-        for (&idx, conf) in &self.tikv_worker_configs {
-            let mut worker =
-                CloudWorker::new(conf.clone(), None, threads_cnt, self.get_pure_pd_client());
-            worker.start();
-            let prev = self.tikv_workers.insert(idx, worker);
-            assert!(prev.is_none());
+        let pd = self.get_pure_pd_client();
+        let dfs = self
+            .confs
+            .values()
+            .next()
+            .filter(|config| config.uses_builtin_dfs())
+            .map(|_| self.get_dfs().unwrap());
+        for (configs, workers) in [
+            (&self.tikv_worker_configs, &mut self.tikv_workers),
+            (&self.cop_worker_configs, &mut self.cop_workers),
+        ] {
+            for (&idx, conf) in configs {
+                let mut worker = CloudWorker::new(conf.clone(), None, threads_cnt, pd.clone());
+                if let Some(dfs) = &dfs {
+                    worker.start_with_dfs(dfs.clone());
+                } else {
+                    worker.start();
+                }
+                let prev = workers.insert(idx, worker);
+                assert!(prev.is_none());
+            }
         }
     }
 
+    /// Access embedded workers by stable node ID.
+    pub fn tikv_workers(&self) -> &HashMap<u16, CloudWorker> {
+        &self.tikv_workers
+    }
+
+    /// Embedded cop workers by node ID.
+    pub fn cop_workers(&self) -> &HashMap<u16, CloudWorker> {
+        &self.cop_workers
+    }
+
     pub fn stop_tikv_workers(&mut self) {
-        for (_, child) in self.tikv_workers.drain() {
+        for (_, child) in self.tikv_workers.drain().chain(self.cop_workers.drain()) {
             child.shutdown();
         }
     }
@@ -1240,7 +1275,11 @@ impl ServerCluster {
             io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
-            pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+            pd: self.tikv_worker_configs.values().next().map_or_else(
+                || pd_client::Config::new(self.pd_endpoints().to_vec()),
+                |worker| worker.pd.clone(),
+            ),
+            register: false,
             security: tikv_config.security.clone(),
             dfs,
             data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1250,7 +1289,11 @@ impl ServerCluster {
         };
 
         let mut worker = CloudWorker::new(config, None, 2, self.get_pure_pd_client());
-        worker.start();
+        if self.confs.values().next().unwrap().uses_builtin_dfs() {
+            worker.start_with_dfs(self.get_dfs().unwrap());
+        } else {
+            worker.start();
+        }
         self.tikv_api_worker = Some(worker);
     }
 
@@ -1263,7 +1306,11 @@ impl ServerCluster {
     }
 
     pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
-        for ep in self.tikv_worker_endpoints() {
+        for ep in self
+            .tikv_worker_endpoints()
+            .into_iter()
+            .chain(self.cop_workers.keys().copied().map(tikv_worker_addr))
+        {
             wait_tikv_worker_healthy(ep.clone(), self.security_mgr.clone(), timeout)
                 .await
                 .unwrap_or_else(|err| {
@@ -1304,11 +1351,19 @@ impl ServerCluster {
         self.schema_manager = Some(schema_manager);
     }
 
+    /// Route test uploads through the same listener as TiDB.
+    pub fn set_txn_endpoint(&mut self, addr: String) {
+        self.txn_endpoint = Some(addr);
+    }
+
     pub fn new_txn_client_helper(&self, max_chunk_size: usize) -> Option<Arc<TxnFileHelper>> {
         if self.tikv_workers.is_empty() {
             None
         } else {
-            let endpoints = self.tikv_worker_endpoints();
+            let endpoints = self
+                .txn_endpoint
+                .clone()
+                .map_or_else(|| self.tikv_worker_endpoints(), |addr| vec![addr]);
             let runtime = self.dfs.as_ref().unwrap().get_runtime().handle().clone();
             let helper = TxnFileHelper::new(
                 max_chunk_size,
@@ -1891,6 +1946,39 @@ fn node_status_addr(node_id: u16) -> String {
     format!("127.0.0.1:{}", node_id + 25000)
 }
 
+/// Configure independent TiKV and cop pools. The dedicated API worker owns BR.
+pub fn generate_worker_pools(
+    cluster: &mut ServerCluster,
+    tikv_ids: &[u16],
+    cop_ids: &[u16],
+    mut opts: TikvWorkerOptions,
+) {
+    assert!(!tikv_ids.is_empty(), "TiKV pool needs at least one worker");
+    assert!(!cop_ids.is_empty(), "cop pool needs at least one worker");
+    opts.register = false;
+    opts.backup_interval = Duration::ZERO;
+    opts.packed_backup_schedule_enabled = false;
+    let mut tikv_opts = opts.clone();
+    tikv_opts.disable_ia();
+    let tikv = cluster.build_worker_configs(tikv_ids, tikv_opts);
+    let cop = cluster.build_worker_configs(cop_ids, opts);
+    assert_eq!(tikv.len(), tikv_ids.len());
+    assert_eq!(cop.len(), cop_ids.len());
+    for (&id, config) in &tikv {
+        assert!(!cop.contains_key(&id));
+        assert!(!config.is_ia_enabled());
+    }
+    for (&id, config) in tikv.iter().chain(&cop) {
+        assert!(config.memory_limiter_capacity() > 0);
+        assert!(!config.register);
+        assert!(!config.native_br.packed_backup_schedule_enabled);
+        assert_eq!(config.native_br.backup_interval, ReadableDuration::ZERO);
+        info!("worker preflight"; "id" => id, "addr" => &config.addr, "capacity" => config.memory_limiter_capacity());
+    }
+    cluster.tikv_worker_configs = tikv;
+    cluster.cop_worker_configs = cop;
+}
+
 fn tikv_worker_addr(idx: u16) -> String {
     format!("127.0.0.1:{}", 17000 + idx)
 }
@@ -1906,7 +1994,6 @@ pub struct TikvWorkerOptions {
     /// Override request limits for admission and resource-lifetime tests.
     pub coprocessor_concurrency_factors: Option<(f64, f64)>,
     pub threads_cnt: usize,
-    pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub register: bool,
 
@@ -1943,7 +2030,6 @@ impl Default for TikvWorkerOptions {
             coprocessor_keyspace_metrics: false,
             coprocessor_concurrency_factors: None,
             threads_cnt: 2,
-            kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             register: true,
             ia_segment_store: cloud_worker::IaSegmentStore::Disk,
@@ -1967,25 +2053,6 @@ impl TikvWorkerOptions {
     pub fn disable_ia(&mut self) {
         self.ia_mem_cap = 0;
         self.ia_disk_cap = 0;
-    }
-}
-
-fn tikv_worker_memory_upper_threshold(
-    memory_limited: bool,
-    kv_target_file_size: ReadableSize,
-    cop_block_cache_size: ReadableSize,
-) -> AbsoluteOrPercentSize {
-    if memory_limited {
-        // Keep a small dynamic-memory budget to cover memory-limit handling.
-        // `memory_upper_threshold` is the total worker budget, so it must also
-        // reserve the block cache that cloud_worker subtracts at startup.
-        let dynamic_memory_limit = kv_target_file_size.0.saturating_mul(32);
-        cop_block_cache_size
-            .0
-            .saturating_add(dynamic_memory_limit)
-            .into()
-    } else {
-        AbsoluteOrPercentSize::Percent(20.0)
     }
 }
 
@@ -2592,21 +2659,6 @@ mod tests {
 
         let ok = try_wait(|| true, 1);
         assert!(ok);
-    }
-
-    #[test]
-    fn test_tikv_worker_memory_limit_reserves_block_cache() {
-        let kv_target_file_size = ReadableSize::kb(32);
-        let cop_block_cache_size = ReadableSize::mb(16);
-
-        let total_memory_limit =
-            tikv_worker_memory_upper_threshold(true, kv_target_file_size, cop_block_cache_size)
-                .as_memory_size();
-
-        assert_eq!(
-            total_memory_limit - cop_block_cache_size.0,
-            kv_target_file_size.0 * 32
-        );
     }
 
     #[test]
