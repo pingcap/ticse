@@ -496,8 +496,7 @@ fn prepare_cluster(
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_enabled();
     let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
-    let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
-    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &[]);
     let compact_url = format!("http://{}/compact", pools.tikv_workers_endpoint());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
@@ -590,8 +589,11 @@ fn prepare_cluster(
                 })
         });
     {
-        cluster.set_txn_endpoint(pools.tikv_workers_endpoint().to_owned());
-        let mut opts = TikvWorkerOptions {
+        cluster.set_txn_endpoint(
+            pools.tikv_workers_endpoint().to_owned(),
+            super::TXN_UPLOAD_RETRY_TIMEOUT,
+        );
+        let opts = TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
             // Read every compaction the cluster sends by segment, so the read order
@@ -601,16 +603,8 @@ fn prepare_cluster(
             streaming_min_streamed_input_size: ReadableSize(0),
             ..Default::default()
         };
-        if use_builtin_dfs {
-            opts.disable_ia();
-        }
         let threads = opts.threads_cnt;
-        test_cloud_server::generate_worker_pools(
-            &mut cluster,
-            &tikv_worker_nodes,
-            &cop_worker_nodes,
-            opts,
-        );
+        test_cloud_server::generate_worker_pools(&mut cluster, &tikv_worker_nodes, &[], opts);
         cluster.start_tikv_workers_on_existed_configs(threads);
         cluster.start_tikv_api_worker(
             alloc_node_id(),
@@ -629,7 +623,7 @@ fn prepare_cluster(
             },
         );
     }
-    pools.check_routes(&cluster);
+    pools.check_cluster_routes(&cluster, false);
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();

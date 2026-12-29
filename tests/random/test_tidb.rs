@@ -367,7 +367,10 @@ pub(crate) fn prepare_cluster(
         backup_skip_keyspace_meta: false,
         ..Default::default()
     };
-    cluster.set_txn_endpoint(pools.tikv_workers_endpoint().to_owned());
+    cluster.set_txn_endpoint(
+        pools.tikv_workers_endpoint().to_owned(),
+        super::TXN_UPLOAD_RETRY_TIMEOUT,
+    );
     test_cloud_server::generate_worker_pools(
         &mut cluster,
         &tikv_worker_nodes,
@@ -390,7 +393,7 @@ pub(crate) fn prepare_cluster(
     if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
-    pools.check_routes(&cluster);
+    pools.check_cluster_routes(&cluster, switches.remote_cop_min_block_size > 0);
     block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
     cluster.wait_region_replicated(&[], 3);
 

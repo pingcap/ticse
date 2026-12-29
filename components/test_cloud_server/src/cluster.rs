@@ -122,7 +122,7 @@ pub struct ServerCluster {
     cop_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
     cop_workers: HashMap<u16 /* idx */, CloudWorker>,
-    txn_endpoint: Option<String>,
+    txn_endpoint: Option<(String, Duration)>,
     tikv_api_worker: Option<CloudWorker>,
     schema_manager: Option<CloudWorker>,
     stopped: bool,
@@ -1103,7 +1103,9 @@ impl ServerCluster {
             .pd_control_endpoints
             .clone()
             .unwrap_or_else(|| self.pd_endpoints().to_vec());
-        let first_worker_idx = worker_ids[0];
+        let Some(&first_worker_idx) = worker_ids.first() else {
+            return configs;
+        };
         for &idx in worker_ids {
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
@@ -1275,10 +1277,15 @@ impl ServerCluster {
             io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
-            pd: self.tikv_worker_configs.values().next().map_or_else(
-                || pd_client::Config::new(self.pd_endpoints().to_vec()),
-                |worker| worker.pd.clone(),
-            ),
+            pd: self
+                .tikv_worker_configs
+                .values()
+                .chain(self.cop_worker_configs.values())
+                .next()
+                .map_or_else(
+                    || pd_client::Config::new(self.pd_endpoints().to_vec()),
+                    |worker| worker.pd.clone(),
+                ),
             register: false,
             security: tikv_config.security.clone(),
             dfs,
@@ -1352,26 +1359,29 @@ impl ServerCluster {
     }
 
     /// Route test uploads through the same listener as TiDB.
-    pub fn set_txn_endpoint(&mut self, addr: String) {
-        self.txn_endpoint = Some(addr);
+    pub fn set_txn_endpoint(&mut self, addr: String, retry_timeout: Duration) {
+        self.txn_endpoint = Some((addr, retry_timeout));
     }
 
     pub fn new_txn_client_helper(&self, max_chunk_size: usize) -> Option<Arc<TxnFileHelper>> {
         if self.tikv_workers.is_empty() {
             None
         } else {
-            let endpoints = self
-                .txn_endpoint
-                .clone()
-                .map_or_else(|| self.tikv_worker_endpoints(), |addr| vec![addr]);
+            let endpoints = self.txn_endpoint.as_ref().map_or_else(
+                || self.tikv_worker_endpoints(),
+                |(addr, _)| vec![addr.clone()],
+            );
             let runtime = self.dfs.as_ref().unwrap().get_runtime().handle().clone();
-            let helper = TxnFileHelper::new(
+            let mut helper = TxnFileHelper::new(
                 max_chunk_size,
                 endpoints,
                 self.security_mgr.clone(),
                 runtime,
             )
             .unwrap();
+            if let Some((_, retry_timeout)) = &self.txn_endpoint {
+                helper.set_retry_timeout(*retry_timeout);
+            }
             Some(Arc::new(helper))
         }
     }
@@ -1954,12 +1964,8 @@ pub fn generate_worker_pools(
     mut opts: TikvWorkerOptions,
 ) {
     assert!(
-        !tikv_workers.is_empty(),
-        "TiKV pool needs at least one worker"
-    );
-    assert!(
-        !cop_workers.is_empty(),
-        "cop worker pool needs at least one worker"
+        !tikv_workers.is_empty() || !cop_workers.is_empty(),
+        "at least one worker is required"
     );
     opts.register = false;
     opts.backup_interval = Duration::ZERO;

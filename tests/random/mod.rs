@@ -1066,6 +1066,8 @@ pub(crate) fn test_id() -> String {
     std::env::var("TEST_ID").unwrap_or_default()
 }
 
+// Allow chunk uploads to outlast overlapping worker rejection windows.
+const TXN_UPLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
 const TIKV_WORKERS_COUNT: usize = 2;
 const COP_WORKERS_COUNT: usize = 2;
 

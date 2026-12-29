@@ -155,7 +155,7 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
-    pools.check_routes(&cluster.borrow());
+    pools.check_cluster_routes(&cluster.borrow(), switches.remote_cop_min_block_size > 0);
     let chaos = WorkerChaos::start(&cluster.borrow(), "upgrade");
     // After upgrade.
     let start_time = Instant::now_coarse();
@@ -184,7 +184,11 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
-    pools.check_routes(&cluster.borrow());
+    pools.check_routes(
+        &cluster.borrow(),
+        &tikv_servers.configs(),
+        switches.remote_cop_min_block_size > 0,
+    );
     // After downgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
@@ -207,7 +211,7 @@ fn test_random_upgrade() {
     );
 
     let mut cluster = cluster.into_inner();
-    pools.check_routes(&cluster);
+    pools.check_cluster_routes(&cluster, switches.remote_cop_min_block_size > 0);
 
     // Finish.
     info!("test finished, stopping all workers");
@@ -386,7 +390,11 @@ fn prepare_cluster(
     if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
-    pools.check_routes(&cluster);
+    pools.check_routes(
+        &cluster,
+        &tikv_servers.configs(),
+        switches.remote_cop_min_block_size > 0,
+    );
     cluster.wait_region_replicated(&[], 3);
 
     let pd_control = tc.pd.get_pd_control();

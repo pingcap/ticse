@@ -20,6 +20,7 @@ use std::{
 
 use hyper::http;
 use rand::prelude::*;
+use tikv::config::TikvConfig;
 use tikv_util::info;
 
 use crate::{ServerCluster, tikv_worker_cop_url};
@@ -147,7 +148,8 @@ pub struct WorkerPools {
 }
 
 impl WorkerPools {
-    /// Bind a listener for each ordered list of worker IDs.
+    /// Bind each nonempty pool. A single pool serves both read roles. Only TiKV
+    /// accepts uploads.
     pub fn new(tikv_workers: &[u16], cop_workers: &[u16]) -> Self {
         let addresses = |ids: &[u16]| {
             ids.iter()
@@ -175,24 +177,43 @@ impl WorkerPools {
     }
 
     /// Verify the configured store routes after startup or a version switch.
-    pub fn check_routes(&self, cluster: &ServerCluster) {
+    pub fn check_cluster_routes(&self, cluster: &ServerCluster, remote_cop_enabled: bool) {
+        self.check_routes(cluster, cluster.get_node_configs(), remote_cop_enabled);
+    }
+
+    /// Check the store launch configs owned by the active server harness.
+    pub fn check_routes(
+        &self,
+        cluster: &ServerCluster,
+        stores: &std::collections::HashMap<u16, TikvConfig>,
+        remote_cop_enabled: bool,
+    ) {
         assert_eq!(cluster.tikv_worker_configs().len(), self.tikv_workers_count);
         assert_eq!(cluster.cop_worker_configs().len(), self.cop_workers_count);
-        for config in cluster.get_node_configs().values() {
+        assert!(!stores.is_empty());
+        for config in stores.values() {
+            self.check_store_routes(config, remote_cop_enabled);
+        }
+    }
+
+    fn check_store_routes(&self, config: &TikvConfig, remote_cop_enabled: bool) {
+        assert_eq!(
+            config.dfs.remote_compactor_addr,
+            format!("http://{}/compact", self.tikv_workers)
+        );
+        if remote_cop_enabled {
             assert_eq!(
-                config.dfs.remote_compactor_addr,
-                format!("http://{}/compact", self.tikv_workers)
+                config.kvengine.remote_worker_addr,
+                format!("http://{}/coprocessor", self.tikv_workers),
+                "remote worker route"
             );
-            if !config.kvengine.remote_worker_addr.is_empty() {
-                assert_eq!(
-                    config.kvengine.remote_worker_addr,
-                    format!("http://{}/coprocessor", self.tikv_workers)
-                );
-                assert_eq!(
-                    config.kvengine.remote_coprocessor_addr,
-                    format!("http://{}/coprocessor", self.cop_workers)
-                );
-            }
+            assert_eq!(
+                config.kvengine.remote_coprocessor_addr,
+                format!("http://{}/coprocessor", self.cop_workers)
+            );
+        } else {
+            assert!(config.kvengine.remote_worker_addr.is_empty());
+            assert!(config.kvengine.remote_coprocessor_addr.is_empty());
         }
     }
 
@@ -200,16 +221,30 @@ impl WorkerPools {
         tikv_workers: Vec<http::uri::Authority>,
         cop_workers: Vec<http::uri::Authority>,
     ) -> Self {
-        assert!(!tikv_workers.is_empty(), "empty TiKV pool");
-        assert!(!cop_workers.is_empty(), "empty cop pool");
+        assert!(
+            !tikv_workers.is_empty() || !cop_workers.is_empty(),
+            "at least one worker is required"
+        );
         let tikv_workers_count = tikv_workers.len();
         let cop_workers_count = cop_workers.len();
         let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let tikv_listener = bind();
-        let cop_listener = bind();
+        let tikv_listener = (!tikv_workers.is_empty()).then(bind);
+        let cop_listener = (!cop_workers.is_empty()).then(bind);
         let (shutdown, done) = tokio::sync::oneshot::channel();
-        let tikv_workers_addr = tikv_listener.local_addr().unwrap().to_string();
-        let cop_workers_addr = cop_listener.local_addr().unwrap().to_string();
+        let tikv_workers_addr = tikv_listener
+            .as_ref()
+            .or(cop_listener.as_ref())
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let cop_workers_addr = cop_listener
+            .as_ref()
+            .or(tikv_listener.as_ref())
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
         let server = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -236,7 +271,7 @@ impl WorkerPools {
     }
 
     async fn serve(
-        listener: std::net::TcpListener,
+        listener: Option<std::net::TcpListener>,
         backends: Vec<http::uri::Authority>,
         is_cop_pool: bool,
         mut stopped: tokio::sync::watch::Receiver<bool>,
@@ -247,6 +282,7 @@ impl WorkerPools {
             Body, Client, Request, Response, Server,
             service::{make_service_fn, service_fn},
         };
+        let Some(listener) = listener else { return };
         let backends = Arc::new(backends);
         let cursors = Arc::new([(); 4].map(|_| AtomicUsize::new(0)));
         let attempts = cursors.clone();
@@ -262,7 +298,7 @@ impl WorkerPools {
                     let client = client.clone();
                     let route = match request.uri().path() {
                         "/compact" => Some(0),
-                        "/txn_chunk" => Some(1),
+                        "/txn_chunk" if !is_cop_pool => Some(1),
                         "/coprocessor" => Some(2),
                         "/coprocessor/batch" => Some(3),
                         _ => None,
@@ -347,6 +383,21 @@ mod tests {
     use hyper::http;
 
     #[test]
+    fn test_single_pool_shares_one_listener_for_both_roles() {
+        for (tikv, cop) in [(&[1][..], &[][..]), (&[][..], &[2][..])] {
+            let pools = super::WorkerPools::new(tikv, cop);
+            assert_eq!(pools.tikv_workers_endpoint(), pools.cop_workers_endpoint());
+            let mut config = tikv::config::TikvConfig::default();
+            config.dfs.remote_compactor_addr = format!("http://{}/compact", pools.tikv_workers);
+            pools.check_store_routes(&config, false);
+            config.kvengine.remote_worker_addr =
+                format!("http://{}/coprocessor", pools.tikv_workers);
+            config.kvengine.remote_coprocessor_addr = config.kvengine.remote_worker_addr.clone();
+            pools.check_store_routes(&config, true);
+        }
+    }
+
+    #[test]
     fn test_worker_pools_route_unequal_replica_counts() {
         use std::io::{Read, Write};
         let listeners = (0..4)
@@ -366,6 +417,9 @@ mod tests {
         let upstream = std::thread::spawn(move || {
             for index in [0, 1, 0, 2, 0, 3, 0, 1] {
                 for route in routes {
+                    if index != 0 && route == "/txn_chunk" {
+                        continue;
+                    }
                     let (mut stream, _) = listeners[index].accept().unwrap();
                     let mut buf = [0; 1024];
                     let n = stream.read(&mut buf).unwrap();
@@ -394,7 +448,11 @@ mod tests {
                 for (addr, result) in [(&pools.tikv_workers, "0"), (&pools.cop_workers, expected)] {
                     for route in routes {
                         let response = send(addr, route).await.unwrap().unwrap();
-                        assert_eq!(hyper::body::to_bytes(response).await.unwrap(), result);
+                        if addr == &pools.cop_workers && route == "/txn_chunk" {
+                            assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+                        } else {
+                            assert_eq!(hyper::body::to_bytes(response).await.unwrap(), result);
+                        }
                     }
                 }
             }
@@ -403,29 +461,48 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_forwards_rejection_and_disconnect_once() {
-        use std::io::{Read, Write};
+    #[should_panic(expected = "remote worker route")]
+    fn test_missing_remote_worker_route_after_downgrade() {
+        let pools = super::WorkerPools::new(&[1], &[2]);
+        let mut config = tikv::config::TikvConfig::default();
+        config.dfs.remote_compactor_addr = format!("http://{}/compact", pools.tikv_workers);
+        config.kvengine.remote_coprocessor_addr =
+            format!("http://{}/coprocessor", pools.cop_workers);
+        pools.check_store_routes(&config, true);
+    }
 
-        let backend = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let first = backend();
-        let second = backend();
-        let addr = |listener: &std::net::TcpListener| {
-            listener.local_addr().unwrap().to_string().parse().unwrap()
+    #[tokio::test]
+    async fn test_pool_forwards_rejection_and_disconnect_once() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
         };
+
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr =
+            |listener: &TcpListener| listener.local_addr().unwrap().to_string().parse().unwrap();
         let pools = super::WorkerPools::bind(vec![addr(&first), addr(&second)], vec![addr(&first)]);
-        let upstream = std::thread::spawn(move || {
-            for listener in [&first, &second] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0; 1024];
-                let n = stream.read(&mut buf).unwrap();
-                assert!(buf[..n].starts_with(b"POST /txn_chunk?id=1 "));
-                if listener.local_addr().unwrap() == first.local_addr().unwrap() {
-                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy").unwrap();
+        let upstream = async move {
+            for (index, listener) in [first, second].into_iter().enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream);
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /txn_chunk?id=1 "));
+                if index == 0 {
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    reader.get_mut().write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy").await.unwrap();
                 }
             }
-        });
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
+        };
+        let exchange = async {
             let client = hyper::Client::new();
             let send = || {
                 client.request(
@@ -438,7 +515,11 @@ mod tests {
             assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(hyper::body::to_bytes(response).await.unwrap(), "busy");
             send().await.unwrap_err();
-        });
-        upstream.join().unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(upstream, exchange);
+        })
+        .await
+        .expect("worker pool did not forward both requests in time");
     }
 }
