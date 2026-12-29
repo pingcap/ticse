@@ -49,9 +49,13 @@ impl Replay {
         concurrency: usize,
         runtime: &Runtime,
     ) -> Result<Vec<BackupShard>> {
+        // PreprocessContext requires an RfEngine, but offline replay drops each
+        // Raft write batch without committing it. Opening the engine still writes
+        // the WAL header and EOF marker and sets the file's logical length.
+        // Use a fresh directory on the restore volume for each attempt.
         let raft_dir = tempfile::Builder::new()
             .prefix("raft-group-replay")
-            .tempdir()
+            .tempdir_in(&engine.db_dirs()[0])
             .map_err(|err| Error::Other(Box::new(err)))?;
         let mut config = rfengine::RfEngineConfig::default();
         config.disable_compaction = true;
@@ -245,16 +249,12 @@ impl<I: Iterator> TryFutureIteratorExt for I {}
 
 #[cfg(test)]
 mod tests {
-    use kvengine::{ShardMeta, test_engine::new_test_engine_opt_with_custom_options};
-    use rfenginepb::RegionMeta;
-    use rfstore::store::{
-        initial_change_set, initial_region, raft_log_backup::exporting::new_initial_snapshot,
-    };
+    use kvengine::test_engine::new_test_engine_opt_with_custom_options;
 
     use super::*;
     use crate::{
         error::RaftLogBackupError,
-        raft_log_backup::{stats::tests::backup, testing::metadata::RegionBackup},
+        raft_log_backup::testing::{exporter, region},
     };
 
     #[test]
@@ -264,18 +264,17 @@ mod tests {
         });
         let concurrency = 2;
         let last = 10 + 2 * concurrency as u64;
-        let mut regions: Vec<RegionMeta> = (10..=last)
-            .map(|id| {
-                let region = initial_region(1, id, id);
-                let cs = initial_change_set(id, region.get_region_epoch().version);
-                let snapshot = new_initial_snapshot(&region, &ShardMeta::new(1, &cs.change_set));
-                RegionBackup::new(&region, snapshot).into()
-            })
+        let regions: Vec<_> = (10..=last).map(region).collect();
+        let worker = exporter(engine.get_dfs(), regions.iter().map(|(r, _)| r));
+        let peers = regions
+            .iter()
+            .map(|(r, meta)| worker.seed_with_meta(r, meta, meta.data_sequence, &[]))
             .collect();
+        let mut meta = worker.capture(peers);
+
         // Validation of the second Region fails while the first can still be loading.
-        regions[1].epoch_version += 1;
+        meta.regions[1].epoch_version += 1;
         let rt = Runtime::new().unwrap();
-        let mut meta = backup(regions);
         meta.backup_ts = 30;
         let resolved = rt
             .block_on(ResolvedBackupMeta::resolve(

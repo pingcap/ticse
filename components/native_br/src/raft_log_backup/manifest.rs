@@ -24,11 +24,10 @@ use engine_traits::GetObjectOptions;
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, EnumerateOptions, FileType};
 use rfenginepb::{
-    RaftLogBackupMeta, RaftLogBackupRegionState, RaftLogSegmentBlockRef,
+    InitialSnapshot, RaftLogBackupMeta, RaftLogBackupRegionState,
     RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
 };
 use rfstore::store::raft_log_backup::format::SegmentMeta;
-use tikv_util::warn;
 
 use super::{
     BACKUP_DIR, archive_read_error, keyspace_region_range,
@@ -36,7 +35,7 @@ use super::{
 };
 use crate::error::{Error, RaftLogBackupError::InvalidArchive, Result};
 
-/// Restore inputs with one inline snapshot and verified log coverage per
+/// Restore inputs with one resolved snapshot and verified log coverage per
 /// Region.
 pub(crate) struct ResolvedBackupMeta {
     pub cluster_id: u64,
@@ -57,9 +56,10 @@ impl ResolvedBackupMeta {
         let mut regions = meta.regions.into_vec();
         regions.retain(|region| {
             // An empty end key represents an unbounded range.
-            let within_end =
-                end.is_empty() || (!region.end_key.is_empty() && region.end_key <= end);
-            region.start_key >= start && within_end
+            let within_end = end.is_empty()
+                || (!region.end_key.is_empty()
+                    && region.get_end_key() <= end.as_encoded().as_slice());
+            region.get_start_key() >= start.as_encoded().as_slice() && within_end
         });
         if regions.is_empty() {
             return Err(Error::BackupEmptyForKeyspace(keyspace_id));
@@ -77,8 +77,16 @@ impl ResolvedBackupMeta {
         let data = dfs
             .get_object(key.clone(), key, GetObjectOptions::default())
             .await?;
-        protobuf::parse_from_bytes(&data)
-            .map_err(|err| archive_read_error("manifest".to_owned(), Box::new(err)))
+        let meta: RaftLogBackupMeta = protobuf::parse_from_bytes(&data)
+            .map_err(|err| archive_read_error("manifest".to_owned(), Box::new(err)))?;
+        if meta.version != RaftLogBackupMeta::VERSION {
+            return Err(InvalidArchive(format!(
+                "unsupported raft log backup manifest version {}",
+                meta.version
+            ))
+            .into());
+        }
+        Ok(meta)
     }
 
     /// Resolves each referenced segment once, without downloading log payloads.
@@ -115,43 +123,41 @@ pub fn load_backup_meta(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBacku
         .block_on(ResolvedBackupMeta::read(dfs, backup_name))
 }
 
-/// Groups snapshot references by segment and log blocks by Region ID.
+/// Only Regions whose snapshot has been read can collect log blocks.
 struct ResolutionPlan {
-    regions: HashMap<u64, RegionMeta>,
-    pending_snapshots: BTreeMap<u64, Vec<u64>>,
-    block_refs: HashMap<u64, Vec<BlockRef>>,
+    pending_snapshots: BTreeMap<u64, Vec<RegionMeta>>,
+    loaded: HashMap<u64, LoadedRegion>,
+}
+
+struct LoadedRegion {
+    meta: RegionMeta,
+    snapshot: InitialSnapshot,
+    blocks: Vec<BlockRef>,
 }
 
 impl ResolutionPlan {
     fn new(regions: Vec<RegionMeta>) -> Result<Self> {
-        let mut by_id = HashMap::with_capacity(regions.len());
-        let mut pending_snapshots = BTreeMap::<u64, Vec<u64>>::new();
+        let mut pending_snapshots = BTreeMap::<u64, Vec<RegionMeta>>::new();
+        let loaded = HashMap::with_capacity(regions.len());
         for region in regions {
-            let id = region.region_id;
             let state = region.get_state();
-            Self::validate_state(id, state)?;
-            if let Some(segment) = Self::snapshot_segment(state) {
-                pending_snapshots.entry(segment).or_default().push(id);
-            }
-            if by_id.insert(id, region).is_some() {
-                return Err(InvalidArchive(format!("duplicate Region {id}")).into());
-            }
+            Self::validate_state(region.region_id, state)?;
+            let id = state.get_initial_snapshot().segment_meta_id;
+            pending_snapshots.entry(id).or_default().push(region);
         }
         Ok(Self {
-            regions: by_id,
             pending_snapshots,
-            block_refs: HashMap::new(),
+            loaded,
         })
     }
 
     /// The snapshot and replay target are independently bounded by the export.
     fn validate_state(id: u64, state: &RaftLogBackupRegionState) -> Result<()> {
         let snapshot = state.get_initial_snapshot();
-        if snapshot.data.is_none() {
-            return Err(InvalidArchive(format!(
-                "Region {id} has no initial snapshot data or reference"
-            ))
-            .into());
+        if snapshot.segment_meta_id == 0 {
+            return Err(
+                InvalidArchive(format!("Region {id} has no initial snapshot reference")).into(),
+            );
         }
         let exported = state.exported_index;
         if snapshot.index > exported {
@@ -171,13 +177,6 @@ impl ResolutionPlan {
         Ok(())
     }
 
-    fn snapshot_segment(state: &RaftLogBackupRegionState) -> Option<u64> {
-        let snapshot = state.get_initial_snapshot();
-        snapshot
-            .has_in_segment()
-            .then(|| snapshot.get_in_segment().segment_meta_id)
-    }
-
     fn replay_range(state: &RaftLogBackupRegionState) -> Option<RangeInclusive<u64>> {
         let index = state.get_initial_snapshot().index;
         let target = state.replay_index();
@@ -185,30 +184,37 @@ impl ResolutionPlan {
     }
 
     async fn segment_ids(&self, dfs: &dyn Dfs, upper_bound: u64) -> Result<Vec<u64>> {
-        let tails = self
-            .regions
-            .values()
-            .map(RegionMeta::get_state)
-            .filter(|state| Self::replay_range(state).is_some());
-        // Snapshot-only restores need no listing. An inline snapshot with
-        // a tail has no lower bound, so it takes precedence over references.
-        let Some(min_id) = tails.map(Self::snapshot_segment).min() else {
+        // Check the bound even for snapshot-only restores, which bypass listing.
+        if let Some((&last, _)) = self.pending_snapshots.range(upper_bound..).next() {
+            return Err(InvalidArchive(format!(
+                "snapshot segment {last} is outside manifest upper bound {upper_bound}"
+            ))
+            .into());
+        }
+        // Snapshot-only Regions need just their referenced segments. Each
+        // replay tail starts in the segment carrying its initial snapshot.
+        let first_tail = self.pending_snapshots.iter().find(|(_, regions)| {
+            regions
+                .iter()
+                .any(|region| Self::replay_range(region.get_state()).is_some())
+        });
+        let Some((&first, _)) = first_tail else {
             return Ok(self.pending_snapshots.keys().copied().collect());
         };
-
-        let mut ids = Vec::new();
-        if let Some(first) = min_id {
-            // The listing includes first and all later snapshots.
-            ids.extend(self.pending_snapshots.range(..first).map(|(&id, _)| id));
-        } else {
-            warn!(
-                "scanning raft-log segment metadata from the beginning for an inline snapshot with a tail"
-            );
-        }
-        let mut listing = dfs.enumerate(FileType::RaftLogSegmentMeta, EnumerateOptions { min_id });
+        let mut ids: Vec<_> = self
+            .pending_snapshots
+            .range(..first)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut listing = dfs.enumerate(
+            FileType::RaftLogSegmentMeta,
+            EnumerateOptions {
+                min_id: Some(first),
+            },
+        );
         while let Some(id) = listing.try_next().await? {
-            // DFS yields ascending IDs. Older manifests have no upper bound.
-            if upper_bound != 0 && id >= upper_bound {
+            // DFS yields ascending IDs.
+            if id >= upper_bound {
                 break;
             }
             ids.push(id);
@@ -218,48 +224,52 @@ impl ResolutionPlan {
 
     fn apply_segment(&mut self, segment: SegmentMeta) -> Result<()> {
         let id = segment.segment_meta_id;
-        if let Some(region_ids) = self.pending_snapshots.remove(&id) {
-            for region_id in region_ids {
-                let state = self.regions.get_mut(&region_id).unwrap().mut_state();
+        if let Some(regions) = self.pending_snapshots.remove(&id) {
+            for meta in regions {
+                let reference = meta.get_state().get_initial_snapshot();
                 let snapshot = segment
-                    .resolve_snapshot(state.get_initial_snapshot())
+                    .resolve_snapshot(reference)
                     .map_err(|source| {
                         archive_read_error(format!("initial snapshot in segment {id}"), source)
-                    })?;
-                state.set_initial_snapshot(snapshot.clone());
+                    })?
+                    .clone();
+                let region_id = meta.region_id;
+                let loaded = LoadedRegion {
+                    meta,
+                    snapshot,
+                    blocks: Vec::new(),
+                };
+                if self.loaded.insert(region_id, loaded).is_some() {
+                    return Err(InvalidArchive(format!("duplicate Region {region_id}")).into());
+                }
             }
         }
+        // DFS enumeration and buffered reads preserve segment order. Blocks
+        // before a Region's snapshot belong to an older publication.
         for file in segment.metadata.segment_refs.into_vec() {
             for descriptor in file.block_refs.into_vec() {
-                let Some(range) = self.block_range(&descriptor) else {
+                let Some(region) = self.loaded.get_mut(&descriptor.region_id) else {
                     continue;
                 };
-                let region_id = descriptor.region_id;
-                let block_ref =
-                    BlockRef::new(file.segment_id, file.compression_type, descriptor, range)?;
-                self.block_refs
-                    .entry(region_id)
-                    .or_default()
-                    .push(block_ref);
+                let Some(range) = Self::replay_range(region.meta.get_state()) else {
+                    continue;
+                };
+                let start = (*range.start()).max(descriptor.first_index);
+                let end = (*range.end()).min(descriptor.last_index);
+                if start <= end {
+                    region.blocks.push(BlockRef::new(
+                        file.segment_id,
+                        file.compression_type,
+                        descriptor,
+                        start..=end,
+                    )?);
+                }
             }
         }
         Ok(())
     }
 
-    fn block_range(&self, descriptor: &RaftLogSegmentBlockRef) -> Option<RangeInclusive<u64>> {
-        let state = self.regions.get(&descriptor.region_id)?.get_state();
-        // DFS lists IDs in ascending order and buffered reads preserve it.
-        // Each snapshot is resolved before processing blocks in its own segment.
-        if state.get_initial_snapshot().has_in_segment() {
-            return None;
-        }
-        let range = Self::replay_range(state)?;
-        let start = (*range.start()).max(descriptor.first_index);
-        let end = (*range.end()).min(descriptor.last_index);
-        (start <= end).then_some(start..=end)
-    }
-
-    fn finish(mut self) -> Result<Vec<RegionSource>> {
+    fn finish(self) -> Result<Vec<RegionSource>> {
         if !self.pending_snapshots.is_empty() {
             return Err(InvalidArchive(format!(
                 "missing snapshot segments: {:?}",
@@ -267,11 +277,16 @@ impl ResolutionPlan {
             ))
             .into());
         }
-        let mut sources = Vec::with_capacity(self.regions.len());
-        for (id, region) in self.regions {
-            let logs = if let Some(range) = Self::replay_range(region.get_state()) {
+        let mut sources = Vec::with_capacity(self.loaded.len());
+        for LoadedRegion {
+            meta,
+            snapshot,
+            blocks,
+        } in self.loaded.into_values()
+        {
+            let logs = if let Some(range) = Self::replay_range(meta.get_state()) {
                 let logs = ContinuousLogBlocks::of(
-                    self.block_refs.remove(&id).unwrap_or_default(),
+                    blocks,
                     [BlockEntryType::Preprocess, BlockEntryType::Ordinary].into(),
                 )?;
                 logs.ensure_contains(*range.start(), *range.end())?;
@@ -279,7 +294,7 @@ impl ResolutionPlan {
             } else {
                 ContinuousLogBlocks::default()
             };
-            sources.push(RegionSource::new(region, logs));
+            sources.push(RegionSource::new(meta, snapshot, logs));
         }
         // Preserve deterministic admission order for concurrent replay.
         sources.sort_unstable_by_key(|source| source.region_id);

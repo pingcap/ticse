@@ -1860,12 +1860,6 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_raft_log_concurrency_reaches_restore_config() {
-        let cfg: Config = toml::from_str("[native-br]\nrestore-raft-log-concurrency = 7").unwrap();
-        assert_eq!(cfg.to_restore_config().restore_raft_log_concurrency, 7);
-    }
-
-    #[test]
     fn test_cop_topn_max_pushdown_rows_config() {
         assert_eq!(Config::default().cop_topn_max_pushdown_rows, 0);
 

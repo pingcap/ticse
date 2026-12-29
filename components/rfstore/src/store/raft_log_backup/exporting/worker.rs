@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
-use api_version::ApiV2;
 use bytes::Bytes;
 use futures::{channel::oneshot, future::join_all};
 use kvengine::{
@@ -24,19 +23,20 @@ use rfengine::{
 };
 use rfenginepb::{
     FileDependency, InitialSnapshot, RaftLogBackupRegionState, RaftLogBackupStateUpdate,
-    RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
+    RaftLogSegmentMeta, RaftLogSegmentRef,
 };
 use tikv_util::{
-    box_err,
-    codec::bytes::encode_bytes_maybe_empty,
-    error, info,
+    box_err, error, info,
     store::{find_peer, new_peer},
     worker::{Runnable, RunnableWithTimer, Scheduler as WorkerScheduler},
 };
 use trace_event::types::TraceContext;
 
 use super::{
-    super::format::{SegmentMeta, SegmentWriter},
+    super::{
+        format::{SegmentMeta, SegmentWriter},
+        keyspace_region_range,
+    },
     FileDependencyKey, FlushResults, into_region_meta, is_export_enabled, new_initial_snapshot,
 };
 use crate::{
@@ -217,7 +217,7 @@ struct PreparedRegion {
     entries: Vec<Entry>,
     state: RaftLogBackupRegionState,
     /// A snapshot generated for this publication needs an archive position.
-    write_initial_snapshot: bool,
+    new_snapshot: Option<InitialSnapshot>,
 }
 
 /// Encoded publication objects and the coverage they establish.
@@ -230,28 +230,15 @@ struct Publication {
 }
 
 impl Publication {
-    fn add_region(&mut self, mut update: RegionUpdate, write_initial_snapshot: bool) {
-        if write_initial_snapshot {
-            let snapshot = update.state.take_initial_snapshot();
-            update
-                .state
-                .set_initial_snapshot(self.add_initial_snapshot(snapshot));
+    fn add_region(&mut self, mut update: RegionUpdate, new_snapshot: Option<InitialSnapshot>) {
+        if let Some(snapshot) = new_snapshot {
+            let reference = update.state.mut_initial_snapshot();
+            reference.index = snapshot.index;
+            reference.segment_meta_id = self.segment_meta_id;
+            reference.ordinal = self.initial_snapshots.len() as u64;
+            self.initial_snapshots.push(snapshot);
         }
         self.updates.push(update);
-    }
-
-    fn add_initial_snapshot(&mut self, snapshot: InitialSnapshot) -> InitialSnapshot {
-        let mut reference = InitialSnapshot {
-            index: snapshot.index,
-            ..Default::default()
-        };
-        reference.set_in_segment(SnapshotPosition {
-            segment_meta_id: self.segment_meta_id,
-            index: self.initial_snapshots.len() as u64,
-            ..Default::default()
-        });
-        self.initial_snapshots.push(snapshot);
-        reference
     }
 
     /// Returns each new archive state once its progress command is applied.
@@ -384,12 +371,14 @@ impl RunnableWithTimer for Runner {
         let mut regions = Vec::new();
         let mut pending_size = 0_u64;
         for keyspace_id in self.backup_policy.enabled_keyspaces() {
-            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-            let start = encode_bytes_maybe_empty(&start);
-            let end = encode_bytes_maybe_empty(&end);
-            let infos = self
-                .region_info
-                .get_regions_in_range_opt(&start, &end, true, false, 0);
+            let (start, end) = keyspace_region_range(keyspace_id);
+            let infos = self.region_info.get_regions_in_range_opt(
+                start.as_encoded(),
+                end.as_encoded(),
+                true,
+                false,
+                0,
+            );
             // The accessor's asynchronous role updates are sufficient for the
             // estimate. Count only local leaders so followers don't inflate it.
             for info in infos.into_iter().filter(|info| info.is_leader()) {
@@ -479,7 +468,7 @@ impl Runner {
                 keyspace_id,
                 entries,
                 state,
-                write_initial_snapshot,
+                new_snapshot,
             } = prepared;
             if !entries.is_empty() {
                 let writer = writers
@@ -490,7 +479,7 @@ impl Runner {
                     results.insert(requested.id(), Err(error.to_string()));
                     continue;
                 }
-            } else if !write_initial_snapshot {
+            } else if new_snapshot.is_none() {
                 results.insert(region.id, Ok(into_region_meta(state, region)));
                 continue;
             }
@@ -501,7 +490,7 @@ impl Runner {
                     peer_id,
                     state,
                 },
-                write_initial_snapshot,
+                new_snapshot,
             ));
         }
         // Allocate after all captures so this meta ID follows every reused snapshot's
@@ -513,8 +502,8 @@ impl Runner {
             updates: Vec::with_capacity(updates.len()),
             results,
         };
-        for (update, write_initial_snapshot) in updates {
-            publication.add_region(update, write_initial_snapshot);
+        for (update, new_snapshot) in updates {
+            publication.add_region(update, new_snapshot);
         }
         for (keyspace_id, writer) in writers {
             let (data, mut metadata) = writer.finish(keyspace_id);
@@ -695,13 +684,13 @@ impl Runner {
                 ..Default::default()
             }
         };
-        if snapshot_reason.is_some() || !entries.is_empty() {
-            if let Some(reason) = snapshot_reason {
-                state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
-                NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
-                    .with_label_values(&[reason])
-                    .inc();
-            }
+        let new_snapshot = snapshot_reason.map(|reason| {
+            NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
+                .with_label_values(&[reason])
+                .inc();
+            new_initial_snapshot(&region, &meta)
+        });
+        if new_snapshot.is_some() || !entries.is_empty() {
             state.dependency_objects = tail.into_dependencies(state.take_dependency_objects());
             state.exported_index = preprocessed_index;
             state.nop_after_index = preprocessed_index;
@@ -712,7 +701,7 @@ impl Runner {
             keyspace_id: meta.range.keyspace_id,
             entries,
             state,
-            write_initial_snapshot: snapshot_reason.is_some(),
+            new_snapshot,
         })
     }
 
@@ -806,14 +795,13 @@ mod tests {
     use protobuf::Message;
     use raftstore::RegionInfo;
     use test_pd_client::TestPdClient;
-    use tikv_util::{config::ReadableSize, worker::Worker};
+    use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::store::{
         initial_region,
         raft_log_backup::{
             format::tests::entry,
-            policy::keyspace_config_for_test,
             testing::{history::History, worker::*},
         },
     };
@@ -837,16 +825,13 @@ mod tests {
         assert!(segment.metadata.segment_refs.is_empty());
         for (ordinal, (id, _, update)) in updates.into_iter().enumerate() {
             let update = update.get_state();
-            assert_eq!(
-                update.get_initial_snapshot().get_in_segment().index,
-                ordinal as u64
-            );
+            assert_eq!(update.get_initial_snapshot().ordinal, ordinal as u64);
             assert_eq!(update.get_initial_snapshot().index, 30);
-            let inline = segment
+            let loaded = segment
                 .resolve_snapshot(update.get_initial_snapshot())
                 .unwrap();
             assert_eq!(
-                crate::store::peer_storage::decode_snap_region(inline.get_snapshot_data())
+                crate::store::peer_storage::decode_snap_region(loaded.get_snapshot_data())
                     .unwrap()
                     .id,
                 id
@@ -902,14 +887,14 @@ mod tests {
         assert_eq!(update.get_state().exported_index, 13);
         let snapshot = update.get_state().get_initial_snapshot();
         assert_eq!(snapshot.index, 10);
-        let id = snapshot.get_in_segment().segment_meta_id;
+        let id = snapshot.segment_meta_id;
         let segment = exporter
             .dfs
             .get_runtime()
             .block_on(SegmentMeta::read(exporter.dfs.as_ref(), id))
             .unwrap();
-        let inline = segment.resolve_snapshot(snapshot).unwrap();
-        let (_, cs) = decode_snap_data(inline.get_snapshot_data()).unwrap();
+        let loaded = segment.resolve_snapshot(snapshot).unwrap();
+        let (_, cs) = decode_snap_data(loaded.get_snapshot_data()).unwrap();
         let tables = cs.get_snapshot().get_table_creates();
         if accepted {
             assert_eq!(cs.sequence, ingest.sequence);
@@ -939,10 +924,7 @@ mod tests {
         assert_eq!(update.previous_revision, 30);
         let snapshot = update.get_state().get_initial_snapshot();
         assert_eq!(snapshot.index, 20);
-        let archive = read_archive(
-            exporter.dfs.as_ref(),
-            snapshot.get_in_segment().segment_meta_id,
-        );
+        let archive = read_archive(exporter.dfs.as_ref(), snapshot.segment_meta_id);
         assert_eq!(archive[&(17, region.id)], history);
     }
 
@@ -1020,10 +1002,7 @@ mod tests {
         assert_eq!(state.exported_index, 13);
         let snapshot = state.get_initial_snapshot();
         assert_eq!(snapshot.index, 12);
-        let archive = read_archive(
-            exporter.dfs.as_ref(),
-            snapshot.get_in_segment().segment_meta_id,
-        );
+        let archive = read_archive(exporter.dfs.as_ref(), snapshot.segment_meta_id);
         assert_eq!(archive[&(17, region.id)], history[2..]);
     }
 
@@ -1106,8 +1085,7 @@ mod tests {
             ])
         );
 
-        // Exporting an existing inline initial snapshot's tail does not archive that
-        // snapshot again.
+        // Extending a tail reuses the published snapshot.
         let metadata = dfs.get_runtime().block_on(read_object(
             dfs.as_ref(),
             segment_meta_id,
@@ -1281,55 +1259,23 @@ mod tests {
 
     pub const SEGMENT_META_ID: u64 = (1_u64 << 62) + 1;
 
-    fn leader(region: &Region) -> RegionInfo {
-        RegionInfo::new(region.clone(), raft::StateRole::Leader, region.peers[0].id)
-    }
-
     fn exporter(regions: Vec<RegionInfo>) -> Exporter {
         exporter_with_config(regions, Config::default())
     }
 
     fn exporter_with_config(regions: Vec<RegionInfo>, config: Config) -> Exporter {
-        let dir = tempfile::tempdir().unwrap();
-        let mut raft_config = rfengine::RfEngineConfig::default();
-        raft_config.disable_compaction = true;
-        let raft = rfengine::RfEngine::open(dir.path(), &raft_config, None, None).unwrap();
         let dfs = Arc::new(InMemFs::new());
         let pd = Arc::new(TestPdClient::new(907, false));
         // Give archive objects deterministic identities above the current TSO.
         pd.set_tso((SEGMENT_META_ID - 1).into());
-        let (peer_tx, peers) = crate::raft_router_peer_channel(32);
-        let (store_tx, _) = tikv_util::mpsc::unbounded();
-        let region_info = RegionInfoAccessor::new_with_regions_for_test(regions);
-        let runner = Runner::new(
-            raft.clone(),
-            dfs.clone(),
-            pd,
-            503,
-            &config,
-            RaftRouter::new(peer_tx, store_tx),
-            BackupPolicy::new(keyspace_config_for_test([17, 29])),
-            region_info.clone(),
-        )
-        .unwrap();
-        let worker = Worker::new("test-raft-log-export");
-        let scheduler = Scheduler::new(worker.start("test-raft-log-export", runner));
-        Exporter {
-            raft,
-            dfs,
-            _dir: dir,
-            scheduler,
-            worker,
-            peers,
-            region_info,
-        }
+        Exporter::new(dfs, pd, 503, &config, regions, [17, 29])
     }
 
     fn region_in_keyspace(region_id: u64, peer_id: u64, keyspace_id: u32) -> Region {
         let mut region = initial_region(503, region_id, peer_id);
-        let (start, end) = api_version::ApiV2::get_keyspace_range_by_id(keyspace_id);
-        region.set_start_key(txn_types::Key::from_raw(&start).into_encoded());
-        region.set_end_key(txn_types::Key::from_raw(&end).into_encoded());
+        let (start, end) = keyspace_region_range(keyspace_id);
+        region.set_start_key(start.into_encoded());
+        region.set_end_key(end.into_encoded());
         region
     }
 

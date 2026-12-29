@@ -27,6 +27,7 @@ use rfenginepb::{
     RegionMeta,
 };
 use rfstore::store::{needs_preprocess, peer_storage::decode_snap_data, raft_log_backup::format};
+use txn_types::Key;
 
 use super::decode_error_source;
 use crate::error::{RaftLogBackupError, Result};
@@ -37,22 +38,25 @@ pub(super) struct RegionSource {
     pub(super) target: u64,
     pub(super) logs: ContinuousLogBlocks,
     epoch_version: u64,
-    start_key: Bytes,
-    end_key: Bytes,
+    start_key: Key,
+    end_key: Key,
     snapshot: InitialSnapshot,
 }
 
 impl RegionSource {
-    pub(super) fn new(mut meta: RegionMeta, logs: ContinuousLogBlocks) -> Self {
-        let mut state = meta.take_state();
+    pub(super) fn new(
+        meta: RegionMeta,
+        snapshot: InitialSnapshot,
+        logs: ContinuousLogBlocks,
+    ) -> Self {
         Self {
             region_id: meta.region_id,
-            target: state.replay_index(),
+            target: meta.get_state().replay_index(),
             logs,
             epoch_version: meta.epoch_version,
-            start_key: meta.start_key,
-            end_key: meta.end_key,
-            snapshot: state.take_initial_snapshot(),
+            start_key: Key::from_encoded(meta.start_key.into()),
+            end_key: Key::from_encoded(meta.end_key.into()),
+            snapshot,
         }
     }
 
@@ -72,8 +76,8 @@ impl RegionSource {
             })?;
         if self.region_id != region.id
             || self.epoch_version != region.get_region_epoch().version
-            || self.start_key != region.get_start_key()
-            || self.end_key != region.get_end_key()
+            || self.start_key.as_encoded() != region.get_start_key()
+            || self.end_key.as_encoded() != region.get_end_key()
         {
             return Err(RaftLogBackupError::InvalidArchive(format!(
                 "region {} has mismatched backup metadata",
@@ -371,158 +375,144 @@ mod tests {
     use kvengine::dfs::{
         EnumerateOptions,
         FileType::{RaftLogSegment, RaftLogSegmentMeta},
+        new_dfs_from_config,
     };
-    use rstest::rstest;
+    use protobuf::Message;
+    use rfstore::store::raft_log_backup::testing::history::History;
+    use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
     use crate::raft_log_backup::{
-        ResolvedBackupMeta,
-        stats::tests::{Archive, backup, initial_snapshot, region_backup, segment},
+        BACKUP_DIR, ResolvedBackupMeta,
+        testing::{exporter, region},
     };
 
-    #[rstest]
-    #[case::snapshot_first(1)]
-    #[case::earlier_snapshot_only_region(3)]
-    fn test_discovery_reads_metadata_once_across_snapshot_and_log_loading(
-        #[case] snapshot_segment: u64,
-    ) {
-        let mut archive = Archive::new();
-        let snapshots = [
-            initial_snapshot(22, 2, 5, &[]),
-            initial_snapshot(11, 2, 5, &[]),
-        ];
-        let mut sizes = Vec::new();
-        for id in 1..=snapshot_segment + 3 {
-            let mut writer = format::SegmentWriter::new(rfengine::CompressionType::Lz4Compression);
-            writer
-                .append(
-                    11,
-                    vec![Entry {
-                        index: 6 + id.saturating_sub(snapshot_segment),
-                        ..Default::default()
-                    }],
-                )
-                .unwrap();
-            let (bytes, mut file) = writer.finish(0);
-            file.segment_id = 100 + id;
-            archive.file(RaftLogSegment, file.segment_id, bytes);
-            let mut metadata = segment(id, &[]);
-            metadata.metadata.segment_refs.push(file);
-            if id == 1 {
-                metadata
-                    .metadata
-                    .initial_snapshots
-                    .push(snapshots[0].clone());
-            }
-            if id == snapshot_segment {
-                metadata
-                    .metadata
-                    .initial_snapshots
-                    .push(snapshots[1].clone());
-            }
-            sizes.push(archive.segment(metadata));
-        }
-        let mut meta = backup([
-            region_backup(11, 5, &[])
-                .replay_to(8)
-                .in_segment(snapshot_segment, u64::from(snapshot_segment == 1)),
-            region_backup(22, 5, &[]).in_segment(1, 0),
-        ]);
-        // A later archive can include this backup's no-op suffix. This replay
-        // ends before the suffix and does not read the later segment data.
-        let state = meta.regions[0].mut_state();
-        state.nop_after_index = 8;
-        state.exported_index = 9;
-        archive.dfs.get_runtime().block_on(async {
-            let resolved = ResolvedBackupMeta::resolve(archive.dfs.as_ref(), meta, 2)
+    #[test]
+    fn test_discovery_reads_metadata_once_across_snapshot_and_log_loading() {
+        let (path, oss, config) = prepare_dfs("raft-group-archive");
+        let object_root = path.path().join("oss").join(&config.s3_bucket);
+        let dfs = new_dfs_from_config(config);
+        let (active, shard) = region(11);
+        let (idle, base) = region(22);
+        let worker = exporter(dfs.clone(), [&active, &idle]);
+
+        // Only the idle Region's snapshot is needed before the first replay tail.
+        let earlier = worker.capture(vec![worker.seed_with_meta(
+            &idle,
+            &base,
+            base.data_sequence,
+            &[],
+        )]);
+        let gap = earlier.segment_meta_id_upper_bound;
+        let rt = dfs.get_runtime();
+        rt.block_on(dfs.create(
+            gap,
+            Bytes::from_static(b"unrelated"),
+            Options::default().with_type(RaftLogSegmentMeta),
+        ))
+        .unwrap();
+
+        // The active Region needs the same segment for its snapshot and tail.
+        let (_, entries) = History::new(dfs.clone(), &active, 6, 5)
+            .put(b"a", b"one", 10..11)
+            .put(b"b", b"two", 12..13)
+            .put(b"c", b"three", 14..15)
+            .into_entries();
+        let mut meta = worker.capture(vec![worker.seed_with_meta(&active, &shard, 8, &entries)]);
+        meta.regions.push(earlier.regions.into_vec().pop().unwrap());
+
+        let read_bytes = |kind, id| oss.read_bytes_stats_for_path(&dfs.file_key(id, kind)) as u64;
+        rt.block_on(async {
+            let data: Vec<_> = dfs
+                .enumerate(RaftLogSegment, Default::default())
+                .try_collect()
                 .await
                 .unwrap();
-            assert_eq!(resolved.sources[0].snapshot, snapshots[1]);
-            assert_eq!(resolved.sources[1].snapshot, snapshots[0]);
-            // Discovery resolves the snapshots without reading any log payload.
-            for id in 1..=snapshot_segment + 3 {
-                assert_eq!(archive.read_bytes(RaftLogSegment, 100 + id), 0);
+            assert_eq!(data.len(), 1);
+            let resolved = ResolvedBackupMeta::resolve(dfs.as_ref(), meta, 2)
+                .await
+                .unwrap();
+            for source in &resolved.sources {
+                source.extract_snapshot(1).unwrap();
             }
-            let mut entries = Vec::new();
-            for region in resolved.sources {
-                for block_ref in region.logs.blocks(6, 8, [BlockEntryType::Ordinary].into()) {
-                    entries.extend(
-                        block_ref
-                            .read_entries(archive.dfs.as_ref(), &block_ref.log_range)
+            assert_eq!(read_bytes(RaftLogSegment, data[0]), 0);
+            let mut actual = Vec::new();
+            for source in resolved.sources {
+                for block in source.logs.blocks(6, 8, [BlockEntryType::Ordinary].into()) {
+                    actual.extend(
+                        block
+                            .read_entries(dfs.as_ref(), &block.log_range)
                             .await
                             .unwrap(),
                     );
                 }
             }
-            assert_eq!(
-                entries.iter().map(|entry| entry.index).collect::<Vec<_>>(),
-                vec![6, 7, 8]
-            );
+            assert_eq!(actual, entries);
+
+            let mut ids = dfs.enumerate(RaftLogSegmentMeta, Default::default());
+            while let Some(id) = ids.try_next().await.unwrap() {
+                let key = dfs.file_key(id, RaftLogSegmentMeta);
+                let expected = if id == gap {
+                    0
+                } else {
+                    object_root.join(key).metadata().unwrap().len()
+                };
+                assert_eq!(read_bytes(RaftLogSegmentMeta, id), expected);
+            }
         });
-        for (id, size) in (1..).zip(sizes) {
-            let expected = if id == 1 || id >= snapshot_segment {
-                size
-            } else {
-                0
-            };
-            assert_eq!(archive.read_bytes(RaftLogSegmentMeta, id), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::tail_excludes_upper_bound(true)]
+    #[case::complete_snapshot_skips_unreferenced_segment(false)]
+    fn test_restore_skips_unneeded_corrupt_metadata(#[case] with_tail: bool) {
+        let (_path, oss, config) = prepare_dfs("raft-group-archive");
+        let dfs = new_dfs_from_config(config);
+        let (region, shard) = region(11);
+        let worker = exporter(dfs.clone(), [&region]);
+        let (_, entries) = History::new(dfs.clone(), &region, 6, 5)
+            .put(b"a", b"value", 10..11)
+            .into_entries();
+        let entries = if with_tail { &entries[..] } else { &[] };
+        let target = shard.data_sequence + entries.len() as u64;
+        let mut meta = worker.capture(vec![
+            worker.seed_with_meta(&region, &shard, target, entries),
+        ]);
+        let corrupt = meta.segment_meta_id_upper_bound;
+        if !with_tail {
+            // Even an object inside the bound is irrelevant for snapshot-only restore.
+            meta.segment_meta_id_upper_bound += 1;
         }
+        let rt = dfs.get_runtime();
+        rt.block_on(dfs.create(
+            corrupt,
+            Bytes::from_static(b"corrupt"),
+            Options::default().with_type(RaftLogSegmentMeta),
+        ))
+        .unwrap();
+        // Exercise the persisted manifest and the default keyspace's empty start key.
+        let key = std::path::Path::new(&dfs.get_prefix())
+            .join(BACKUP_DIR)
+            .join("backup")
+            .display()
+            .to_string();
+        rt.block_on(dfs.put_object(key.clone(), meta.write_to_bytes().unwrap().into(), key))
+            .unwrap();
+        let resolved = rt
+            .block_on(ResolvedBackupMeta::load(dfs.as_ref(), "backup", 0, 2))
+            .unwrap();
+        assert_eq!(resolved.sources[0].logs.range().is_some(), with_tail);
         assert_eq!(
-            archive.read_bytes(RaftLogSegment, 100 + snapshot_segment + 3),
+            oss.read_bytes_stats_for_path(&dfs.file_key(corrupt, RaftLogSegmentMeta)),
             0
         );
     }
 
     #[test]
-    fn test_historical_restore_skips_corrupt_metadata_at_upper_bound() {
-        let mut archive = Archive::new();
-        archive.publish_region_logs(
-            10,
-            11,
-            0,
-            1,
-            vec![Entry {
-                index: 6,
-                ..Default::default()
-            }],
-        );
-        let mut meta = backup([region_backup(1, 5, &[]).replay_to(6)]);
-        meta.segment_meta_id_upper_bound = 12;
-        archive.file(RaftLogSegmentMeta, 12, Bytes::from_static(b"corrupt"));
-
-        archive
-            .dfs
-            .get_runtime()
-            .block_on(ResolvedBackupMeta::resolve(archive.dfs.as_ref(), meta, 2))
-            .unwrap();
-        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 12), 0);
-    }
-
-    #[test]
-    fn test_complete_archived_snapshot_reads_only_its_selected_segment() {
-        let mut archive = Archive::new();
-        let snapshot = initial_snapshot(11, 2, 5, &[]);
-        let mut metadata = segment(1, &[]);
-        metadata.metadata.initial_snapshots.push(snapshot.clone());
-        let size = archive.segment(metadata);
-        archive.segment(segment(2, &[]));
-        let meta = backup([region_backup(11, 5, &[]).in_segment(1, 0)]);
-        let resolved = archive
-            .dfs
-            .get_runtime()
-            .block_on(ResolvedBackupMeta::resolve(archive.dfs.as_ref(), meta, 1))
-            .unwrap();
-        assert!(resolved.sources[0].logs.range().is_none());
-        assert_eq!(resolved.sources[0].snapshot, snapshot);
-        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 1), size);
-        assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 2), 0);
-    }
-
-    #[test]
     fn test_segment_meta_listing_includes_min_id_across_pages() {
-        let archive = Archive::new();
-        let dfs = &archive.dfs;
-        let object_root = &archive.object_root;
+        let (path, _oss, config) = prepare_dfs("raft-group-archive");
+        let object_root = path.path().join("oss").join(&config.s3_bucket);
+        let dfs = new_dfs_from_config(config);
 
         // Leave one ID below the inclusive bound and span two LIST pages.
         let dir = object_root

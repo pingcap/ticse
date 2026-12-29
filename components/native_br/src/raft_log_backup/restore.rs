@@ -20,7 +20,6 @@ use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use kvengine::dfs::Dfs;
 use pd_client::{PdClient, pd_control::PdControl};
-use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 
 use super::ResolvedBackupMeta;
@@ -45,6 +44,7 @@ pub struct RestoreContext {
 }
 
 /// Restores one keyspace from a self-contained raft-log backup meta.
+/// The caller supplies a dedicated working directory for the restore engines.
 ///
 /// The shared restore engine keeps replayed memtables available until native
 /// BR resolves locks and flushes the resulting data.
@@ -52,7 +52,7 @@ pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
-    working_path: Option<PathBuf>,
+    working_path: PathBuf,
     context: RestoreContext,
     runtime: &Runtime,
     reporter: Arc<dyn ReportRestoreStepTrait>,
@@ -64,19 +64,7 @@ pub fn restore_keyspace(
         return Err(Error::RestoreWithDefaultKeyspace);
     }
 
-    let (working_path, _working_guard) = match working_path {
-        Some(path) => {
-            fs::create_dir_all(&path).map_err(|err| Error::Other(Box::new(err)))?;
-            (path, None)
-        }
-        None => {
-            let temp_dir = TempDirBuilder::new()
-                .prefix("raft-log-backup-restore")
-                .tempdir()
-                .map_err(|err| Error::Other(Box::new(err)))?;
-            (temp_dir.path().to_path_buf(), Some(temp_dir))
-        }
-    };
+    fs::create_dir_all(&working_path).map_err(|err| Error::Other(Box::new(err)))?;
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let backup = runtime.block_on(ResolvedBackupMeta::load(
@@ -115,10 +103,9 @@ mod tests {
         test_engine::{new_test_engine_opt_with_custom_options, new_test_lock},
     };
     use rfstore::store::{
-        initial_change_set, initial_region,
-        raft_log_backup::{exporting::new_initial_snapshot, testing::history::History},
+        initial_change_set, initial_region, raft_log_backup::testing::history::History,
     };
-    use tikv_util::codec::bytes::encode_bytes;
+    use txn_types::Key;
 
     use super::*;
     use crate::{
@@ -126,8 +113,7 @@ mod tests {
         lock::LockResolver,
         raft_log_backup::{
             Replay,
-            stats::tests::backup,
-            testing::{archive::Archive, metadata::RegionBackup},
+            testing::{archive::Archive, exporter},
         },
     };
 
@@ -141,18 +127,21 @@ mod tests {
             opts.for_restore = true
         });
         let dfs = engine.get_dfs();
-        let mut archive = Archive::new(dfs.clone());
+        let archive = Archive::new(dfs.clone());
         let primary = b"a-primary";
-        let secondary = b"z-secondary";
+        let secondary = b"s-secondary";
         let split = b"m";
         let mut left = initial_region(1, 1, 1);
-        left.end_key = encode_bytes(split);
+        left.end_key = Key::from_raw(split).into_encoded();
         let mut right = initial_region(1, 2, 2);
         right.start_key = left.end_key.clone();
+        let end = ApiV2::get_keyspace_end_by_id(0);
+        right.end_key = Key::from_raw(&end).into_encoded();
         let mut left_cs = initial_change_set(1, left.get_region_epoch().version).change_set;
         left_cs.mut_snapshot().set_outer_end(split.to_vec());
         let mut right_cs = initial_change_set(2, right.get_region_epoch().version).change_set;
         right_cs.mut_snapshot().set_outer_start(split.to_vec());
+        right_cs.mut_snapshot().set_outer_end(end);
         right_cs.mut_snapshot().set_data_sequence(35);
         right_cs.set_sequence(35);
 
@@ -184,7 +173,13 @@ mod tests {
             .commit(primary, 20)
             .into_entries();
         let target = entries.last().unwrap().index;
-        archive.publish_region_logs(61, 62, 0, left.id, entries);
+        let worker = exporter(dfs.clone(), [&left, &right]);
+        let right_meta = ShardMeta::new(1, &right_cs);
+        let mut meta = worker.capture(vec![
+            worker.seed_with_meta(&left, &left_meta, target, &entries),
+            worker.seed_with_meta(&right, &right_meta, right_meta.data_sequence, &[]),
+        ]);
+
         // Lock resolution can synchronously wait for downloads on the DFS runtime.
         let rt = Runtime::new().unwrap();
         let outputs = compaction.get_compaction().get_table_creates();
@@ -193,12 +188,6 @@ mod tests {
             rt.block_on(dfs.permanently_remove(table.id, kvengine::dfs::Options::default()))
                 .unwrap();
         }
-        let left_snap = new_initial_snapshot(&left, &left_meta);
-        let right_snap = new_initial_snapshot(&right, &ShardMeta::new(1, &right_cs));
-        let mut meta = backup([
-            RegionBackup::new(&left, left_snap).replay_to(target),
-            RegionBackup::new(&right, right_snap),
-        ]);
         let truncate_ts = 30;
         meta.backup_ts = truncate_ts;
         let resolved = rt
@@ -206,7 +195,7 @@ mod tests {
             .unwrap();
         let restored = Replay::run(resolved, engine.engine.clone(), concurrency, &rt).unwrap();
 
-        // The resolver needs encoded Region bounds, including the open end.
+        // The resolver needs the original encoded Region bounds.
         let getter = RegionMetaGetter {
             static_regions: Arc::new(
                 restored

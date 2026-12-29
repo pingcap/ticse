@@ -862,7 +862,7 @@ impl CustomBuilder {
     ) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         let state = update.get_state();
-        assert!(state.get_initial_snapshot().data.is_some());
+        assert_ne!(state.get_initial_snapshot().segment_meta_id, 0);
         assert!(state.exported_index >= state.get_initial_snapshot().index);
         self.buf
             .extend_from_slice(&update.write_to_bytes().unwrap());

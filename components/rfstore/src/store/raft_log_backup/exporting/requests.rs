@@ -385,7 +385,7 @@ mod tests {
             nop_after_index: index,
             ..Default::default()
         };
-        state.set_initial_snapshot(rfenginepb::InitialSnapshot::default());
+        state.set_initial_snapshot(rfenginepb::InitialSnapshotRef::default());
         super::super::into_region_meta(state, region)
     }
 }

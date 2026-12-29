@@ -15,16 +15,12 @@
 //! Backup orchestration and restoration from Raft-group snapshots and committed
 //! logs.
 
-use api_version::ApiV2;
-use bytes::Bytes;
-use txn_types::Key;
+use rfstore::store::raft_log_backup::keyspace_region_range;
 
 mod manifest;
 mod replay;
 mod restore;
 mod source;
-#[cfg(test)]
-mod stats;
 #[cfg(test)]
 mod testing;
 
@@ -35,17 +31,6 @@ pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
 
 pub(crate) const BACKUP_DIR: &str = "raft_log_backup";
-
-/// Returns encoded Region boundaries, preserving PD's unbounded sentinel.
-fn keyspace_region_range(keyspace_id: u32) -> (Bytes, Bytes) {
-    let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-    let encode_bound = |key: &[u8]| {
-        Key::from_raw_maybe_unbounded(key)
-            .map(|key| Bytes::from(key.into_encoded()))
-            .unwrap_or_default()
-    };
-    (encode_bound(&start_key), encode_bound(&end_key))
-}
 
 /// Extracts the errors produced by archive decoders. The full rfstore error
 /// includes peer messages that are not Sync, while these sources are safe to

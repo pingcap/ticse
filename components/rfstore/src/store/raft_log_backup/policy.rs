@@ -69,14 +69,14 @@ fn parse_backup_interval(value: &str) -> Option<Duration> {
     (!interval.is_zero()).then_some(interval)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 pub(crate) use tests::keyspace_config_for_test;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 mod tests {
     use std::sync::Mutex;
 
-    use futures::{FutureExt, StreamExt, channel::mpsc, stream};
+    use futures::{FutureExt, StreamExt, stream};
     use kvproto::keyspacepb::KeyspaceMeta;
     use pd_client::{KeyspacesStream, PdClient, PdFuture};
     use security::GetSecurityManager;
@@ -114,6 +114,7 @@ mod tests {
         config
     }
 
+    #[cfg(test)]
     async fn wait(policy: &BackupPolicy, keyspace: u32, enabled: bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while policy.export_enabled(keyspace) != enabled {
@@ -126,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_initial_image_and_config_updates() {
-        let (changes, stream) = mpsc::unbounded();
+        let (changes, stream) = futures::channel::mpsc::unbounded();
         changes
             .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
             .unwrap();
@@ -152,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_unrelated_config_changes_preserve_scheduling_view() {
-        let (changes, stream) = mpsc::unbounded();
+        let (changes, stream) = futures::channel::mpsc::unbounded();
         changes
             .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
             .unwrap();

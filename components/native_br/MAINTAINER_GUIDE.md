@@ -722,8 +722,9 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - A backup has one `RegionMeta` per Region ID. [ResolvedBackupMeta](src/raft_log_backup/manifest.rs)
   resolves each selected snapshot and verifies log coverage from its index
   (exclusive) through the same Region's `state.replay_index()` (inclusive).
-  RegionSource decodes the inline snapshot and checks its identity and data
-  sequence when the Region enters replay. Boundaries follow the
+  Keep snapshot references in manifests and payloads in segment metadata.
+  Decode a loaded snapshot only on replay admission to bound live shard layouts.
+  Boundaries follow the
   [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
 - Leader changes can produce overlapping log blocks across segments.
   [ContinuousLogBlocks](src/raft_log_backup/source.rs) selects one continuous range
@@ -735,9 +736,12 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - Restore expects the archive and its file dependencies in the restore worker's
   DFS namespace. Each snapshot and its original tail share a segment. Later
   extensions have higher IDs, so discovery starts at the earliest snapshot with
-  a tail (from the beginning for inline snapshots). A PD TSO taken after capture
-  bounds the scan independently of `backup_ts`, which can precede publication.
-  Older manifests lack this bound. Snapshot-only Regions use direct reads.
+  a tail. A PD TSO taken after capture bounds the scan independently of
+  `backup_ts`, which can precede publication. Snapshot-only Regions use direct
+  reads. Bump the manifest version when ignoring an extension would change
+  restore semantics, independently of the segment format.
+- Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
+  concurrent jobs cannot fill the node's system temporary directory.
 - Replay validates source metadata through shared preprocessing while preserving
   flush inputs and properties for restoration. Accepted ingest changes come from
   the initial snapshot. Replay loads the resulting snapshot before passing
@@ -1392,8 +1396,8 @@ The repository-level tip applies here too:
 Exercise the durable producer/consumer boundary and assert the data visibility
 or resource retention it guarantees. Derive expected data independently of the
 history builder. Test archive selection with complete objects and observed DFS
-reads. Keep shared archive fixtures under `raft_log_backup::testing` and scenario
-values beside their unit tests.
+reads. Prefer the [export worker](../rfstore/src/store/raft_log_backup/testing/worker.rs)
+over hand-built publications. Construct malformed objects directly when needed.
 
 Suggested workflows:
 - `cargo test -p native_br` for unit tests.

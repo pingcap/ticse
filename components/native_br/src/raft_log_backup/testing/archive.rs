@@ -14,38 +14,21 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use kvengine::{
     LOCK_CF,
     dfs::{Dfs, FileType, Options},
     table::{ChecksumType, InnerKey, Value, sstable::builder::Builder},
 };
-use raft::eraftpb::Entry;
-use rfstore::store::raft_log_backup::format::{SegmentMeta, SegmentWriter};
 
-/// Publishes physical archive objects for reader tests.
+/// Builds SSTs for the source engine before export.
 pub struct Archive {
-    pub dfs: Arc<dyn Dfs>,
+    dfs: Arc<dyn Dfs>,
 }
 
 impl Archive {
-    /// Writes publications on the caller's storage.
+    /// Writes tables on the caller's storage.
     pub fn new(dfs: Arc<dyn Dfs>) -> Self {
         Self { dfs }
-    }
-
-    /// Stores typed object bytes and returns their physical size.
-    pub fn file(&self, kind: FileType, id: u64, data: impl Into<Bytes>) -> u64 {
-        let data = data.into();
-        let size = data.len() as u64;
-        self.dfs
-            .get_runtime()
-            .block_on(
-                self.dfs
-                    .create(id, data, Options::default().with_type(kind)),
-            )
-            .unwrap();
-        size
     }
 
     /// Persists a lock-CF SST and returns its descriptor for a Region snapshot.
@@ -89,7 +72,14 @@ impl Archive {
             .unwrap();
         let mut data = Vec::new();
         let file = sst.finish(0, &mut data).unwrap();
-        self.file(FileType::Sst, file.id, data);
+        self.dfs
+            .get_runtime()
+            .block_on(self.dfs.create(
+                file.id,
+                data.into(),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
         kvenginepb::TableCreate {
             id: file.id,
             level,
@@ -99,35 +89,5 @@ impl Archive {
             meta_offset: file.meta_offset,
             ..Default::default()
         }
-    }
-
-    /// Publishes one Region's committed entries with the production segment
-    /// writer.
-    pub fn publish_region_logs(
-        &mut self,
-        meta_id: u64,
-        file_id: u64,
-        keyspace_id: u32,
-        region_id: u64,
-        entries: Vec<Entry>,
-    ) {
-        let mut writer = SegmentWriter::new(rfengine::CompressionType::NoCompression);
-        writer.append(region_id, entries).unwrap();
-        let (data, mut file) = writer.finish(keyspace_id);
-        file.segment_id = file_id;
-        self.file(FileType::RaftLogSegment, file_id, data);
-        let mut metadata = rfenginepb::RaftLogSegmentMeta::default();
-        metadata.segment_refs.push(file);
-        self.write_segment(meta_id, metadata);
-    }
-
-    /// Publishes segment metadata independently of entry blocks.
-    pub fn segment(&mut self, metadata: SegmentMeta) -> u64 {
-        self.write_segment(metadata.segment_meta_id, metadata.metadata)
-    }
-
-    fn write_segment(&mut self, id: u64, metadata: rfenginepb::RaftLogSegmentMeta) -> u64 {
-        let encoded = SegmentMeta::encode(metadata).unwrap();
-        self.file(FileType::RaftLogSegmentMeta, id, encoded)
     }
 }
