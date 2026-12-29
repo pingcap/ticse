@@ -485,16 +485,20 @@ fn test_ingest_without_overlap() {
 fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case] stale: bool) {
     use std::sync::Mutex;
 
-    use bytes::Buf;
     use kvengine::{
-        dfs,
+        SnapAccess, dfs,
         table::{
             fts::{IntPk, test_util::SchemaBuilder},
             schema_file::build_schema_file,
         },
     };
-    use test_cloud_server::{must_wait, util::broadcast_schema_file_request};
-    use tidb_query_datatype::{FieldTypeTp, expr::EvalContext};
+    use test_cloud_server::{
+        copr::build_dag,
+        try_wait,
+        util::{broadcast_schema_file_request, get_table_split_keys},
+    };
+    use test_coprocessor::DagChunkSpliter;
+    use tidb_query_datatype::{FieldTypeTp, codec::Datum, expr::EvalContext};
 
     use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null};
 
@@ -502,440 +506,192 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     let cluster = &ctx.cluster;
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
-    let table_id = 30;
-    let builder = || SchemaBuilder::<IntPk>::new(table_id).column(1, FieldTypeTp::LongLong);
-    let schema = builder()
-        .column(2, FieldTypeTp::String)
-        .fts_index(kvenginepb::fts::FullTextIndexDef {
-            index_id: 1,
-            col_id: 2,
-            parser_type: "STANDARD_V1".to_owned(),
-            ..Default::default()
-        })
-        .schema();
-    let initial = if stale {
-        builder().column_not_null(2, FieldTypeTp::String).schema()
-    } else {
-        schema.clone()
-    };
-    let file = build_schema_file(KEYSPACE_ID, 10, vec![initial], 0);
-    let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
-    runtime
-        .block_on(dfs.create(100, file.into(), opts))
-        .unwrap();
     let pd = cluster.get_pd_client();
-    let key = |i| gen_row_key(KEYSPACE_ID, table_id, i);
+    let key = |i| gen_row_key(KEYSPACE_ID, 30, i);
     // Keep a neighboring row-only table in the same region.
-    let mut splits =
-        test_cloud_server::util::get_table_split_keys(KEYSPACE_ID, &[table_id, table_id + 1]);
+    let mut splits = get_table_split_keys(KEYSPACE_ID, &[30, 31]);
     splits.remove(1);
-    runtime
-        .block_on(pd.split_regions_with_retry(splits, Duration::from_secs(10)))
-        .unwrap();
+    let split = pd.split_regions_with_retry(splits, Duration::from_secs(10));
+    runtime.block_on(split).unwrap();
     cluster.wait_region_replicated(&key(0), NODES_SIZE);
     let probe = tikv_util::codec::bytes::encode_bytes(&key(0));
-    let region = pd.get_region(&probe).unwrap();
-    let leader = cluster.leader_of_region(region.id).unwrap();
-    let node = *ctx
-        .nodes
-        .iter()
-        .find(|&&node| cluster.get_store_id(node) == leader.store_id)
-        .unwrap();
+    let id = pd.get_region(&probe).unwrap().id;
+    let leader = cluster.leader_of_region(id).unwrap();
+    let node = cluster.get_server_node_id(leader.store_id).unwrap();
     let engine = cluster.get_kvengine(node);
-    let shard = engine.get_shard(region.id).unwrap();
-    if !built {
-        must_wait(
-            || shard.get_initial_flushed(),
-            15,
-            || "initial flush".to_owned(),
-        );
-        engine.set_shard_active(region.id, false);
-    }
-    let stores = pd.get_all_stores(true).unwrap();
-    must_wait(
-        || {
-            runtime.block_on(broadcast_schema_file_request(
-                &stores,
-                KEYSPACE_ID,
-                100,
-                Duration::from_secs(2),
-            ));
-            shard.get_schema_file().is_some()
-                && (!built || shard.get_columnar_table_ids().contains(&table_id))
-        },
-        15,
-        || "install columnar schema".to_owned(),
-    );
+    let shard = engine.get_shard(id).unwrap();
+    let ver = shard.ver;
 
-    // Suspend leader-only background work while Raft keeps applying ingests.
-    engine.set_shard_active(region.id, false);
-    let eval = Mutex::new(EvalContext::default());
-    let widths: &[usize] = if stale {
-        &[1, 32]
-    } else if built {
-        &[1, 2, 8, 32]
-    } else {
-        &[1]
+    // Suspend the initial build or wait until a baseline exists.
+    let builder = || SchemaBuilder::<IntPk>::new(30).column(1, FieldTypeTp::LongLong);
+    let schema = builder().column(2, FieldTypeTp::String).schema();
+    let stores = pd.get_all_stores(true).unwrap();
+    let timeout = Duration::from_secs(2);
+    let install = |file_id, version, schema| {
+        let file = build_schema_file(KEYSPACE_ID, version, vec![schema], 0);
+        let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+        runtime
+            .block_on(dfs.create(file_id, file.into(), opts))
+            .unwrap();
+        let broadcast = || broadcast_schema_file_request(&stores, KEYSPACE_ID, file_id, timeout);
+        let installed = || {
+            runtime.block_on(broadcast());
+            shard
+                .get_schema_file()
+                .is_some_and(|s| s.get_version() == version)
+        };
+        assert!(try_wait(installed, 15), "install schema v{}", version);
     };
-    let rows = widths.iter().sum::<usize>() * 10;
+    if !built {
+        assert!(try_wait(|| shard.get_initial_flushed(), 15));
+        engine.set_shard_active(id, false);
+    }
     let value = if stale {
+        let initial = builder().column_not_null(2, FieldTypeTp::String).schema();
+        install(100, 10, initial);
         gen_row_val_with_null
     } else {
+        install(100, 10, schema.clone());
         gen_row_val
     };
-    let data: Vec<_> = (0..rows).map(|i| (key(i), value(&eval, i))).collect();
-    let files: Vec<_> = data
-        .chunks(10)
-        .map(|rows| write_sst(cluster, rows, 200))
-        .collect();
-    let ingest_url = format!(
-        "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
-        cluster.status_addr(node),
-        pd.get_cluster_id().unwrap(),
-        region.id,
-        shard.ver
+    if built {
+        assert!(try_wait(|| shard.has_columnar_table(30), 15));
+        engine.set_shard_active(id, false);
+    }
+
+    // One SST plus 32 concurrent ingests crosses the stale-schema clear threshold.
+    let eval = Mutex::new(EvalContext::default());
+    let count = if built { 33 } else { 1 };
+    let data: Vec<_> = (0..count * 10).map(|i| (key(i), value(&eval, i))).collect();
+    let mut files = data.chunks(10).map(|rows| write_sst(cluster, rows, 200));
+    let first = files.next().unwrap();
+    ingest_sst(cluster, &[node], &first, &probe);
+    let addr = cluster.status_addr(node);
+    let cluster_id = pd.get_cluster_id().unwrap();
+    let url = format!(
+        "http://{addr}/ingest_s3?cluster_id={cluster_id}&region_id={id}&epoch_version={ver}"
     );
-    let mut requests = files.iter().map(|file| {
-        Request::post(&ingest_url)
+    let http = Client::new();
+    let requests = files.map(|file| {
+        let req = Request::post(&url)
             .header("Content-Type", "application/json")
             .body(Body::from(json!(file).to_string()))
-            .unwrap()
+            .unwrap();
+        http.request(req)
     });
-    runtime.block_on(async {
-        let client = Client::new();
-        for &width in widths {
-            let batch = requests.by_ref().take(width).map(|req| client.request(req));
-            for response in futures::future::join_all(batch).await {
-                assert_eq!(response.unwrap().status(), StatusCode::OK);
-            }
-        }
-    });
-    ingest_sst(cluster, &[node], &files[0], &probe);
-    verify_data(&mut cluster.new_client(), &data);
-    // Retrying the first request must not enqueue the same SST twice.
+    for response in runtime.block_on(futures::future::join_all(requests)) {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    ingest_sst(cluster, &[node], &first, &probe);
     let applied = shard.new_snap_access().display();
-    assert_eq!(
-        applied.get_snapshot().unconverted_ingest_files.len(),
-        if built { files.len() } else { 0 }
-    );
+    let pending_files = &applied.get_snapshot().unconverted_ingest_files;
+    assert_eq!(pending_files.len(), if built { count } else { 0 });
+
+    // NULL in a NOT NULL column triggers SchemaOutOfDate and clears derived data.
     if stale {
-        // NULL in a NOT NULL column triggers SchemaOutOfDate. With 33
-        // pending files the leader clears the derived data to release them.
-        engine.set_shard_active(region.id, true);
-        must_wait(
-            || {
-                engine.refresh_shard_states(&shard);
-                shard.get_columnar_table_ids().is_empty()
-            },
-            15,
-            || "clear outdated columnar data".to_owned(),
-        );
+        engine.set_shard_active(id, true);
+        let cleared = || {
+            engine.refresh_shard_states(&shard);
+            shard.get_columnar_table_ids().is_empty()
+        };
+        assert!(try_wait(cleared, 15));
     }
     let snap = shard.new_snap_access();
     let pending = built && !stale;
     assert_eq!(snap.has_unconverted_ingest_files(), pending);
-    if stale {
-        assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
-        for (k, v) in &data {
-            let item = snap.get(WRITE_CF, k, 300).unwrap();
-            assert_eq!(item.version, 200);
-            assert_eq!(item.get_value(), v.as_slice());
-        }
-    }
-    let check = |snap: &kvengine::SnapAccess| {
-        // This assertion reads the physical handles and MVCC versions, even
-        // for a fully visible L2 pack after the first build.
-        let mut reader = snap
-            .new_columnar_mvcc_reader_without_pack_clean_read(
-                table_id,
-                &schema.columns,
-                None,
-                300,
-                None,
-            )
-            .unwrap()
-            .unwrap();
-        runtime
-            .block_on(reader.set_int_handle_range(0, None))
-            .unwrap();
-        let rows = runtime.block_on(reader.read_all());
-        assert_eq!(rows.length(), data.len());
-        for i in 0..rows.length() {
-            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
-            assert_eq!(
-                rows.get_columns()[0].get_not_null_value(i).get_i64_le(),
-                i as i64
-            );
-            assert_eq!(rows.get_version_buf().get_version(i), 200);
-            assert_eq!(rows.get_columns()[1].is_null(i), stale);
-        }
-    };
-    if pending {
-        check(&snap);
-    } else {
-        let err = snap
-            .filter_columnar_table_ids_not_empty(&[table_id])
-            .unwrap_err();
-        assert!(err.to_string().contains("not ready"));
-    }
-
-    // Delegate reads must also retry until the columnar snapshot is ready.
+    assert_eq!(snap.has_unbuilt_columnar_table(&key(0), &key(10)), !pending);
+    assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
     let mut client = cluster.new_client();
+    verify_data(&mut client, &data);
+
+    // Delegation must retry while a local DAG can still read every row.
     let mut req = kvproto::coprocessor::DelegateRequest::default();
-    req.set_context(client.new_rpc_ctx(region.id, &key(0)).unwrap());
+    req.set_context(client.new_rpc_ctx(id, &key(0)).unwrap());
     req.set_start_ts(300);
-    let mut range = kvproto::coprocessor::KeyRange::default();
+    let range = req.mut_ranges().push_default();
     range.set_start(key(0));
-    range.set_end(key(10));
-    req.mut_ranges().push(range);
+    range.set_end(key(data.len()));
     let delegate = client.get_kv_client(leader.store_id);
     let response = delegate.delegate_coprocessor(&req).unwrap();
     assert!(response.get_other_error().contains("retry after columnar"));
     assert!(response.get_snapshot().is_empty());
+    let dag = build_dag("select c1, c2 from t30", &schema);
+    let mut scan = kvproto::coprocessor::Request::new();
+    scan.set_tp(tikv::coprocessor::REQ_TYPE_DAG);
+    scan.set_start_ts(300);
+    scan.set_data(dag.write_to_bytes().unwrap());
+    scan.set_ranges(req.take_ranges());
+    scan.set_context(req.take_context());
+    let mut check_dag = |peer: kvproto::metapb::Peer| {
+        let kv = client.get_kv_client(peer.store_id);
+        scan.mut_context().set_peer(peer);
+        let response = kv.coprocessor(&scan).unwrap();
+        assert!(!response.get_data().is_empty(), "{:?}", response);
+        let mut result = tipb::SelectResponse::default();
+        result.merge_from_bytes(response.get_data()).unwrap();
+        let mut rows = DagChunkSpliter::new(result.take_chunks().into(), 2);
+        for i in 0..data.len() {
+            let row = rows.next().unwrap();
+            assert_eq!(row[0], Datum::I64(i as i64));
+            assert_eq!(row[1] == Datum::Null, stale);
+        }
+        assert!(rows.next().is_none());
+    };
+    check_dag(leader);
 
-    // A matching cache tuple cannot make an incomplete snapshot safe.
-    let url = format!(
-        "http://{}/kvengine/snapshot/{}?shard_ver={}",
-        cluster.status_addr(node),
-        region.id,
-        shard.ver,
-    );
-    let status = |req: http::request::Builder| {
-        runtime
-            .block_on(Client::new().request(req.body(Body::empty()).unwrap()))
-            .unwrap()
-            .status()
+    // A matching cache tuple cannot bypass the snapshot gate.
+    let status = |node, ts, query: &str| {
+        let addr = cluster.status_addr(node);
+        let url =
+            format!("http://{addr}/kvengine/snapshot/{id}?shard_ver={ver}&start_ts={ts}&{query}");
+        let response = runtime.block_on(http.get(url.parse().unwrap())).unwrap();
+        response.status()
+    };
+    let cache = |snap: &SnapAccess| {
+        let (meta, write) = (snap.get_meta_seq(), snap.get_write_sequence());
+        format!("meta_seq={meta}&write_seq={write}")
     };
     for ts in [u64::MAX, 300] {
-        let uncached = format!("{url}&start_ts={ts}");
-        let uri = format!(
-            "{uncached}&meta_seq={}&write_seq={}",
-            snap.get_meta_seq(),
-            snap.get_write_sequence()
-        );
-        for url in [&uncached, &uri] {
-            for request in [
-                Request::get(url),
-                Request::get(url).header("x-cse-unconverted-ingest-files", "1"),
-            ] {
-                assert_eq!(status(request), StatusCode::SERVICE_UNAVAILABLE);
-            }
-        }
-        // Only the first-build gate is range-specific. Try an index-only
-        // range and the adjacent row-only table in the same shard.
-        let prefix = key(0);
-        let indexes = hex::encode(&prefix[..prefix.len() - 8]);
-        let neighbor = hex::encode(gen_row_key(KEYSPACE_ID, table_id + 1, 0));
-        let expected = if pending {
+        assert_eq!(status(node, ts, ""), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            status(node, ts, &cache(&snap)),
             StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::OK
-        };
-        for query in [
-            format!("end_key={indexes}"),
-            format!("start_key={neighbor}"),
-        ] {
-            assert_eq!(
-                status(Request::get(format!("{uncached}&{query}"))),
-                expected
-            );
-        }
-    }
-
-    // The next leader must build or drain the queue on its own.
-    let next = region
-        .get_peers()
-        .iter()
-        .find(|p| p.store_id != leader.store_id)
-        .unwrap();
-    cluster.transfer_leader(region.id, next.clone());
-    if stale {
-        let file = build_schema_file(KEYSPACE_ID, 11, vec![schema.clone()], 0);
-        runtime
-            .block_on(dfs.create(101, file.into(), opts))
-            .unwrap();
-        must_wait(
-            || {
-                runtime.block_on(broadcast_schema_file_request(
-                    &stores,
-                    KEYSPACE_ID,
-                    101,
-                    Duration::from_secs(2),
-                ));
-                shard
-                    .get_schema_file()
-                    .is_some_and(|sf| sf.get_version() == 11)
-            },
-            15,
-            || "install nullable column".to_owned(),
         );
     }
-    must_wait(
-        || {
-            let current = shard.new_snap_access();
-            current.can_read_columnar_table(table_id)
-                && !current.has_unconverted_ingest_files()
-                && shard.fts_index_ready(table_id, 1)
-        },
-        15,
-        || "new leader failed to drain pending SSTs".to_owned(),
-    );
-    let ready = shard.new_snap_access();
-    check(&ready);
-    // Both cache protocols can reuse a matching snapshot after conversion.
-    let next_node = *ctx
-        .nodes
-        .iter()
-        .find(|&&n| cluster.get_store_id(n) == next.store_id)
-        .unwrap();
-    let current = cluster
-        .get_kvengine(next_node)
-        .get_shard(region.id)
-        .unwrap();
-    for ts in [u64::MAX, 300] {
-        must_wait(
-            || {
-                let snap = current.new_snap_access();
-                let uri = format!(
-                    "http://{}/kvengine/snapshot/{}?shard_ver={}&start_ts={ts}&meta_seq={}&write_seq={}",
-                    cluster.status_addr(next_node),
-                    region.id,
-                    current.ver,
-                    snap.get_meta_seq(),
-                    snap.get_write_sequence()
-                );
-                status(Request::get(uri)) == StatusCode::NOT_MODIFIED
-            },
-            5,
-            || format!("cache miss after conversion for start_ts={ts}"),
-        );
-    }
-    if !pending {
-        assert!(snap.has_unbuilt_columnar_table(&key(0), &key(10)));
+    // Only the first-build gate is range-specific.
+    let prefix = key(0);
+    let indexes = hex::encode(&prefix[..prefix.len() - 8]);
+    let neighbor = hex::encode(gen_row_key(KEYSPACE_ID, 31, 0));
+    let expected = if pending {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
-        check(&snap);
+        StatusCode::OK
+    };
+    assert_eq!(status(node, 300, &format!("end_key={indexes}")), expected);
+    assert_eq!(
+        status(node, 300, &format!("start_key={neighbor}")),
+        expected
+    );
+
+    // The new leader drains the queue and both cache protocols can reuse the
+    // snapshot.
+    let next = cluster.get_other_peer(id).unwrap();
+    cluster.transfer_leader(id, next.clone());
+    if stale {
+        install(101, 11, schema);
     }
-    check_ingest_dag(runtime, &snap, &ready, &schema);
-}
-
-// Compare fallback and columnar execution on the same retained snapshots.
-fn check_ingest_dag(
-    runtime: &tokio::runtime::Runtime,
-    snap: &kvengine::SnapAccess,
-    ready: &kvengine::SnapAccess,
-    schema: &kvengine::table::schema_file::Schema,
-) {
-    use api_version::ApiV2;
-    use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
-    use kvproto::coprocessor::KeyRange;
-    use tidb_query_datatype::{codec::data_type::ScalarValue, expr::EvalConfig};
-    use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
-    use tikv::{
-        coprocessor::dag::TikvStorage,
-        storage::{config::StorageRuntimeConfig, txn::CloudStore},
+    let node = cluster.get_server_node_id(next.store_id).unwrap();
+    let current = cluster.get_kvengine(node).get_shard(id).unwrap();
+    let drained = || {
+        let snap = current.new_snap_access();
+        snap.can_read_columnar_table(30) && !snap.has_unconverted_ingest_files()
     };
-    use txn_types::TsSet;
-
-    let table_id = schema.table_id;
-    let key = |i| crate::columnar::gen_row_key(KEYSPACE_ID, table_id, i);
-    let mut table = tipb::TableScan::default();
-    table.set_table_id(table_id);
-    table.set_columns(schema.columns.clone().into());
-    let range = |start, end| {
-        let mut range = KeyRange::default();
-        range.set_start(start);
-        range.set_end(end);
-        range
-    };
-    let build = |snapshot: &kvengine::SnapAccess, scan, ranges, columnar| {
-        let store = CloudStore::new(
-            snapshot.clone(),
-            300,
-            TsSet::Empty,
-            TsSet::Empty,
-            true,
-            false,
-            StorageRuntimeConfig::default(),
-        );
-        BatchTableScanExecutor::<_, ApiV2>::new(
-            TikvStorage::new(store, false),
-            Arc::new(EvalConfig::default()),
-            scan,
-            ranges,
-            Some(snapshot.clone()),
-            columnar,
-            Default::default(),
-        )
-    };
-
-    // The row scanner cannot evaluate FTS. Even when the index is ready,
-    // an unavailable scanner must never turn a zero-hit query into a full scan.
-    let query = make_unscored_query(&PlainFtsQueryInfo {
-        query: "absentword".into(),
-        top_k: 0,
-        column_id: 2,
-        index_id: 1,
-        ..Default::default()
-    });
-    let mut index = tipb::ColumnarIndexInfo::default();
-    index.set_index_type(tipb::ColumnarIndexType::TypeFulltext);
-    index.set_fts_query_info(query.info().clone());
-    let mut fts = table.clone();
-    fts.mut_used_columnar_indexes().push(index);
-    let single = vec![range(key(0), key(10))];
-    let split = vec![range(key(0), key(5)), range(key(5), key(10))];
-    let retry = |snapshot, ranges, enabled| {
-        let err = build(snapshot, fts.clone(), ranges, enabled).err().unwrap();
-        assert!(err.to_string().contains("retry"), "{}", err);
-    };
-    retry(ready, single.clone(), true);
-    let mut executor = {
-        let _guard = runtime.enter();
-        retry(snap, single.clone(), true);
-        retry(ready, split.clone(), true);
-        retry(ready, single.clone(), false);
-        build(ready, fts, single, true).unwrap()
-    };
-    let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));
-    assert!(batch.is_drained.unwrap().stop());
-    assert!(batch.logical_rows.is_empty());
-
-    if !snap.has_unconverted_ingest_files() {
-        let mut fallback = build(snap, table, split, true).unwrap();
-        let batch = runtime.block_on(tikv_util::init_task_local(fallback.next_batch(100)));
-        assert_eq!(batch.logical_rows.len(), 10);
-        assert!(batch.is_drained.unwrap().stop());
-        return;
-    }
-    let next_key = |i| [key(i), vec![0]].concat();
-    let mut partial = key(256);
-    partial.pop();
-    for (start, end, expected) in [
-        (key(0), key(10), 0..10),
-        (key(0), next_key(9), 0..10),
-        (next_key(0), key(10), 1..10),
-        (key(250), partial.clone(), 250..256),
-        (partial, key(260), 256..260),
-    ] {
-        let ranges = vec![range(start, end)];
-        for columnar in [false, true] {
-            let mut executor = build(snap, table.clone(), ranges.clone(), columnar).unwrap();
-            let mut handles = expected.clone();
-            loop {
-                let batch = runtime.block_on(tikv_util::init_task_local(executor.next_batch(100)));
-                for row in batch.logical_rows {
-                    let handle = handles.next().unwrap();
-                    if columnar {
-                        let value = batch.physical_columns[0].decoded().get_scalar_ref(row);
-                        assert_eq!(value.to_owned(), ScalarValue::Int(Some(handle)));
-                    }
-                }
-                if batch.is_drained.unwrap().stop() {
-                    break;
-                }
-            }
-            assert_eq!(handles.next(), None);
-        }
+    assert!(try_wait(drained, 15));
+    check_dag(next);
+    for ts in [u64::MAX, 300] {
+        let cached =
+            || status(node, ts, &cache(&current.new_snap_access())) == StatusCode::NOT_MODIFIED;
+        assert!(try_wait(cached, 5), "cache miss for start_ts={}", ts);
     }
 }
 

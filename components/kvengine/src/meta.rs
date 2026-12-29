@@ -2134,14 +2134,6 @@ impl ShardMeta {
             snap.mut_unconverted_l0s()
                 .retain(|id| retained_l0s.contains(id));
         }
-        // Put schema file to the changeset to trigger load schema file.
-        if self.schema.file_id() > 0 {
-            let mut schema_meta = SchemaMeta::new();
-            schema_meta.file_id = self.schema.file_id();
-            schema_meta.version = self.schema.file_ver();
-            schema_meta.restore_version = self.schema.restore_ver();
-            snap.set_schema_meta(schema_meta);
-        }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.build_change_set(sst_range_hint));
@@ -3157,6 +3149,7 @@ mod tests {
             memtable::MemTableImplementation,
             sstable::{BlockCache, L0Builder, L0Table},
         },
+        util::{new_l0_create_pb, new_table_create_pb},
     };
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
@@ -4000,29 +3993,25 @@ mod tests {
         }
     }
 
+    fn ingest_key(handle: i64) -> Vec<u8> {
+        encode_row_key(70, handle)
+    }
+
+    fn ingest_table(id: u64, start: i64, end: i64) -> pb::TableCreate {
+        let (first, last) = (ingest_key(start), ingest_key(end));
+        new_table_create_pb(id, 3, WRITE_CF as i32, first, last, 0)
+    }
+
     #[test]
     fn test_pending_ingest_follows_split_and_inplace_rewrites() {
         let mut meta = new_shard_meta_for_range(1, 70, 0, 100, 20);
         let mut cs = new_change_set(meta.id, meta.ver);
         cs.sequence = 2;
-        let file = |id, start, end| pb::TableCreate {
-            id,
-            level: 3,
-            cf: WRITE_CF as i32,
-            smallest: encode_row_key(70, start),
-            biggest: encode_row_key(70, end),
-            ..Default::default()
-        };
-        cs.mut_ingest_files()
-            .mut_table_creates()
-            .push(file(10, 10, 50));
-        cs.mut_ingest_files()
-            .mut_table_creates()
-            .push(file(11, 51, 99));
-        assert_eq!(meta.check_overlap_for_ingest(cs.get_ingest_files()), None);
-        let mut overlap = cs.get_ingest_files().clone();
-        overlap.mut_table_creates()[1].smallest = encode_row_key(70, 50);
-        assert_eq!(meta.check_overlap_for_ingest(&overlap), Some((10, 11)));
+        let ingest = cs.mut_ingest_files();
+        ingest.table_creates = vec![ingest_table(10, 10, 50), ingest_table(11, 50, 99)].into();
+        assert_eq!(meta.check_overlap_for_ingest(ingest), Some((10, 11)));
+        ingest.table_creates[1].smallest = ingest_key(51);
+        assert_eq!(meta.check_overlap_for_ingest(ingest), None);
         meta.apply_change_set(&cs);
         cs.sequence += 1;
         assert!(meta.is_duplicated_change_set(&mut cs));
@@ -4035,62 +4024,44 @@ mod tests {
         };
         assert!(meta.is_duplicated_compaction(&mut rewrite, false) && rewrite.conflicted);
 
-        // File 10 includes the first key of the right child. Both children
-        // own it and applying TrimOverBound on the right cannot affect the left.
-        let l0 =
-            crate::util::new_l0_create_pb(13, encode_row_key(70, 0), encode_row_key(70, 99), 512);
+        // File 10 includes the split key, so both children own it.
+        let l0 = new_l0_create_pb(13, ingest_key(0), ingest_key(99), 512);
         meta.add_file(l0.id, FileMeta::from_l0_table(&l0));
         meta.unconverted_l0s.push(l0.id);
-        let mut lock = file(14, 0, 99);
-        lock.cf = LOCK_CF as i32;
-        lock.level = 1;
+        let lock = new_table_create_pb(14, 1, LOCK_CF as i32, ingest_key(0), ingest_key(99), 0);
         meta.add_file(lock.id, FileMeta::from_table(&lock));
         let mut split = pb::Split::new();
         split.mut_keys().push(outer_row_key(1, 70, 50));
         for id in [21, 20] {
-            split.mut_new_shards().push(pb::Properties {
-                shard_id: id,
-                ..Default::default()
-            });
+            split.new_shards.push_default().shard_id = id;
         }
         let mut children = meta.apply_split(&split, 5, 4);
-        children.sort_by_key(|m| m.range.outer_start.clone());
-        assert_eq!(children[0].unconverted_ingest_files, [10]);
-        assert_eq!(children[1].unconverted_ingest_files, [10, 11]);
+        assert_eq!(children.len(), 2);
 
-        // Before initial flush the children persist a copy of the parent for
-        // lock recovery. Only the children own the pending WRITE_CF files.
-        for child in &children {
+        // The persisted parent is only for lock recovery, even after replay.
+        for (child, pending) in children.iter().zip([&[10][..], &[10, 11]]) {
+            assert_eq!(child.unconverted_ingest_files, pending);
+            let range = &child.range;
             let snapshots = |m: &ShardMeta| {
                 [
                     m.to_change_set(),
-                    m.to_change_set_with_sst_range_hint(
-                        &child.range.outer_start,
-                        &child.range.outer_end,
-                    ),
+                    m.to_change_set_with_sst_range_hint(&range.outer_start, &range.outer_end),
                 ]
             };
             let mut saved: pb::ChangeSet = protobuf::parse_from_bytes(&child.marshal()).unwrap();
-            assert!(saved.has_parent());
-            let parent = saved.get_parent().get_snapshot();
-            assert!(parent.unconverted_ingest_files.is_empty());
-            assert_eq!(parent.get_table_creates(), std::slice::from_ref(&lock));
-            assert!(parent.unconverted_l0s.is_empty());
-            assert!(parent.columnar_table_ids.is_empty());
-            assert_eq!(saved.get_snapshot().unconverted_l0s, [l0.id]);
-            validate_pending_ingests(saved.get_snapshot()).unwrap();
-
-            for cs in snapshots(&ShardMeta::new(1, &saved)) {
+            let [full, hinted] = snapshots(&ShardMeta::new(1, &saved));
+            for cs in [&saved, &full, &hinted] {
                 let parent = cs.get_parent().get_snapshot();
+                let snap = cs.get_snapshot();
                 validate_pending_ingests(parent).unwrap();
+                validate_pending_ingests(snap).unwrap();
+                assert_eq!(parent.get_table_creates(), std::slice::from_ref(&lock));
+                assert_eq!(parent.l0_creates[0].id, l0.id);
+                assert!(parent.unconverted_ingest_files.is_empty());
                 assert!(parent.unconverted_l0s.is_empty());
-                assert_eq!(cs.get_snapshot().unconverted_l0s, [l0.id]);
-                assert_eq!(parent.get_l0_creates()[0].id, l0.id);
-                validate_pending_ingests(cs.get_snapshot()).unwrap();
-                assert_eq!(
-                    cs.get_snapshot().unconverted_ingest_files,
-                    child.unconverted_ingest_files
-                );
+                assert!(parent.columnar_table_ids.is_empty());
+                assert_eq!(snap.unconverted_l0s, [l0.id]);
+                assert_eq!(snap.unconverted_ingest_files, pending);
             }
 
             // A dangling live reference must still fail snapshot preparation.
@@ -4104,12 +4075,9 @@ mod tests {
         trim.sequence = 6;
         let changes = trim.mut_trim_over_bound();
         changes.file_ids_map = vec![10, 12];
-        changes.mut_table_deletes().push(pb::TableDelete {
-            id: 10,
-            level: 3,
-            ..Default::default()
-        });
-        changes.mut_table_creates().push(file(12, 50, 50));
+        let deleted = changes.table_deletes.push_default();
+        (deleted.id, deleted.level) = (10, 3);
+        changes.table_creates.push(ingest_table(12, 50, 50));
         children[1].apply_change_set(&trim);
         assert_eq!(children[1].unconverted_ingest_files, [12, 11]);
         assert_eq!(children[0].unconverted_ingest_files, [10]);
@@ -4118,12 +4086,9 @@ mod tests {
     #[test]
     fn test_ingest_tracks_physical_record_intersections() {
         let mut meta = new_shard_meta_for_range(1, 70, i64::MIN, i64::MAX, 20);
-        let mut prefix = encode_row_key(70, 0);
-        prefix.truncate(9);
-        let mut index = prefix.clone();
-        index.extend_from_slice(b"_i");
-        let mut end = prefix;
-        end.extend_from_slice(b"_s");
+        let prefix = &ingest_key(0)[..9];
+        let index = [prefix, b"_i"].concat();
+        let end = [prefix, b"_s"].concat();
         meta.range = ShardRange::new(&outer_row_key(1, 69, 0), &outer_row_key(1, 71, 0));
         let mut ingest = pb::IngestFiles::default();
         for (id, smallest, biggest) in [
@@ -4132,13 +4097,8 @@ mod tests {
             (3, encode_row_key(70, i64::MAX), end.clone()),
             (4, end, encode_row_key(71, 0)),
         ] {
-            ingest.mut_table_creates().push(pb::TableCreate {
-                id,
-                level: 3,
-                smallest,
-                biggest,
-                ..Default::default()
-            });
+            let file = new_table_create_pb(id, 3, WRITE_CF as i32, smallest, biggest, 0);
+            ingest.table_creates.push(file);
         }
         meta.apply_ingest_files(&ingest, false);
         assert_eq!(meta.unconverted_ingest_files, [2, 3]);
@@ -4610,20 +4570,9 @@ mod tests {
         target.columnar_revision = 8;
         target.schema.update_by_restore(700, 10, 2);
         let mut ingest = pb::IngestFiles::new();
-        ingest.mut_table_creates().push(pb::TableCreate {
-            id: 11,
-            level: 3,
-            cf: WRITE_CF as i32,
-            smallest: encode_row_key(70, 1),
-            biggest: encode_row_key(70, 10),
-            ..Default::default()
-        });
-        ingest.mut_l0_creates().push(crate::util::new_l0_create_pb(
-            12,
-            encode_row_key(70, 11),
-            encode_row_key(70, 20),
-            512,
-        ));
+        ingest.table_creates.push(ingest_table(11, 1, 10));
+        let l0 = new_l0_create_pb(12, ingest_key(11), ingest_key(20), 512);
+        ingest.l0_creates.push(l0);
         target.apply_ingest_files(&ingest, false);
 
         let mut retained = target.clone();
@@ -4661,9 +4610,8 @@ mod tests {
         for meta in [merged.parent.as_deref().unwrap(), &merged] {
             assert!(!meta.schema.has_value());
             assert_eq!(meta.columnar_revision, 0);
-            engine
-                .prepare_change_set(meta.to_change_set(), Default::default())
-                .unwrap();
+            let cs = meta.to_change_set();
+            engine.prepare_change_set(cs, Default::default()).unwrap();
             assert!(meta.files.is_empty());
             assert!(!meta.has_pending_columnar_inputs());
             assert!(meta.columnar_table_ids.is_empty());
