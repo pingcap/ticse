@@ -75,7 +75,10 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.Unlock()
 		defer func() { p.Lock(); p.active[ip]--; p.Unlock() }()
 		proxy := httputil.ReverseProxy{
-			Director: func(req *http.Request) { req.URL.Scheme = "http"; req.URL.Host = ip + ":19000" },
+			Rewrite: func(req *httputil.ProxyRequest) {
+				req.Out.URL.Scheme = "http"
+				req.Out.URL.Host = ip + ":19000"
+			},
 			ModifyResponse: func(resp *http.Response) error {
 				log.Printf("client=%s worker=%s status=%d busy=%s", r.RemoteAddr, ip, resp.StatusCode, resp.Header.Get("X-Tikv-Coprocessor-Busy"))
 				return nil
@@ -112,5 +115,11 @@ func main() {
 		}
 	})
 	http.Handle("/", p)
-	log.Fatal(http.ListenAndServe(":19000", nil))
+	server := &http.Server{
+		Addr:              ":19000",
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Fatal(server.ListenAndServe())
 }

@@ -1,0 +1,6 @@
+ignore:
+  sast:
+    # The Docker Compose benchmark uses HTTP for worker traffic and router health checks.
+    WS-I013-GO-00038:
+      scripts/docker-compose/scaling/router.go:
+        reason: RISK_ACCEPTED
