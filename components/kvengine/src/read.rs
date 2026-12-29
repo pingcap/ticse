@@ -71,6 +71,7 @@ use crate::{
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
+        txn_file::TxnFileScanBudget,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -2051,13 +2052,16 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(
+    /// Find the first conflicting lock, scanning the smaller side.
+    #[maybe_async::both]
+    pub async fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
     ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
         if txn_file.is_empty() {
             return None;
         }
+        let mut budget = TxnFileScanBudget::default();
         if txn_file.size() < self.data.get_cf(LOCK_CF).size() as usize {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
@@ -2084,6 +2088,7 @@ impl SnapAccessCore {
                     return Some((key, conflict_lock));
                 }
                 txn_file_iter.next();
+                budget.on_entry().await;
             }
             return None;
         }
@@ -2111,6 +2116,7 @@ impl SnapAccessCore {
                 return Some((key, conflict_lock));
             }
             lock_iter.next();
+            budget.on_entry().await;
         }
         None
     }
@@ -2140,6 +2146,7 @@ impl SnapAccessCore {
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
+        let mut budget = TxnFileScanBudget::default();
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
@@ -2165,6 +2172,7 @@ impl SnapAccessCore {
                 }
             }
             next!(write_iter).await;
+            budget.on_entry().await;
         }
         self.get_txn_file_extra_cf_conflict_write(txn_file).await
     }
@@ -2194,7 +2202,10 @@ impl SnapAccessCore {
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
         iter.seek(lower_bound).await;
+        let mut budget = TxnFileScanBudget::default();
         while iter.valid() {
+            // Include tombstones and side data skipped by the early continues.
+            budget.on_entry().await;
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
