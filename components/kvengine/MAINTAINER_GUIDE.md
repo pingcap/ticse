@@ -1131,7 +1131,18 @@ Fallback behavior:
   request is sent, including name resolution, and none covers the response.
   That timeout is a temporary failure, unlike a removal, so a dead address
   backs off. TCP keepalive ends connected requests whose worker host vanished.
-- Non-permanent remote endpoints can be removed after repeated failures.
+- A worker is unreachable if connecting times out or finds no route. That moves
+  the job to another worker if there is one. Without a local fallback, these
+  retries are limited by time instead of by count, because giving up drops the
+  job until the next flush or periodic check. They still back off, since a
+  missing route can fail at once.
+- Registrations can be removed after failures, configured endpoints cannot.
+  Workers register rarely, so an unreachable one must not be removed quickly.
+  `RemoteCompactors` removes it only after several such failures in a row over
+  minutes, on a clock that all jobs share and any established connection
+  restarts. Attempts that overlap a counted result are ignored, so parallel jobs
+  count once and a late failure cannot remove a worker that has registered again.
+  Other errors remove the registration after a few failures of one job.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` marks a result obsolete. The worker's finish guard

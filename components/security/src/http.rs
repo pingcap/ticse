@@ -17,7 +17,7 @@ use std::{
     convert::TryFrom,
     error::Error as StdError,
     fmt, fs,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     result::Result as StdResult,
@@ -137,6 +137,32 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Other(#[from] Box<dyn StdError + Sync + Send>),
+}
+
+impl Error {
+    /// Whether the connect ended because the host gave no answer: it timed out,
+    /// by [`HttpClientOptions`] or by the system, or found no route. A refused
+    /// connection is an answer.
+    pub fn is_unreachable(&self) -> bool {
+        let is_connect = match self {
+            Error::Hyper(err) => err.is_connect(),
+            Error::HyperUtil(err) => err.is_connect(),
+            _ => false,
+        };
+        let mut source = self.source().filter(|_| is_connect);
+        while let Some(err) = source {
+            if let Some(err) = err.downcast_ref::<io::Error>() {
+                return matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                );
+            }
+            source = err.source();
+        }
+        false
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -743,21 +769,21 @@ impl HttpClient {
 
     /// Sends `req`, or returns the output of `cancelled` as the outer error if
     /// it completes before the request gets a connection, which includes name
-    /// resolution and the TLS handshake. A connected request runs to
-    /// completion, since the server may already be working on it.
+    /// resolution and the TLS handshake. A connected request calls
+    /// `on_connected` and runs to completion, since the server may already be
+    /// working on it.
     pub async fn request_unless_cancelled<C>(
         &self,
         mut req: hyper::Request<Body>,
         cancelled: impl Future<Output = C>,
+        on_connected: impl FnOnce(),
     ) -> StdResult<Result<hyper::Response<Body>>, C> {
         match self {
             HttpClient::Http(client) => {
                 let connection = hyper::client::connect::capture_connection(&mut req);
                 let response = client.request(req).map_err(Error::Hyper);
-                cancel_before_connected(response, cancelled, || {
-                    connection.connection_metadata().is_some()
-                })
-                .await
+                let is_connected = || connection.connection_metadata().is_some();
+                cancel_before_connected(response, cancelled, is_connected, on_connected).await
             }
             HttpClient::Https(client) => {
                 let mut req = match convert_request(req) {
@@ -766,34 +792,35 @@ impl HttpClient {
                 };
                 let connection = hyper_util::client::legacy::connect::capture_connection(&mut req);
                 let response = async { convert_response(client.request(req).await?) };
-                cancel_before_connected(response, cancelled, || {
-                    connection.connection_metadata().is_some()
-                })
-                .await
+                let is_connected = || connection.connection_metadata().is_some();
+                cancel_before_connected(response, cancelled, is_connected, on_connected).await
             }
         }
     }
 }
 
 /// Hyper records the connection in the same poll that starts sending the
-/// request, so `is_connected` is exact between polls of `response`. Polling
+/// request, so checking right after each poll of `response` is exact. Polling
 /// `cancelled` first keeps a visible cancellation from sending the request.
 async fn cancel_before_connected<T, C>(
     response: impl Future<Output = T>,
     cancelled: impl Future<Output = C>,
     is_connected: impl Fn() -> bool,
+    on_connected: impl FnOnce(),
 ) -> StdResult<T, C> {
     tokio::pin!(response);
-    let cancellation = tokio::select! {
+    // Needs no waker, since only a poll of `response` changes it.
+    let connected = poll_fn(|_| match is_connected() {
+        true => Poll::Ready(()),
+        false => Poll::Pending,
+    });
+    tokio::select! {
         biased;
-        cancellation = cancelled => cancellation,
+        cancellation = cancelled => return Err(cancellation),
         response = &mut response => return Ok(response),
-    };
-    if is_connected() {
-        Ok(response.await)
-    } else {
-        Err(cancellation)
+        _ = connected => on_connected(),
     }
+    Ok(response.await)
 }
 
 pub struct RestfulClient {
@@ -1550,17 +1577,22 @@ mod tests {
                         .connect_timeout(Duration::from_secs(1)),
                 )
                 .unwrap();
+            let connected = std::cell::Cell::new(false);
             let get = |port, cancel_after| {
                 let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
                 let request = Request::get(uri).body(Body::empty()).unwrap();
                 tokio::time::timeout(
                     Duration::from_secs(10),
-                    client.request_unless_cancelled(request, tokio::time::sleep(cancel_after)),
+                    client.request_unless_cancelled(
+                        request,
+                        tokio::time::sleep(cancel_after),
+                        || connected.set(true),
+                    ),
                 )
             };
 
             // A cancellation before or during the connect stops the request.
-            let (listener, _queued) = stalled_listener().await;
+            let (listener, queued) = stalled_listener().await;
             let port = listener.local_addr().unwrap().port();
             for cancel_after in [Duration::ZERO, Duration::from_millis(100)] {
                 get(port, cancel_after).await.unwrap().unwrap_err();
@@ -1568,7 +1600,17 @@ mod tests {
 
             // Without a cancellation, the connect timeout ends the request.
             let result = get(port, Duration::from_secs(5)).await.unwrap();
-            result.unwrap().unwrap_err();
+            assert!(result.unwrap().unwrap_err().is_unreachable());
+            assert!(!connected.get());
+
+            // Linux has no route for a TCP connect to a multicast address.
+            let uri = mgr.build_uri("224.0.0.1:1").unwrap();
+            assert!(client.get(uri).await.unwrap_err().is_unreachable());
+
+            // A refused connection is an answer.
+            drop((listener, queued));
+            let result = get(port, Duration::from_secs(5)).await.unwrap();
+            assert!(!result.unwrap().unwrap_err().is_unreachable());
 
             // TCP connects, but the peer never answers the TLS handshake.
             if matches!(client, HttpClient::Https(_)) {
@@ -1582,6 +1624,7 @@ mod tests {
             let addr = spawn_slow_server(&mgr, Duration::from_secs(2));
             let response = get(addr.port(), Duration::from_secs(1)).await.unwrap();
             assert_eq!(response.unwrap().unwrap().status(), StatusCode::OK);
+            assert!(connected.get());
         }
     }
 
@@ -1602,7 +1645,7 @@ mod tests {
                 .unwrap();
             let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
             let request = Request::post(uri).body(Body::from("{}")).unwrap();
-            let mut send = Box::pin(client.request_unless_cancelled(request, cancelled));
+            let mut send = Box::pin(client.request_unless_cancelled(request, cancelled, || {}));
 
             // Connect, then let hyper's connection task get ready to send.
             assert!(poll!(&mut send).is_pending());
@@ -1621,7 +1664,8 @@ mod tests {
                 tokio::time::sleep(SETTLE).await;
             }
 
-            cancel.send(()).unwrap();
+            // A sent request no longer listens to the cancellation.
+            assert_eq!(cancel.send(()).is_err(), responded);
             let result = tokio::time::timeout(Duration::from_secs(5), send)
                 .await
                 .unwrap();

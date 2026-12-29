@@ -52,6 +52,8 @@ pub enum Error {
     RemoteCompactorUnavailable,
     #[error("remote compactor {0} was removed before the request connected")]
     RemoteCompactorRemoved(String),
+    #[error("remote compactor is unreachable: {0}")]
+    RemoteCompactorUnreachable(String),
     #[error("fallback to local compactor disabled")]
     FallbackLocalCompactorDisabled,
     #[error("not retryable compaction error {0}")]
@@ -98,7 +100,11 @@ impl From<hyper::Error> for Error {
 
 impl From<security::HttpClientError> for Error {
     fn from(e: security::HttpClientError) -> Self {
-        Error::RemoteCompaction(e.to_string())
+        if e.is_unreachable() {
+            Error::RemoteCompactorUnreachable(e.to_string())
+        } else {
+            Error::RemoteCompaction(e.to_string())
+        }
     }
 }
 

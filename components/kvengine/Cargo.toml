@@ -134,6 +134,7 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 test_util = { workspace = true }
 tikv_alloc = { workspace = true, features = ["jemalloc"] }
+tokio = { workspace = true, features = ["test-util"] }
 zipf = { workspace = true }
 
 [[bench]]
