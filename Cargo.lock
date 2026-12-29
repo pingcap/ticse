@@ -2179,6 +2179,7 @@ dependencies = [
  "cdc",
  "chrono",
  "clap 2.34.0",
+ "cloud",
  "cloud_encryption",
  "collections",
  "concurrency_manager",

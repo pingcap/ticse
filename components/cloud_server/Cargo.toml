@@ -32,6 +32,7 @@ bytes = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
 clap = "2.32"
+cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
