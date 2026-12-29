@@ -661,7 +661,9 @@ Shard sort order is never an encryption authority.
 The control plane supplies a fresh, unused target for cross-keyspace restore.
 Restore rejects targets with encryption enabled in PD because writers may
 still cache their previous keys. A new unencrypted target inherits the source
-encryption mode. Same-cluster in-place restore is exempt.
+encryption mode. Unpack rewrites the cluster ID, so unpacked backups also
+require an unencrypted target even when keyspace IDs match. Same-cluster
+in-place restores that skip unpack are exempt.
 
 ### BackupCluster: shared state and invariants
 
