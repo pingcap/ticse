@@ -801,7 +801,7 @@ pub(crate) fn with_test_pd_runner(check: impl FnOnce(&mut PdRunner, &Engines)) {
 pub(crate) fn deliver_region_stats(
     runner: &mut PdRunner,
     peers: &[raftstore::store::RegionPeerId],
-) {
+) -> Arc<resource_metering::RawRecords> {
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
@@ -852,7 +852,9 @@ pub(crate) fn deliver_region_stats(
     }
     runner.run(PdTask::ReadStats { read_stats });
     runner.run(PdTask::WriteStats { write_stats });
-    runner.run(PdTask::RegionCpuRecords(Arc::new(raw_records)));
+    let raw_records = Arc::new(raw_records);
+    runner.run(PdTask::RegionCpuRecords(raw_records.clone()));
+    raw_records
 }
 
 #[test]

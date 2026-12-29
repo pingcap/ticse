@@ -1832,6 +1832,12 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
                 self.on_generate_engine_meta_change(cs, cb);
             }
+            StoreMsg::ColumnarGcFinished(cs, task_id) => {
+                self.ctx
+                    .global
+                    .router
+                    .send(cs.shard_id, PeerMsg::ColumnarGcFinished(cs, task_id));
+            }
             StoreMsg::ProposeEngineChangeSet {
                 region_id,
                 cs,

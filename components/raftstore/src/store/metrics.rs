@@ -229,8 +229,6 @@ make_static_metric! {
         fallback_block,
         // CPU fallback could not find a usable split boundary.
         fallback_no_candidate,
-        // CPU fallback could not load the selected SST's current index.
-        fallback_index_error,
         // CPU fallback could not reach current-Peer split validation.
         fallback_dispatch_failed,
     }

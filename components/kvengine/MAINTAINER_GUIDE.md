@@ -1397,6 +1397,15 @@ Why:
 
 - Purely columnar major compaction merges columnar files without row data.
 - Used for space reclamation when schema is stable.
+- With `enable-columnar-gc`, regular and cold leader ticks compare total
+  reclaimable rows (old MVCC versions plus latest-version delete markers) to
+  total physical rows across the shard's L2 using `compaction-tombs-ratio`,
+  even when L0/L1 files exist. A shared file, missing `row_counts` property,
+  or version above the safe point defers the rewrite. GC rewrites only L2,
+  preserves logical `l2_snap_version` (including zero-file output), and clears
+  the worker's manual flag before replication. Manual columnar major requests
+  with no selectable inputs complete on the leader as an ordered
+  `_manual_major_compaction` property clear.
 
 ### 18.4 Clear Columnar
 
@@ -1638,6 +1647,9 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- Removes a local chunk file only when nobody holds the chunk. A snapshot can
+  still read a transaction file whose memtable was flushed, after the shard and
+  its pending files no longer refer to the chunks.
 - `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
   raft log sequence while rfstore is waiting for async preparation or apply.
 
