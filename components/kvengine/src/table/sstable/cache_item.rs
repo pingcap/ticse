@@ -21,7 +21,10 @@ use std::{mem, sync::Arc};
 use bytes::Bytes;
 use xorf::BinaryFuse8;
 
-use super::{BlockFormat, split_columns_block_codec::SplitColumnsBlockView, sstable::Index};
+use super::{
+    BlockFormat, block_iterator::BlockV1Iterator, split_columns_block_codec::SplitColumnsBlockView,
+    sstable::Index,
+};
 use crate::table::table::{self, Result};
 
 /// A cache value with a flat, format-specific representation.
@@ -34,9 +37,10 @@ pub(super) struct CacheItem(CacheItemRepr);
 
 #[derive(Clone)]
 enum CacheItemRepr {
-    // Block V1 and other raw blocks are cheap to open. Split caches its parsed
-    // immutable view so cache hits do not repeat structural decoding.
+    // Generic cache users can insert arbitrary bytes. Only BlockV1 has a
+    // validated SST header that an iterator may use without rechecking.
     RawBlock(Bytes),
+    BlockV1(Bytes),
     SplitBlock(Arc<SplitColumnsBlockView>),
     Filter(Arc<BinaryFuse8>),
     Index(Arc<Index>),
@@ -53,7 +57,7 @@ impl CacheItem {
 
     pub(super) fn into_raw_block(self) -> Option<Bytes> {
         match self.0 {
-            CacheItemRepr::RawBlock(bytes) => Some(bytes),
+            CacheItemRepr::RawBlock(bytes) | CacheItemRepr::BlockV1(bytes) => Some(bytes),
             CacheItemRepr::SplitBlock(_) | CacheItemRepr::Filter(_) | CacheItemRepr::Index(_) => {
                 None
             }
@@ -67,9 +71,10 @@ impl CacheItem {
     pub(super) fn into_filter(self) -> Option<Arc<BinaryFuse8>> {
         match self.0 {
             CacheItemRepr::Filter(filter) => Some(filter),
-            CacheItemRepr::RawBlock(_) | CacheItemRepr::SplitBlock(_) | CacheItemRepr::Index(_) => {
-                None
-            }
+            CacheItemRepr::RawBlock(_)
+            | CacheItemRepr::BlockV1(_)
+            | CacheItemRepr::SplitBlock(_)
+            | CacheItemRepr::Index(_) => None,
         }
     }
 
@@ -81,6 +86,7 @@ impl CacheItem {
         match self.0 {
             CacheItemRepr::Index(index) => Some(index),
             CacheItemRepr::RawBlock(_)
+            | CacheItemRepr::BlockV1(_)
             | CacheItemRepr::SplitBlock(_)
             | CacheItemRepr::Filter(_) => None,
         }
@@ -88,7 +94,7 @@ impl CacheItem {
 
     pub(super) fn payload_size(&self) -> usize {
         match &self.0 {
-            CacheItemRepr::RawBlock(bytes) => bytes.len(),
+            CacheItemRepr::RawBlock(bytes) | CacheItemRepr::BlockV1(bytes) => bytes.len(),
             CacheItemRepr::SplitBlock(view) => {
                 view.body_len()
                     + mem::size_of::<SplitColumnsBlockView>()
@@ -119,7 +125,10 @@ impl DataBlockHandle {
     /// cache hits only clone an `Arc` before attaching a query-local cursor.
     pub(super) fn prepare(format: BlockFormat, body: Bytes) -> Result<Self> {
         match format {
-            BlockFormat::BlockV1 => Ok(Self(CacheItem::from_raw_block(body))),
+            BlockFormat::BlockV1 => {
+                let body = BlockV1Iterator::validate_header(body)?;
+                Ok(Self(CacheItem(CacheItemRepr::BlockV1(body))))
+            }
             BlockFormat::SplitColumnsBlock => {
                 let view = SplitColumnsBlockView::open(body)?;
                 Ok(Self(CacheItem(CacheItemRepr::SplitBlock(Arc::new(view)))))
@@ -137,45 +146,43 @@ impl DataBlockHandle {
 
     pub(super) fn into_body_bytes(self, expected: BlockFormat) -> Result<Bytes> {
         match (expected, self.0.0) {
-            (BlockFormat::BlockV1, CacheItemRepr::RawBlock(body)) => Ok(body),
+            (BlockFormat::BlockV1, CacheItemRepr::BlockV1(body)) => Ok(body),
             (BlockFormat::SplitColumnsBlock, CacheItemRepr::SplitBlock(view)) => {
                 Ok(view.body_bytes())
             }
             (BlockFormat::BlockV1, CacheItemRepr::SplitBlock(_)) => Err(
                 data_block_format_mismatch(BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock),
             ),
-            (BlockFormat::SplitColumnsBlock, CacheItemRepr::RawBlock(_)) => Err(
+            (BlockFormat::SplitColumnsBlock, CacheItemRepr::BlockV1(_)) => Err(
                 data_block_format_mismatch(BlockFormat::SplitColumnsBlock, BlockFormat::BlockV1),
             ),
-            (_, CacheItemRepr::Filter(_) | CacheItemRepr::Index(_)) => Err(non_data_block_error()),
+            (
+                _,
+                CacheItemRepr::RawBlock(_) | CacheItemRepr::Filter(_) | CacheItemRepr::Index(_),
+            ) => Err(non_data_block_error()),
         }
     }
 
     pub(super) fn into_block_v1(self) -> Result<Bytes> {
-        match self.0.0 {
-            CacheItemRepr::RawBlock(body) => Ok(body),
-            CacheItemRepr::SplitBlock(_) => Err(data_block_format_mismatch(
-                BlockFormat::BlockV1,
-                BlockFormat::SplitColumnsBlock,
-            )),
-            CacheItemRepr::Filter(_) | CacheItemRepr::Index(_) => Err(non_data_block_error()),
-        }
+        self.into_body_bytes(BlockFormat::BlockV1)
     }
 
     pub(super) fn into_split_columns(self) -> Result<Arc<SplitColumnsBlockView>> {
         match self.0.0 {
             CacheItemRepr::SplitBlock(view) => Ok(view),
-            CacheItemRepr::RawBlock(_) => Err(data_block_format_mismatch(
+            CacheItemRepr::BlockV1(_) => Err(data_block_format_mismatch(
                 BlockFormat::SplitColumnsBlock,
                 BlockFormat::BlockV1,
             )),
-            CacheItemRepr::Filter(_) | CacheItemRepr::Index(_) => Err(non_data_block_error()),
+            CacheItemRepr::RawBlock(_) | CacheItemRepr::Filter(_) | CacheItemRepr::Index(_) => {
+                Err(non_data_block_error())
+            }
         }
     }
 }
 
 fn non_data_block_error() -> table::Error {
-    table::Error::Other("data-block cache key resolved to non-data metadata".to_owned())
+    table::Error::Other("data-block cache key resolved to a non-SST data block".to_owned())
 }
 
 fn data_block_format_mismatch(expected: BlockFormat, actual: BlockFormat) -> table::Error {

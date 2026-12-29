@@ -19,10 +19,11 @@ fn new_test_split_block_body() -> Bytes {
     Bytes::from(body)
 }
 
-fn new_test_block_v1_body() -> Bytes {
+pub(super) fn new_test_block_v1_body() -> Bytes {
     let mut builder = BlockV1Builder::new();
     let encoded = Value::encode_buf(0, &[], 1, b"block-v1-value");
     builder.add_entry(b"block-v1-key", Value::decode(&encoded), None);
+    builder.add_entry(b"block-v1-key2", Value::decode(&encoded), None);
     let mut body = Vec::new();
     builder.finish_into(&mut body).unwrap();
     Bytes::from(body)
@@ -278,8 +279,7 @@ fn test_cache_item_keeps_flat_storage_overhead() {
 
 #[test]
 fn test_data_block_handle_rejects_body_format_mismatch() {
-    let block_v1 =
-        prepare_data_block(BlockFormat::BlockV1, Bytes::from_static(b"block-v1")).unwrap();
+    let block_v1 = prepare_data_block(BlockFormat::BlockV1, new_test_block_v1_body()).unwrap();
     let result = block_v1.into_body_bytes(BlockFormat::SplitColumnsBlock);
     assert!(matches!(
         result,
@@ -296,12 +296,40 @@ fn test_data_block_handle_rejects_body_format_mismatch() {
 }
 
 #[test]
+fn test_block_v1_rejects_invalid_last_offset_before_caching() {
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+    let key = BlockCacheKey::new(1, 2);
+    let mut body = new_test_block_v1_body().to_vec();
+    // The second offset follows the format, entry count and first offset.
+    LittleEndian::write_u32(&mut body[12..], u32::MAX);
+    let result = cache.get_or_load_data_block(key, BlockFormat::BlockV1, true, || Ok(body.into()));
+    assert!(matches!(result, Err(table::Error::InvalidFileSize)));
+    assert!(cache.get(&key).is_none());
+}
+
+#[test]
+fn test_block_v1_rejects_unvalidated_raw_cache_entry() {
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+    let key = BlockCacheKey::new(1, 2);
+    // Even valid BlockV1 bytes must not bypass validation via the generic cache.
+    cache
+        .try_get_with(key, || Ok(new_test_block_v1_body()))
+        .unwrap();
+    let block = cache
+        .get_or_load_data_block(key, BlockFormat::BlockV1, true, || {
+            panic!("the generic cache entry must be a hit")
+        })
+        .unwrap();
+    BlockV1Iterator::attach(block, None).unwrap_err();
+}
+
+#[test]
 fn test_block_cache_rejects_cached_format_mismatch() {
     let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
     let key = BlockCacheKey::new(1, 2);
     cache
         .get_or_load_data_block(key, BlockFormat::BlockV1, true, || {
-            Ok(Bytes::from_static(b"block-v1"))
+            Ok(new_test_block_v1_body())
         })
         .unwrap();
 

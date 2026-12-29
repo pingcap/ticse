@@ -235,101 +235,26 @@ impl BlockV1Iterator {
         let (offsets, mut payload) = data.split_at(count * size_of::<u32>());
         let prefix_len = payload.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
         let entries = payload.get(prefix_len..).ok_or(InvalidFileSize)?;
-        if LittleEndian::read_u32(offsets) != 0 || entries.is_empty() {
+        let last_offset = LittleEndian::read_u32(&offsets[offsets.len() - size_of::<u32>()..]);
+        if LittleEndian::read_u32(offsets) != 0 || last_offset as usize >= entries.len() {
             return Err(InvalidFileSize);
         }
         Ok(body)
     }
 
-    fn open(body: Bytes) -> table::Result<Self> {
-        let mut iter = Self::default();
-        iter.set_block(body);
-        if let Some(err) = iter.err.take() {
-            return Err(err);
-        }
-        Ok(iter)
-    }
-
-    fn set_block(&mut self, b: Bytes) {
-        self.b = b;
-        self.err = None;
-        self.idx = 0;
-        self.num_entries = 0;
-        self.entry_offs = Bytes::new();
-        self.common_prefix_addr = LocalAddr::default();
-        self.entries_data_addr = LocalAddr::default();
-        self.reset_current_entry();
-        if let Err(err) = self.load_entries() {
-            self.err = Some(err);
-        }
-    }
-
-    fn reset_current_entry(&mut self) {
-        self.diff_key_addr = LocalAddr::default();
-        self.meta = 0;
-        self.ver = 0;
-        self.old_ver = 0;
-        self.user_meta_len = 0;
-        self.val_addr = LocalAddr::default();
-    }
-
-    fn load_entries(&mut self) -> table::Result<()> {
-        const FIXED_HEADER_LEN: usize = 2 * mem::size_of::<u32>();
-
-        let data = self.b.chunk();
-        if data.len() < FIXED_HEADER_LEN + mem::size_of::<u16>() {
-            return Err(table::Error::InvalidFileSize);
-        }
-        let format_id = LittleEndian::read_u32(data);
-        if format_id != BLOCK_V1_FORMAT_ID {
-            return Err(table::Error::Other(format!(
-                "expected SST Block V1 format {BLOCK_V1_FORMAT_ID}, got {format_id}"
-            )));
-        }
-
-        self.num_entries = LittleEndian::read_u32(&data[mem::size_of::<u32>()..]) as usize;
-        if self.num_entries == 0 {
-            return Err(table::Error::Other(
-                "SST Block V1 must contain at least one entry".to_owned(),
-            ));
-        }
-
-        let entry_offs_len = self
-            .num_entries
-            .checked_mul(mem::size_of::<u32>())
-            .ok_or(table::Error::InvalidFileSize)?;
-        let entry_offs_end = FIXED_HEADER_LEN
-            .checked_add(entry_offs_len)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let common_prefix_off = entry_offs_end
-            .checked_add(mem::size_of::<u16>())
-            .ok_or(table::Error::InvalidFileSize)?;
-        if common_prefix_off > data.len() {
-            return Err(table::Error::InvalidFileSize);
-        }
-
-        self.entry_offs = self.b.slice(FIXED_HEADER_LEN..entry_offs_end);
-        if LittleEndian::read_u32(self.entry_offs.chunk()) != 0 {
-            return Err(table::Error::Other(
-                "SST Block V1 first entry offset must be zero".to_owned(),
-            ));
-        }
-        let common_prefix_len =
-            LittleEndian::read_u16(&data[entry_offs_end..common_prefix_off]) as usize;
-        let entries_data_off = common_prefix_off
-            .checked_add(common_prefix_len)
-            .ok_or(table::Error::InvalidFileSize)?;
-        if entries_data_off >= data.len() {
-            return Err(table::Error::InvalidFileSize);
-        }
-        let last_entry_off = self.get_entry_off(self.num_entries - 1);
-        if last_entry_off >= data.len() - entries_data_off {
-            return Err(table::Error::InvalidFileSize);
-        }
-
-        self.common_prefix_addr = LocalAddr::new(common_prefix_off, entries_data_off);
-        self.entries_data_addr = LocalAddr::new(entries_data_off, self.b.len());
-        Ok(())
+    /// The cache only hands out BlockV1 bodies that passed `validate_header`.
+    /// Individual entry bounds are checked lazily by `get_entry_addr`.
+    fn load_entries(&mut self) {
+        const HEADER_LEN: usize = 2 * size_of::<u32>();
+        let data = self.b.as_ref();
+        self.num_entries = LittleEndian::read_u32(&data[size_of::<u32>()..]) as usize;
+        let offsets_end = HEADER_LEN + self.num_entries * size_of::<u32>();
+        self.entry_offs = self.b.slice(HEADER_LEN..offsets_end);
+        let prefix_len = LittleEndian::read_u16(&data[offsets_end..]) as usize;
+        let prefix_start = offsets_end + size_of::<u16>();
+        let entries_start = prefix_start + prefix_len;
+        self.common_prefix_addr = LocalAddr::new(prefix_start, entries_start);
+        self.entries_data_addr = LocalAddr::new(entries_start, self.b.len());
     }
 
     fn num_entries(&self) -> usize {
@@ -459,7 +384,11 @@ impl SstBlockIterator for BlockV1Iterator {
     const FORMAT: BlockFormat = BlockFormat::BlockV1;
 
     fn attach(block: DataBlockHandle, legacy_keyspace: Option<u32>) -> table::Result<Self> {
-        let mut iter = Self::open(block.into_block_v1()?)?;
+        let mut iter = Self {
+            b: block.into_block_v1()?,
+            ..Self::default()
+        };
+        iter.load_entries();
         if let Some(id) = legacy_keyspace {
             let prefix = iter.common_prefix_addr.get(&iter.b);
             if ApiV2::get_u32_keyspace_id_by_key(prefix) != Some(id) {
@@ -1028,6 +957,12 @@ mod tests {
         Bytes::from(body)
     }
 
+    fn create_test_iterator(num_entries: usize) -> BlockV1Iterator {
+        let body = create_test_block_data(num_entries);
+        let block = DataBlockHandle::prepare(BlockFormat::BlockV1, body).unwrap();
+        BlockV1Iterator::attach(block, None).unwrap()
+    }
+
     #[test]
     fn test_sst_block_rejects_invalid_header() {
         let valid = create_test_block_data(2);
@@ -1044,27 +979,19 @@ mod tests {
     }
 
     #[test]
-    fn test_block_iterator_set_block() {
+    fn test_block_iterator_attach() {
         let block_data = create_test_block_data(2);
         let block = DataBlockHandle::prepare(BlockFormat::BlockV1, block_data.clone()).unwrap();
         let iterator = BlockV1Iterator::attach(block, None).unwrap();
         assert_eq!(iterator.b, block_data);
         assert_eq!(iterator.idx, 0);
         assert_eq!(iterator.num_entries, 2);
-    }
-
-    #[test]
-    fn test_block_iterator_load_entries() {
-        let iterator = BlockV1Iterator::open(create_test_block_data(2)).unwrap();
-
-        assert_eq!(iterator.num_entries, 2);
-        assert!(!iterator.entry_offs.is_empty());
-        assert_eq!(iterator.entry_offs.len(), 2 * mem::size_of::<u32>()); // Each entry offset is a u32
+        assert_eq!(iterator.entry_offs.len(), 2 * size_of::<u32>());
     }
 
     #[test]
     fn test_block_iterator_seek() {
-        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+        let mut iterator = create_test_iterator(3);
 
         // Seek to a key that exists
         iterator.seek(InnerKey::from_inner_buf(b"key1"));
@@ -1079,7 +1006,7 @@ mod tests {
 
     #[test]
     fn test_block_iterator_next() {
-        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+        let mut iterator = create_test_iterator(3);
 
         iterator.next();
         assert_eq!(iterator.idx, 1); // Should move to the next entry
@@ -1094,7 +1021,7 @@ mod tests {
 
     #[test]
     fn test_block_iterator_prev() {
-        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+        let mut iterator = create_test_iterator(3);
 
         iterator.idx = 2; // Set to last entry
         iterator.prev();
@@ -1110,7 +1037,7 @@ mod tests {
 
     #[test]
     fn test_block_iterator_seek_to_first() {
-        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+        let mut iterator = create_test_iterator(3);
 
         iterator.seek_to_first();
         assert_eq!(iterator.idx, 0); // Should point to the first entry
@@ -1118,7 +1045,7 @@ mod tests {
 
     #[test]
     fn test_block_iterator_seek_to_last() {
-        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+        let mut iterator = create_test_iterator(3);
 
         iterator.seek_to_last();
         assert_eq!(iterator.idx, 2); // Should point to the last entry

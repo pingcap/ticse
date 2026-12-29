@@ -886,12 +886,7 @@ impl SsTableCore {
         let cache_key = self.data_block_cache_key(addr);
         self.cache
             .get_or_load_data_block(cache_key, self.data_block_format(), fill_cache, || {
-                let body = self.read_block_from_file(addr, length, buf, decryption_buf)?;
-                match self.data_block_format() {
-                    BlockFormat::BlockV1 => BlockV1Iterator::validate_header(body),
-                    // The cache prepares and validates a shared Split view on miss.
-                    BlockFormat::SplitColumnsBlock => Ok(body),
-                }
+                self.read_block_from_file(addr, length, buf, decryption_buf)
             })
     }
 
@@ -2527,7 +2522,7 @@ mod tests {
                 drop(guard);
                 completed.unwrap();
             });
-            let bytes = Bytes::from_static(b"block");
+            let bytes = block_format_tests::new_test_block_v1_body();
             let block = cache
                 .get_or_load_data_block(key, BlockFormat::BlockV1, true, || Ok(bytes.clone()))
                 .unwrap();
