@@ -404,6 +404,93 @@ fn test_columns_only_grouping_candidate_matches_baseline() {
     }
 }
 
+fn sparse_single_field_rows(count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let column = Column::new(
+                (i % 3 + 1) as i64,
+                ScalarValue::Bytes(Some((i as u64).to_le_bytes().to_vec())),
+            );
+            let mut row = Vec::new();
+            row.write_row(&mut EvalContext::default(), vec![column])
+                .unwrap();
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn test_sparse_fallback_requires_minimum_row_savings() {
+    // One field per row saves four bytes inline, but probing all three
+    // columns would visit twice as many missing fields as present fields.
+    for (count, compression, expected) in [
+        (7, NO_COMPRESSION, None),
+        (8, NO_COMPRESSION, Some(HybridLayout::RowsOnly)),
+        // Saving 32 bytes before compression does not guarantee the same gain after it.
+        (8, LZ4_COMPRESSION, None),
+    ] {
+        let rows = sparse_single_field_rows(count);
+        let mut builder = hybrid_selector_builder(&rows);
+        assert!(builder.layout == Some(HybridLayout::ColumnsOnly));
+        builder.prepare_finish(compression, 0, usize::MAX).unwrap();
+        assert!(
+            builder.layout == expected,
+            "count {}, compression {}",
+            count,
+            compression
+        );
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+}
+
+#[test]
+fn test_sparse_fallback_respects_raw_size_and_hard_limit() {
+    // Empty values still need row offsets in RowsOnly. They make the
+    // uncompressed sizes order as ColumnsOnly < Raw < RowsOnly.
+    let mut rows = sparse_single_field_rows(45);
+    rows.resize(180, Vec::new());
+    let build = || {
+        let mut builder = hybrid_selector_builder(&rows);
+        builder.patch_last_old_version(1);
+        assert!(builder.layout == Some(HybridLayout::ColumnsOnly));
+        builder
+    };
+    let reference = build();
+    let mut raw = Vec::new();
+    reference.finish_body_into(None, &[], &mut raw).unwrap();
+    let mut inline = Vec::new();
+    reference
+        .finish_body_into(Some(HybridLayout::RowsOnly), &[], &mut inline)
+        .unwrap();
+    assert!(reference.uncompressed_size() < raw.len() && raw.len() < inline.len());
+
+    for (limit, expected) in [
+        (usize::MAX, None),
+        (raw.len(), None),
+        (raw.len() - 1, Some(HybridLayout::ColumnsOnly)),
+    ] {
+        let mut builder = build();
+        builder.prepare_finish(NO_COMPRESSION, 0, limit).unwrap();
+        assert!(builder.layout == expected, "limit {}", limit);
+        assert!(builder.uncompressed_size() <= limit);
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+
+    // The same inline records compress better than Raw with LZ4.
+    let mut builder = build();
+    builder
+        .prepare_finish(LZ4_COMPRESSION, 0, usize::MAX)
+        .unwrap();
+    let mut compressed_raw = Vec::new();
+    encode_block_body(&raw, LZ4_COMPRESSION, 0, &mut compressed_raw).unwrap();
+    assert!(builder.layout == Some(HybridLayout::RowsOnly));
+    assert_prepared_hybrid_body_matches_layout(&builder, LZ4_COMPRESSION, 0);
+    assert!(
+        builder.prepared_encoded_body.as_ref().unwrap().len() + MIN_TRANSFORM_SAVINGS_BYTES
+            <= compressed_raw.len()
+    );
+}
+
 #[test]
 fn test_candidate_evaluation_does_not_mutate_selection_state() {
     let rows = hybrid_selector_rows("prefix_sparse", 8, 8);
