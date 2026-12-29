@@ -105,8 +105,9 @@ def read_metrics(url, workers):
     expected = {(ip, "tikv_worker_limiter_" + metric) for ip in replicas for metric in METRICS}
     if set(values) != expected:
         return [], []
-    # PromQL timestamp drops metric names. Use the minimum timestamp per replica.
-    stamps = fetch("min by(instance) (timestamp(" + expr + "))")
+    # All three gauges come from one scrape. Select one to avoid duplicate
+    # label sets when timestamp() removes the metric name.
+    stamps = fetch('timestamp(tikv_worker_limiter_global_permits_limit{job="coprocessor-worker",type="coprocessor"})')
     times = {r["metric"]["instance"]: float(r["value"][1]) for r in stamps}
     if set(times) != set(workers) or any(not 0 <= query_time - t < 15 for t in times.values()):
         return [], []
