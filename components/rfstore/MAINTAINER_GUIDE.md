@@ -552,8 +552,9 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
-- Export publication stays asynchronous to normal Raft processing. Published
-  coverage is replicated by a custom Raft command and constrains log GC.
+- Export stays asynchronous to normal Raft processing. Assign snapshot positions
+  before encoding progress commands so their coverage matches the returned metadata.
+  Propose only after upload succeeds, since committed coverage permits log GC.
 - The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Backup requests reconsider

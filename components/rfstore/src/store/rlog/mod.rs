@@ -855,7 +855,7 @@ impl CustomBuilder {
         self.set_type(CustomRaftLogType::TriggerTrimOverBound);
     }
 
-    /// Encodes a complete state after its objects have been published.
+    /// Encodes the complete state to propose after the archive upload succeeds.
     pub fn set_raft_log_backup_state_update(
         &mut self,
         update: &rfenginepb::RaftLogBackupStateUpdate,

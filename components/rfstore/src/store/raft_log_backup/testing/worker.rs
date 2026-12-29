@@ -1,18 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use bytes::Bytes;
-use engine_traits::GetObjectOptions;
 use futures::channel::oneshot;
 use kvengine::{
     ShardMeta, ShardRange,
-    dfs::{Dfs, FileType},
+    dfs::{Dfs, FileType, Options},
 };
 use kvproto::{metapb::Region, raft_cmdpb::RaftCmdResponse, raft_serverpb::PeerState};
 use pd_client::PdClient;
@@ -26,10 +20,7 @@ use crate::{
         Config, PeerMsg, RaftState, RegionIdVer,
         peer_storage::{load_engine_meta, write_engine_meta, write_peer_state, write_raft_state},
         raft_log_backup::{
-            exporting::{
-                FlushResults,
-                worker::{Runner, Scheduler, Task},
-            },
+            exporting::worker::{Runner, Scheduler, Task},
             format::{SegmentMeta, decode_region_block},
             policy::{BackupPolicy, keyspace_config_for_test},
         },
@@ -37,34 +28,6 @@ use crate::{
         rlog::{self, CustomRaftLogType},
     },
 };
-
-/// A file dependency recorded in a publication.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FileReference {
-    pub file_type: u32,
-    pub file_id: u64,
-    pub index: u64,
-}
-
-impl FileReference {
-    /// Builds an expected reference from a DFS file type.
-    pub fn new(file_type: FileType, file_id: u64, index: u64) -> Self {
-        Self {
-            file_type: file_type as u32,
-            file_id,
-            index,
-        }
-    }
-}
-
-/// The coverage and file dependencies proposed for a Region.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ExportUpdate {
-    pub region_id: u64,
-    pub peer_id: u64,
-    pub exported_index: u64,
-    pub references: BTreeSet<FileReference>,
-}
 
 /// Owns publication resources and stops the source WAL before removing its
 /// directory.
@@ -100,6 +63,7 @@ impl Exporter {
         let mut raft_config = rfengine::RfEngineConfig::default();
         raft_config.disable_compaction = true;
         let raft = rfengine::RfEngine::open(dir.path(), &raft_config, None, None).unwrap();
+        raft.set_engine_id(store_id);
         let (peer_tx, peers) = crate::raft_router_peer_channel(32);
         let (store_tx, _) = tikv_util::mpsc::unbounded();
         let region_info = RegionInfoAccessor::new_with_regions_for_test(regions);
@@ -128,17 +92,15 @@ impl Exporter {
         }
     }
 
-    /// Captures the manifest entries from a fresh export of every requested
-    /// Region.
+    /// Restore tests need a manifest for one Store's archived objects. Only
+    /// the manifest envelope is synthetic; the worker supplies each Region.
     pub fn capture(&self, regions: Vec<(RegionIdVer, u64)>) -> rfenginepb::RaftLogBackupMeta {
         let expected = regions.len();
-        let (_, results) = self.flush_with_results(regions, expected, false);
-        let mut metas: Vec<_> = results.into_values().map(Result::unwrap).collect();
-        metas.sort_unstable_by_key(|meta| meta.region_id);
+        let (_, results) = self.flush(regions, expected, false);
         rfenginepb::RaftLogBackupMeta {
             version: rfenginepb::RaftLogBackupMeta::VERSION,
             cluster_id: self.pd.get_cluster_id().unwrap(),
-            regions: metas.into(),
+            regions: results.into_values().collect(),
             segment_meta_id_upper_bound: self
                 .dfs
                 .get_runtime()
@@ -149,23 +111,14 @@ impl Exporter {
         }
     }
 
-    /// Submits a flush and acknowledges the expected progress proposals.
-    pub fn flush(
+    /// Acknowledge proposals to unblock the worker. No Peer applies them, so
+    /// later exports cannot rely on these proposals being installed.
+    pub(crate) fn flush(
         &self,
         regions: Vec<(RegionIdVer, u64)>,
         expected_updates: usize,
         force_generate_initial_snapshot: bool,
-    ) -> Vec<Proposal> {
-        self.flush_with_results(regions, expected_updates, force_generate_initial_snapshot)
-            .0
-    }
-
-    fn flush_with_results(
-        &self,
-        regions: Vec<(RegionIdVer, u64)>,
-        expected_updates: usize,
-        force_generate_initial_snapshot: bool,
-    ) -> (Vec<Proposal>, FlushResults) {
+    ) -> (Vec<Proposal>, BTreeMap<u64, rfenginepb::RegionMeta>) {
         let (completion, mut completed) = oneshot::channel();
         self.scheduler.submit(Task {
             regions,
@@ -197,50 +150,12 @@ impl Exporter {
                 .unwrap()
                 .unwrap()
         });
-        for (region, result) in &results {
-            assert!(
-                result.is_ok(),
-                "publication for Region {}: {:?}",
-                region,
-                result
-            );
-        }
-        (updates, results)
-    }
-
-    /// Returns the coverage and dependencies proposed by the flush.
-    pub fn publish(
-        &self,
-        regions: Vec<(RegionIdVer, u64)>,
-        expected_updates: usize,
-    ) -> BTreeSet<ExportUpdate> {
-        self.flush(regions, expected_updates, false)
+        let metas = results
             .into_iter()
-            .map(|(region_id, peer_id, update)| ExportUpdate {
-                region_id,
-                peer_id,
-                exported_index: update.get_state().exported_index,
-                references: update
-                    .get_state()
-                    .dependency_objects
-                    .iter()
-                    .map(|dep| FileReference {
-                        file_type: dep.file_type,
-                        file_id: dep.file_id,
-                        index: dep.index,
-                    })
-                    .collect(),
-            })
-            .collect()
+            .map(|(id, result)| (id, result.unwrap()))
+            .collect();
+        (updates, metas)
     }
-}
-
-/// Reads a published archive object through its physical DFS key.
-pub async fn read_object(dfs: &dyn Dfs, id: u64, file_type: FileType) -> Bytes {
-    let key = dfs.file_key(id, file_type);
-    dfs.get_object(key.clone(), key, GetObjectOptions::default())
-        .await
-        .unwrap()
 }
 
 /// Materialize every Region from actual archive objects, without consulting
@@ -250,7 +165,13 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
         let segment = SegmentMeta::read(dfs, segment_meta_id).await.unwrap();
         let mut entries = BTreeMap::new();
         for file in segment.metadata.segment_refs.into_vec() {
-            let data = read_object(dfs, file.segment_id, FileType::RaftLogSegment).await;
+            let data = dfs
+                .read_file(
+                    file.segment_id,
+                    Options::default().with_type(FileType::RaftLogSegment),
+                )
+                .await
+                .unwrap();
             for block in &file.block_refs {
                 let start = block.compressed_offset as usize;
                 let end = start + block.compressed_length as usize;
@@ -274,8 +195,8 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
 }
 
 impl Exporter {
-    /// Advances the durable snapshot boundary while preserving published
-    /// coverage.
+    /// Vary the durable boundary against a fixed Raft tail. A real flush
+    /// would add another entry and change the size-limit cases.
     pub fn advance_data_sequence(&self, region: &Region, index: u64) {
         let peer = &region.peers[0];
         let mut meta = load_engine_meta(&self.raft, peer.store_id, peer.id).unwrap();
@@ -285,8 +206,9 @@ impl Exporter {
         self.raft.write(wb).unwrap();
     }
 
-    /// Seeds an admitted Region's metadata and log history in rfengine.
-    /// Coverage is an optional (replay index, exported index) pair.
+    /// Seed prior coverage (replay index, exported index) to isolate tail
+    /// selection from the history that produced the previous snapshot.
+    /// Its placeholder segment ID is valid only for tests that never read it.
     pub fn seed(
         &self,
         region: &Region,
@@ -316,7 +238,8 @@ impl Exporter {
         self.seed_with_meta(region, &meta, preprocessed_index, entries)
     }
 
-    /// Seeds a source peer with its actual snapshot layout and committed log.
+    /// Supply the worker's input directly so a test can fix the preprocessed
+    /// boundary even when the local log contains later, uncommitted entries.
     pub fn seed_with_meta(
         &self,
         region: &Region,

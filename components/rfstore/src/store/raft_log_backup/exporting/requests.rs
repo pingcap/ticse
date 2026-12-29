@@ -31,7 +31,6 @@ pub struct BackupRange {
     /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
     /// infinity, respectively.
     pub ranges: Vec<(Bytes, Bytes)>,
-    /// Refreshes the initial snapshot from current durable metadata.
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
     /// Installs the Store-wide transaction boundary before snapshot reads.
@@ -80,7 +79,6 @@ impl BackupRange {
 /// Published Region states or per-Region request-resolution failures.
 pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionMeta>)>;
 
-/// Per-Region archive states returned after publication and Raft apply.
 pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta, String>>;
 
 struct BackupRead {
