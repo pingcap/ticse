@@ -1353,7 +1353,7 @@ Why:
   publication. A merge source must drain both queues.
 - `SchemaOutOfDate` suspends conversion until schema refresh. If the pending
   queues overflow, clear derived files and release both queues. Keep the
-  schema in metadata and snapshots so exports and cache checks still identify
+  schema in metadata and snapshots so coprocessor dispatch can identify
   unbuilt record ranges until a new Major publishes.
 
 Why:

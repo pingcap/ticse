@@ -511,9 +511,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     let runtime = dfs.get_runtime();
     let pd = cluster.get_pd_client();
     let key = |i| gen_row_key(KEYSPACE_ID, 30, i);
-    // Keep a neighboring row-only table in the same region.
-    let mut splits = get_table_split_keys(KEYSPACE_ID, &[30, 31]);
-    splits.remove(1);
+    let splits = get_table_split_keys(KEYSPACE_ID, &[30]);
     let split = pd.split_regions_with_retry(splits, Duration::from_secs(10));
     runtime.block_on(split).unwrap();
     cluster.wait_region_replicated(&key(0), NODES_SIZE);
@@ -656,15 +654,8 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     };
     for ts in [u64::MAX, 300] {
         let response = request(node, ts, "");
-        let cached = status(node, ts, &cache(&snap));
-        if !pending {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(cached, StatusCode::SERVICE_UNAVAILABLE);
-            continue;
-        }
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(cached, StatusCode::NOT_MODIFIED);
-        assert_eq!(status(node, ts, &cache(&first_snap)), StatusCode::OK);
+        assert_eq!(status(node, ts, &cache(&snap)), StatusCode::NOT_MODIFIED);
         let body = runtime.block_on(hyper::body::to_bytes(response)).unwrap();
         let payload: kvproto::coprocessor::DelegateResponse =
             protobuf::parse_from_bytes(&body).unwrap();
@@ -681,12 +672,15 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
             .unwrap();
         assert_eq!(remote.get_meta_seq(), snap.get_meta_seq());
         assert_eq!(payload.get_mem_table_sequence(), snap.get_write_sequence());
-        assert!(
-            remote
-                .filter_columnar_table_ids_not_empty(&[30])
-                .unwrap()
-                .contains(&30)
-        );
+        let tables = remote.filter_columnar_table_ids_not_empty(&[30]);
+        if !pending {
+            // A first build or schema rebuild must not look like an empty table.
+            let err = tables.unwrap_err();
+            assert!(err.to_string().contains("columnar table 30 is not ready"));
+            continue;
+        }
+        assert!(tables.unwrap().contains(&30));
+        assert_eq!(status(node, ts, &cache(&first_snap)), StatusCode::OK);
         let mut reader = remote
             .new_columnar_mvcc_reader(30, &schema.columns, None, ts, None)
             .unwrap()
@@ -701,18 +695,6 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
             assert_eq!(rows.get_columns()[1].get_not_null_value(i), gen_str_val(i));
         }
     }
-    // Index-only and neighboring ranges never need this table's baseline.
-    let prefix = key(0);
-    let indexes = hex::encode(&prefix[..prefix.len() - 8]);
-    let neighbor = hex::encode(gen_row_key(KEYSPACE_ID, 31, 0));
-    assert_eq!(
-        status(node, 300, &format!("end_key={indexes}")),
-        StatusCode::OK
-    );
-    assert_eq!(
-        status(node, 300, &format!("start_key={neighbor}")),
-        StatusCode::OK
-    );
 
     // The new leader drains the queue and both cache protocols can reuse the
     // snapshot.

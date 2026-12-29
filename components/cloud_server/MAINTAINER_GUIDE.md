@@ -1327,8 +1327,8 @@ Using the shard's current memtable is unsafe: a switch
 can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
-Check columnar coverage on that same snapshot before either cache lookup.
-An unbuilt table's record range returns HTTP 503 even on a cache match.
+The columnar reader checks each requested table's readiness on both fresh
+and cached snapshots before filtering empty tables.
 For built tables, `ColumnarOnly` merges the snapshot's pending ingest SSTs.
 Upgrade every TiFlash Hub to a KVEngine with this support before enabling
 these exports. Older readers can ignore the pending IDs and return partial rows.

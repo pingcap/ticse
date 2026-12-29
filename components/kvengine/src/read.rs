@@ -2286,7 +2286,7 @@ impl SnapAccessCore {
 
     /// A table can have row data before its first Major publishes a baseline
     /// and registers late ingests. Check the requested record ranges against
-    /// the schema captured by this snapshot before exporting it or reusing it.
+    /// this snapshot's schema before delegating a coprocessor request.
     pub fn has_unbuilt_columnar_table(&self, start: &[u8], end: &[u8]) -> bool {
         let Some(schema) = &self.data.schema_file else {
             return false;

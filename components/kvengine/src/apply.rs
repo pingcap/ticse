@@ -1546,8 +1546,7 @@ impl EngineCore {
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
-        // Match ShardMeta. The retained schema lets snapshot readers detect
-        // unbuilt tables before an export or cache hit.
+        // Match ShardMeta so coprocessor dispatch can identify unbuilt tables.
         if col_comp.get_snap_version() == 0 && (legacy || !col_comp.has_input_schema()) {
             builder.clear_schema(old_restore_version);
         }

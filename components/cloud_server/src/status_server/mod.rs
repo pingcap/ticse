@@ -1792,14 +1792,6 @@ impl StatusServer {
                         ));
                     }
                 };
-                // ColumnarOnly merges pending SSTs, but only a published
-                // baseline covers the row history preceding the first build.
-                if snap_access.has_unbuilt_columnar_table(&outer_start, &outer_end) {
-                    return Ok(make_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "retry after first columnar build".to_owned(),
-                    ));
-                }
                 let cache_matches = client_cache_validation
                     .is_some_and(|(meta, write)| snap_access.matches_snapshot_cache(meta, write));
                 if !for_new_snapshot_cache && cache_matches {
