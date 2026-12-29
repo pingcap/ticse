@@ -744,7 +744,9 @@ impl BlobStorage for S3Storage {
 #[cfg(test)]
 mod tests {
     use aws_sdk_s3::{config::Credentials, primitives::SdkBody};
-    use aws_smithy_runtime::client::http::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_runtime::client::http::test_util::{
+        ReplayEvent, StaticReplayClient, capture_request,
+    };
     use http::Uri;
 
     use super::*;
@@ -1031,6 +1033,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_s3_rejects_invalid_region_before_sending_request() {
+        let mut bucket = BucketConf::default(StringNonEmpty::static_str("bucket"));
+        bucket.region = Some(StringNonEmpty::static_str("invalid region"));
+        let (client, request) = capture_request(None);
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let storage =
+            S3Storage::new_with_creds_client_async(Config::default(bucket), client, creds)
+                .await
+                .unwrap();
+
+        let mut reader = storage.get("key");
+        reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+        request.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn test_s3_sdk_config_uses_regional_sts_for_assume_role() {
+        let mut bucket = BucketConf::default(StringNonEmpty::static_str("bucket"));
+        bucket.region = Some(StringNonEmpty::static_str("ap-southeast-2"));
+        let response = http::Response::new(SdkBody::from(
+            r#"<AssumeRoleResponse><AssumeRoleResult><Credentials>
+                <AccessKeyId>test-id</AccessKeyId>
+                <SecretAccessKey>test-secret</SecretAccessKey>
+                <SessionToken>test-token</SessionToken>
+                <Expiration>2099-01-01T00:00:00Z</Expiration>
+            </Credentials></AssumeRoleResult></AssumeRoleResponse>"#,
+        ));
+        let (client, request) = capture_request(Some(response));
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let sdk = S3Storage::load_sdk_config(&Config::default(bucket), client, creds)
+            .await
+            .unwrap();
+        let provider = AssumeRoleProvider::builder("arn:aws:iam::123456789012:role/test")
+            .configure(&sdk)
+            .build()
+            .await;
+
+        let session = provider.provide_credentials().await.unwrap();
+        assert_eq!(session.session_token(), Some("test-token"));
+        assert_eq!(
+            request.expect_request().uri(),
+            "https://sts.ap-southeast-2.amazonaws.com/"
+        );
+    }
+
+    #[tokio::test]
     async fn test_s3_storage_with_virtual_host() {
         let magic_contents = "abcd";
         let bucket_name = StringNonEmpty::required("bucket2".to_string()).unwrap();
@@ -1095,25 +1143,29 @@ mod tests {
             ..Config::default(bucket)
         };
 
-        let limiter = Limiter::new(f64::INFINITY);
-
         let storage = S3Storage::new(s3).unwrap();
-        const LEN: usize = 1024 * 1024 * 4;
-        static CONTENT: [u8; LEN] = [50_u8; LEN];
-        storage
-            .put(
-                "huge_file",
-                PutResource(Box::new(limiter.limit(&CONTENT[..]))),
-                LEN as u64,
-            )
-            .await
-            .unwrap();
+        // Exercise both PutObject and a multipart upload with a short final part.
+        static CONTENT: [u8; MINIMUM_PART_SIZE + 1] = [50; MINIMUM_PART_SIZE + 1];
+        for (name, data) in [
+            ("huge_file", &CONTENT[..4 * 1024 * 1024]),
+            ("multipart_file", &CONTENT[..]),
+        ] {
+            let limiter = Limiter::new(f64::INFINITY);
+            storage
+                .put(
+                    name,
+                    PutResource(Box::new(limiter.limit(data))),
+                    data.len() as u64,
+                )
+                .await
+                .unwrap();
 
-        let mut reader = storage.get("huge_file");
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await.unwrap();
-        assert_eq!(buf.len(), LEN);
-        assert_eq!(buf.iter().position(|b| *b != 50_u8), None);
+            let mut reader = storage.get(name);
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf.len(), data.len());
+            assert!(buf == data, "unexpected contents for {}", name);
+        }
     }
 
     #[test]

@@ -27,7 +27,8 @@ crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.5", features = ["powerfmt", "serde"] }
-digest = { version = "0.10", features = ["mac", "std"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
 flate2 = { version = "1", features = ["zlib"] }
@@ -80,7 +81,9 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "r
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
-sha2 = { version = "0.10" }
+sha1 = { version = "0.11" }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
+sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
@@ -102,7 +105,6 @@ tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 twox-hash = { version = "1" }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zstd = { version = "0.13", features = ["experimental"] }
 zstd-safe = { version = "7", default-features = false, features = ["arrays", "experimental", "legacy", "std", "zdict_builder"] }
@@ -123,7 +125,8 @@ crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.5", features = ["powerfmt", "serde"] }
-digest = { version = "0.10", features = ["mac", "std"] }
+digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
@@ -178,7 +181,9 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "r
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
-sha2 = { version = "0.10" }
+sha1 = { version = "0.11" }
+sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
+sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11" }
 slab = { version = "0.4" }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
@@ -203,7 +208,6 @@ tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "
 tracing = { version = "0.1", features = ["log"] }
 tracing-core = { version = "0.1" }
 twox-hash = { version = "1" }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 zstd = { version = "0.13", features = ["experimental"] }
 zstd-safe = { version = "7", default-features = false, features = ["arrays", "experimental", "legacy", "std", "zdict_builder"] }
