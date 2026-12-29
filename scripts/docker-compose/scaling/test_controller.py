@@ -15,10 +15,25 @@
 import json
 import unittest
 
-from controller import Policy, Sample
+from controller import Policy, Sample, parse_args
 
 
 class PolicyTests(unittest.TestCase):
+    def test_policy_arguments(self):
+        args, policy = parse_args(["demo"])
+        self.assertFalse(args.apply)
+        self.assertEqual(vars(policy), vars(Policy()))
+        args, policy = parse_args(["demo", "--apply", "--maximum", "3", "--up-window", "10"])
+        self.assertTrue(args.apply)
+        self.assertEqual((policy.maximum, policy.up_window), (3, 10))
+
+    def test_out_of_range_replicas_hold_direction(self):
+        for count, available in [(3, 0), (1, 10)]:
+            policy = Policy(minimum=2, maximum=2)
+            samples = [Sample(10, available, 0, 0)] * count
+            self.assertEqual(policy.decide(0, count, samples), count)
+            self.assertEqual(policy.decide(301, count, samples), count)
+
     def test_sustained_pressure_and_recovery(self):
         for pressure in ([Sample(10, 1, 0, 0)] * 2, [Sample(10, 9, 1, 0), Sample(10, 10, 0, 0)]):
             policy = Policy()
@@ -120,14 +135,25 @@ class DrainTests(unittest.TestCase):
             marker = directory / "drain-10.0.0.2"
             workers = {"10.0.0.1:19000": "a", "10.0.0.2:19000": "b"}
             compose = Compose("test")
-            with patch.object(compose, "router_status", return_value="busy"):
+            for statuses in [["unsafe"], ["available", "busy", "unsafe"]]:
+                with patch.object(compose, "router_status", side_effect=statuses):
+                    with self.assertRaisesRegex(RuntimeError, "ready peer"):
+                        compose.resize(workers, 1)
+                docker.assert_not_called()
+                self.assertFalse(marker.exists())
+            with patch.object(compose, "router_status", side_effect=["available"] + ["busy"] * 60):
                 with self.assertRaisesRegex(RuntimeError, "drain timed out"):
                     compose.resize(workers, 1)
             docker.assert_not_called()
             self.assertFalse(marker.exists())
-            with patch.object(compose, "router_status", side_effect=["idle", "pending", "removed"]):
+            with patch.object(compose, "router_status", side_effect=["available", "idle", "pending", "removed"]):
                 with self.assertRaisesRegex(RuntimeError, "waiting for removal"):
                     compose.resize(workers, 1)
                 self.assertTrue(marker.exists())
                 compose.reconcile()
                 self.assertFalse(marker.exists())
+            self.assertEqual(docker.call_count, 2)
+            with patch.object(compose, "router_status", side_effect=["available", "idle", "removed"]):
+                compose.resize(workers, 1)
+            self.assertEqual(docker.call_count, 4)
+            self.assertFalse(marker.exists())

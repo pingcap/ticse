@@ -130,6 +130,32 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "no ready workers", 503)
 }
 
+// Probe outside the lock so a slow peer cannot block request forwarding.
+func (p *pool) drainStatus(ip string) string {
+	p.Lock()
+	hosts := slices.Clone(p.ready)
+	p.Unlock()
+	client := &http.Client{Transport: p.transport, Timeout: time.Second}
+	for _, peer := range hosts {
+		if peer == ip || !p.available(peer) || !workerReady(client, peer) {
+			continue
+		}
+		p.Lock()
+		defer p.Unlock()
+		if !slices.Contains(p.ready, peer) || !p.available(peer) {
+			return "unsafe"
+		}
+		if p.available(ip) {
+			return "available"
+		}
+		if p.active[ip] > 0 {
+			return "busy"
+		}
+		return "idle"
+	}
+	return "unsafe"
+}
+
 func main() {
 	p := &pool{control: "/control", active: make(map[string]int)}
 	go p.discover()
@@ -145,14 +171,7 @@ func main() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	http.HandleFunc("/idle/", func(w http.ResponseWriter, r *http.Request) {
-		p.Lock()
-		defer p.Unlock()
-		ip := r.URL.Path[len("/idle/"):]
-		if p.available(ip) || p.active[ip] > 0 {
-			w.Write([]byte("busy"))
-		} else {
-			w.Write([]byte("idle"))
-		}
+		w.Write([]byte(p.drainStatus(r.URL.Path[len("/idle/"):])))
 	})
 	http.HandleFunc("/removed/", func(w http.ResponseWriter, r *http.Request) {
 		ip := r.URL.Path[len("/removed/"):]

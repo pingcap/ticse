@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -115,5 +116,40 @@ func TestReadinessAndRetryOnPeer(t *testing.T) {
 		if i != 1 || rec.Code != 200 || body != "rows" {
 			t.Fatalf("unexpected response %d %q", rec.Code, body)
 		}
+	}
+}
+
+func TestDrainRequiresReadyPeer(t *testing.T) {
+	var ready atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" || (r.URL.Path == "/readyz" && ready.Load()) {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}}
+	defer transport.CloseIdleConnections()
+	const target = "127.0.0.1"
+	p := &pool{control: t.TempDir(), transport: transport, ready: []string{target, "127.0.0.2"}}
+	if p.drainStatus(target) != "unsafe" {
+		t.Fatal("draining peer allowed scale-in")
+	}
+	ready.Store(true)
+	if p.drainStatus(target) != "available" {
+		t.Fatal("ready peer should allow drain")
+	}
+	if err := os.WriteFile(filepath.Join(p.control, "drain-"+target), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if p.drainStatus(target) != "idle" {
+		t.Fatal("expected idle worker")
+	}
+	ready.Store(false)
+	if p.drainStatus(target) != "unsafe" {
+		t.Fatal("peer lost during drain")
 	}
 }

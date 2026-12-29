@@ -221,7 +221,7 @@ services:
       - /var/lib/tikv-worker
       - ./configs/copr-worker.toml:/etc/tikv-worker/config.toml:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/metrics >/dev/null || wget -q -O - http://127.0.0.1:19000/metrics >/dev/null"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/readyz >/dev/null || wget -q -O - http://127.0.0.1:19000/readyz >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 60

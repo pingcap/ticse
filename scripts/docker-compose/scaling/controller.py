@@ -91,9 +91,9 @@ class Policy:
             return count
         if any(self.signals["duration"].get(k, 0) >= self.up_window
                for k in ("global_busy", "keyspace_busy")):
-            return min(self.maximum, count + 1)
+            return count + 1 if count < self.maximum else count
         if self.signals["duration"].get("idle", 0) >= self.down_window:
-            return max(self.minimum, count - 1)
+            return count - 1 if count > self.minimum else count
         return count
 
 
@@ -174,11 +174,16 @@ class Compose:
         address, container = next(reversed(workers.items()))
         ip = address.split(":")[0]
         marker = ROOT / "scaling" / ("drain-" + ip)
+        if self.router_status("idle", ip) != "available":
+            raise RuntimeError("no ready peer for scale-in")
         marker.touch(exist_ok=False)
         stopping = False
         try:
             for _ in range(60):
-                if self.router_status("idle", ip) == "idle":
+                status = self.router_status("idle", ip)
+                if status == "unsafe":
+                    raise RuntimeError("lost ready peer during drain")
+                if status == "idle":
                     stopping = True
                     subprocess.run(["docker", "stop", "-t", "60", container], check=True)
                     subprocess.run(["docker", "rm", "-v", container], check=True)
@@ -191,25 +196,31 @@ class Compose:
                 marker.unlink(missing_ok=True)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("project")
     parser.add_argument("--decision-log", type=Path)
     parser.add_argument("--prometheus", default="http://127.0.0.1:9090")
     parser.add_argument("--apply", action="store_true")
-    for key, default in vars(Policy()).items():
-        if key not in ("last_change", "since", "signals", "first_scrape", "members"):
-            parser.add_argument("--" + key.replace("_", "-"), type=type(default), default=default)
-    args = parser.parse_args()
-    compose = Compose(args.project)
-    policy = Policy(**{key: value for key, value in vars(args).items()
-                       if key not in ("project", "prometheus", "apply", "decision_log")})
+    defaults = Policy()
+    options = ("minimum", "maximum", "high", "low", "fraction", "up_window", "down_window", "cooldown")
+    for key in options:
+        default = getattr(defaults, key)
+        parser.add_argument("--" + key.replace("_", "-"), type=type(default), default=default)
+    args = parser.parse_args(argv)
+    policy = Policy(**{key: getattr(args, key) for key in options})
     if not 0 < policy.fraction <= 1 or not 0 <= policy.low < policy.high <= 1:
         parser.error("invalid utilization thresholds")
     if min(policy.up_window, policy.down_window, policy.cooldown) <= 0:
         parser.error("durations must be positive")
     if not 1 <= policy.minimum <= policy.maximum:
         parser.error("invalid replica range")
+    return args, policy
+
+
+def main():
+    args, policy = parse_args()
+    compose = Compose(args.project)
     while True:
         event = dict(time=time.time(), action="hold")
         try:
