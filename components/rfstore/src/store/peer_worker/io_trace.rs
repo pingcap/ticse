@@ -295,6 +295,13 @@ pub(super) fn nonfit(turn: u64, prefix: usize, next: u64) {
     }
 }
 
+/// A non-fitting winner accepted by the FIFO-style target experiment.
+pub(super) fn overrun(turn: u64, prefix: usize, next: u64) {
+    if enabled() {
+        emit(format!("O\t{}\t{turn}\t{prefix}\t{next}", now()));
+    }
+}
+
 pub(super) fn physical(turn: u64, merged: usize, merge: Duration) {
     let w = rfengine::finish_sync_write_observation().unwrap_or_default();
     emit(format!(

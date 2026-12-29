@@ -1529,6 +1529,14 @@ impl PersistQueue {
     }
 }
 
+/// Benchmark control. The soft target admits the last complete winner just
+/// like FIFO. Neither policy can select a successor past a barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchTarget {
+    Strict,
+    Fifo,
+}
+
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
     receiver: Receiver<Option<IoWorkerTask>>,
@@ -1625,7 +1633,17 @@ impl IoWorker {
         IO_FAIR_ENABLED.set(i64::from(self.pending.is_fair()));
         IO_PERSIST_BATCH_TARGET_BYTES.set(self.max_batch_size as i64);
         if self.pending.is_fair() {
-            self.run_fair(&fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["flush"]));
+            let target = if io_trace::enabled()
+                && std::env::var("CSE_RAFT_IO_FIFO_TARGET").as_deref() == Ok("1")
+            {
+                BatchTarget::Fifo
+            } else {
+                BatchTarget::Strict
+            };
+            self.run_fair(
+                &fair_metrics::NONFITTING_BATCH_BYTES.with_label_values(&["flush"]),
+                target,
+            );
         } else {
             self.run_fifo();
         }
@@ -1698,7 +1716,7 @@ impl IoWorker {
         }
     }
 
-    fn run_fair(&mut self, nonfitting_batches: &prometheus::Histogram) {
+    fn run_fair(&mut self, nonfitting_batches: &prometheus::Histogram, target: BatchTarget) {
         let mut stopping = false;
         loop {
             if self.pending.len() == 0 && !stopping {
@@ -1751,6 +1769,12 @@ impl IoWorker {
                 let turn = self.batch_seq.wrapping_add(1);
                 let selected = self.pending.pop_if(|size| {
                     if remaining_bytes.is_some_and(|remaining| size > remaining) {
+                        // The loop will stop after this winner. Record the same
+                        // boundary decision in both arms before charging any bytes.
+                        if target == BatchTarget::Fifo {
+                            io_trace::overrun(turn, total_estimated_size, size);
+                            return true;
+                        }
                         io_trace::nonfit(turn, total_estimated_size, size);
                         nonfitting_batches.observe(total_estimated_size as f64);
                         return false;
@@ -3255,12 +3279,17 @@ mod tests {
 
     #[test]
     fn test_io_worker_unclassified_metadata_barrier_delimits_wal_batches() {
-        assert_io_worker_metadata_barrier_batch_boundary(true);
+        assert_io_worker_metadata_barrier_batch_boundary(true, BatchTarget::Strict);
     }
 
     #[test]
     fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
-        assert_io_worker_metadata_barrier_batch_boundary(false);
+        assert_io_worker_metadata_barrier_batch_boundary(false, BatchTarget::Strict);
+    }
+
+    #[test]
+    fn test_io_worker_fifo_target_includes_nonfitting_barrier_but_not_successor() {
+        assert_io_worker_metadata_barrier_batch_boundary(false, BatchTarget::Fifo);
     }
 
     #[test]
@@ -3420,7 +3449,7 @@ mod tests {
         }
     }
 
-    fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool) {
+    fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool, target: BatchTarget) {
         use crate::store::tests::{MockTransport, new_test_engines};
 
         let (engines, dir) = new_test_engines();
@@ -3471,15 +3500,12 @@ mod tests {
             "Selected bytes before a non-fitting winner",
         ))
         .unwrap();
-        worker.run_fair(&misses);
-        assert_eq!(misses.get_sample_count(), u64::from(!barrier_fits));
+        worker.run_fair(&misses, target);
+        let separate = !barrier_fits && target == BatchTarget::Strict;
+        assert_eq!(misses.get_sample_count(), u64::from(separate));
         assert_eq!(
             misses.get_sample_sum(),
-            if barrier_fits {
-                0.0
-            } else {
-                prefix_size as f64
-            }
+            if separate { prefix_size as f64 } else { 0.0 }
         );
         let raft_dir = engines.raft.dir.clone();
         let mut cfg = rfengine::RfEngineConfig::default();
@@ -3516,9 +3542,8 @@ mod tests {
                 }
             })
             .unwrap();
-        // The predecessor shares the barrier's persist only when both fit.
         // Both metadata participants stay together, before the successor.
-        if barrier_fits {
+        if !separate {
             assert_eq!(
                 batches,
                 [(true, true, true, false), (false, false, false, true)]
