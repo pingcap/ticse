@@ -90,12 +90,13 @@ impl RfstoreConfigManager {
                 .into());
             }
         }
+        let mut new_config = self.config.value().clone();
+        new_config.update(change.clone())?;
+        new_config.validate_durations()?;
         if cold_region_policy.is_some()
             || change.contains_key("split_region_check_tick_interval")
             || change.contains_key("max_leader_missing_duration")
         {
-            let mut new_config = self.config.value().clone();
-            new_config.update(change.clone())?;
             new_config.validate_cold_region()?;
         }
 
@@ -157,23 +158,6 @@ impl RfstoreConfigManager {
             }
         }
 
-        // Mirror the startup floor in `Config::validate`: a non-zero interval
-        // below `raft_base_tick_interval` would be silently rounded up to one
-        // base tick, so reject it online too instead of letting it round up.
-        // `raft_base_tick_interval` is `online_config(hidden)`, so it cannot
-        // appear in `change`; compare against the current base interval.
-        if let Some(v) = change.get("file_gc_compaction_check_tick_interval") {
-            let interval_ms = ReadableDuration::from(v.clone()).as_millis();
-            let base_ms = self.config.value().raft_base_tick_interval.as_millis();
-            if interval_ms > 0 && interval_ms < base_ms {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "raftstore.file-gc-compaction-check-tick-interval should be 0 (disabled) \
-                     or at least raft-base-tick-interval",
-                )
-                .into());
-            }
-        }
         Ok(())
     }
 }
@@ -234,12 +218,9 @@ impl ConfigManager for RfstoreConfigManager {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use online_config::{ConfigChange, ConfigValue, OnlineConfig};
-    use raftstore::store::config::MAX_RAFT_ENTRY_SIZE;
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
     use tikv_util::{
-        config::ReadableDuration,
         mpsc,
         yatp_pool::{Config as YatpPoolConfig, DefaultTicker, YatpPoolBuilder},
     };
@@ -254,7 +235,8 @@ mod tests {
         builder.build_future_pool()
     }
 
-    fn build_manager(
+    /// Builds a manager with a dedicated apply pool for configuration tests.
+    pub fn build_manager(
         initial_concurrency: usize,
     ) -> (RfstoreConfigManager, TxnFileLockResolveLimiter, FuturePool) {
         let mut config = Config::default();
@@ -270,6 +252,15 @@ mod tests {
         );
         (manager, limiter, apply_pool)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use online_config::{ConfigChange, ConfigValue, OnlineConfig};
+    use raftstore::store::config::MAX_RAFT_ENTRY_SIZE;
+    use tikv_util::config::ReadableDuration;
+
+    use super::{test_util::build_manager, *};
 
     #[test]
     fn test_dispatch_rejects_zero_active_resolve_concurrency() {
@@ -297,6 +288,73 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_preserves_tick_schedules_on_invalid_interval() {
+        use crate::store::ticker::{
+            PEER_TICK_FILE_GC_COMPACTION_CHECK, STORE_TICK_PD_HEARTBEAT, Ticker,
+        };
+
+        let (mut manager, _limiter, pool) = build_manager(1);
+        for field in [
+            "split_region_check_tick_interval",
+            "pd_heartbeat_tick_interval",
+            "maintenance_tick_interval",
+            "raft_log_gc_tick_interval",
+            "peer_long_check_interval",
+            "reactive_memory_lock_tick_interval",
+            "pd_store_heartbeat_tick_interval",
+            "update_gc_safe_point_interval",
+            "local_file_gc_tick_interval",
+            "file_gc_compaction_check_tick_interval",
+        ] {
+            let mut change = ConfigChange::new();
+            change.insert(
+                field.to_owned(),
+                ConfigValue::Duration(std::time::Duration::from_micros(200)),
+            );
+            assert!(manager.dry_run(&change).is_empty(), "{}", field);
+            assert!(manager.dispatch(change).is_err(), "{}", field);
+        }
+
+        // Rejected changes retain both default schedules. Zero disables them,
+        // and the minimum supported intervals fire on every base tick.
+        for (intervals, expected) in [(None, 10), (Some((0, 0)), 0), (Some((1, 1000)), 100)] {
+            if let Some((heartbeat, gc)) = intervals {
+                let mut change = ConfigChange::new();
+                change.insert(
+                    "pd_store_heartbeat_tick_interval".into(),
+                    ConfigValue::Duration(std::time::Duration::from_millis(heartbeat)),
+                );
+                change.insert(
+                    "file_gc_compaction_check_tick_interval".into(),
+                    ConfigValue::Duration(std::time::Duration::from_millis(gc)),
+                );
+
+                manager.dispatch(change).unwrap();
+            }
+            let cfg = manager.get_config();
+            let mut store = Ticker::new_store(&cfg);
+            let mut peer = Ticker::new(&cfg);
+            store.schedule_store(STORE_TICK_PD_HEARTBEAT);
+            peer.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+            let mut counts = (0, 0);
+            for _ in 0..100 {
+                store.tick_clock();
+                peer.tick_clock();
+                if store.is_on_store_tick(STORE_TICK_PD_HEARTBEAT) {
+                    counts.0 += 1;
+                    store.schedule_store(STORE_TICK_PD_HEARTBEAT);
+                }
+                if peer.is_on_tick(PEER_TICK_FILE_GC_COMPACTION_CHECK) {
+                    counts.1 += 1;
+                    peer.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+                }
+            }
+            assert_eq!(counts, (expected, expected));
+        }
+        pool.shutdown();
+    }
+
+    #[test]
     fn test_dispatch_rejects_subbase_file_gc_tick_interval() {
         let (mut manager, _limiter, apply_pool) = build_manager(1);
         // Default raft_base_tick_interval is 1s; a 500ms online value is below
@@ -304,11 +362,11 @@ mod tests {
         let mut change = ConfigChange::new();
         change.insert(
             "file_gc_compaction_check_tick_interval".to_owned(),
-            ConfigValue::Duration(500),
+            ConfigValue::Duration(std::time::Duration::from_millis(500)),
         );
 
         let err = manager.dispatch(change).unwrap_err().to_string();
-        assert!(err.contains("file-gc-compaction-check-tick-interval"));
+        assert!(err.contains("file_gc_compaction_check_tick_interval"));
         assert_eq!(
             manager
                 .get_config()
@@ -392,7 +450,7 @@ mod tests {
             let mut change = ConfigChange::new();
             change.insert(
                 "local_file_gc_timeout".to_owned(),
-                ConfigValue::Duration(ReadableDuration::minutes(minutes).as_millis()),
+                ConfigValue::Duration(ReadableDuration::minutes(minutes).0),
             );
             change
         };
@@ -501,7 +559,7 @@ mod tests {
 
         let split_check_change = [(
             "split_region_check_tick_interval".to_owned(),
-            ConfigValue::Duration(0),
+            ConfigValue::Duration(std::time::Duration::ZERO),
         )]
         .into();
         let err = manager
@@ -626,7 +684,7 @@ mod tests {
     #[test]
     fn test_dry_run_accepts_what_dispatch_accepts() {
         let (manager, _limiter, apply_pool) = build_manager(1);
-        let gc_tick = ConfigValue::Duration(20_000);
+        let gc_tick = ConfigValue::Duration(std::time::Duration::from_millis(20_000));
 
         // A change that `dispatch` would reject is not accepted at all.
         let mut cold_region_change = ConfigChange::new();
@@ -644,7 +702,7 @@ mod tests {
         change.insert("raft_log_gc_tick_interval".to_owned(), gc_tick);
         change.insert(
             "pd_store_heartbeat_tick_interval".to_owned(),
-            ConfigValue::Duration(20_000),
+            ConfigValue::Duration(std::time::Duration::from_millis(20_000)),
         );
         assert_eq!(manager.dry_run(&change), change);
 

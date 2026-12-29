@@ -483,6 +483,9 @@ impl TxnChunkManagerCore {
         self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
 
+    /// Removes the chunk file and returns true, if the chunk was last prepared
+    /// at least `timeout` ago and nobody else holds it. A holder, such as the
+    /// snapshot of a long scan, may still have to read blocks from the file.
     pub fn gc_chunk_file(&self, txn_chunk_id: u64, timeout: Duration, store_id: u64) -> bool {
         match self.txn_chunks.entry(txn_chunk_id) {
             Entry::Vacant(_entry) => {
@@ -501,7 +504,10 @@ impl TxnChunkManagerCore {
                     return false;
                 }
                 let to_remove = match guard.as_ref() {
-                    Some(x) => x.prepare_time().saturating_elapsed() >= timeout,
+                    // `entry` and `guard` keep others from taking the chunk after this check.
+                    Some(x) => {
+                        !x.chunk.is_shared() && x.prepare_time().saturating_elapsed() >= timeout
+                    }
                     None => {
                         warn!("{} gc: chunk file is leak", store_id; "id" => txn_chunk_id);
                         true
@@ -812,8 +818,15 @@ mod tests {
         assert!(!mgr.gc_chunk_file(1, Duration::from_secs(60), 1));
         mgr.get(1).unwrap();
 
+        // Timeout, but a reader still holds the chunk:
+        let reader = mgr.get(1).unwrap();
+        assert!(!mgr.gc_chunk_file(1, Duration::from_secs(0), 1));
+        assert!(chunk1_path.try_exists().unwrap());
+        drop(reader);
+
         // Timeout:
         assert!(mgr.gc_chunk_file(1, Duration::from_secs(0), 1));
+        assert!(!chunk1_path.try_exists().unwrap());
         assert!(mgr.get(1).is_none());
 
         // Leak:
