@@ -245,7 +245,7 @@ The default stack starts one coprocessor worker. Each TiKV sends remote DAGs
 through the internal `copr-router:19000` endpoint. The router runs Go source
 using `golang:1.25-alpine`, so allow time for the image pull and compilation
 at startup. TiKV waits until at least one healthy worker accepts traffic.
-Each replica has private data and log volumes.
+Each replica has a private data volume and writes logs to its container filesystem.
 
 Run from `scripts/docker-compose` with the local image built above.
 
