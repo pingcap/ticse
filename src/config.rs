@@ -5333,8 +5333,16 @@ mod tests {
                     candidate.raft_store.file_gc_compaction_check_tick_interval = interval;
                 }
                 let result = controller.lock_updates().reload(&candidate, vec![]);
-                if interval < ReadableDuration::millis(1) && interval != ReadableDuration::ZERO {
+                // Zero disables the GC check, but the heartbeat must stay enabled.
+                if interval < ReadableDuration::millis(1)
+                    && (heartbeat || interval != ReadableDuration::ZERO)
+                {
                     assert_eq!(result, Err(ReloadError::Invalid));
+                    assert_eq!(controller.get_current(), current);
+                } else if heartbeat {
+                    // Valid, but some consumers read it only at startup.
+                    let field = "raftstore.pd-store-heartbeat-tick-interval".to_owned();
+                    assert_eq!(result, Err(ReloadError::RestartRequired(vec![field])));
                     assert_eq!(controller.get_current(), current);
                 } else {
                     result.unwrap();
