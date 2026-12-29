@@ -1318,6 +1318,8 @@ impl Applier {
                 let parameter = cl.get_trigger_trim_over_bound();
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
+            // Export state is installed by committed-entry preprocessing.
+            CustomRaftLogType::UpdateRaftLogBackupRegionState => {}
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
@@ -3876,7 +3878,8 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
         CustomRaftLogType::TriggerTrimOverBound => {
             PEER_WRITE_CMD_COUNTER.trigger_trim_over_bound.inc();
         }
-        CustomRaftLogType::SharedLockModifies
+        CustomRaftLogType::UpdateRaftLogBackupRegionState
+        | CustomRaftLogType::SharedLockModifies
         | CustomRaftLogType::SharedLockWritePut
         | CustomRaftLogType::SharedLockLockPut
         | CustomRaftLogType::SharedLockLockDelete => {}

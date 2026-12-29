@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     iter::Iterator,
+    sync::Arc,
 };
 
 use api_version::{
@@ -175,6 +176,10 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
+    /// Raft index of the last installed backup publication, initially zero.
+    pub raft_log_backup_revision: u64,
+    pub raft_log_backup_region_state: Option<Arc<rfenginepb::RaftLogBackupRegionState>>,
+
     // The followings are FTS related fields ============
     pub fts_l0_snap_version: SnapVersion,
     /// Currently tracked FTS indexes. We use this list to determine whether
@@ -254,6 +259,10 @@ impl ShardMeta {
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
+            raft_log_backup_revision: snap.raft_log_backup_revision,
+            raft_log_backup_region_state: Self::decode_raft_log_backup_region_state(
+                &snap.raft_log_backup_region_state,
+            ),
             ..Default::default()
         };
         meta.rebuild_txn_file_locks_from_properties();
@@ -538,6 +547,16 @@ impl ShardMeta {
         self.properties.remove(key)
     }
 
+    /// Installs backup coverage at the committed publication entry's index.
+    pub fn set_raft_log_backup_region_state(
+        &mut self,
+        entry_index: u64,
+        state: rfenginepb::RaftLogBackupRegionState,
+    ) {
+        self.raft_log_backup_revision = entry_index;
+        self.raft_log_backup_region_state = Some(Arc::new(state));
+    }
+
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
@@ -671,6 +690,35 @@ impl ShardMeta {
             return true;
         }
         false
+    }
+
+    pub fn matches_columnar_l2_gc(&self, comp: &pb::ColumnarCompaction) -> bool {
+        if !self.schema.is_valid()
+            || self.columnar_table_ids.is_empty()
+            || self.columnar_l2_snap_version.into_inner() != comp.snap_version
+        {
+            return false;
+        }
+        let deletes = comp.get_columnar_change().get_columnar_deletes();
+        deletes.iter().all(|f| f.level == 2)
+            && self.matches_columnar_l2_files(deletes.iter().map(|f| f.id))
+    }
+
+    /// Match the entire preprocessed columnar L2, rejecting repeated inputs.
+    pub(crate) fn matches_columnar_l2_files(
+        &self,
+        mut ids: impl ExactSizeIterator<Item = u64>,
+    ) -> bool {
+        let l2 = self
+            .files
+            .values()
+            .filter(|fm| fm.is_columnar_file() && fm.level == 2);
+        let count = l2.count();
+        if count == 0 || count != ids.len() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(count);
+        ids.all(|id| seen.insert(id) && self.has_file_at_level(id, 2, FileType::Columnar))
     }
 
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
@@ -1041,6 +1089,9 @@ impl ShardMeta {
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
+        // Initial flush supplies KV data; publication coverage belongs to rfstore.
+        new_meta.raft_log_backup_revision = self.raft_log_backup_revision;
+        new_meta.raft_log_backup_region_state = self.raft_log_backup_region_state.take();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -1660,6 +1711,9 @@ impl ShardMeta {
     pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
         self.ver = cs.get_shard_ver();
         let snap = cs.get_snapshot_diff();
+        self.raft_log_backup_revision = snap.raft_log_backup_revision;
+        self.raft_log_backup_region_state =
+            Self::decode_raft_log_backup_region_state(&snap.raft_log_backup_region_state);
         if snap.has_properties() {
             let properties = std::mem::take(&mut self.properties);
             self.properties = properties.apply_pb(snap.get_properties());
@@ -1706,6 +1760,10 @@ impl ShardMeta {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_snapshot_diff();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
+        if let Some(state) = &self.raft_log_backup_region_state {
+            snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
+        }
         let props = snap.mut_properties();
         props.shard_id = self.id;
         if let Some(term) = self.get_property(TERM_KEY) {
@@ -1725,6 +1783,10 @@ impl ShardMeta {
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {
         let mut snap = pb::Snapshot::new();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
+        if let Some(state) = &self.raft_log_backup_region_state {
+            snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
+        }
         snap.set_outer_start(self.range.outer_start.to_vec());
         snap.set_outer_end(self.range.outer_end.to_vec());
         snap.set_inner_key_off(self.inner_key_off as u32);
@@ -1764,6 +1826,17 @@ impl ShardMeta {
             snap.set_fts_pending_l0_ids(self.collect_fts_pending_l0_ids(&[]));
         }
         snap
+    }
+
+    fn decode_raft_log_backup_region_state(
+        data: &[u8],
+    ) -> Option<Arc<rfenginepb::RaftLogBackupRegionState>> {
+        if data.is_empty() {
+            return None;
+        }
+        Some(Arc::new(
+            protobuf::parse_from_bytes(data).expect("valid backup state in shard metadata"),
+        ))
     }
 
     fn collect_fts_pending_l0_ids(&self, source_pending_l0_ids: &[u64]) -> Vec<u64> {
@@ -1841,6 +1914,7 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
                 FileType::EncryptionDict => {}
+                FileType::RaftLogSegmentMeta | FileType::RaftLogSegment => {}
             }
         }
         if let Some(retained_l0s) = retained_l0s {
@@ -2619,6 +2693,17 @@ pub fn is_move_down(comp: &pb::Compaction) -> bool {
     !comp.top_deletes.is_empty()
         && comp.top_deletes.len() == comp.table_creates.len()
         && comp.top_deletes[0] == comp.table_creates[0].id
+}
+
+pub fn is_columnar_l2_gc(comp: &pb::ColumnarCompaction) -> bool {
+    let inputs = comp.get_columnar_change().get_columnar_deletes();
+    comp.target_level == 2
+        && comp.snap_version != 0
+        && !comp.is_manual_major_compaction
+        && comp.columnar_table_ids.is_empty()
+        && comp.columnar_table_ids_to_clear.is_empty()
+        && !inputs.is_empty()
+        && inputs.iter().all(|file| file.level == 2)
 }
 
 pub fn new_change_set(shard_id: u64, shard_ver: u64) -> pb::ChangeSet {

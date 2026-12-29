@@ -566,7 +566,7 @@ impl EngineCore {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.fts_update.inc();
                 self.apply_fts_update(&shard, cs);
             }
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
@@ -1372,6 +1372,7 @@ impl EngineCore {
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        shard.set_pending_columnar_gc(None);
         if self.opts.ignore_columnar_table_load {
             return;
         }
