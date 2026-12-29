@@ -683,21 +683,23 @@ impl Engine {
                 );
             }
             let mut fts_levels = Self::merge_fts(&old_data, source);
-            let mut schema_version = old_data.schema_version;
-            let mut restore_version = old_data.restore_version;
-            let mut schema_file = old_data.schema_file.clone();
-            // If the target shard has no schema file and the source has schema file, we
-            // should merge the schema file to target.
-            if schema_file.is_none() {
-                if let Some(source_schema_file) = source.schema_file.as_ref() {
-                    schema_version = source_schema_file.get_version();
-                    restore_version = source_schema_file.get_restore_version();
-                    schema_file = source.schema_file.clone();
-                }
+            // Conversion proposals must stamp the same schema that ShardMeta
+            // chose at preprocessing, even when the selected file was cleared.
+            let mut schema = SchemaFileMeta::from_shard_data(&old_data);
+            if source_snap.has_schema_meta() {
+                schema.merge_from(
+                    &old_shard.tag(),
+                    &SchemaFileMeta::from_snapshot(source_snap),
+                );
             }
+            let schema_file = if schema.file_id() == old_data.schema_file_id().unwrap_or_default() {
+                old_data.schema_file.clone()
+            } else {
+                source.schema_file.clone()
+            };
             let source_data_bound = DataBound::new(
                 InnerKey::from_outer_key(source_snap.get_outer_start()),
-                InnerKey::from_outer_key(source_snap.get_outer_end()),
+                InnerKey::from_outer_end_key(source_snap.get_outer_end()),
                 false,
             );
             let columnar_table_ids = merge_columnar_table_ids(
@@ -725,7 +727,7 @@ impl Engine {
             builder.set_unloaded_tbls(unloaded_tbls);
             builder.set_lock_txn_files(lock_txn_files);
             builder.set_columnar_levels(columnar_levels);
-            builder.set_schema(schema_version, restore_version, schema_file);
+            builder.set_schema(schema.file_ver(), schema.restore_ver(), schema_file);
             builder.set_vector_indexes(vector_indexes);
             builder.set_fts_levels(fts_levels);
             builder.set_columnar_table_ids(columnar_table_ids);

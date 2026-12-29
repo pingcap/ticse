@@ -4735,6 +4735,129 @@ fn test_preprocess_restore_shard_respects_scene() {
     mark_shutdown();
 }
 
+#[rstest]
+#[case::rejected_then_split(true)]
+#[case::terminal_merge(false)]
+fn test_recover_parent_through_prepare_merge(#[case] pending: bool) {
+    use kvengine::RecoverHandler as _;
+    use tidb_query_datatype::codec::table::encode_row_key;
+
+    let previous = tikv_util::thread_group::current_properties();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!({
+        mark_shutdown();
+        set_properties(previous);
+    });
+    let mut region = initial_region(1, 1, 1);
+    region.start_key = encode_bytes(&encode_row_key(1, 0));
+    region.end_key = encode_bytes(&encode_row_key(40, 0));
+    let (mut fsm, ctx, _dir) = new_test_peer_env(&region, None);
+    let engines = &ctx.global.engines;
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    let base = meta.data_sequence;
+    let epoch = region.get_region_epoch();
+    let persist = |fsm: &mut PeerFsm, index, mut cmd: RaftCmdRequest, preprocess| {
+        cmd.mut_header().set_region_id(region.id);
+        cmd.mut_header().set_region_epoch(epoch.clone());
+        let mut entry = Entry {
+            index,
+            term: 7,
+            data: cmd.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        if preprocess {
+            entry.context = ProposalContext::PRE_PROCESS.to_vec().into();
+        }
+        let (result, mut wb, _) =
+            preprocess_entry(fsm, &ctx, preprocess_scene("online", &ctx), &entry);
+        assert!(matches!(result, PreprocessResult::Ok), "{:?}", result);
+        wb.append_raft_log(1, 1, 0, &entry);
+        engines.raft.write(wb).unwrap();
+    };
+    let mut merge = RaftCmdRequest::default();
+    let admin = merge.mut_admin_request();
+    admin.set_cmd_type(AdminCmdType::PrepareMerge);
+    let target = admin.mut_prepare_merge().mut_target();
+    *target = initial_region(1, 3, 3);
+    target.start_key = region.end_key.clone();
+    target.end_key = encode_bytes(&encode_row_key(50, 0));
+    admin.mut_prepare_merge().set_min_index(base + 1);
+
+    // The pending SST belongs only to the right child. The persisted parent
+    // loses the evidence that caused preprocessing to decline this merge.
+    if pending {
+        meta.columnar_table_ids = vec![30];
+        let mut cs = kvengine::new_change_set(1, epoch.version);
+        cs.mut_ingest_files()
+            .mut_table_creates()
+            .push(kvengine::util::new_table_create_pb(
+                903,
+                3,
+                kvengine::WRITE_CF as i32,
+                encode_row_key(30, 1),
+                encode_row_key(30, 2),
+                0,
+            ));
+        let mut builder = CustomBuilder::new();
+        builder.set_proposed_change_set(&mut cs);
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+        persist(&mut fsm, base + 1, cmd, true);
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        assert_eq!(meta.unconverted_ingest_files, [903]);
+        persist(&mut fsm, base + 2, merge.clone(), true);
+        assert!(fsm.peer.pending_merge_state.is_none());
+
+        // A live shard may restart with this rejection as its last entry.
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        let mut state = load_peer_raft_state(&engines.raft, 1, meta.ver).unwrap();
+        state.set_last_preprocessed_index(base + 2);
+        let mut wb = rfengine::WriteBatch::new();
+        write_raft_state(&mut wb, 1, meta, &state);
+        engines.raft.write(wb).unwrap();
+        let live = engines.kv.get_shard(1).unwrap();
+        RecoverHandler::new(engines.raft.clone())
+            .recover(&engines.kv, &live, meta, false)
+            .unwrap();
+        assert!(live.get_mem_table_max_version().is_zero());
+        assert_eq!(live.get_write_sequence(), base + 2);
+    }
+
+    let key = encode_row_key(10, 123);
+    let mut write = CustomBuilder::new();
+    write.set_type(CustomRaftLogType::OnePc);
+    write.append_one_pc(&key, b"row", false, false, 100, 110);
+    let mut cmd = RaftCmdRequest::default();
+    cmd.set_custom_request(write.build());
+    let index = base + if pending { 3 } else { 1 };
+    persist(&mut fsm, index, cmd, false);
+    let (child_id, terminal) = if pending {
+        (
+            2,
+            build_batch_split_request(&region, encode_bytes(&encode_row_key(20, 0)), 2, vec![2]),
+        )
+    } else {
+        (1, merge)
+    };
+    persist(&mut fsm, index + 1, terminal, true);
+    assert_eq!(fsm.peer.pending_merge_state.is_some(), !pending);
+    let child = load_engine_meta(&engines.raft, 1, child_id).unwrap();
+    let parent = child.parent.as_ref().unwrap();
+    assert!(!parent.has_pending_columnar_inputs());
+    let end = parent.base_version + index + 1;
+    let recoverer = RecoverHandler::new(engines.raft.clone());
+    engines
+        .kv
+        .load_shards(HashMap::from([(child_id, child)]), recoverer, None)
+        .unwrap();
+    let shard = engines.kv.get_shard(child_id).unwrap();
+    assert_eq!(shard.get_mem_table_max_version().into_inner(), end);
+    let snap = shard.new_snap_access();
+    let row = snap.get(kvengine::WRITE_CF, &key, 110).unwrap();
+    assert_eq!(row.get_value(), b"row");
+    assert_eq!(row.version, 110);
+}
+
 #[test]
 fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine() {
     ::test_util::init_log_for_test();

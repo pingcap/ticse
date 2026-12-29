@@ -1502,9 +1502,7 @@ impl SnapAccessCore {
         if let Some(schema_file) = &self.data.schema_file {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
-        if self.data.restore_version != 0 {
-            snap.mut_schema_meta().restore_version = self.data.restore_version;
-        }
+        self.data.write_schema_versions(snap);
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version.into_inner());
         let vector_indexes = snap.mut_vector_indexes();

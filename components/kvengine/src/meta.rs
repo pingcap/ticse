@@ -1529,8 +1529,7 @@ impl ShardMeta {
         // Parent replay only needs lock data. Children inherit pending
         // WRITE_CF SSTs from the original shard within their own bounds.
         parent.files.retain(|_, fm| fm.is_split_parent_file());
-        parent.unconverted_ingest_files.clear();
-        parent.vector_indexes.clear();
+        parent.discard_columnar_state();
         parent.blob_id_map.clear();
 
         for i in 0..new_shards_len {
@@ -2252,10 +2251,10 @@ impl ShardMeta {
             // Discard pending references together with the files in both copies.
             parent.files.clear();
             parent.blob_id_map.clear();
-            parent.clear_columnar_related_meta();
+            parent.discard_columnar_state();
             self.files.clear();
             self.blob_id_map.clear();
-            self.clear_columnar_related_meta();
+            self.discard_columnar_state();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
@@ -2303,6 +2302,15 @@ impl ShardMeta {
                 self.columnar_l2_snap_version,
                 source.columnar_l2_snap_version,
             );
+            // Compare the two original ranges, as live apply does. The merged
+            // range would make source-only tables look unbuilt on the target.
+            self.columnar_table_ids = merge_columnar_table_ids(
+                &source.columnar_table_ids,
+                &self.columnar_table_ids,
+                source.data_bound(),
+                self.data_bound(),
+            );
+            self.retain_columnar_and_indexes();
         } else {
             info!(
                 "{} clear data of source region on merge, source: {:?}",
@@ -2330,19 +2338,6 @@ impl ShardMeta {
         let target_mem_tbl_version = self.base_version + sequence;
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.data_sequence = sequence;
-        self.columnar_table_ids = merge_columnar_table_ids(
-            if clear_source {
-                &[]
-            } else {
-                &source.columnar_table_ids
-            },
-            &self.columnar_table_ids,
-            source.data_bound(),
-            self.data_bound(),
-        );
-        // Remove columnar and vector if related table is not in the merged
-        // columnar_table_ids.
-        self.retain_columnar_and_indexes();
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
     }
@@ -2580,6 +2575,14 @@ impl ShardMeta {
             debug!("{} clear storage class spec", self.tag());
             self.properties.remove(cs.get_property_key());
         }
+    }
+
+    // Lock-only split parents and discarded merge targets no longer own
+    // a schema or a columnar revision. An in-place clear keeps both fences.
+    fn discard_columnar_state(&mut self) {
+        self.clear_columnar_related_meta();
+        self.schema = SchemaFileMeta::default();
+        self.columnar_revision = 0;
     }
 
     // Used in native_br.
@@ -3072,6 +3075,14 @@ impl SchemaFileMeta {
         }
     }
 
+    pub(crate) fn from_shard_data(data: &ShardData) -> Self {
+        Self {
+            schema_file_id: data.schema_file_id().unwrap_or_default(),
+            schema_file_ver: data.schema_version,
+            schema_restore_ver: data.restore_version,
+        }
+    }
+
     pub fn update_from_schema_meta(&mut self, cs: &pb::ChangeSet) {
         debug_assert!(cs.has_update_schema_meta());
         let sm = cs.get_update_schema_meta();
@@ -3097,7 +3108,7 @@ impl SchemaFileMeta {
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {
-        if self.is_valid() || self.schema_restore_ver > 0 {
+        if self.has_value() {
             let mut sm = SchemaMeta::new();
             sm.set_file_id(self.schema_file_id);
             sm.set_version(self.schema_file_ver);
@@ -4064,13 +4075,16 @@ mod tests {
             let parent = saved.get_parent().get_snapshot();
             assert!(parent.unconverted_ingest_files.is_empty());
             assert_eq!(parent.get_table_creates(), std::slice::from_ref(&lock));
-            assert_eq!(parent.unconverted_l0s, [l0.id]);
+            assert!(parent.unconverted_l0s.is_empty());
+            assert!(parent.columnar_table_ids.is_empty());
+            assert_eq!(saved.get_snapshot().unconverted_l0s, [l0.id]);
             validate_pending_ingests(saved.get_snapshot()).unwrap();
 
             for cs in snapshots(&ShardMeta::new(1, &saved)) {
                 let parent = cs.get_parent().get_snapshot();
                 validate_pending_ingests(parent).unwrap();
-                assert_eq!(parent.unconverted_l0s, [l0.id]);
+                assert!(parent.unconverted_l0s.is_empty());
+                assert_eq!(cs.get_snapshot().unconverted_l0s, [l0.id]);
                 assert_eq!(parent.get_l0_creates()[0].id, l0.id);
                 validate_pending_ingests(cs.get_snapshot()).unwrap();
                 assert_eq!(
@@ -4563,9 +4577,38 @@ mod tests {
     }
 
     #[test]
+    fn test_commit_merge_matches_live_columnar_coverage_and_schema_floor() {
+        let (engine, _tx) = crate::test_engine::new_test_engine_api_v2();
+        let mut target = new_shard_meta_for_range(42, 70, 0, 100, 20);
+        let mut source = new_shard_meta_for_range(42, 69, 0, 100, 30);
+        source.range = ShardRange::new(&source.range.outer_start, &target.range.outer_start);
+        source.columnar_table_ids.push(70);
+        source.schema.update_by_restore(0, 10, 0);
+        target.schema.update_by_restore(0, 9, 0);
+        let prepare = |meta: &ShardMeta| {
+            engine
+                .prepare_change_set(meta.to_change_set(), Default::default())
+                .unwrap()
+        };
+        engine.ingest(prepare(&target), false).unwrap();
+        engine
+            .commit_merge(target.id, target.ver, &prepare(&source), 500)
+            .unwrap();
+        target.commit_merge(&source, 500);
+
+        let live = engine.get_shard(target.id).unwrap().get_data();
+        assert_eq!(target.columnar_table_ids, [69, 70]);
+        assert_eq!(live.columnar_table_ids, target.columnar_table_ids);
+        assert_eq!(target.schema.file_ver(), 10);
+        assert_eq!(live.schema_version, target.schema.file_ver());
+    }
+
+    #[test]
     fn test_commit_merge_keeps_pending_inputs_only_for_retained_target() {
         let mut target = new_shard_meta_for_range(42, 70, 0, 100, 20);
         target.columnar_l2_snap_version = 10.into();
+        target.columnar_revision = 8;
+        target.schema.update_by_restore(700, 10, 2);
         let mut ingest = pb::IngestFiles::new();
         ingest.mut_table_creates().push(pb::TableCreate {
             id: 11,
@@ -4591,6 +4634,8 @@ mod tests {
             assert_eq!(meta.unconverted_l0s, [12]);
             assert_eq!(meta.columnar_table_ids, [70]);
             assert_eq!(meta.columnar_l2_snap_version, 10.into());
+            assert_eq!(meta.columnar_revision, 8);
+            assert_eq!(meta.schema.file_id(), 700);
         }
 
         // Both retired keyspaces have table 70. Table 69 belongs only to the source
@@ -4614,6 +4659,8 @@ mod tests {
         let merged = ShardMeta::new(1, &saved);
         let (engine, _tx) = crate::test_engine::new_test_engine_api_v2();
         for meta in [merged.parent.as_deref().unwrap(), &merged] {
+            assert!(!meta.schema.has_value());
+            assert_eq!(meta.columnar_revision, 0);
             engine
                 .prepare_change_set(meta.to_change_set(), Default::default())
                 .unwrap();

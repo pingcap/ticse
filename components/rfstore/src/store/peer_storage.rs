@@ -1623,7 +1623,8 @@ mod tests {
         let check = |meta: &ShardMeta, tables: &[i64], pending: &[u64], revision| {
             assert_eq!(meta.columnar_table_ids, tables);
             assert_eq!(meta.unconverted_ingest_files, pending);
-            assert!(meta.unconverted_l0s.is_empty());
+            let l0s: &[u64] = if tables.is_empty() { &[] } else { &[900] };
+            assert_eq!(meta.unconverted_l0s, l0s);
             let cs = meta.to_change_set();
             assert_eq!(cs.get_snapshot().columnar_revision, revision);
             kvengine::validate_pending_ingests(cs.get_snapshot()).unwrap();
@@ -1636,6 +1637,13 @@ mod tests {
         snap.data_sequence = 100;
         snap.columnar_table_ids = vec![31];
         snap.columnar_l2_snap_version = 10;
+        snap.mut_l0_creates().push(kvengine::util::new_l0_create_pb(
+            900,
+            encode_row_key(31, 40),
+            encode_row_key(31, 50),
+            512,
+        ));
+        snap.unconverted_l0s.push(900);
         let schema = kvenginepb::SchemaMeta {
             keyspace_id: keyspace,
             file_id: 700,
@@ -1711,6 +1719,9 @@ mod tests {
                 load_engine_meta_from_wb(&ctx.writes, store_id, peer_id).unwrap(),
             ] {
                 assert_eq!(meta.seq, entry.index);
+                assert_eq!(meta.columnar_l2_snap_version, full.columnar_l2_snap_version);
+                assert_eq!(meta.schema.file_ver(), schema.version);
+                assert_eq!(meta.schema.restore_ver(), schema.restore_version);
                 if entry.index == 101 {
                     check(&meta, &[30, 31], &[], 0);
                     meta.apply_change_set(&ingest(105, 910, 30, 21));
@@ -1784,5 +1795,61 @@ mod tests {
         let rewritten = persist(&ingest(107, 906, 31, 21), 1, true);
         check(&rewritten, &[31], &[904, 906], 106);
         assert_eq!(rewritten.data_sequence, 102);
+
+        // A clear without a restore generation still fences older schemas.
+        let mut clear = edit(108);
+        clear
+            .mut_clear_columnar_with_restore_version()
+            .restore_version = 0;
+        let mut proposal = clear.clone();
+        proposal.clear_sequence();
+        let entry = Entry {
+            index: 108,
+            ..Default::default()
+        };
+        let result = peer.preprocess_change_set(&mut ctx, &entry, proposal, false);
+        assert!(matches!(result, PreprocessResult::Ok), "{:?}", result);
+        let checkpoint = load_engine_meta_from_wb(&ctx.writes, store_id, peer_id).unwrap();
+        check(&checkpoint, &[], &[], 0);
+
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta(&mut wb, peer_id, &full);
+        clear_diff.change_sets[0] = clear.clone();
+        wb.set_state(
+            peer_id,
+            shard_id,
+            keyspace,
+            KV_ENGINE_META_DIFF_KEY,
+            &clear_diff.write_to_bytes().unwrap(),
+        );
+        let mut upgraded = load_engine_meta_from_wb(&wb, store_id, peer_id).unwrap();
+        let mut next = ingest(109, 907, 31, 31);
+        next.columnar_version = crate::store::rlog::COLUMNAR_VERSION;
+        upgraded.apply_change_set(&next);
+        write_engine_meta_diff(raft, &mut wb, peer_id, &upgraded, Some(&next), 100);
+        assert_eq!(
+            wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY),
+            Some(&[][..])
+        );
+        let saved = load_engine_meta_from_wb(&wb, store_id, peer_id).unwrap();
+        assert!(saved.all_files().contains_key(&907));
+
+        clear.columnar_version = crate::store::rlog::COLUMNAR_VERSION;
+        let diff = persist(&clear, 100, false);
+        check(&diff, &[], &[], 108);
+        for mut meta in [checkpoint, upgraded, saved, diff] {
+            assert!(!meta.schema.is_valid());
+            assert_eq!((meta.schema.file_ver(), meta.schema.restore_ver()), (10, 0));
+            assert!(meta.columnar_l2_snap_version.is_zero());
+            let mut update = edit(110);
+            update.columnar_version = crate::store::rlog::COLUMNAR_VERSION;
+            update.set_update_schema_meta(schema.clone());
+            update.mut_update_schema_meta().version = 9;
+            assert!(meta.is_duplicated_raft_change_set(&mut update));
+            update.mut_update_schema_meta().version = 10;
+            assert!(!meta.is_duplicated_raft_change_set(&mut update));
+            meta.apply_change_set(&update);
+            assert_eq!(meta.schema.file_id(), schema.file_id);
+        }
     }
 }

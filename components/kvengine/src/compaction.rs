@@ -3584,14 +3584,21 @@ impl Engine {
                 input_size += blob.size();
             }
         }
-        let pending_l0s = &data.col_levels.unconverted_l0s;
-        let l0s = &pending_l0s[..pending_l0s.len().min(MAX_INGEST_FILES_PER_CONVERSION)];
-        let l0_tables: Vec<_> = l0s.iter().map(|t| t.id()).collect();
-        input_size += l0s.iter().map(|t| t.size()).sum::<u64>();
-        let snap_version = l0s
+        // Split and range rewrites can reconstruct L0s in hash order. Pick
+        // the same bounded batch before and after a metadata reload.
+        let mut l0_tables = Vec::new();
+        let mut snap_version = data.next_columnar_version();
+        for (version, id, size) in data
+            .col_levels
+            .unconverted_l0s
             .iter()
-            .map(|t| t.snap_version())
-            .fold(data.next_columnar_version(), SnapVersion::max);
+            .map(|t| (t.snap_version(), t.id(), t.size()))
+            .k_smallest(MAX_INGEST_FILES_PER_CONVERSION)
+        {
+            l0_tables.push(id);
+            input_size += size;
+            snap_version = snap_version.max(version);
+        }
         let options = self.opts.columnar_build_options;
         let count = inputs.len() + blob_tables.len() + l0_tables.len();
         let estimate = input_size as usize / options.max_columnar_table_size;

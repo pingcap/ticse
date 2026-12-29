@@ -700,6 +700,12 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         region.id,
         shard.ver,
     );
+    let status = |req: http::request::Builder| {
+        runtime
+            .block_on(Client::new().request(req.body(Body::empty()).unwrap()))
+            .unwrap()
+            .status()
+    };
     for ts in [u64::MAX, 300] {
         let uncached = format!("{url}&start_ts={ts}");
         let uri = format!(
@@ -707,12 +713,6 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
             snap.get_meta_seq(),
             snap.get_write_sequence()
         );
-        let status = |req: http::request::Builder| {
-            runtime
-                .block_on(Client::new().request(req.body(Body::empty()).unwrap()))
-                .unwrap()
-                .status()
-        };
         for url in [&uncached, &uri] {
             for request in [
                 Request::get(url),
@@ -782,6 +782,34 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     );
     let ready = shard.new_snap_access();
     check(&ready);
+    // Both cache protocols can reuse a matching snapshot after conversion.
+    let next_node = *ctx
+        .nodes
+        .iter()
+        .find(|&&n| cluster.get_store_id(n) == next.store_id)
+        .unwrap();
+    let current = cluster
+        .get_kvengine(next_node)
+        .get_shard(region.id)
+        .unwrap();
+    for ts in [u64::MAX, 300] {
+        must_wait(
+            || {
+                let snap = current.new_snap_access();
+                let uri = format!(
+                    "http://{}/kvengine/snapshot/{}?shard_ver={}&start_ts={ts}&meta_seq={}&write_seq={}",
+                    cluster.status_addr(next_node),
+                    region.id,
+                    current.ver,
+                    snap.get_meta_seq(),
+                    snap.get_write_sequence()
+                );
+                status(Request::get(uri)) == StatusCode::NOT_MODIFIED
+            },
+            5,
+            || format!("cache miss after conversion for start_ts={ts}"),
+        );
+    }
     if !pending {
         assert!(snap.has_unbuilt_columnar_table(&key(0), &key(10)));
     } else {

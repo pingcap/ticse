@@ -4149,7 +4149,7 @@ impl ShardDataBuilder {
 
     #[inline]
     pub(crate) fn clear_schema(&mut self, restore_version: u64) {
-        self.schema = Some((0, restore_version, None));
+        self.schema = Some((self.old.schema_version, restore_version, None));
     }
 
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
@@ -5118,6 +5118,15 @@ impl ShardDataCore {
 
     pub fn schema_file_id(&self) -> Option<u64> {
         self.schema_file.as_ref().map(|x| x.get_file_id())
+    }
+
+    /// A cleared or range-filtered file still fences older schema updates.
+    pub(crate) fn write_schema_versions(&self, snap: &mut pb::Snapshot) {
+        if self.schema_version > 0 || self.restore_version > 0 {
+            let schema = snap.mut_schema_meta();
+            schema.version = self.schema_version;
+            schema.restore_version = self.restore_version;
+        }
     }
 
     pub fn get_columnar_table_ids_in_schema(&self) -> Vec<i64> {

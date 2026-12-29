@@ -1258,6 +1258,15 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
     let after = shard.new_snap_access();
     let saved = snapshot(&after);
     assert_eq!(saved.get_snapshot().unconverted_ingest_files, [c, b]);
+    let restored = crate::ShardMeta::new(1, &saved);
+    assert_eq!(restored.unconverted_l0s, meta.unconverted_l0s);
+    assert_eq!(restored.columnar_table_ids, meta.columnar_table_ids);
+    assert_eq!(restored.columnar_revision, meta.columnar_revision);
+    assert_eq!(
+        restored.columnar_l2_snap_version,
+        meta.columnar_l2_snap_version
+    );
+    assert!(restored.is_duplicated_columnar_compaction(publish.get_columnar_compaction()));
     for ts in [110, 150] {
         let mut iter = after.new_iterator(WRITE_CF, false, false, Some(ts), false);
         iter.set_range(row_key(0).into(), row_key(30).into())
@@ -2002,6 +2011,33 @@ fn test_clear_keyspace_accepts_only_new_columnar_build() {
         meta.to_change_set().get_snapshot().columnar_revision,
         destroy.sequence
     );
+    assert_eq!(shard.get_data().schema_version, 10);
+    let task = crate::flush::FlushTask::new_initial(
+        &shard,
+        crate::flush::InitialFlush {
+            mem_tbls: vec![],
+            base_version: meta.base_version,
+            data_sequence: meta.data_sequence,
+            shard_data: shard.get_data(),
+            columnar_table_ids: vec![],
+            max_ts: meta.max_ts,
+            properties: None,
+        },
+    );
+    let initial = block_on(engine.flush_initial(task)).unwrap();
+    for snapshot in [
+        meta.to_change_set(),
+        shard.new_snap_access().display(),
+        initial,
+    ] {
+        let restored = crate::ShardMeta::new(1, &snapshot);
+        assert!(!restored.schema.is_valid());
+        assert_eq!(restored.schema.file_ver(), 10);
+        assert_eq!(restored.columnar_revision, destroy.sequence);
+        engine
+            .prepare_change_set(snapshot, Default::default())
+            .unwrap();
+    }
 
     // Reinstall the same schema so only the cleanup revision fences the old build.
     let mut install = crate::new_change_set(shard.id, shard.ver);
