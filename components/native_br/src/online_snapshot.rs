@@ -55,7 +55,8 @@ use crate::{
     restore_keyspace::{
         OnlineSnapshotPlacementPlan, OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline,
         RestoreScheduleGuard, RestoreScheduleGuardState, RestoreStep, RestoredKeyspace,
-        RetainFileFilter, check_schedule_guards, restore_captured_online_snapshots, scan_regions,
+        RetainFileFilter, check_cross_keyspace_restore_target, check_schedule_guards,
+        restore_captured_online_snapshots, scan_regions,
     },
 };
 
@@ -1741,6 +1742,8 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
     if ApiV2::is_default_keyspace(source.id) || ApiV2::is_default_keyspace(target.id) {
         return Err(Error::RestoreWithDefaultKeyspace);
     }
+    // Online placement can split the target before the common restore checks.
+    check_cross_keyspace_restore_target(target.id, &target.config)?;
     runtime.block_on(ensure_source_region_boundaries(
         pd_client.as_ref(),
         source.id,

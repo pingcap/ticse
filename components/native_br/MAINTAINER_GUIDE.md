@@ -651,18 +651,17 @@ republishes the source encryption meta under a new file ID allocated by the
 target PD before sending snapshots.
 The key material is unchanged; restore appends the previous current epoch to
 history and advances the current meta file ID. The restored file ID is newer
-than metadata previously allocated by the target PD,
-which preserves TiFlash's monotonic file-ID expectation when an empty target
-was initialized with CMEK before restore.
+than metadata previously allocated by the target PD.
 Restore selects the compatible maximum from every reconstructed source shard
 before target mutation. Compatibility requires ciphertext-identical coverage
 of every older data key. The master-key wrapper may differ after a CMEK switch;
 restore does not require access to an obsolete CMEK to compare source metadata.
 History is retained as metadata but is not used to validate ancestry.
 Shard sort order is never an encryption authority.
-Target lifecycle and encryption-mode compatibility remain control-plane
-responsibilities. After snapshots are retained, the existing restore flow
-synchronizes the target CMEK config from the republished metadata.
+The control plane supplies a fresh, unused target for cross-keyspace restore.
+Restore rejects targets with encryption enabled in PD because writers may
+still cache their previous keys. A new unencrypted target inherits the source
+encryption mode. Same-cluster in-place restore is exempt.
 
 ### BackupCluster: shared state and invariants
 
