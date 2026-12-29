@@ -263,7 +263,9 @@ responses and the tracker boundary after snapshot construction.
 
 Single HTTP DAG requests share one `coprocessor-limiter.wait-timeout` budget
 (default `100ms`) across keyspace and global permits. Set `0ms` for immediate
-admission. An expired request deadline takes precedence over a capacity rejection.
+admission. The wait budget is best effort. A ready permit can win when the
+timer is also ready. If a DAG permit wait fails, request expiry takes precedence
+over a capacity rejection.
 With fairness enabled, the pool also checks its per-keyspace task limit before
 enqueueing. If any check fails due to exhaustion, the worker releases acquired
 permits and returns
@@ -271,6 +273,8 @@ HTTP 503 with `x-tikv-coprocessor-busy: permits` before execution. Only this
 response allows TiKV to retry a DAG twice with 0–10 ms jitter against the
 configured service. Backend selection depends on the load balancer. Further
 rejections use the service backoff. All attempts share the dispatch deadline.
+The `response` event of `tikv_coprocessor_permit_retry_total` counts completed
+HTTP exchanges accepted for decoding, including protobuf error responses.
 
 Both modes create the deadline before admission. ON anchors it to the handler
 start and uses the remaining budget through encoding. Queued request types

@@ -15,14 +15,14 @@
 import json
 import unittest
 
-from controller import Policy
+from controller import Policy, Sample
 
 
 class PolicyTests(unittest.TestCase):
     def test_sustained_pressure_and_recovery(self):
-        for pressure in ([(10, 1, 0)] * 2, [(10, 9, 1), (10, 10, 0)]):
+        for pressure in ([Sample(10, 1, 0, 0)] * 2, [Sample(10, 9, 1, 0), Sample(10, 10, 0, 0)]):
             policy = Policy()
-            idle = [(10, 10, 0)] * 2
+            idle = [Sample(10, 10, 0, 0)] * 2
             self.assertEqual(policy.decide(0, 2, pressure), 2)
             self.assertEqual(policy.decide(10, 2, idle), 2)
             self.assertEqual(policy.decide(20, 2, pressure), 2)
@@ -33,9 +33,23 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.decide(65, 3, idle + idle[:1]), 3)
             self.assertEqual(policy.decide(365, 3, idle + idle[:1]), 2)
 
+    def test_fair_rejections_restart_idle_window(self):
+        policy = Policy()
+        for now, rejected, desired in [(0, 0, 2), (300, 7, 2), (600, 0, 2),
+                                       (899, 0, 2), (900, 0, 1)]:
+            samples = [Sample(32, 30, 0, rejected), Sample(32, 30, 0, 0)]
+            self.assertEqual(policy.decide(now, 2, samples), desired)
+
+    def test_missing_scrape_clears_idle_baseline(self):
+        policy = Policy()
+        idle = [Sample(32, 32, 0, 0)] * 2
+        for now, samples, desired in [(0, idle, 2), (299, [], 2), (300, idle, 2),
+                                      (599, idle, 2), (600, idle, 1)]:
+            self.assertEqual(policy.decide(now, 2, samples), desired)
+
     def test_bounds_and_missing_data(self):
         policy = Policy(minimum=2, maximum=2)
-        for sample in ([], [(0, 0, 0)] * 2, [(10, 0, 0)] * 2, [(10, 10, 0)] * 2):
+        for sample in ([], [Sample(0, 0, 0, 0)] * 2, [Sample(10, 0, 0, 0)] * 2, [Sample(10, 10, 0, 0)] * 2):
             for now in (0, 600):
                 self.assertEqual(policy.decide(now, 2, sample), 2)
 
@@ -47,15 +61,33 @@ class PolicyTests(unittest.TestCase):
             (0, 0, "a", 1), (5, 0, "a", 1), (10, 10, "b", 1), (15, 15, "b", 2)
         ]:
             with patch("controller.time.monotonic", return_value=now):
-                self.assertEqual(policy.observe({"ip": worker}, [(10, 2, 0)], [stamp]), desired)
+                self.assertEqual(policy.observe({"ip": worker}, [Sample(10, 2, 0, 0)], [stamp]), desired)
 
     def test_cooldown_and_short_burst(self):
         p = Policy()
-        self.assertEqual(p.decide(0, 1, [(10, 5, 1)]), 1)
-        self.assertEqual(p.decide(5, 1, [(10, 10, 0)]), 1)
+        self.assertEqual(p.decide(0, 1, [Sample(10, 5, 1, 0)]), 1)
+        self.assertEqual(p.decide(5, 1, [Sample(10, 10, 0, 0)]), 1)
         p.last_change = 5
         for t in (10, 34, 35):
-            self.assertEqual(p.decide(t, 2, [(10, 5, 1)] * 2), 3 if t == 35 else 2)
+            self.assertEqual(p.decide(t, 2, [Sample(10, 5, 1, 0)] * 2), 3 if t == 35 else 2)
+
+    def test_optional_zero_counter_requires_complete_gauges(self):
+        from unittest.mock import patch
+        from controller import METRICS, REJECTIONS, read_metrics
+
+        def row(name, value):
+            return {"metric": {"instance": "a", "__name__": name}, "value": [100, str(value)]}
+
+        rows = [row("tikv_worker_limiter_" + m, v) for m, v in zip(METRICS, (32, 30, 0))]
+        for gauges, expected in [(rows, [Sample(32, 30, 0, 0)]),
+                                 (rows + [row(REJECTIONS, 8)], [Sample(32, 30, 0, 8)]),
+                                 (rows[:-1], [])]:
+            with patch("controller.time.time", return_value=100), patch("controller.urlopen") as query:
+                query.return_value.__enter__.return_value.read.side_effect = [
+                    json.dumps({"data": {"result": data}}) for data in (gauges, [row("stamp", 99)])
+                ]
+                self.assertEqual(read_metrics("http://localhost", {"a": "id"})[0], expected)
+                self.assertIn(REJECTIONS, query.call_args_list[0][0][0])
 
     def test_stale_metric_holds_replicas(self):
         from unittest.mock import patch
@@ -71,3 +103,31 @@ class PolicyTests(unittest.TestCase):
                 json.dumps({"data": {"result": data}}) for data in (rows, stamps)
             ]
             self.assertEqual(read_metrics("http://localhost", {"a": "id"}), ([], []))
+
+
+class DrainTests(unittest.TestCase):
+    def test_resize_marker_lifetime(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+        from controller import Compose
+
+        with TemporaryDirectory() as tmp, patch("controller.ROOT", Path(tmp)), patch(
+            "controller.time.sleep"
+        ), patch("controller.subprocess.run") as docker:
+            directory = Path(tmp) / "scaling"
+            directory.mkdir()
+            marker = directory / "drain-10.0.0.2"
+            workers = {"10.0.0.1:19000": "a", "10.0.0.2:19000": "b"}
+            compose = Compose("test")
+            with patch.object(compose, "router_status", return_value="busy"):
+                with self.assertRaisesRegex(RuntimeError, "drain timed out"):
+                    compose.resize(workers, 1)
+            docker.assert_not_called()
+            self.assertFalse(marker.exists())
+            with patch.object(compose, "router_status", side_effect=["idle", "pending", "removed"]):
+                with self.assertRaisesRegex(RuntimeError, "waiting for removal"):
+                    compose.resize(workers, 1)
+                self.assertTrue(marker.exists())
+                compose.reconcile()
+                self.assertFalse(marker.exists())

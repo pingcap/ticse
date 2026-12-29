@@ -459,10 +459,17 @@ scan ends. The processing gauge counts started tasks until they finish, even
 after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
 including protobuf encoding and local file reads, cannot be preempted.
-Pool saturation returns HTTP 503. Both modes create the deadline before waiting
-for a permit. ON anchors it to `handle_start` and uses the remaining budget for
-permit acquisition and execution through encoding. Permit wait timeout remains
-HTTP 503 with `wait_timeout`. After admission, ON deadline failures use
+Both modes create the deadline before waiting for a permit. ON anchors it to
+`handle_start` and uses the remaining budget through encoding. Unary HTTP DAGs
+share one `coprocessor-limiter.wait-timeout` budget across both semaphores
+(default 100 ms, zero for immediate acquisition). Tokio polls acquisition first,
+so a ready permit can win on the expiry poll. If the wait fails, an expired DAG
+deadline takes precedence over saturation. Other request types retain HTTP 503
+with `wait_timeout` on permit timeout.
+
+Only DAG permit exhaustion and fair-pool saturation before execution return
+HTTP 503 with `x-tikv-coprocessor-busy: permits`. Keep drain, memory pressure
+and execution failures unmarked. After admission, ON deadline failures use
 `process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
 OFF retains its existing stage-specific timeout responses and starts tracker
 accounting after snapshot construction. ON includes caller-polled snapshot work
@@ -554,7 +561,8 @@ reserve space for additional cold segments.
 
 Errors are mapped to:
 - `500` for internal failures.
-- `503` for retryable failures (permit timeout, memory limit, deadline).
+- `503` for capacity, memory pressure, drain and retryable stage timeouts.
+  The admission rules above define which DAGs qualify for fast retry.
 - If the client accepted protobuf, error responses are serialized
   in protobuf format to avoid client-side parsing issues. This covers
   both prefetch and processing errors; a prefetch deadline error becomes

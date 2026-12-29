@@ -211,6 +211,17 @@ fn is_permit_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
             .is_some_and(|value| value == "permits")
 }
 
+/// TiDB treats an empty `other_error` as success, so a bodyless proxy error
+/// could silently drop rows from the DAG result.
+fn remote_http_message(status: StatusCode, body: &[u8]) -> String {
+    let message = String::from_utf8_lossy(body);
+    if message.trim().is_empty() {
+        format!("remote coprocessor HTTP {status}")
+    } else {
+        message.into_owned()
+    }
+}
+
 async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
@@ -246,7 +257,7 @@ async fn remote_request(
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 if !status.is_success() && !is_pb_resp {
-                    let msg = String::from_utf8_lossy(body.chunk()).to_string();
+                    let msg = remote_http_message(status, &body);
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
                         Error::RemoteServiceUnavailable(msg)
                     } else {
@@ -1399,7 +1410,7 @@ impl RemoteDagDispatcher {
                 retries.with_label_values(&["attempt"]).inc();
                 let result = request.await;
                 let outcome = match &result {
-                    Ok(_) => "success",
+                    Ok(_) => "response",
                     Err(Error::RemotePermitExhausted) => "busy",
                     Err(_) => "error",
                 };
@@ -2607,6 +2618,17 @@ mod tests {
         assert!(!should_fallback_to_local(&Error::Other(
             "remote execution failed".to_owned()
         )));
+    }
+
+    #[test]
+    fn test_empty_gateway_failure_has_error_text() {
+        for body in [b"".as_slice(), b"  "] {
+            assert!(remote_http_message(StatusCode::BAD_GATEWAY, body).contains("502"));
+        }
+        assert_eq!(
+            remote_http_message(StatusCode::BAD_GATEWAY, b"failed"),
+            "failed"
+        );
     }
 
     #[test]

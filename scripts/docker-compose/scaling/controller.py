@@ -18,12 +18,15 @@ import argparse
 import json
 import subprocess
 import time
+from collections import namedtuple
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 METRICS = ("global_permits_limit", "global_available_permits", "exhausted_keyspaces")
+REJECTIONS = "tikv_worker_coprocessor_capacity_rejections_total"
+Sample = namedtuple("Sample", "limit available exhausted rejections")
 
 
 class Policy:
@@ -35,6 +38,7 @@ class Policy:
         self.last_change = float("-inf")
         self.since = {}
         self.members = ()
+        self.rejections = None
         self.first_scrape = {}
         self.signals = {}
 
@@ -43,20 +47,28 @@ class Policy:
         if members != self.members:
             self.since.clear()
             self.members = members
+            self.rejections = None
         return self.decide(time.monotonic(), len(workers), samples, timestamps)
 
     def decide(self, now, count, samples, timestamps=None):
         self.signals = {}
         if len(samples) != count or not count:
             self.since.clear()
+            self.rejections = None
             return count
-        capacity = sum(limit for limit, _, _ in samples)
-        if any(limit <= 0 or available < 0 or available > limit or exhausted < 0
-               for limit, available, exhausted in samples):
+        capacity = sum(row.limit for row in samples)
+        if any(row.limit <= 0 or not 0 <= row.available <= row.limit or row.exhausted < 0
+               or row.rejections < 0 for row in samples):
             self.since.clear()
+            self.rejections = None
             return count
-        usage = 1 - sum(available for _, available, _ in samples) / capacity
-        fraction = sum(exhausted > 0 for _, _, exhausted in samples) / count
+        usage = 1 - sum(row.available for row in samples) / capacity
+        fraction = sum(row.exhausted > 0 for row in samples) / count
+        # Fair-pool rejection can occur with spare semaphore capacity.
+        rejections = tuple(row.rejections for row in samples)
+        if rejections != self.rejections:
+            self.since.pop("idle", None)
+        self.rejections = rejections
         conditions = dict(global_busy=usage >= self.high, keyspace_busy=fraction >= self.fraction,
                           idle=usage < self.low and fraction == 0)
         self.signals = dict(utilization=usage, exhausted_fraction=fraction)
@@ -93,6 +105,7 @@ def read_metrics(url, workers):
             return json.load(response)["data"]["result"]
 
     expr = '{__name__=~"tikv_worker_limiter_(' + '|'.join(METRICS) + ')",job="coprocessor-worker",type="coprocessor"}'
+    expr += ' or ' + REJECTIONS + '{job="coprocessor-worker"}'
     rows = fetch(expr)
     values = {}
     for row in rows:
@@ -103,6 +116,10 @@ def read_metrics(url, workers):
         values[key] = int(row["value"][1])
     replicas = sorted(workers)
     expected = {(ip, "tikv_worker_limiter_" + metric) for ip in replicas for metric in METRICS}
+    # The worker omits zero counters. Require all capacity gauges as well.
+    for ip in replicas:
+        values.setdefault((ip, REJECTIONS), 0)
+        expected.add((ip, REJECTIONS))
     if set(values) != expected:
         return [], []
     # All three gauges come from one scrape. Select one to avoid duplicate
@@ -111,7 +128,10 @@ def read_metrics(url, workers):
     times = {r["metric"]["instance"]: float(r["value"][1]) for r in stamps}
     if set(times) != set(workers) or any(not 0 <= query_time - t < 15 for t in times.values()):
         return [], []
-    samples = [tuple(values[ip, "tikv_worker_limiter_" + m] for m in METRICS) for ip in replicas]
+    samples = [
+        Sample(*(values[ip, "tikv_worker_limiter_" + m] for m in METRICS), values[ip, REJECTIONS])
+        for ip in replicas
+    ]
     return samples, [times[ip] for ip in replicas]
 
 
@@ -135,6 +155,17 @@ class Compose:
             workers[network["IPAddress"] + ":19000"] = container["Id"]
         return workers
 
+    def router_status(self, route, ip):
+        return self.run("exec", "-T", "copr-router", "wget", "-T", "3", "-t", "1",
+                        "-qO-", f"http://127.0.0.1:19000/{route}/{ip}")
+
+    def reconcile(self):
+        for marker in (ROOT / "scaling").glob("drain-*"):
+            ip = marker.name[len("drain-"):]
+            if self.router_status("removed", ip) != "removed":
+                raise RuntimeError(f"waiting for removal of {ip}")
+            marker.unlink(missing_ok=True)
+
     def resize(self, workers, desired):
         if desired > len(workers):
             self.run("up", "-d", "--no-deps", "--no-recreate", "--wait",
@@ -143,17 +174,21 @@ class Compose:
         address, container = next(reversed(workers.items()))
         ip = address.split(":")[0]
         marker = ROOT / "scaling" / ("drain-" + ip)
-        marker.touch()
+        marker.touch(exist_ok=False)
+        stopping = False
         try:
             for _ in range(60):
-                if self.run("exec", "-T", "copr-router", "wget", "-qO-", "http://localhost:19000/idle/" + ip) == "idle":
+                if self.router_status("idle", ip) == "idle":
+                    stopping = True
                     subprocess.run(["docker", "stop", "-t", "60", container], check=True)
                     subprocess.run(["docker", "rm", "-v", container], check=True)
+                    self.reconcile()
                     return
                 time.sleep(1)
             raise RuntimeError("drain timed out")
         finally:
-            marker.unlink(missing_ok=True)
+            if not stopping:
+                marker.unlink(missing_ok=True)
 
 
 def main():
@@ -178,6 +213,8 @@ def main():
     while True:
         event = dict(time=time.time(), action="hold")
         try:
+            if args.apply:
+                compose.reconcile()
             workers = compose.workers()
             samples, stamps = read_metrics(args.prometheus, workers)
             desired = policy.observe(workers, samples, stamps)
@@ -194,6 +231,7 @@ def main():
                 policy.since.clear()
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
             policy.since.clear()
+            policy.rejections = None
             event["error"] = str(error)
             print(f"holding replicas: {error}", flush=True)
         if args.decision_log:

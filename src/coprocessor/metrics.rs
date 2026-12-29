@@ -108,7 +108,7 @@ pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
 
 lazy_static! {
     pub static ref COPR_FAST_RETRY: IntCounterVec = register_int_counter_vec!(
-        "tikv_coprocessor_permit_retry_total", "Fast permit retries by event", &["event"]
+        "tikv_coprocessor_permit_retry_total", "Fast permit retries by event. A response includes protobuf errors.", &["event"]
     ).unwrap();
 
     pub static ref COPR_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(

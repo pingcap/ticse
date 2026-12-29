@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -28,14 +30,29 @@ import (
 // The benchmark proxy forwards each attempt once. TiKV owns retries.
 type pool struct {
 	sync.Mutex
-	ready  []string
-	active map[string]int
-	next   int
+	transport  http.RoundTripper
+	control    string
+	ready      []string
+	active     map[string]int
+	next       int
+	generation uint64
+}
+
+func workerReady(client *http.Client, ip string) bool {
+	resp, err := client.Get("http://" + ip + ":19000/readyz")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func (p *pool) discover() {
 	client := http.Client{Timeout: time.Second}
 	for {
+		p.Lock()
+		generation := p.generation
+		p.Unlock()
 		hosts, err := net.LookupHost("copr-worker")
 		if err != nil {
 			log.Print(err)
@@ -43,24 +60,44 @@ func (p *pool) discover() {
 		sort.Strings(hosts)
 		var ready []string
 		for _, ip := range hosts {
-			resp, err := client.Get("http://" + ip + ":19000/healthz")
-			if err == nil {
-				resp.Body.Close()
-				if resp.StatusCode == 200 {
-					ready = append(ready, ip)
-				}
+			if workerReady(&client, ip) {
+				ready = append(ready, ip)
 			}
 		}
-		p.Lock()
-		p.ready = ready
-		p.Unlock()
+		p.publish(generation, ready)
 		time.Sleep(time.Second)
 	}
 }
 
-func available(ip string) bool {
-	_, err := os.Stat("/control/drain-" + ip)
+func (p *pool) publish(generation uint64, ready []string) {
+	p.Lock()
+	defer p.Unlock()
+	if generation == p.generation {
+		p.ready = slices.DeleteFunc(ready, func(ip string) bool { return !p.available(ip) })
+	}
+}
+
+func (p *pool) available(ip string) bool {
+	_, err := os.Stat(filepath.Join(p.control, "drain-"+ip))
 	return os.IsNotExist(err)
+}
+
+func upstreamError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("client=%s upstream error=%v", r.RemoteAddr, err)
+	http.Error(w, "coprocessor upstream unavailable", http.StatusServiceUnavailable)
+}
+
+// Invalidate discovery passes that started while the worker still existed.
+func (p *pool) forget(ip string, hosts []string) bool {
+	p.Lock()
+	defer p.Unlock()
+	if slices.Contains(hosts, ip) || p.active[ip] != 0 || p.available(ip) {
+		return false
+	}
+	p.generation++
+	p.ready = slices.DeleteFunc(p.ready, func(host string) bool { return host == ip })
+	delete(p.active, ip)
+	return true
 }
 
 func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,13 +105,15 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for range p.ready {
 		ip := p.ready[p.next%len(p.ready)]
 		p.next++
-		if !available(ip) {
+		if !p.available(ip) {
 			continue
 		}
 		p.active[ip]++
 		p.Unlock()
 		defer func() { p.Lock(); p.active[ip]--; p.Unlock() }()
 		proxy := httputil.ReverseProxy{
+			Transport:    p.transport,
+			ErrorHandler: upstreamError,
 			Rewrite: func(req *httputil.ProxyRequest) {
 				req.Out.URL.Scheme = "http"
 				req.Out.URL.Host = ip + ":19000"
@@ -92,13 +131,13 @@ func (p *pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	p := &pool{active: make(map[string]int)}
+	p := &pool{control: "/control", active: make(map[string]int)}
 	go p.discover()
 	http.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		p.Lock()
 		defer p.Unlock()
 		for _, ip := range p.ready {
-			if available(ip) {
+			if p.available(ip) {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -108,11 +147,21 @@ func main() {
 	http.HandleFunc("/idle/", func(w http.ResponseWriter, r *http.Request) {
 		p.Lock()
 		defer p.Unlock()
-		if p.active[r.URL.Path[len("/idle/"):]] > 0 {
+		ip := r.URL.Path[len("/idle/"):]
+		if p.available(ip) || p.active[ip] > 0 {
 			w.Write([]byte("busy"))
 		} else {
 			w.Write([]byte("idle"))
 		}
+	})
+	http.HandleFunc("/removed/", func(w http.ResponseWriter, r *http.Request) {
+		ip := r.URL.Path[len("/removed/"):]
+		hosts, err := net.LookupHost("copr-worker")
+		if err == nil && p.forget(ip, hosts) {
+			w.Write([]byte("removed"))
+			return
+		}
+		w.Write([]byte("pending"))
 	})
 	http.Handle("/", p)
 	server := &http.Server{
