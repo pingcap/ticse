@@ -264,12 +264,12 @@ struct LifecycleState {
 }
 
 struct LifecycleInner {
-    #[cfg(feature = "testexport")]
-    permit_failpoint: String,
     state: Mutex<LifecycleState>,
     changed: Condvar,
     // Signals admission closure (`Draining` or `Drained`), not drain completion.
     closed: CancellationToken,
+    #[cfg(feature = "testexport")]
+    permit_failpoint: String,
 }
 
 /// Worker-wide admission boundary, independent of transport and concurrency.
@@ -283,28 +283,22 @@ impl Default for WorkerLifecycle {
         #[cfg(feature = "testexport")]
         static NEXT_INSTANCE: AtomicI64 = AtomicI64::new(0);
         Self(Arc::new(LifecycleInner {
-            #[cfg(feature = "testexport")]
-            permit_failpoint: format!(
-                "worker_acquire_permit/{}",
-                NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
-            ),
             state: Mutex::new(LifecycleState {
                 phase: WorkerPhase::Accepting,
                 outstanding: 0,
             }),
             changed: Condvar::new(),
             closed: CancellationToken::new(),
+            #[cfg(feature = "testexport")]
+            permit_failpoint: format!(
+                "worker_acquire_permit/{}",
+                NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+            ),
         }))
     }
 }
 
 impl WorkerLifecycle {
-    /// All concurrency queues of one worker share this failpoint.
-    #[cfg(feature = "testexport")]
-    pub fn permit_failpoint(&self) -> &str {
-        &self.0.permit_failpoint
-    }
-
     /// Close when the worker owner exits, including on drop or startup panic.
     /// Ordinary shared lifecycle handles do not close admission on drop.
     pub fn close_on_drop(&self) -> WorkerLifecycleGuard {
@@ -368,6 +362,12 @@ impl WorkerLifecycle {
             state = self.0.changed.wait(state).unwrap();
         }
         state.phase = WorkerPhase::Drained;
+    }
+
+    /// All concurrency queues of one worker share this failpoint.
+    #[cfg(feature = "testexport")]
+    pub fn permit_failpoint(&self) -> &str {
+        &self.0.permit_failpoint
     }
 }
 

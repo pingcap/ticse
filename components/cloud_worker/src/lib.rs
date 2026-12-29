@@ -789,22 +789,6 @@ pub struct CloudWorker {
 }
 
 impl CloudWorker {
-    /// Failpoint that rejects new permits on this embedded worker.
-    #[cfg(feature = "testexport")]
-    pub fn permit_failpoint(&self) -> &str {
-        self.lifecycle.permit_failpoint()
-    }
-
-    /// Shared admission counter for embedded worker tests.
-    #[cfg(feature = "testexport")]
-    pub fn memory_limiter(&self) -> MemoryLimiter {
-        self.ctx
-            .as_ref()
-            .expect("worker has not started")
-            .memory_limiter
-            .clone()
-    }
-
     pub fn new(
         config: Config,
         config_file_path: Option<PathBuf>,
@@ -857,12 +841,6 @@ impl CloudWorker {
         self.start_inner(None);
     }
 
-    /// Use the in-process cluster filesystem in embedded tests.
-    #[cfg(feature = "testexport")]
-    pub fn start_with_dfs(&mut self, dfs: Arc<dyn Dfs>) {
-        self.start_inner(Some(dfs));
-    }
-
     fn start_inner(&mut self, supplied_dfs: Option<Arc<dyn Dfs>>) {
         let close_rx = self.close_rx.take().expect("already started");
 
@@ -913,16 +891,6 @@ impl CloudWorker {
         self.shutdown_opt(false);
     }
 
-    #[cfg(feature = "testexport")]
-    /// Close admission without stopping transports, to exercise reused clients.
-    pub fn close_admission(&self) {
-        self.ctx
-            .as_ref()
-            .expect("worker has not started")
-            .lifecycle
-            .close();
-    }
-
     pub fn shutdown_opt(mut self, force: bool) {
         self.lifecycle.close();
         if !force {
@@ -952,8 +920,38 @@ impl CloudWorker {
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
     }
+}
 
-    #[cfg(feature = "testexport")]
+#[cfg(feature = "testexport")]
+impl CloudWorker {
+    /// Failpoint that rejects new permits on this embedded worker.
+    pub fn permit_failpoint(&self) -> &str {
+        self.lifecycle.permit_failpoint()
+    }
+
+    /// Shared admission counter for embedded worker tests.
+    pub fn memory_limiter(&self) -> MemoryLimiter {
+        self.ctx
+            .as_ref()
+            .expect("worker has not started")
+            .memory_limiter
+            .clone()
+    }
+
+    /// Use the in-process cluster filesystem in embedded tests.
+    pub fn start_with_dfs(&mut self, dfs: Arc<dyn Dfs>) {
+        self.start_inner(Some(dfs));
+    }
+
+    /// Close admission without stopping transports, to exercise reused clients.
+    pub fn close_admission(&self) {
+        self.ctx
+            .as_ref()
+            .expect("worker has not started")
+            .lifecycle
+            .close();
+    }
+
     /// Acquire admission from this worker's live pool for isolation tests.
     pub async fn acquire_worker_permit(
         &self,
@@ -970,7 +968,6 @@ impl CloudWorker {
         limiter.acquire_permit(keyspace_id).await.ok()
     }
 
-    #[cfg(feature = "testexport")]
     pub fn random_force_shutdown(self, ratio: f64) {
         use rand::{Rng, thread_rng};
         let force = thread_rng().gen_bool(ratio);
