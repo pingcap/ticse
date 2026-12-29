@@ -243,8 +243,9 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         .unwrap(),
     );
     let url = format!("http://{}/coprocessor", cluster.tikv_worker_endpoints()[0]);
-    let send = |timeout_ms| {
+    let send_request = |tp, timeout_ms| {
         let mut request = request.clone();
+        request.set_tp(tp);
         request
             .mut_context()
             .set_max_execution_duration_ms(timeout_ms);
@@ -264,6 +265,7 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
             (parts, hyper::body::to_bytes(body).await.unwrap())
         }
     };
+    let send = |timeout_ms| send_request(REQ_TYPE_DAG, timeout_ms);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -313,6 +315,17 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         5,
         || format!("expected two fair tasks, got {}", running()),
     );
+    // An expired request must fail before the full pool can report saturation.
+    {
+        use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM};
+
+        let _expired = FailpointGuard::new().cfg("deadline_check_fail", "return");
+        for tp in [REQ_TYPE_DAG, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM] {
+            let (parts, _) = runtime.block_on(send_request(tp, 30_000));
+            assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
+        }
+    }
     // A full keyspace returns retryable HTTP 503 without entering execution.
     let (parts, body) = runtime.block_on(send(30_000));
     assert_eq!(
@@ -321,6 +334,7 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         "{}",
         String::from_utf8_lossy(&body)
     );
+    assert_eq!(parts.headers["x-tikv-coprocessor-busy"], "permits");
     assert_eq!(polls.load(Ordering::SeqCst), 1);
     sleep(Duration::from_millis(150));
     release_tx.send(()).unwrap();

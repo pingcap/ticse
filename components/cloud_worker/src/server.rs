@@ -1173,8 +1173,17 @@ async fn handle_remote_coprocessor(
                 accept_pb,
             );
         }
+        // A zero-duration timeout can still grant a ready permit. Reject an
+        // expired request before checking worker capacity.
+        _ = std::future::ready(()), if permit_timeout.is_zero() => {
+            return coprocessor_execution_error_response(
+                ExecutionError::Deadline,
+                &outcome,
+                accept_pb,
+            );
+        }
         res = async {
-            if dag && !permit_timeout.is_zero() {
+            if dag {
                 Ok(ctx.coprocessor_limiter.try_acquire_permit(keyspace_id))
             } else {
                 tokio::time::timeout(permit_timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await
