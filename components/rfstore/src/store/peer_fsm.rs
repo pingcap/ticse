@@ -848,7 +848,10 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::CasualMessage(msg) => self.on_casual_msg(msg),
                 PeerMsg::Start => self.start(),
                 PeerMsg::GenerateEngineChangeSet(cs, cb) => {
-                    self.on_generate_engine_change_set(cs, cb)
+                    self.on_generate_engine_change_set(cs, cb, None)
+                }
+                PeerMsg::ColumnarGcFinished(cs, task_id) => {
+                    self.on_generate_engine_change_set(cs, Callback::None, Some(task_id))
                 }
                 PeerMsg::ApplySnapshotResult(cs) => {
                     self.on_apply_snapshot_result(cs);
@@ -1008,6 +1011,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
+            if self.ctx.global.engines.kv.opts.enable_columnar_gc()
+                || self
+                    .ctx
+                    .global
+                    .engines
+                    .kv
+                    .get_shard(region_id)
+                    .is_some_and(|shard| shard.has_pending_manual_major_compaction())
+            {
+                self.check_gc_compaction();
+            }
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -1427,7 +1441,18 @@ impl<'a> PeerMsgHandler<'a> {
             .engine_total_keys_written
             .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
-        if self.fsm.stopped {}
+        // A delayed flush can overwrite the marker in ShardMeta. Use it only as
+        // a post-apply hint and let maintenance ticks check the live request.
+        let meta = self.peer.get_store().shard_meta.as_ref();
+        if !self.fsm.stopped
+            && self.peer.is_leader()
+            && meta.is_some_and(|m| {
+                m.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
+                    == Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
+            })
+        {
+            self.maybe_complete_empty_manual_columnar();
+        }
     }
 
     fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
@@ -3560,8 +3585,76 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+    fn maybe_complete_empty_manual_columnar(&mut self) {
+        let store = self.peer.get_store();
+        let Some(meta) = store.shard_meta.as_ref() else {
+            return;
+        };
+        if !self.peer.is_leader()
+            || self.peer.pending_merge_state.is_some()
+            || store.is_applying_snapshot()
+            || store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
+            || store.applied_index_term() != self.peer.term()
+        {
+            return;
+        }
+        let Ok(shard) = self
+            .ctx
+            .global
+            .engines
+            .kv
+            .get_shard_with_ver(meta.id, meta.ver)
+        else {
+            return;
+        };
+        if shard.matches_empty_manual_columnar_completion(meta) {
+            self.on_manual_major_compact(false, true, Callback::None);
+        }
+    }
+
+    fn on_generate_engine_change_set(
+        &mut self,
+        cs: kvenginepb::ChangeSet,
+        cb: Callback,
+        gc_task_id: Option<u64>,
+    ) {
         let tag = self.peer.tag();
+        let comp = cs.get_columnar_compaction();
+        // Only automatic GC replaces L2 alone without changing the table set.
+        let cb = if let Some(task_id) = gc_task_id {
+            let kv = &self.ctx.global.engines.kv;
+            let id_ver = IdVer::from_change_set(&cs);
+            let store = self.peer.get_store();
+            let meta = store.shard_meta.as_ref();
+            let shard = kv.get_shard_with_ver(cs.shard_id, cs.shard_ver).ok();
+            let valid = kvengine::is_columnar_l2_gc(comp)
+                && self.peer.is_leader()
+                && store.applied_index_term() == self.peer.term()
+                && store.applied_index() >= self.peer.last_columnar_meta_propose_index
+                && meta.zip(shard).is_some_and(|(m, s)| {
+                    let sp = kv.get_gc_safe_point(s.keyspace_id).into_inner();
+                    s.try_begin_columnar_gc_proposal(m, task_id, comp, sp)
+                });
+            if !valid {
+                if kv.reject_pending_columnar_gc(id_ver, task_id, false) {
+                    self.ctx
+                        .apply_msgs
+                        .msgs
+                        .push(ApplyMsg::TriggerRefreshShardStates);
+                }
+                return;
+            }
+            let kv = kv.clone();
+            Callback::write(Box::new(move |resp| {
+                if resp.response.get_header().has_error() {
+                    kv.reject_pending_columnar_gc(id_ver, task_id, true);
+                }
+            }))
+        } else if kvengine::is_columnar_l2_gc(comp) {
+            return;
+        } else {
+            cb
+        };
         info!("generate meta change event {:?}", &cs; "region" => tag);
         self.propose_change_set(cs, cb);
     }
@@ -3584,7 +3677,9 @@ impl<'a> PeerMsgHandler<'a> {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
-                if err_msg.contains("raft: proposal dropped") {
+                if err_msg.contains("raft: proposal dropped")
+                    && !kvengine::is_columnar_l2_gc(cs.get_columnar_compaction())
+                {
                     // Proposal may dropped due to leader transfer in progress.
                     router.send_store_engine_change_set(cs, cb);
                 } else {
@@ -4518,10 +4613,11 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
-    fn check_gc_compaction(&self) {
+    fn check_gc_compaction(&mut self) {
         if !self.peer.is_leader() {
             return;
         }
+        self.maybe_complete_empty_manual_columnar();
         let kv = &self.ctx.global.engines.kv;
         if kv.is_critical_low_space() {
             debug!("{} skip gc compaction because kvengine disk space is critically low", self.fsm.peer.tag();
@@ -4530,7 +4626,18 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
+            if shard.has_pending_manual_major_compaction() && !shard.is_compacting() {
+                kv.try_trigger_compact(&shard);
+            }
+            let meta = self.peer.get_store().shard_meta.as_ref();
+            if (!self.peer.is_cold()
+                && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
+                || (self.peer.get_store().applied_index_term() == self.peer.term()
+                    && self.peer.pending_merge_state.is_none()
+                    && self.peer.prepare_merge_fence == 0
+                    && shard.get_write_sequence() >= self.peer.last_columnar_meta_propose_index
+                    && meta.is_some_and(|m| shard.check_need_columnar_gc(m, gc_safe_point)))
+            {
                 kv.trigger_compact(shard.id_ver());
             }
         }

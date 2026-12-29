@@ -135,6 +135,12 @@ fn test_random_upgrade() {
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
+    let original_cluster_version = block_on(pd_ctl.get_config()).unwrap().cluster_version;
+    assert!(
+        !original_cluster_version.is_empty(),
+        "PD cluster version is missing"
+    );
+
     // Upgrade.
     switch_workers_version(
         Workers::TikvWorkers(&tikv_workers),
@@ -163,6 +169,11 @@ fn test_random_upgrade() {
         Workers::TikvWorkers(&tikv_workers),
         &worker_configs,
     );
+    // PD advances the cluster version after all stores are upgraded.
+    // Restore the original version so the old stores can register again.
+    info!("restore PD cluster version for downgrade"; "version" => &original_cluster_version);
+    let value = serde_json::to_string(&original_cluster_version).unwrap();
+    block_on(pd_ctl.set_config(&[("cluster-version", &value)])).unwrap();
     switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
@@ -310,6 +321,9 @@ fn prepare_cluster(
 
         // Old version (release build) will check the config value (see #3494).
         conf.rfengine.rlog_file_size = ReadableSize(rfengine::engine::MIN_RLOG_FILE_SIZE);
+
+        // Release binaries reject the test-only "both" scan mode.
+        conf.storage.extra_cf_scan_mode = "pruned".to_owned();
     };
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);

@@ -801,6 +801,7 @@ impl RaftWorker {
                     "peer is missing",
                 ));
             }
+            PeerMsg::ColumnarGcFinished(..) => {}
             PeerMsg::ApplySnapshotResult(_) => {}
             PeerMsg::PrepareChangeSetResult(..) => {}
             PeerMsg::Persisted(_) => {}

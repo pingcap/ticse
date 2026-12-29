@@ -57,6 +57,12 @@ lazy_static! {
             &["task_id"],
         )
         .unwrap();
+    pub static ref LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS: GaugeVec = register_gauge_vec!(
+        "tikv_worker_load_data_split_last_progress_timestamp_seconds",
+        "Unix time of split start or last confirmed progress for an active load data worker",
+        &["task_id", "worker_id"],
+    )
+    .unwrap();
     pub static ref LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER: IntCounter = register_int_counter!(
         "tikv_worker_load_data_get_shard_meta_failures_counter",
         "Total count of worker scaler failures in getting shard meta",
@@ -67,6 +73,42 @@ lazy_static! {
         "Current number of load-data tasks running on this node",
     )
     .unwrap();
+}
+
+/// Owns the series for one active split, including while its PD future is
+/// pending.
+pub(crate) struct SplitProgress<'a> {
+    task_id: &'a str,
+    worker_id: String,
+    timestamp: Gauge,
+}
+
+impl<'a> SplitProgress<'a> {
+    pub(crate) fn start(task_id: &'a str, worker_id: u64) -> Self {
+        // prometheus 0.13 hashes concatenated label values without a separator.
+        // A non-digit prefix makes the worker suffix unambiguous.
+        let worker_id = format!("w{worker_id}");
+        let timestamp = LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS
+            .with_label_values(&[task_id, &worker_id]);
+        let progress = Self {
+            task_id,
+            worker_id,
+            timestamp,
+        };
+        progress.record();
+        progress
+    }
+
+    pub(crate) fn record(&self) {
+        self.timestamp.set(chrono::Utc::now().timestamp() as f64);
+    }
+}
+
+impl Drop for SplitProgress<'_> {
+    fn drop(&mut self) {
+        let _ = LOAD_DATA_SPLIT_LAST_PROGRESS_TIMESTAMP_SECONDS
+            .remove_label_values(&[self.task_id, &self.worker_id]);
+    }
 }
 
 pub fn set_running_tasks_gauge(task_count: usize) {

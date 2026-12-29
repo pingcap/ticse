@@ -1,5 +1,9 @@
 ### What problem does this PR solve?
-Issue Number: close #xxx
+Issue Number: close #xxx / ref #xxx
+
+<!-- Keep one option and replace xxx with the issue number.
+Use close #xxx if merging this PR should close the issue.
+Use ref #xxx to link the issue without closing it. -->
 
 Problem Summary:
 
