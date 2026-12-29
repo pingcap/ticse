@@ -36,16 +36,14 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
 };
-use kube::{
-    Client as KubeClient,
-    api::{
-        Api, AttachParams, AttachedProcess, ListParams, Patch, PatchParams, PostParams, ResourceExt,
-    },
+use kube::api::{
+    Api, AttachParams, AttachedProcess, ListParams, Patch, PatchParams, PostParams, ResourceExt,
 };
 use load_data::{
     checkpoint::{CANCELLED_TASK_EXPIRE_SEC, FINISHED_TASK_EXPIRE_SEC, IDLE_TASK_EXPIRE_SEC},
     task::LoadTaskStates,
 };
+use replication_worker::new_kube_client;
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
@@ -469,7 +467,10 @@ impl WorkerScaler {
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
     ) -> kube::Result<Self> {
-        let kube_client = KubeClient::try_default().await?;
+        let kube_config = kube::Config::infer()
+            .await
+            .map_err(kube::Error::InferConfig)?;
+        let kube_client = new_kube_client(kube_config)?;
         let pvc_api: Api<PersistentVolumeClaim> =
             Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_api: Api<StatefulSet> = Api::namespaced(kube_client.clone(), &cfg.namespace);
@@ -978,26 +979,18 @@ impl WorkerScaler {
     }
 
     async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<Pod> {
-        let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
-        loop {
-            if start.saturating_elapsed() > timeout {
-                return Err(kube::Error::Service(box_err!(format!(
-                    "wait worker {} ready timeout",
-                    pod_name
-                ))));
+        tokio::time::timeout(timeout, async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let pod = self.pod_api.get(&pod_name).await?;
+                if pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running") {
+                    return Ok(pod);
+                }
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
-
-            let pod = self.pod_api.get(&pod_name).await?;
-            if pod.status.is_none() {
-                continue;
-            }
-            let status = pod.status.as_ref().unwrap();
-            if status.phase == Some("Running".into()) {
-                return Ok(pod);
-            }
-        }
+        })
+        .await
+        .map_err(|_| kube::Error::Service(box_err!("wait worker {} ready timeout", pod_name)))?
     }
 
     async fn delete_sts(&self, task_id: &str) {
@@ -1658,33 +1651,25 @@ impl WorkerScaler {
     }
 
     async fn wait_shared_pod_ready(&self, pod_id: usize, timeout: Duration) -> kube::Result<()> {
-        let start = Instant::now();
-        let shared_name = self.config.shared_pool_name.clone();
-        let pod_name = format!("{}-{}", shared_name, pod_id);
-        loop {
-            if start.saturating_elapsed() > timeout {
-                return Err(kube::Error::Service(box_err!(
-                    "wait shared pool pod {} ready timeout",
-                    pod_name
-                )));
-            }
-
-            match self.pod_api.get(&pod_name).await {
-                Ok(pod) => {
-                    let is_running = pod
-                        .status
-                        .as_ref()
-                        .and_then(|status| status.phase.as_deref())
-                        == Some("Running");
-                    if is_running {
-                        return Ok(());
+        let pod_name = format!("{}-{}", self.config.shared_pool_name, pod_id);
+        tokio::time::timeout(timeout, async {
+            loop {
+                match self.pod_api.get(&pod_name).await {
+                    Ok(pod) => {
+                        if pod.status.and_then(|s| s.phase).as_deref() == Some("Running") {
+                            return Ok(());
+                        }
                     }
+                    Err(kube::Error::Api(err)) if err.code == 404 => {}
+                    Err(err) => return Err(err),
                 }
-                Err(kube::Error::Api(err)) if err.code == 404 => {}
-                Err(err) => return Err(err),
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
+        })
+        .await
+        .map_err(|_| {
+            kube::Error::Service(box_err!("wait shared pool pod {} ready timeout", pod_name))
+        })?
     }
 
     pub(crate) async fn create_svc(
@@ -1859,12 +1844,21 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use k8s_openapi::{
         api::core::v1::{Pod, PodCondition},
         apimachinery::pkg::apis::meta::v1::Time,
     };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
+    use replication_worker::new_kube_client;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::{self, timeout},
+    };
 
     use crate::worker_scaler::{
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
@@ -1873,24 +1867,116 @@ mod tests {
         shared_desired_replicas,
     };
 
+    fn test_scaler(addr: std::net::SocketAddr) -> WorkerScaler {
+        use std::sync::Arc;
+
+        use k8s_openapi::api::apps::v1::StatefulSet;
+        use kube::api::Api;
+        use security::SecurityManager;
+
+        use super::WorkerScalerCore;
+
+        let mut config = kube::Config::new(format!("http://{}", addr).parse().unwrap());
+        // Simulate a kubeconfig that picked up HTTPS_PROXY. The API must be
+        // reachable directly without changing the test process environment.
+        config.proxy_url = Some("http://127.0.0.1:0".parse().unwrap());
+        let client = new_kube_client(config).unwrap();
+        let security_mgr =
+            Arc::new(SecurityManager::new(&security::SecurityConfig::default()).unwrap());
+        WorkerScaler {
+            core: Arc::new(WorkerScalerCore {
+                sts_template: StatefulSet::default(),
+                sts_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                svc_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                pvc_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                pod_api: Api::namespaced(client, "tidb-serverless"),
+                config: WorkerScalerConfig {
+                    shared_pool_enabled: true,
+                    shared_min_replicas: 2,
+                    ..Default::default()
+                },
+                cluster_id: 1,
+                in_k8s: true,
+                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                pods_map: Default::default(),
+                shared_pods: Default::default(),
+                shared_task_map: Default::default(),
+                security_mgr,
+            }),
+        }
+    }
+
+    async fn pending_pod_get() -> (TcpStream, JoinHandle<kube::Result<Pod>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scaler = test_scaler(listener.local_addr().unwrap());
+        let get = tokio::spawn(async move { scaler.pod_api.get("worker").await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut method = [0; 4];
+        socket.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"GET ");
+        (socket, get)
+    }
+
+    #[tokio::test]
+    async fn test_kube_client_times_out_on_stalled_response() {
+        let start = time::Instant::now();
+        let (_socket, get) = timeout(Duration::from_secs(5), pending_pod_get())
+            .await
+            .unwrap();
+        // Start virtual time only after the request reached the socket.
+        time::pause();
+        let err = timeout(Duration::from_secs(300), get)
+            .await
+            .expect("stalled Kubernetes request did not time out")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, kube::Error::Service(_)));
+        assert!(start.elapsed() >= Duration::from_secs(295));
+    }
+
+    #[tokio::test]
+    async fn test_kube_client_returns_503_without_waiting_for_retry_after() {
+        let (mut socket, get) = timeout(Duration::from_secs(5), pending_pod_get())
+            .await
+            .unwrap();
+        socket
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let err = timeout(Duration::from_secs(5), get)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, kube::Error::Api(status) if status.code == 503));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pod_readiness_deadlines_include_pending_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scaler = test_scaler(listener.local_addr().unwrap());
+        let limit = Duration::from_secs(4);
+        let start = time::Instant::now();
+        let (dedicated, shared) = tokio::join!(
+            scaler.wait_worker_pod_ready("task", limit),
+            scaler.wait_shared_pod_ready(0, limit),
+        );
+        assert!(dedicated.unwrap_err().to_string().contains("ready timeout"));
+        assert!(shared.unwrap_err().to_string().contains("ready timeout"));
+        assert!((limit..Duration::from_secs(5)).contains(&start.elapsed()));
+    }
+
     // A mock API verifies that an existing deployment is only scaled and that
     // missing shared resources never trigger a create request.
     #[tokio::test]
     async fn test_shared_pool_uses_external_deployment() {
-        use std::{
-            convert::TryFrom,
-            sync::{Arc, Mutex},
-        };
+        use std::sync::{Arc, Mutex};
 
         use hyper::{
             Body, Response, Server,
             service::{make_service_fn, service_fn},
         };
-        use k8s_openapi::{api::apps::v1::StatefulSet, serde_json::json};
-        use kube::{Client, Config, api::Api};
-        use security::SecurityManager;
-
-        use super::WorkerScalerCore;
+        use k8s_openapi::serde_json::json;
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         let missing = Arc::new(Mutex::new(String::new()));
@@ -1952,34 +2038,8 @@ mod tests {
             }
         });
         let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(service);
-        let client = Client::try_from(Config::new(
-            format!("http://{}", server.local_addr()).parse().unwrap(),
-        ))
-        .unwrap();
+        let scaler = test_scaler(server.local_addr());
         let server = tokio::spawn(server);
-        let security_mgr =
-            Arc::new(SecurityManager::new(&security::SecurityConfig::default()).unwrap());
-        let scaler = WorkerScaler {
-            core: Arc::new(WorkerScalerCore {
-                sts_template: StatefulSet::default(),
-                sts_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                svc_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                pvc_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                pod_api: Api::namespaced(client, "tidb-serverless"),
-                config: WorkerScalerConfig {
-                    shared_pool_enabled: true,
-                    shared_min_replicas: 2,
-                    ..Default::default()
-                },
-                cluster_id: 1,
-                in_k8s: true,
-                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
-                pods_map: Default::default(),
-                shared_pods: Default::default(),
-                shared_task_map: Default::default(),
-                security_mgr,
-            }),
-        };
 
         scaler.ensure_shared_pool_resources().await.unwrap();
         {

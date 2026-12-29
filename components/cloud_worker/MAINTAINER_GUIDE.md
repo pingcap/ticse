@@ -887,9 +887,11 @@ Reasoning:
 
 ### Failure handling
 
-- Kubernetes API errors are logged and retried on the next loop.
+- The scaler and replication worker connect directly to the Kubernetes API.
+  [Their shared client](../replication_worker/src/kube.rs) limits idle reads
+  and leaves retries to the workers so a server retry delay cannot block cleanup.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
-- If a pod never becomes Ready, the task is rejected.
+- Pod readiness deadlines include polling sleeps and in-flight API requests.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
