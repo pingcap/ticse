@@ -234,17 +234,16 @@ async fn remote_request(
                     .request(req)
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
-                let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
-                let busy = is_permit_rejection(status, response.headers());
+                if is_permit_rejection(status, response.headers()) {
+                    return Err(Error::RemotePermitExhausted);
+                }
+                let is_pb_resp = response.headers().is_content_type_protobuf();
                 // Workers without these headers provide no read-flow sample.
                 let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
-                if busy {
-                    return Err(Error::RemotePermitExhausted);
-                }
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -1385,28 +1384,29 @@ impl RemoteDagDispatcher {
         );
         let mut retry_state = RemoteDispatchRetryState::default();
         let mut fast_attempt = false;
-        let retries = &super::metrics::COPR_FAST_RETRY;
         loop {
             deadline.check().map_err(|_| Error::DeadlineExceeded)?;
-            if fast_attempt {
-                retries.with_label_values(&["attempt"]).inc();
-            }
-            let result = remote_request(
+            let request = remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
                 &self.tag,
                 req_body.clone(),
                 deadline,
-            )
-            .await;
-            if fast_attempt {
+            );
+            let result = if fast_attempt {
+                let retries = &super::metrics::COPR_FAST_RETRY;
+                retries.with_label_values(&["attempt"]).inc();
+                let result = request.await;
                 let outcome = match &result {
                     Ok(_) => "success",
                     Err(Error::RemotePermitExhausted) => "busy",
                     Err(_) => "error",
                 };
                 retries.with_label_values(&[outcome]).inc();
-            }
+                result
+            } else {
+                request.await
+            };
             match result {
                 Ok(data) => return Ok((data, met_newer_ts)),
                 Err(
