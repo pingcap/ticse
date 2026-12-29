@@ -5076,6 +5076,7 @@ pub enum FullTextAnalyzerType {
     FtsAnalyzerMultilingualV1 = 3,
     FtsAnalyzerNgramV1 = 4,
     FtsAnalyzerPathHierarchyV1 = 5,
+    FtsAnalyzerJapaneseV1 = 6,
 }
 
 impl ::protobuf::ProtobufEnum for FullTextAnalyzerType {
@@ -5091,6 +5092,7 @@ impl ::protobuf::ProtobufEnum for FullTextAnalyzerType {
             3 => ::std::option::Option::Some(FullTextAnalyzerType::FtsAnalyzerMultilingualV1),
             4 => ::std::option::Option::Some(FullTextAnalyzerType::FtsAnalyzerNgramV1),
             5 => ::std::option::Option::Some(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1),
+            6 => ::std::option::Option::Some(FullTextAnalyzerType::FtsAnalyzerJapaneseV1),
             _ => ::std::option::Option::None
         }
     }
@@ -5103,6 +5105,7 @@ impl ::protobuf::ProtobufEnum for FullTextAnalyzerType {
             FullTextAnalyzerType::FtsAnalyzerMultilingualV1,
             FullTextAnalyzerType::FtsAnalyzerNgramV1,
             FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            FullTextAnalyzerType::FtsAnalyzerJapaneseV1,
         ];
         values
     }
@@ -5277,14 +5280,15 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x15\n\x0bbiggest_key\x18\x15\x20\x01(\x0cB\0\x126\n\x0etantivy_layout\
     \x18\x1e\x20\x01(\x0b2\x1c.enginepb.TantivyIndexLayoutB\0\x12\x19\n\x0fi\
     dx_sub_offsets\x18\x1f\x20\x03(\x04B\0\x12\x19\n\x0fpos_sub_offsets\x18\
-    \x20\x20\x03(\x04B\0:\0*\xd6\x01\n\x14FullTextAnalyzerType\x12\x1c\n\x18\
+    \x20\x20\x03(\x04B\0:\0*\xf4\x01\n\x14FullTextAnalyzerType\x12\x1c\n\x18\
     FTS_ANALYZER_UNSPECIFIED\x10\0\x12\x1f\n\x1bFTS_ANALYZER_EXACT_VALUE_V1\
     \x10\x01\x12\x1c\n\x18FTS_ANALYZER_STANDARD_V1\x10\x02\x12\x20\n\x1cFTS_\
     ANALYZER_MULTILINGUAL_V1\x10\x03\x12\x19\n\x15FTS_ANALYZER_NGRAM_V1\x10\
-    \x04\x12\"\n\x1eFTS_ANALYZER_PATH_HIERARCHY_V1\x10\x05\x1a\0*\x87\x01\n\
-    \x0eFtsFieldLayout\x12\x20\n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\
-    \x20\n\x1cFTS_FIELD_LAYOUT_LEGACY_BODY\x10\x01\x12/\n+FTS_FIELD_LAYOUT_I\
-    NDEX_FIELD_ORDINAL_STRING\x10\x02\x1a\0B\0b\x06proto3\
+    \x04\x12\"\n\x1eFTS_ANALYZER_PATH_HIERARCHY_V1\x10\x05\x12\x1c\n\x18FTS_\
+    ANALYZER_JAPANESE_V1\x10\x06\x1a\0*\x87\x01\n\x0eFtsFieldLayout\x12\x20\
+    \n\x1cFTS_FIELD_LAYOUT_UNSPECIFIED\x10\0\x12\x20\n\x1cFTS_FIELD_LAYOUT_L\
+    EGACY_BODY\x10\x01\x12/\n+FTS_FIELD_LAYOUT_INDEX_FIELD_ORDINAL_STRING\
+    \x10\x02\x1a\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
