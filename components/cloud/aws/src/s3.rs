@@ -255,6 +255,9 @@ impl S3Storage {
         loader = util::configure_region(loader, &bucket_region)?;
         loader = util::configure_endpoint(loader, &bucket_endpoint);
         loader = loader.http_client(client);
+        // Replay and STS tests specify their own endpoints and regions.
+        #[cfg(test)]
+        let loader = loader.empty_test_environment();
         Ok(loader.load().await)
     }
 
@@ -906,14 +909,12 @@ mod tests {
 
         client.assert_requests_match(&[]);
 
-        assert_eq!(
-            CLOUD_REQUEST_HISTOGRAM_VEC
-                .get_metric_with_label_values(&["s3", "upload_part"])
-                .unwrap()
-                .get_sample_count(),
-            // length of magic_contents
-            (magic_contents.len() / multi_part_size) as u64,
-        );
+        // The upload histogram also includes parts sent by other tests.
+        let parts = client
+            .actual_requests()
+            .filter(|request| request.uri().contains("partNumber="))
+            .count();
+        assert_eq!(parts, magic_contents.len().div_ceil(multi_part_size));
     }
 
     #[cfg(feature = "failpoints")]
