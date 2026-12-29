@@ -31,12 +31,12 @@ use crate::{
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
     },
-    table_id::get_table_id_from_ingest_files,
     *,
 };
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
+    pub(crate) columnar_rules: ColumnarRules,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SsTable>,
     pub blob_tables: HashMap<u64, BlobTable>,
@@ -111,6 +111,7 @@ impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
         Self {
             change_set,
+            columnar_rules: ColumnarRules::default(),
             l0_tables: HashMap::new(),
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),
@@ -545,17 +546,9 @@ pub(crate) fn estimate_tables_size_from_snapshot(
 }
 
 impl EngineCore {
+    /// Apply a prepared edit using the columnar rules selected during
+    /// preparation.
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
-        self.apply_change_set_with_mode(cs, false)
-    }
-
-    /// Only replicated entries have an upgrade boundary. Local edits use
-    /// current rules.
-    pub fn apply_raft_change_set(&self, cs: &ChangeSet) -> Result<()> {
-        self.apply_change_set_with_mode(cs, cs.columnar_version == 0)
-    }
-
-    fn apply_change_set_with_mode(&self, cs: &ChangeSet, legacy: bool) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
@@ -607,19 +600,19 @@ impl EngineCore {
                 self.apply_compaction(&shard, cs);
             } else if cs.has_destroy_range() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.destroy_range.inc();
-                self.apply_destroy_range(&shard, cs, legacy);
+                self.apply_destroy_range(&shard, cs);
             } else if cs.has_truncate_ts() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.truncate_ts.inc();
-                self.apply_truncate_ts(&shard, cs, legacy);
+                self.apply_truncate_ts(&shard, cs);
             } else if cs.has_trim_over_bound() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.trim_over_bound.inc();
-                self.apply_trim_over_bound(&shard, cs, legacy);
+                self.apply_trim_over_bound(&shard, cs);
             } else if cs.has_major_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.major_compaction.inc();
                 self.apply_major_compaction(&shard, cs);
             } else if cs.has_columnar_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.columnar_compaction.inc();
-                self.apply_columnar_compaction(&shard, cs, legacy);
+                self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.update_vector_index.inc();
                 self.apply_update_vector_index(&shard, cs);
@@ -634,7 +627,7 @@ impl EngineCore {
             self.apply_initial_flush(&shard, cs);
         } else if cs.has_ingest_files() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.ingest_files.inc();
-            self.apply_ingest_files(&shard, cs, legacy)?;
+            self.apply_ingest_files(&shard, cs)?;
         } else if cs.has_restore_shard() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.restore_shard.inc();
             self.apply_restore_shard(&shard, cs)?;
@@ -643,7 +636,7 @@ impl EngineCore {
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.clear_columnar.inc();
-            self.apply_clear_columnar(&shard, cs, legacy);
+            self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
             ENGINE_APPLY_CHANGE_SET_COUNTER.update_storage_class.inc();
             self.apply_update_storage_class(&shard, cs);
@@ -944,7 +937,6 @@ impl EngineCore {
         cs: &ChangeSet,
         tc: &pb::TableChange,
         del_files: &mut HashMap<u64, FileType>,
-        legacy: bool,
     ) {
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
@@ -1005,10 +997,12 @@ impl EngineCore {
         buidler.set_cfs(new_cfs);
 
         let mut new_col_levels = data.col_levels.clone();
-        if !legacy {
-            new_col_levels.revision = cs.sequence;
-            remap_pending_ingests(&mut new_col_levels.unconverted_ingest_files, tc);
-        }
+        cs.columnar_rules.apply_table_change(
+            cs.sequence,
+            tc,
+            &mut new_col_levels.revision,
+            &mut new_col_levels.unconverted_ingest_files,
+        );
         if !tc.get_file_ids_map().is_empty() {
             // Update unconverted_l0s
             let unconverted_l0_ids: Vec<u64> = new_col_levels
@@ -1054,23 +1048,18 @@ impl EngineCore {
         buidler.set_columnar_levels(new_col_levels);
     }
 
-    fn apply_destroy_range(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) {
+    fn apply_destroy_range(&self, shard: &Shard, cs: &ChangeSet) {
         assert!(cs.has_destroy_range());
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
-        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files, legacy);
+        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
         let clear_keyspace = tc.clear_keyspace && done.covers_keyspace_shard(&shard.range);
         if clear_keyspace {
-            let revision = if legacy {
-                data.col_levels.revision
-            } else {
-                cs.sequence
-            };
-            builder.clear_files(&mut del_files, revision);
+            builder.clear_files(&mut del_files);
         }
         shard.set_data(builder.build());
         if cs.has_fts_update() {
@@ -1091,14 +1080,14 @@ impl EngineCore {
         }
     }
 
-    fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) {
+    fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
         debug!("apply truncate ts in engine, shard {:?}", shard.tag());
         assert!(cs.has_truncate_ts());
         let data = shard.get_data();
         let tc = cs.get_truncate_ts();
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
-        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files, legacy);
+        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         shard.set_data(builder.build());
         if cs.has_fts_update() {
             self.apply_fts_update(shard, cs);
@@ -1106,14 +1095,14 @@ impl EngineCore {
         self.remove_dfs_files(shard, del_files);
     }
 
-    fn apply_trim_over_bound(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) {
+    fn apply_trim_over_bound(&self, shard: &Shard, cs: &ChangeSet) {
         debug!("{} apply changeset.trim_over_bound in engine", shard.tag());
         assert!(cs.has_trim_over_bound());
         let data = shard.get_data();
         let tc = cs.get_trim_over_bound();
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
-        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files, legacy);
+        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         shard.set_data(builder.build());
         if cs.has_fts_update() {
             self.apply_fts_update(shard, cs);
@@ -1219,7 +1208,7 @@ impl EngineCore {
         }
     }
 
-    fn apply_ingest_files(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) -> Result<()> {
+    fn apply_ingest_files(&self, shard: &Shard, cs: &ChangeSet) -> Result<()> {
         let ingest_files = cs.get_ingest_files();
         if let (Some(ingest_id), Some(old_ingest_id)) = (
             get_shard_property(INGEST_ID_KEY, ingest_files.get_properties()),
@@ -1259,30 +1248,20 @@ impl EngineCore {
         }
         let new_cf = scf_builder.build();
         let mut new_cfs = old_data.cfs.clone();
-        let mut builder = ShardDataBuilder::new(old_data.clone());
-        if legacy {
-            if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
-                let mut ids = old_data.columnar_table_ids.clone();
-                ids.retain(|id| *id != table_id);
-                builder.set_columnar_table_ids(ids);
-            }
-        } else if !old_data.columnar_table_ids.is_empty() {
-            let mut col_levels = old_data.col_levels.clone();
-            track_ingest_files(
-                ingest_files,
-                old_data.data_bound(),
-                &old_data.columnar_table_ids,
-                &mut col_levels.unconverted_ingest_files,
-            );
-            col_levels.unconverted_l0s.extend(
-                ingest_files
-                    .get_l0_creates()
-                    .iter()
-                    .map(|t| cs.l0_tables[&t.id].clone()),
-            );
-            builder.set_columnar_levels(col_levels);
-        }
+        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
+        let mut col_levels = old_data.col_levels.clone();
+        cs.columnar_rules.apply_ingest(
+            ingest_files,
+            old_data.data_bound(),
+            &mut columnar_table_ids,
+            &mut col_levels.unconverted_ingest_files,
+            &mut col_levels.unconverted_l0s,
+            |id| cs.l0_tables[&id].clone(),
+        );
         new_cfs[0] = new_cf;
+        let mut builder = ShardDataBuilder::new(old_data);
+        builder.set_columnar_table_ids(columnar_table_ids);
+        builder.set_columnar_levels(col_levels);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
@@ -1437,7 +1416,7 @@ impl EngineCore {
         }
     }
 
-    fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) {
+    fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
             cs.get_clear_columnar_with_restore_version()
                 .get_restore_version()
@@ -1451,11 +1430,9 @@ impl EngineCore {
         );
         let old_data = shard.get_data();
         let mut levels = ColumnarLevels::new();
-        levels.revision = if legacy {
-            old_data.col_levels.revision
-        } else {
-            cs.sequence
-        };
+        levels.revision = cs
+            .columnar_rules
+            .revision_after_clear(old_data.col_levels.revision, cs.sequence);
         let mut builder = ShardDataBuilder::new(old_data);
         builder.clear_schema(restore_version);
         builder.set_columnar_levels(levels);
@@ -1465,7 +1442,7 @@ impl EngineCore {
         shard.set_data(builder.build());
     }
 
-    fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet, legacy: bool) {
+    fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
         shard.set_pending_columnar_gc(None);
         if self.opts.ignore_columnar_table_load {
             return;
@@ -1476,20 +1453,19 @@ impl EngineCore {
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
         // The ordered ShardMeta check already accepted this exact transition.
-        if !legacy {
-            new_col_levels.revision = cs.sequence;
-            finish_ingest_conversion(
-                &mut new_col_levels.unconverted_ingest_files,
-                col_comp,
-                old_data.data_bound(),
-                old_data
-                    .get_cf(WRITE_CF)
-                    .levels
-                    .iter()
-                    .flat_map(|level| level.tables.iter())
-                    .map(|t| (t.id(), t.data_bound())),
-            );
-        }
+        cs.columnar_rules.finish_ingest_conversion(
+            cs.sequence,
+            col_comp,
+            &mut new_col_levels.revision,
+            &mut new_col_levels.unconverted_ingest_files,
+            old_data.data_bound(),
+            old_data
+                .get_cf(WRITE_CF)
+                .levels
+                .iter()
+                .flat_map(|level| level.tables.iter())
+                .map(|t| (t.id(), t.data_bound())),
+        );
         if col_comp.target_level == 2 {
             new_col_levels.l2_snap_version = col_comp.get_snap_version().into();
         }
@@ -1547,7 +1523,7 @@ impl EngineCore {
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
         // Match ShardMeta so coprocessor dispatch can identify unbuilt tables.
-        if col_comp.get_snap_version() == 0 && (legacy || !col_comp.has_input_schema()) {
+        if cs.columnar_rules.compaction_clears_schema(col_comp) {
             builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);

@@ -8,7 +8,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
+    ColumnarRules, Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
     collect_snap_lock_txn_file_refs,
     table::{
         BoundedDataSet, SnapVersion,
@@ -427,12 +427,16 @@ fn recover_change_set(
     // exec_custom_log, other change sets are applied asynchronously.
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
-        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_raft_change_set(&mut cs) {
+        let columnar_rules = ColumnarRules::from_raft(&cs);
+        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs, columnar_rules)
+        {
             // A rejected entry can be newer than the last persisted metadata
             // change. Repeat the peer's overlap checks after file-ID dedup.
             if cs.has_ingest_files() {
                 let ingest = cs.get_ingest_files();
-                if meta.check_raft_ingest_overlap(&cs).is_some()
+                if meta
+                    .check_raft_ingest_overlap(ingest, columnar_rules)
+                    .is_some()
                     || (kvengine::is_legacy_ingest(ingest).is_none()
                         && ingest
                             .get_table_creates()
@@ -449,13 +453,14 @@ fn recover_change_set(
             let cs1 = ctx.engine.prepare_change_set(
                 std::mem::take(&mut cs),
                 PrepareOpts {
+                    columnar_rules,
                     prepare_type: FilePrepareType::from_shard_meta(meta),
                     encryption_state: encryption_key.to_encryption_state(),
                     meta_pack_reader,
                     ..Default::default()
                 },
             )?;
-            ctx.engine.apply_raft_change_set(&cs1)?;
+            ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
         }
     }

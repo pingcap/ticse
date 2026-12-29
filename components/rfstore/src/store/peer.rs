@@ -20,8 +20,9 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
+    ColumnarRules, ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType,
+    LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY, ShardMeta,
+    encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -2960,6 +2961,7 @@ impl PreprocessRef<'_> {
         independent: bool,
     ) -> PreprocessResult {
         cs.set_sequence(entry.get_index());
+        let columnar_rules = ColumnarRules::from_raft(&cs);
         let peer_id = self.peer_id();
         let region_id = self.region_id();
         let tag = self.tag();
@@ -2983,7 +2985,7 @@ impl PreprocessRef<'_> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
-        } else if shard_meta.is_duplicated_raft_change_set(&mut cs) {
+        } else if shard_meta.is_duplicated_change_set(&mut cs, columnar_rules) {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
@@ -3004,7 +3006,7 @@ impl PreprocessRef<'_> {
             // create a same-level WRITE_CF overlap while an ingest SST is
             // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_raft_ingest_overlap(&cs)
+                shard_meta.check_raft_ingest_overlap(ingest_files, columnar_rules)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -3118,12 +3120,7 @@ impl PreprocessRef<'_> {
         let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
-            let legacy = cs.columnar_version == 0;
-            if legacy {
-                shard_meta.apply_legacy_change_set(&cs);
-            } else {
-                shard_meta.apply_change_set(&cs);
-            }
+            shard_meta.apply_change_set_with_rules(&cs, columnar_rules);
             let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
@@ -3159,7 +3156,9 @@ impl PreprocessRef<'_> {
             };
             // A v1 diff cannot reproduce cleanup's new index/term or legacy
             // columnar semantics. Checkpoint the resulting metadata instead.
-            if clear_keyspace || (legacy && tracks_columnar_meta(&cs)) {
+            if clear_keyspace
+                || (columnar_rules == ColumnarRules::Legacy && tracks_columnar_meta(&cs))
+            {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             } else if let (true, PreprocessWriteTarget::Online(batch)) =
                 (independent, &mut ctx.writes.target)

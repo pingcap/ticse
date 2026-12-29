@@ -21,9 +21,9 @@ use cloud_encryption::{
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, IoType,
-    LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
+    ChangeSet, ColumnarRules, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine,
+    FilePrepareType, IoType, LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnChunkIterator, TxnFile,
@@ -2224,7 +2224,7 @@ impl Applier {
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
-                ctx.engine.apply_raft_change_set(&cs)
+                ctx.engine.apply_change_set(&cs)
             };
 
             match result {
@@ -2431,9 +2431,11 @@ impl Applier {
         spawn_anonymous_thread_with!(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
+            let columnar_rules = ColumnarRules::from_raft(&cs);
             let res = engine.prepare_change_set(
                 cs,
                 PrepareOpts {
+                    columnar_rules,
                     use_direct_io: !is_leader,
                     io_type: IoType::Replication,
                     prepare_type,

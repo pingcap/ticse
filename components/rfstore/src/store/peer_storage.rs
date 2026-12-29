@@ -13,7 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ShardMeta, encryption_state_from_shard_properties};
+use kvengine::{ColumnarRules, ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -1264,7 +1264,7 @@ fn rebuild_engine_meta(
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
     let (legacy, current) = diffs.split_at(legacy_len);
     for cs in legacy {
-        shard_meta.apply_legacy_change_set(cs);
+        shard_meta.apply_change_set_with_rules(cs, ColumnarRules::Legacy);
     }
     for cs in current {
         shard_meta.apply_change_set(cs);
@@ -1693,7 +1693,7 @@ mod tests {
         comp.set_input_schema(schema.clone());
         let mut legacy = ChangeSets::default();
         for cs in [build, old, major] {
-            full.apply_legacy_change_set(&cs);
+            full.apply_change_set_with_rules(&cs, ColumnarRules::Legacy);
             legacy.change_sets.push(cs.clone());
             for mut meta in [
                 decode_engine_meta(store, &full.marshal(), None, None),
@@ -1781,10 +1781,11 @@ mod tests {
             update.columnar_version = COLUMNAR_VERSION;
             update.set_update_schema_meta(schema.clone());
             update.mut_update_schema_meta().version = 9;
-            assert!(meta.is_duplicated_raft_change_set(&mut update));
+            let rules = ColumnarRules::from_raft(&update);
+            assert!(meta.is_duplicated_change_set(&mut update, rules));
             update.mut_update_schema_meta().version = 10;
-            assert!(!meta.is_duplicated_raft_change_set(&mut update));
-            meta.apply_change_set(&update);
+            assert!(!meta.is_duplicated_change_set(&mut update, rules));
+            meta.apply_change_set_with_rules(&update, rules);
             assert_eq!(meta.schema.file_id(), schema.file_id);
         }
     }

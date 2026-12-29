@@ -57,6 +57,8 @@ use crate::{
 };
 
 pub struct PrepareOpts<'a> {
+    /// Raft callers supply the proposal's rules. Local edits use current rules.
+    pub columnar_rules: ColumnarRules,
     pub use_direct_io: bool,
     /// I/O class used when materializing files that are missing locally.
     pub io_type: IoType,
@@ -72,6 +74,7 @@ pub struct PrepareOpts<'a> {
 impl Default for PrepareOpts<'_> {
     fn default() -> Self {
         Self {
+            columnar_rules: ColumnarRules::default(),
             use_direct_io: false,
             io_type: IoType::Other,
             prepare_type: FilePrepareType::default(),
@@ -218,6 +221,7 @@ impl EngineCore {
         opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
         let PrepareOpts {
+            columnar_rules,
             use_direct_io,
             io_type,
             prepare_type,
@@ -230,6 +234,7 @@ impl EngineCore {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut cs = ChangeSet::new(cs);
+        cs.columnar_rules = columnar_rules;
         let mut snap = None;
         let mut schema_meta = None;
         if cs.has_flush() {

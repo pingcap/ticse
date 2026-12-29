@@ -2513,6 +2513,7 @@ impl ColumnarLevel {
 pub(crate) struct ColumnarLevels {
     pub(crate) unconverted_l0s: Vec<L0Table>,
     pub(crate) unconverted_ingest_files: Vec<u64>,
+    /// Mirrors `ShardMeta::columnar_revision` for this immutable shard view.
     pub(crate) revision: u64,
     pub(crate) levels: Vec<ColumnarLevel>,
     pub(crate) l2_snap_version: SnapVersion,

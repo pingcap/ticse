@@ -4169,11 +4169,7 @@ impl ShardDataBuilder {
     /// Drops immutable files while preserving memtables and their flush
     /// versions. Records local GC candidates so existing readers keep their
     /// file grace period. The transaction chunk manager handles txn chunks.
-    pub(crate) fn clear_files(
-        &mut self,
-        del_files: &mut HashMap<u64, FileType>,
-        columnar_revision: u64,
-    ) {
+    pub(crate) fn clear_files(&mut self, del_files: &mut HashMap<u64, FileType>) {
         del_files.extend(self.old.get_all_files_with_type().into_iter().filter_map(
             |(file_type, id)| (file_type != FileType::TxnChunk).then_some((id, file_type)),
         ));
@@ -4184,7 +4180,12 @@ impl ShardDataBuilder {
         self.set_lock_txn_files(vec![]);
         self.clear_schema(self.old.restore_version);
         let mut levels = ColumnarLevels::new();
-        levels.revision = columnar_revision;
+        // Preserve the revision already selected by the range rewrite.
+        levels.revision = self
+            .columnar_levels
+            .as_ref()
+            .unwrap_or(&self.old.col_levels)
+            .revision;
         self.set_columnar_levels(levels);
         self.set_vector_indexes(VectorIndexes::default());
         self.set_columnar_table_ids(vec![]);
