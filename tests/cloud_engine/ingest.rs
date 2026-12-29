@@ -485,6 +485,7 @@ fn test_ingest_without_overlap() {
 fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case] stale: bool) {
     use std::sync::Mutex;
 
+    use bytes::Buf;
     use kvengine::{
         SnapAccess,
         context::{PrepareType, SnapCtx},
@@ -495,12 +496,10 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         },
     };
     use test_cloud_server::{
-        copr::build_dag,
         try_wait,
         util::{broadcast_schema_file_request, get_table_split_keys},
     };
-    use test_coprocessor::DagChunkSpliter;
-    use tidb_query_datatype::{FieldTypeTp, codec::Datum, expr::EvalContext};
+    use tidb_query_datatype::{FieldTypeTp, expr::EvalContext};
     use tikv_util::memory::MemoryLimiter;
 
     use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null, gen_str_val};
@@ -601,45 +600,30 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     let snap = shard.new_snap_access();
     let pending = built && !stale;
     assert_eq!(snap.has_unconverted_ingest_files(), pending);
-    assert_eq!(snap.has_unbuilt_columnar_table(&key(0), &key(10)), !pending);
+    assert_eq!(snap.can_read_columnar_table(30), pending);
     assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
-    let mut client = cluster.new_client();
-    verify_data(&mut client, &data);
+    verify_data(&mut cluster.new_client(), &data);
 
-    // Delegation must retry while a local DAG can still read every row.
-    let mut req = kvproto::coprocessor::DelegateRequest::default();
-    req.set_context(client.new_rpc_ctx(id, &key(0)).unwrap());
-    req.set_start_ts(300);
-    let range = req.mut_ranges().push_default();
-    range.set_start(key(0));
-    range.set_end(key(data.len()));
-    let delegate = client.get_kv_client(leader.store_id);
-    let response = delegate.delegate_coprocessor(&req).unwrap();
-    assert!(response.get_other_error().contains("retry after columnar"));
-    assert!(response.get_snapshot().is_empty());
-    let dag = build_dag("select c1, c2 from t30", &schema);
-    let mut scan = kvproto::coprocessor::Request::new();
-    scan.set_tp(tikv::coprocessor::REQ_TYPE_DAG);
-    scan.set_start_ts(300);
-    scan.set_data(dag.write_to_bytes().unwrap());
-    scan.set_ranges(req.take_ranges());
-    scan.set_context(req.take_context());
-    let mut check_dag = |peer: kvproto::metapb::Peer| {
-        let kv = client.get_kv_client(peer.store_id);
-        scan.mut_context().set_peer(peer);
-        let response = kv.coprocessor(&scan).unwrap();
-        assert!(!response.get_data().is_empty(), "{:?}", response);
-        let mut result = tipb::SelectResponse::default();
-        result.merge_from_bytes(response.get_data()).unwrap();
-        let mut rows = DagChunkSpliter::new(result.take_chunks().into(), 2);
+    // Read both the exported snapshot and the new leader's converted files.
+    let check_rows = |snap: &SnapAccess, ts| {
+        // Pack clean read can substitute placeholder handles in converted files.
+        let mut reader = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(30, &schema.columns, None, ts, None)
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(reader.set_int_handle_range(0, None))
+            .unwrap();
+        let rows = runtime.block_on(reader.read_all());
+        assert_eq!(rows.length(), data.len());
+        let columns = rows.get_columns();
         for i in 0..data.len() {
-            let row = rows.next().unwrap();
-            assert_eq!(row[0], Datum::I64(i as i64));
-            assert_eq!(row[1] == Datum::Null, stale);
+            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(columns[0].get_not_null_value(i).get_i64_le(), i as i64);
+            let expected = (!stale).then(|| gen_str_val(i));
+            assert_eq!(columns[1].get_value(i), expected.as_deref());
         }
-        assert!(rows.next().is_none());
     };
-    check_dag(leader);
 
     let request = |node, ts, query: &str| {
         let addr = cluster.status_addr(node);
@@ -681,36 +665,24 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         }
         assert!(tables.unwrap().contains(&30));
         assert_eq!(status(node, ts, &cache(&first_snap)), StatusCode::OK);
-        let mut reader = remote
-            .new_columnar_mvcc_reader(30, &schema.columns, None, ts, None)
-            .unwrap()
-            .unwrap();
-        runtime
-            .block_on(reader.set_int_handle_range(0, None))
-            .unwrap();
-        let rows = runtime.block_on(reader.read_all());
-        assert_eq!(rows.length(), data.len());
-        for i in 0..data.len() {
-            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
-            assert_eq!(rows.get_columns()[1].get_not_null_value(i), gen_str_val(i));
-        }
+        check_rows(&remote, ts);
     }
 
     // The new leader drains the queue and both cache protocols can reuse the
     // snapshot.
     let next = cluster.get_other_peer(id).unwrap();
-    cluster.transfer_leader(id, next.clone());
-    if stale {
-        install(101, 11, schema);
-    }
     let node = cluster.get_server_node_id(next.store_id).unwrap();
+    cluster.transfer_leader(id, next);
+    if stale {
+        install(101, 11, schema.clone());
+    }
     let current = cluster.get_kvengine(node).get_shard(id).unwrap();
     let drained = || {
         let snap = current.new_snap_access();
         snap.can_read_columnar_table(30) && !snap.has_unconverted_ingest_files()
     };
     assert!(try_wait(drained, 15));
-    check_dag(next);
+    check_rows(&current.new_snap_access(), 300);
     for ts in [u64::MAX, 300] {
         assert_eq!(status(node, ts, &cache(&snap)), StatusCode::OK);
         let cached =

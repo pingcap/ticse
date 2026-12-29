@@ -2279,31 +2279,9 @@ impl SnapAccessCore {
         self.read_columnar && self.data.columnar_table_ids.contains(&table_id)
     }
 
-    /// Older columnar readers cannot merge ordinary SSTs into their MVCC view.
+    /// Whether this snapshot has ingested SSTs awaiting columnar conversion.
     pub fn has_unconverted_ingest_files(&self) -> bool {
         !self.data.col_levels.unconverted_ingest_files.is_empty()
-    }
-
-    /// A table can have row data before its first Major publishes a baseline
-    /// and registers late ingests. Check the requested record ranges against
-    /// this snapshot's schema before delegating a coprocessor request.
-    pub fn has_unbuilt_columnar_table(&self, start: &[u8], end: &[u8]) -> bool {
-        let Some(schema) = &self.data.schema_file else {
-            return false;
-        };
-        let start = InnerKey::from_outer_key(start).max(self.get_inner_start());
-        let end = InnerKey::from_outer_end_key(end).min(self.get_inner_end());
-        if start >= end {
-            return false;
-        }
-        let range = DataBound::new(start, end, false);
-        schema
-            .overlap_columnar_tables(start, end)
-            .into_iter()
-            .any(|id| {
-                self.data.columnar_table_ids.binary_search(&id).is_err()
-                    && overlaps_records(range, range, &[id])
-            })
     }
 
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {

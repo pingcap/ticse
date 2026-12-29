@@ -1522,7 +1522,6 @@ impl EngineCore {
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
-        // Match ShardMeta so coprocessor dispatch can identify unbuilt tables.
         if cs.columnar_rules.compaction_clears_schema(col_comp) {
             builder.clear_schema(old_restore_version);
         }

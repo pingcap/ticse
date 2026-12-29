@@ -1353,8 +1353,8 @@ Why:
   publication. A merge source must drain both queues.
 - `SchemaOutOfDate` suspends conversion until schema refresh. If the pending
   queues overflow, clear derived files and release both queues. Keep the
-  schema in metadata and snapshots so coprocessor dispatch can identify
-  unbuilt record ranges until a new Major publishes.
+  schema in metadata and snapshots. The columnar reader checks readiness
+  before filtering empty tables so an unbuilt table triggers a retry.
 
 Why:
 
