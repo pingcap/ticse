@@ -135,16 +135,16 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
 #[derive(Default)]
 struct RemoteDispatchRetryState {
     retryable_errors: usize,
-    permit_retries: usize,
+    fast_retries: usize,
     consecutive_remote_network_errors: usize,
 }
 
 impl RemoteDispatchRetryState {
-    fn take_permit_retry(&mut self, busy: bool) -> bool {
-        if !busy || self.permit_retries >= 2 {
+    fn take_fast_retry(&mut self, busy: bool) -> bool {
+        if !busy || self.fast_retries >= 2 {
             return false;
         }
-        self.permit_retries += 1;
+        self.fast_retries += 1;
         true
     }
 
@@ -216,7 +216,7 @@ async fn remote_request(
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Option<RemoteResponse>> {
+) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -243,7 +243,7 @@ async fn remote_request(
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 if busy {
-                    return Ok(None);
+                    return Err(Error::RemotePermitExhausted);
                 }
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
@@ -254,10 +254,10 @@ async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(Some(RemoteResponse {
+                Ok(RemoteResponse {
                     body: body.to_vec(),
                     read_flow,
-                }))
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -277,7 +277,6 @@ pub async fn remote_handle_request(
     let req_body = remote_req.req_body.clone();
     let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
         .await?
-        .ok_or_else(|| Error::RemoteServiceUnavailable("permits exhausted".into()))?
         .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
@@ -303,7 +302,11 @@ pub async fn remote_handle_request_with_retry(
     loop {
         match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
             Ok(resp) => return Ok(resp),
-            Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+            Err(
+                err @ (Error::RemoteNetwork(_)
+                | Error::RemoteServiceUnavailable(_)
+                | Error::RemotePermitExhausted),
+            ) => {
                 if deadline.check().is_err() {
                     warn!("{}:{}: deadline is exceeded", tag, req_type);
                     return Err(err);
@@ -1382,7 +1385,7 @@ impl RemoteDagDispatcher {
         );
         let mut retry_state = RemoteDispatchRetryState::default();
         let mut fast_attempt = false;
-        let retries = &super::metrics::COPR_PERMIT_RETRY;
+        let retries = &super::metrics::COPR_FAST_RETRY;
         loop {
             deadline.check().map_err(|_| Error::DeadlineExceeded)?;
             if fast_attempt {
@@ -1398,23 +1401,26 @@ impl RemoteDagDispatcher {
             .await;
             if fast_attempt {
                 let outcome = match &result {
-                    Ok(Some(_)) => "success",
-                    Ok(None) => "busy",
+                    Ok(_) => "success",
+                    Err(Error::RemotePermitExhausted) => "busy",
                     Err(_) => "error",
                 };
                 retries.with_label_values(&[outcome]).inc();
             }
-            let busy = matches!(result, Ok(None)) && self.req.get_tp() == REQ_TYPE_DAG;
-            fast_attempt = retry_state.take_permit_retry(busy);
-            match result.and_then(|response| {
-                response.ok_or_else(|| Error::RemoteServiceUnavailable("permits exhausted".into()))
-            }) {
+            match result {
                 Ok(data) => return Ok((data, met_newer_ts)),
-                Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+                Err(
+                    err @ (Error::RemoteNetwork(_)
+                    | Error::RemoteServiceUnavailable(_)
+                    | Error::RemotePermitExhausted),
+                ) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
+                    let busy = matches!(err, Error::RemotePermitExhausted)
+                        && self.req.get_tp() == REQ_TYPE_DAG;
+                    fast_attempt = retry_state.take_fast_retry(busy);
                     if fast_attempt {
                         let jitter = Duration::from_millis(rand::random::<u64>() % 11);
                         sleep_async(jitter.min(dur_left)).await;
@@ -1437,9 +1443,11 @@ impl RemoteDagDispatcher {
                         Error::RemoteNetwork(_) => remote_network_backoff
                             .next_delay()
                             .unwrap_or(REMOTE_NETWORK_RETRY_MAX_DELAY),
-                        Error::RemoteServiceUnavailable(_) => remote_service_unavailable_backoff
-                            .next_delay()
-                            .unwrap_or(RETRY_MAX_DELAY),
+                        Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
+                            remote_service_unavailable_backoff
+                                .next_delay()
+                                .unwrap_or(RETRY_MAX_DELAY)
+                        }
                         _ => unreachable!(),
                     };
                     if dur_left <= delay {
@@ -2612,10 +2620,10 @@ mod tests {
             &headers
         ));
         assert!(is_permit_rejection(unavailable, &headers));
-        assert!(state.take_permit_retry(true));
-        assert!(!state.take_permit_retry(false));
-        assert!(state.take_permit_retry(true));
-        assert!(!state.take_permit_retry(true));
+        assert!(state.take_fast_retry(true));
+        assert!(!state.take_fast_retry(false));
+        assert!(state.take_fast_retry(true));
+        assert!(!state.take_fast_retry(true));
     }
 
     #[test]
@@ -2646,8 +2654,8 @@ mod tests {
             COP_WORKER_FAILSAFE_MAX_ATTEMPTS - 1
         );
 
-        retry_state
-            .record_retryable_error(&Error::RemoteServiceUnavailable("queue full".to_owned()));
+        retry_state.record_retryable_error(&Error::RemotePermitExhausted);
+        assert!(!should_fallback_to_local(&Error::RemotePermitExhausted));
         assert_eq!(retry_state.consecutive_remote_network_errors, 0);
         assert!(!retry_state.should_fallback_to_local());
     }

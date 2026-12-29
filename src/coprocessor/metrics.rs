@@ -107,7 +107,7 @@ pub(crate) fn is_user_read_req(req_tag: ReqTag) -> bool {
 }
 
 lazy_static! {
-    pub static ref COPR_PERMIT_RETRY: IntCounterVec = register_int_counter_vec!(
+    pub static ref COPR_FAST_RETRY: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_permit_retry_total", "Fast permit retries by event", &["event"]
     ).unwrap();
 

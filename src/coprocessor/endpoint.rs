@@ -2544,7 +2544,7 @@ macro_rules! make_error_response_common {
                 $tag = "remote_network";
                 $resp.set_other_error($e.to_string());
             }
-            Error::RemoteServiceUnavailable(_) => {
+            Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
                 $tag = "remote_service_unavailable";
                 $resp.set_other_error($e.to_string());
             }
@@ -2643,7 +2643,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             tag = "remote_network";
             resp.set_other_error(e.to_string());
         }
-        Error::RemoteServiceUnavailable(_) => {
+        Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
             tag = "remote_service_unavailable";
             resp.set_other_error(e.to_string());
         }

@@ -34,6 +34,11 @@ pub enum Error {
     #[error("Remote service unavailable error {0:?}")]
     RemoteServiceUnavailable(String),
 
+    /// The worker rejected the request before execution because permits ran
+    /// out.
+    #[error("Remote service unavailable error \"permits exhausted\"")]
+    RemotePermitExhausted,
+
     #[error("CPU throttled: {0}")]
     CpuThrottled(String),
 
@@ -153,7 +158,7 @@ impl ErrorCodeExt for Error {
             Error::DeadlineExceeded => error_code::coprocessor::DEADLINE_EXCEEDED,
             Error::MaxPendingTasksExceeded => error_code::coprocessor::MAX_PENDING_TASKS_EXCEEDED,
             Error::RemoteNetwork(_) => error_code::coprocessor::REMOTE_NETWORK,
-            Error::RemoteServiceUnavailable(_) => {
+            Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE
             }
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
