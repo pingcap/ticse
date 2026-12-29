@@ -228,6 +228,52 @@ mod tests {
     };
 
     #[test]
+    fn test_online_async_resolve_lock_batch_interval() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime,
+                false,
+            )),
+        );
+
+        let scheduler = storage.get_scheduler();
+        let key = "storage.scheduler-async-resolve-lock-batch-interval";
+        for (value, micros) in [("1ms", 1000), ("0ms", 0), ("200us", 200)] {
+            controller.update_config(key, value).unwrap();
+            assert_eq!(
+                scheduler.get_async_resolve_lock_batch_interval(),
+                std::time::Duration::from_micros(micros)
+            );
+        }
+
+        // Reload the persisted interval after a runtime-only change.
+        controller
+            .update_without_persistence(std::collections::HashMap::from([(
+                key.to_owned(),
+                "0ms".to_owned(),
+            )]))
+            .unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(
+            scheduler.get_async_resolve_lock_batch_interval(),
+            std::time::Duration::from_micros(200)
+        );
+    }
+
+    #[test]
     fn test_online_lock_hint_policies_validate_and_replace_together() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
         cfg.validate().unwrap();

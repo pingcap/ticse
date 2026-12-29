@@ -206,6 +206,15 @@ pub(crate) fn new_test_engine_with_blob(
     build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
 }
 
+/// Builds an API V2 test engine that reads every block from its file.
+#[cfg(test)]
+pub(crate) fn new_test_engine_without_block_cache() -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let mut tester = EngineTester::new(true, DEF_BLOCK_SIZE);
+    let core = Arc::get_mut(&mut tester.core).unwrap();
+    core.config.block_cache_type = table::sstable::BlockCacheType::None;
+    build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
+}
+
 #[cfg(test)]
 pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
     enable_inner_key_off: bool,
