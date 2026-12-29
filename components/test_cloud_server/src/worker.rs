@@ -261,10 +261,10 @@ impl WorkerPools {
                 Ok::<_, std::io::Error>(service_fn(move |mut request: Request<Body>| {
                     let client = client.clone();
                     let route = match request.uri().path() {
-                        "/compact" if !is_cop_pool => Some(0),
-                        "/txn_chunk" if !is_cop_pool => Some(1),
+                        "/compact" => Some(0),
+                        "/txn_chunk" => Some(1),
                         "/coprocessor" => Some(2),
-                        "/coprocessor/batch" if !is_cop_pool => Some(3),
+                        "/coprocessor/batch" => Some(3),
                         _ => None,
                     };
                     let backend = route.map(|path| {
@@ -357,34 +357,45 @@ mod tests {
             .map(|listener| listener.local_addr().unwrap().to_string().parse().unwrap())
             .collect::<Vec<_>>();
         let pools = super::WorkerPools::bind(addresses[..1].to_vec(), addresses[1..].to_vec());
+        let routes = [
+            "/coprocessor",
+            "/coprocessor/batch",
+            "/compact",
+            "/txn_chunk",
+        ];
         let upstream = std::thread::spawn(move || {
             for index in [0, 1, 0, 2, 0, 3, 0, 1] {
-                let (mut stream, _) = listeners[index].accept().unwrap();
-                let mut buf = [0; 1024];
-                let n = stream.read(&mut buf).unwrap();
-                assert!(buf[..n].starts_with(b"POST /coprocessor "));
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{index}"
-                )
-                .unwrap();
+                for route in routes {
+                    let (mut stream, _) = listeners[index].accept().unwrap();
+                    let mut buf = [0; 1024];
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(buf[..n].starts_with(format!("POST {route} ").as_bytes()));
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{index}"
+                    )
+                    .unwrap();
+                }
             }
         });
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let client = hyper::Client::new();
+            let send = |addr: &str, route: &str| {
+                let request = hyper::Request::post(format!("http://{addr}{route}"))
+                    .body(hyper::Body::empty())
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.request(request))
+            };
+            for addr in [&pools.tikv_workers, &pools.cop_workers] {
+                let response = send(addr, "/unknown").await.unwrap().unwrap();
+                assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
+            }
             for expected in ["1", "2", "3", "1"] {
                 for (addr, result) in [(&pools.tikv_workers, "0"), (&pools.cop_workers, expected)] {
-                    let request = hyper::Request::post(format!("http://{addr}/coprocessor"))
-                        .body(hyper::Body::empty())
-                        .unwrap();
-                    let response = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        client.request(request),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap();
-                    assert_eq!(hyper::body::to_bytes(response).await.unwrap(), result);
+                    for route in routes {
+                        let response = send(addr, route).await.unwrap().unwrap();
+                        assert_eq!(hyper::body::to_bytes(response).await.unwrap(), result);
+                    }
                 }
             }
         });
