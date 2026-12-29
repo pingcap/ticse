@@ -386,8 +386,7 @@ fn start_server_impl(
         config.coprocessor_limiter.global_concurrency_factor,
         config.coprocessor_limiter.keyspace_concurrency_factor,
         config.coprocessor_limiter.vector_index_concurrency_factor,
-        // wait_timeout is not supported for coprocessor limiter.
-        Duration::from_secs(u64::MAX),
+        config.coprocessor_limiter.wait_timeout.0,
         // max_queue_size is not supported for coprocessor limiter.
         i64::MAX as u64, // Use i64::MAX to avoid overflow.
         WorkerType::Coprocessor,

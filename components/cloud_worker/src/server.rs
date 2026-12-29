@@ -1182,13 +1182,13 @@ async fn handle_remote_coprocessor(
                 accept_pb,
             );
         }
-        res = async {
+        res = tokio::time::timeout(permit_timeout, async {
             if dag {
-                Ok(ctx.coprocessor_limiter.try_acquire_permit(keyspace_id))
+                ctx.coprocessor_limiter.acquire_dag_permit(keyspace_id).await
             } else {
-                tokio::time::timeout(permit_timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await
+                ctx.coprocessor_limiter.acquire_permit(keyspace_id).await
             }
-        } => res,
+        }) => res,
     };
     match res {
         Ok(Ok(permit)) => {
@@ -1266,6 +1266,10 @@ async fn handle_remote_coprocessor(
         Ok(Err(PermitError::Closed)) => {
             outcome.record_failure(RemoteCopFailureType::draining);
             http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
+        }
+        // Both timers can fire on the same poll. The request deadline wins.
+        Err(_) | Ok(Err(PermitError::QueueFull)) if dag && deadline.check().is_err() => {
+            coprocessor_execution_error_response(ExecutionError::Deadline, &outcome, accept_pb)
         }
         Ok(Err(PermitError::QueueFull)) if dag => {
             outcome.record_failure(RemoteCopFailureType::queue_full);

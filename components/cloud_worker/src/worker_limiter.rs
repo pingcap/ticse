@@ -41,6 +41,9 @@ use crate::metrics::{
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CoprocessorLimiterConfig {
+    /// Combined permit wait for single HTTP DAGs. Zero selects immediate
+    /// admission.
+    pub wait_timeout: ReadableDuration,
     pub global_concurrency_factor: f64,
     pub keyspace_concurrency_factor: f64,
     pub vector_index_concurrency_factor: f64,
@@ -49,6 +52,7 @@ pub struct CoprocessorLimiterConfig {
 impl Default for CoprocessorLimiterConfig {
     fn default() -> Self {
         Self {
+            wait_timeout: ReadableDuration::millis(100),
             global_concurrency_factor: 96.0,
             keyspace_concurrency_factor: 32.0,
             vector_index_concurrency_factor: 1.0,
@@ -465,8 +469,19 @@ impl WorkerLimiter {
             .clone()
     }
 
+    /// Share one wait budget across both semaphores. The caller owns the
+    /// request deadline.
+    pub(crate) async fn acquire_dag_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+        if self.wait_timeout.is_zero() {
+            return self.try_acquire_permit(keyspace_id);
+        }
+        tokio::time::timeout(self.wait_timeout, self.acquire_permit(keyspace_id))
+            .await
+            .unwrap_or(Err(PermitError::QueueFull))
+    }
+
     /// Admit a DAG without joining either semaphore queue.
-    pub fn try_acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+    fn try_acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
         let _timer = WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
             .with_label_values(&[self.worker_type.as_str()])
             .start_timer();
@@ -656,8 +671,31 @@ mod tests {
         WorkerLimiter, WorkerType, WriteSstLimiterConfig,
     };
 
-    #[test]
-    fn test_dag_permits_release_partial_acquisitions_and_report_capacity() {
+    #[tokio::test]
+    async fn test_dag_wait_timeout_releases_keyspace_and_allows_recovery() {
+        let wait = CoprocessorLimiterConfig::default().wait_timeout.0;
+        assert_eq!(wait, Duration::from_millis(100));
+        let limiter = WorkerLimiter::new(0.0, 0.0, 0.0, wait, 8, WorkerType::Coprocessor);
+        let first = limiter.acquire_dag_permit(1).await.unwrap();
+        let second = limiter.acquire_dag_permit(1).await.unwrap();
+        let mut waiting = Box::pin(limiter.acquire_dag_permit(2));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(waiting.await.err(), Some(PermitError::QueueFull));
+        assert_eq!(limiter.keyspace_semaphore(2).available_permits(), 2);
+        assert_eq!(
+            limiter.acquire_dag_permit(1).await.err(),
+            Some(PermitError::QueueFull)
+        );
+        let mut next = Box::pin(limiter.acquire_dag_permit(1));
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(first);
+        drop(next.await.unwrap());
+        drop(second);
+        assert_eq!(limiter.global_semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_dag_permits_release_partial_acquisitions_and_report_capacity() {
         use prometheus::core::Collector;
 
         let limiter = WorkerLimiter::new(0.0, 0.0, 0.0, Duration::ZERO, 2, WorkerType::Coprocessor);
@@ -670,12 +708,12 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(snapshot(), [2, 2, 0]);
-        let first = limiter.try_acquire_permit(1).unwrap();
-        let second = limiter.try_acquire_permit(1).unwrap();
+        let first = limiter.acquire_dag_permit(1).await.unwrap();
+        let second = limiter.acquire_dag_permit(1).await.unwrap();
         assert_eq!(snapshot(), [2, 0, 1]);
         for id in [1, 2] {
             assert_eq!(
-                limiter.try_acquire_permit(id).err(),
+                limiter.acquire_dag_permit(id).await.err(),
                 Some(PermitError::QueueFull)
             );
         }
@@ -691,7 +729,7 @@ mod tests {
         assert_eq!(snapshot(), [2, 2, 0]);
         limiter.lifecycle.close();
         assert_eq!(
-            limiter.try_acquire_permit(1).err(),
+            limiter.acquire_dag_permit(1).await.err(),
             Some(PermitError::Closed)
         );
     }
@@ -1048,7 +1086,7 @@ mod tests {
         let mut config = CoprocessorLimiterConfig {
             global_concurrency_factor: 8.0,
             keyspace_concurrency_factor: 32.0,
-            vector_index_concurrency_factor: 1.0,
+            ..Default::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 8.0);
@@ -1059,7 +1097,7 @@ mod tests {
         let mut config = CoprocessorLimiterConfig {
             global_concurrency_factor: 10.0,
             keyspace_concurrency_factor: 0.0,
-            vector_index_concurrency_factor: 1.0,
+            ..Default::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 10.0);
@@ -1070,7 +1108,7 @@ mod tests {
         let mut config = CoprocessorLimiterConfig {
             global_concurrency_factor: 8.0,
             keyspace_concurrency_factor: 8.0,
-            vector_index_concurrency_factor: 1.0,
+            ..Default::default()
         };
         config.validate().unwrap();
         assert_eq!(config.keyspace_concurrency_factor, 8.0);
@@ -1081,7 +1119,7 @@ mod tests {
         let mut config = CoprocessorLimiterConfig {
             global_concurrency_factor: 300.0,
             keyspace_concurrency_factor: 32.0,
-            vector_index_concurrency_factor: 1.0,
+            ..Default::default()
         };
         assert!(config.validate().is_err());
     }

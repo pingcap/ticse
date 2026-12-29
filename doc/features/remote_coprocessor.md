@@ -261,7 +261,9 @@ See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.m
 OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
 responses and the tracker boundary after snapshot construction.
 
-Single HTTP DAG requests try both keyspace and global permits immediately.
+Single HTTP DAG requests share one `coprocessor-limiter.wait-timeout` budget
+(default `100ms`) across keyspace and global permits. Set `0ms` for immediate
+admission. An expired request deadline takes precedence over a capacity rejection.
 With fairness enabled, the pool also checks its per-keyspace task limit before
 enqueueing. If any check fails due to exhaustion, the worker releases acquired
 permits and returns
