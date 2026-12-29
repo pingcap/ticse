@@ -272,11 +272,14 @@ N * |S| <= maximum column state cells
 ```
 
 The first condition limits missing-field checks during reconstruction relative
-to the actual fields stored. The second bounds the state grid. When an initial
-column-only selection exceeds the missing-field budget, the builder prefers a
-row-only baseline if it fits the hard body limit. Otherwise it keeps the original
-valid selection. The budget guides candidate generation; it is not a per-row
-latency guarantee or an unconditional property of every final block.
+to the actual fields stored. The second bounds the state grid.
+
+When the initial column-only layout exceeds the missing-field budget, the
+builder checks Raw and row-only against the hard uncompressed size limit.
+If both fit, row-only must save at least 32 bytes over Raw. The builder uses
+the projected sizes for uncompressed blocks and compares the actual encoded
+sizes when compression is enabled. If only one fits, it becomes the baseline.
+If neither fits, the original column-only layout remains the baseline.
 
 ### Comparing encoded candidates
 
@@ -285,10 +288,10 @@ additional column set even when its uncompressed estimate does not win. The
 estimate considers redundancy remaining after column value encoding and uses
 the same missing-field and state budgets.
 
-The finalizer compares a limited set: the baseline, one candidate from positive
-net savings, and at most one overlap extension. It uses the configured block
-compressor and level. A replacement must fit the uncompressed hard limit and
-save at least 32 encoded bytes over the current winner:
+After choosing the baseline, the finalizer evaluates one candidate from
+positive net savings and at most one overlap extension. It uses the configured
+block compressor and level. A replacement must fit the uncompressed hard limit
+and save at least 32 encoded bytes over the current winner.
 
 ```text
 encoded_size(candidate) + 32 <= encoded_size(winner)

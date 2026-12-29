@@ -1087,6 +1087,8 @@ impl BlockSizeProjection<'_, '_> {
 
 struct ProspectiveBodySize {
     body: usize,
+    raw_body: usize,
+    rows_body: Option<usize>,
     layout: Option<HybridLayout>,
     projected_block: ProjectedBlockSize,
     pending_sparse_record_size: usize,
@@ -1353,6 +1355,8 @@ impl SplitColumnsBlockBuilder {
         if row_count == 0 {
             return Ok(ProspectiveBodySize {
                 body: 0,
+                raw_body: 0,
+                rows_body: None,
                 layout: None,
                 projected_block: ProjectedBlockSize {
                     serialized: ColumnSerializedSizes::default(),
@@ -1548,6 +1552,7 @@ impl SplitColumnsBlockBuilder {
         let force_columns_only = self.force_columns_only_for_test;
         #[cfg(not(test))]
         let force_columns_only = false;
+        let mut rows_body = None;
         let mut transformed = None;
         if !projected_block.raw_only {
             if projected_block.columnized {
@@ -1574,6 +1579,7 @@ impl SplitColumnsBlockBuilder {
                     sparse_ends_size,
                     sparse_record_size,
                 )?;
+                rows_body = Some(sparse_body);
                 if transformed.is_none_or(|(_, best_size)| sparse_body < best_size) {
                     transformed = Some((HybridLayout::RowsOnly, sparse_body));
                 }
@@ -1593,6 +1599,8 @@ impl SplitColumnsBlockBuilder {
         u32::try_from(body_size).map_err(|_| Error::InvalidFileSize)?;
         Ok(ProspectiveBodySize {
             body: body_size,
+            raw_body,
+            rows_body,
             layout,
             projected_block,
             pending_sparse_record_size,
@@ -1952,13 +1960,29 @@ impl SplitColumnsBlockBuilder {
             )
             .ok_or(Error::InvalidFileSize)
         })?;
-        let mut baseline_layout = if matches!(original_layout, Some(HybridLayout::ColumnsOnly))
+        let mut baseline_layout = original_layout;
+        let mut try_compressed_rows = false;
+        if original_layout == Some(HybridLayout::ColumnsOnly)
             && all_absent > model.row_v2_cell_count
         {
-            Some(HybridLayout::RowsOnly)
-        } else {
-            original_layout
-        };
+            // Admission checked the savings for ColumnsOnly. Recheck RowsOnly
+            // against Raw, including any old-version links added since then.
+            let sizes = self.body_size(None, &mut Vec::new())?;
+            let rows = sizes.rows_body.ok_or(Error::InvalidFileSize)?;
+            let rows_fit = rows <= max_uncompressed_size;
+            let raw_fits = sizes.raw_body <= max_uncompressed_size;
+            let prefer_rows = compression_tp == NO_COMPRESSION
+                && sizes.raw_body.saturating_sub(rows) >= MIN_TRANSFORM_SAVINGS_BYTES;
+            if rows_fit && (!raw_fits || prefer_rows) {
+                baseline_layout = Some(HybridLayout::RowsOnly);
+            } else if raw_fits {
+                baseline_layout = None;
+                // Compression can reverse the size ordering in either direction.
+                try_compressed_rows = rows_fit && compression_tp != NO_COMPRESSION;
+            } else if self.estimated_body_size > max_uncompressed_size {
+                return Err(Error::InvalidFileSize);
+            }
+        }
         let candidate_layout = if selected.is_empty() {
             None
         } else if selected.len() == column_count {
@@ -1981,36 +2005,23 @@ impl SplitColumnsBlockBuilder {
         ) {
             return Ok(());
         }
-        let baseline = self.encode_layout_candidate(
-            baseline_layout,
-            &[],
-            compression_tp,
-            compression_lvl,
-            max_uncompressed_size,
-        )?;
-        let (baseline_size, baseline_encoded) = if let Some(encoded) = baseline {
-            encoded
-        } else {
-            // The row layout can exceed the hard limit even when the original
-            // column layout fits. Keep the already valid original layout.
-            baseline_layout = original_layout;
-            self.encode_layout_candidate(
+        let (mut chosen_size, mut chosen_encoded) = self
+            .encode_layout_candidate(
                 baseline_layout,
                 &[],
                 compression_tp,
                 compression_lvl,
                 max_uncompressed_size,
             )?
-            .ok_or(Error::InvalidFileSize)?
-        };
-        let mut chosen_size = baseline_size;
-        let mut chosen_encoded = baseline_encoded;
+            .ok_or(Error::InvalidFileSize)?;
         let mut chosen_layout = baseline_layout;
         let mut chosen_ids = Vec::new();
-        if let Some(candidate_layout) = candidate_layout {
+        let rows_candidate = try_compressed_rows.then_some((HybridLayout::RowsOnly, Vec::new()));
+        let selected_candidate = candidate_layout.map(|layout| (layout, selected));
+        for (layout, ids) in rows_candidate.into_iter().chain(selected_candidate) {
             if let Some((candidate_size, candidate_encoded)) = self.encode_layout_candidate(
-                Some(candidate_layout),
-                &selected,
+                Some(layout),
+                &ids,
                 compression_tp,
                 compression_lvl,
                 max_uncompressed_size,
@@ -2022,8 +2033,8 @@ impl SplitColumnsBlockBuilder {
                 {
                     chosen_size = candidate_size;
                     chosen_encoded = candidate_encoded;
-                    chosen_layout = Some(candidate_layout);
-                    chosen_ids = selected.clone();
+                    chosen_layout = Some(layout);
+                    chosen_ids = ids;
                 }
             }
         }
