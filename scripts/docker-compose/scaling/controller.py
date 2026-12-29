@@ -28,14 +28,25 @@ METRICS = ("global_permits_limit", "global_available_permits", "exhausted_keyspa
 
 class Policy:
     def __init__(self, minimum=1, maximum=5, high=.8, low=.4, fraction=.5,
-                 up_window=30, down_window=300, cooldown=60):
+                 up_window=5, down_window=300, cooldown=30):
         self.minimum, self.maximum = minimum, maximum
         self.high, self.low, self.fraction = high, low, fraction
         self.up_window, self.down_window, self.cooldown = up_window, down_window, cooldown
         self.last_change = float("-inf")
         self.since = {}
+        self.members = ()
+        self.first_scrape = {}
+        self.signals = {}
 
-    def decide(self, now, count, samples):
+    def observe(self, workers, samples, timestamps):
+        members = tuple(sorted(workers.items()))
+        if members != self.members:
+            self.since.clear()
+            self.members = members
+        return self.decide(time.monotonic(), len(workers), samples, timestamps)
+
+    def decide(self, now, count, samples, timestamps=None):
+        self.signals = {}
         if len(samples) != count or not count:
             self.since.clear()
             return count
@@ -48,34 +59,59 @@ class Policy:
         fraction = sum(exhausted > 0 for _, _, exhausted in samples) / count
         conditions = dict(global_busy=usage >= self.high, keyspace_busy=fraction >= self.fraction,
                           idle=usage < self.low and fraction == 0)
+        self.signals = dict(utilization=usage, exhausted_fraction=fraction)
+        # The latest first scrape and earliest current scrape bound the
+        # interval supported by observations from every replica.
+        first = max(timestamps) if timestamps else now
+        latest = min(timestamps) if timestamps else now
         for name, active in conditions.items():
             if active:
-                self.since.setdefault(name, now)
+                if name not in self.since:
+                    self.since[name] = now
+                    self.first_scrape[name] = first
             else:
                 self.since.pop(name, None)
+        self.signals["duration"] = {
+            k: max(0, min(now - t, latest - self.first_scrape[k]))
+            for k, t in self.since.items()
+        }
         if now - self.last_change < self.cooldown:
             return count
-        if any(now - self.since.get(k, now) >= self.up_window
+        if any(self.signals["duration"].get(k, 0) >= self.up_window
                for k in ("global_busy", "keyspace_busy")):
             return min(self.maximum, count + 1)
-        if now - self.since.get("idle", now) >= self.down_window:
+        if self.signals["duration"].get("idle", 0) >= self.down_window:
             return max(self.minimum, count - 1)
         return count
 
 
 def read_metrics(url, workers):
+    query_time = time.time()
+
     def fetch(expr):
-        with urlopen(url + "/api/v1/query?" + urlencode({"query": expr}), timeout=4) as response:
+        with urlopen(url + "/api/v1/query?" + urlencode({"query": expr, "time": query_time}), timeout=4) as response:
             return json.load(response)["data"]["result"]
 
+    expr = '{__name__=~"tikv_worker_limiter_(' + '|'.join(METRICS) + ')",job="coprocessor-worker",type="coprocessor"}'
+    rows = fetch(expr)
     values = {}
-    for metric in METRICS:
-        expr = 'tikv_worker_limiter_' + metric + '{job="coprocessor-worker",type="coprocessor"}'
-        fresh = expr + ' and (time() - timestamp(' + expr + ') < 15)'
-        values[metric] = {row["metric"]["instance"]: int(row["value"][1]) for row in fetch(fresh)}
-        if set(values[metric]) != set(workers):
-            return []
-    return [tuple(values[m][ip] for m in METRICS) for ip in workers]
+    for row in rows:
+        labels = row["metric"]
+        key = (labels["instance"], labels["__name__"])
+        if key in values:
+            return [], []
+        values[key] = int(row["value"][1])
+    replicas = sorted(workers)
+    expected = {(ip, "tikv_worker_limiter_" + metric) for ip in replicas for metric in METRICS}
+    if set(values) != expected:
+        return [], []
+    # PromQL timestamp drops metric names. Use the minimum timestamp per replica.
+    stamps = fetch("min by(instance) (timestamp(" + expr + "))")
+    times = {r["metric"]["instance"]: float(r["value"][1]) for r in stamps}
+    if set(times) != set(workers) or any(not 0 <= query_time - t < 15 for t in times.values()):
+        return [], []
+    samples = [tuple(values[ip, "tikv_worker_limiter_" + m] for m in METRICS) for ip in replicas]
+    return samples, [times[ip] for ip in replicas]
 
 
 class Compose:
@@ -122,15 +158,16 @@ class Compose:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("project")
+    parser.add_argument("--decision-log", type=Path)
     parser.add_argument("--prometheus", default="http://127.0.0.1:9090")
     parser.add_argument("--apply", action="store_true")
     for key, default in vars(Policy()).items():
-        if key not in ("last_change", "since"):
+        if key not in ("last_change", "since", "signals", "first_scrape", "members"):
             parser.add_argument("--" + key.replace("_", "-"), type=type(default), default=default)
     args = parser.parse_args()
     compose = Compose(args.project)
     policy = Policy(**{key: value for key, value in vars(args).items()
-                       if key not in ("project", "prometheus", "apply")})
+                       if key not in ("project", "prometheus", "apply", "decision_log")})
     if not 0 < policy.fraction <= 1 or not 0 <= policy.low < policy.high <= 1:
         parser.error("invalid utilization thresholds")
     if min(policy.up_window, policy.down_window, policy.cooldown) <= 0:
@@ -138,18 +175,32 @@ def main():
     if not 1 <= policy.minimum <= policy.maximum:
         parser.error("invalid replica range")
     while True:
+        event = dict(time=time.time(), action="hold")
         try:
             workers = compose.workers()
-            samples = read_metrics(args.prometheus, workers)
-            desired = policy.decide(time.monotonic(), len(workers), samples)
+            samples, stamps = read_metrics(args.prometheus, workers)
+            desired = policy.observe(workers, samples, stamps)
+            event.update(workers=sorted(workers), samples=samples, timestamps=stamps,
+                         current=len(workers), desired=desired, **policy.signals)
             print(f"workers={workers.keys()} samples={samples} desired={desired}", flush=True)
+            if not policy.signals:
+                event["reason"] = "missing or invalid capacity samples"
             if args.apply and desired != len(workers):
+                event["action"] = "resize"
                 compose.resize(workers, desired)
+                event.update(completed=time.time(), replicas=len(compose.workers()))
                 policy.last_change = time.monotonic()
                 policy.since.clear()
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
             policy.since.clear()
+            event["error"] = str(error)
             print(f"holding replicas: {error}", flush=True)
+        if args.decision_log:
+            try:
+                with args.decision_log.open("a") as log:
+                    print(json.dumps(event), file=log)
+            except OSError as error:
+                print(f"decision log failed: {error}", flush=True)
         time.sleep(5)
 
 

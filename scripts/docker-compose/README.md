@@ -268,7 +268,7 @@ python3 scaling/controller.py "$COMPOSE_PROJECT_NAME" --prometheus "http://127.0
 
 Omit --apply for dry runs. Every five seconds the policy measures utilization
 as one minus total available permits divided by total capacity. It scales up
-after 30 seconds at 80% utilization or 50% of workers with an exhausted keyspace.
+after five seconds across distinct scrapes at 80% utilization or 50% of workers with an exhausted keyspace.
 It scales down after five minutes below 40% with no exhausted keyspaces. The
-controller drains one worker at a time and waits 60 seconds between changes.
+controller drains one worker at a time and waits 30 seconds between changes. Start with one worker and use `--decision-log decisions.jsonl` to record samples and scaling decisions.
 Use --help for overrides. Stop the controller before running docker compose down.

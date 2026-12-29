@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import unittest
 
 from controller import Policy
@@ -37,3 +38,36 @@ class PolicyTests(unittest.TestCase):
         for sample in ([], [(0, 0, 0)] * 2, [(10, 0, 0)] * 2, [(10, 10, 0)] * 2):
             for now in (0, 600):
                 self.assertEqual(policy.decide(now, 2, sample), 2)
+
+    def test_single_worker_requires_distinct_scrapes(self):
+        from unittest.mock import patch
+
+        policy = Policy()
+        for now, stamp, worker, desired in [
+            (0, 0, "a", 1), (5, 0, "a", 1), (10, 10, "b", 1), (15, 15, "b", 2)
+        ]:
+            with patch("controller.time.monotonic", return_value=now):
+                self.assertEqual(policy.observe({"ip": worker}, [(10, 2, 0)], [stamp]), desired)
+
+    def test_cooldown_and_short_burst(self):
+        p = Policy()
+        self.assertEqual(p.decide(0, 1, [(10, 5, 1)]), 1)
+        self.assertEqual(p.decide(5, 1, [(10, 10, 0)]), 1)
+        p.last_change = 5
+        for t in (10, 34, 35):
+            self.assertEqual(p.decide(t, 2, [(10, 5, 1)] * 2), 3 if t == 35 else 2)
+
+    def test_stale_metric_holds_replicas(self):
+        from unittest.mock import patch
+        from controller import METRICS, read_metrics
+
+        rows = [{"metric": {"instance": "a", "__name__": "tikv_worker_limiter_" + m},
+                 "value": [100, "1"]} for m in METRICS]
+        stamps = [{"metric": {"instance": "a"}, "value": [100, "85"]}]
+        with patch("controller.time.time", return_value=100), patch(
+            "controller.urlopen"
+        ) as query:
+            query.return_value.__enter__.return_value.read.side_effect = [
+                json.dumps({"data": {"result": data}}) for data in (rows, stamps)
+            ]
+            self.assertEqual(read_metrics("http://localhost", {"a": "id"}), ([], []))
