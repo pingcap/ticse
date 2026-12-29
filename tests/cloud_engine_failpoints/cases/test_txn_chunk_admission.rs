@@ -361,18 +361,26 @@ fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped
 }
 
 #[test]
+fn test_txn_chunk_recovers_after_permit_rejection() {
+    let fixture = Fixture::new();
+    let name = fixture.worker.as_ref().unwrap().permit_failpoint();
+    {
+        fail::cfg(name, "return").unwrap();
+        tikv_util::defer!(fail::remove(name));
+        let response = fixture.response(fixture.post(true), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.ends_with("queue_full"), "{}", response);
+        assert_eq!(reserved(), 0.0);
+    }
+    fixture.response(fixture.post(true), StatusCode::OK);
+}
+
+#[test]
 fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     use bytes::BufMut;
 
-    let fixture = Fixture::with_config(2, 1, Duration::from_millis(500), |_| {});
-    let limiter = fixture.worker.as_ref().unwrap().memory_limiter();
-    let start = std::time::Instant::now();
-    let window = tikv_util::memory::AdmissionWindow::arm(
-        &limiter,
-        start,
-        start + Duration::from_secs(30),
-        4000,
-    );
+    let fixture = Fixture::with_config(2, 1, Duration::from_millis(500), |config| {
+        config.memory_upper_threshold = tikv_util::config::ReadableSize(4000).into();
+    });
     // Empty chunks fit, with or without a declared length, in both API versions.
     for api_version in [1, 2] {
         for chunked in [false, true] {
@@ -416,9 +424,6 @@ fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     assert!(response.ends_with("memory_build"), "{}", response);
     assert_eq!(rejected("memory_build"), before + 1.0);
     fixture.wait_for(|| reserved() == 0.0);
-    drop(window);
-    fixture.response(fixture.post_data(&data, 1, true), StatusCode::OK);
-    fixture.wait_for(|| limiter.used() == 0);
     fixture.response(fixture.post(true), StatusCode::OK);
 }
 

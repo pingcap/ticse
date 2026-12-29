@@ -1066,7 +1066,8 @@ pub(crate) fn test_id() -> String {
     std::env::var("TEST_ID").unwrap_or_default()
 }
 
-/// Own the admission windows until the workload ends, including on unwind.
+/// Reject new permits during independent per-worker intervals until workload
+/// shutdown.
 struct WorkerChaos {
     stop: std::sync::mpsc::Sender<()>,
     controller: Option<JoinHandle<()>>,
@@ -1076,26 +1077,25 @@ impl WorkerChaos {
     fn start(cluster: &ServerCluster, suite: &'static str) -> Self {
         use std::time::Instant;
 
-        use tikv_util::memory::AdmissionWindow;
-
-        let ceiling = if suite == "all" {
-            512 * 1024
-        } else {
-            1024 * 1024
-        };
         let mut targets = Vec::with_capacity(TIKV_WORKERS_COUNT + COP_WORKERS_COUNT);
-        for (configs, workers) in [
-            (cluster.tikv_worker_configs(), cluster.tikv_workers()),
-            (cluster.cop_worker_configs(), cluster.cop_workers()),
+        for (role, configs, workers) in [
+            (
+                "tikv",
+                cluster.tikv_worker_configs(),
+                cluster.tikv_workers(),
+            ),
+            ("cop", cluster.cop_worker_configs(), cluster.cop_workers()),
         ] {
             assert_eq!(workers.len(), configs.len());
             let mut ids = workers.keys().copied().collect::<Vec<_>>();
             ids.sort_unstable();
-            for id in ids {
-                let limiter = workers[&id].memory_limiter();
-                assert_eq!(limiter.capacity(), configs[&id].memory_limiter_capacity());
-                assert!(limiter.capacity() > ceiling);
-                targets.push((id, limiter));
+            for (replica, id) in ids.into_iter().enumerate() {
+                let worker = &workers[&id];
+                assert_eq!(
+                    worker.memory_limiter().capacity(),
+                    configs[&id].memory_limiter_capacity()
+                );
+                targets.push((role, replica, id, worker.permit_failpoint().to_owned()));
             }
         }
         let (stop, rx) = std::sync::mpsc::channel();
@@ -1110,32 +1110,51 @@ impl WorkerChaos {
             .unwrap_or_else(|_| rand::random());
         let origin = Instant::now();
         let controller = thread::spawn(move || {
-            let suite_seed = suite
-                .bytes()
-                .fold(seed, |n, b| n.rotate_left(7) ^ u64::from(b));
-            let mut streams = (0..targets.len())
-                .map(|i| StdRng::seed_from_u64(suite_seed.wrapping_add(i as u64)))
+            tikv_util::defer!({
+                for (_, _, _, name) in &targets {
+                    fail::remove(name);
+                }
+            });
+            let mut streams = targets
+                .iter()
+                .map(|(role, replica, ..)| {
+                    let role_seed = suite
+                        .bytes()
+                        .chain(role.bytes())
+                        .fold(seed, |n, b| n.rotate_left(7) ^ u64::from(b));
+                    StdRng::seed_from_u64(role_seed.wrapping_add(*replica as u64))
+                })
                 .collect::<Vec<_>>();
             let mut period = origin;
+            let mut events = Vec::with_capacity(targets.len() * 2);
             loop {
-                let windows = targets.iter().zip(&mut streams).map(|((id, limiter), rng)| {
+                for (index, rng) in streams.iter_mut().enumerate() {
                     let duration = rng.gen_range(2..=10u64);
-                    let offset = rng.gen_range(0..=60-duration);
+                    let offset = rng.gen_range(0..=60 - duration);
                     let start = period + Duration::from_secs(offset);
-                    let end = start + Duration::from_secs(duration);
-                    info!("worker memory window"; "suite" => suite, "seed" => seed, "id" => id, "start" => ?start.duration_since(origin), "duration" => duration, "capacity" => limiter.capacity(), "used" => limiter.used(), "ceiling" => ceiling);
-                    AdmissionWindow::arm(limiter, start, end, ceiling)
-                }).collect::<Vec<_>>();
+                    events.push((start, index, true));
+                    events.push((start + Duration::from_secs(duration), index, false));
+                }
+                events.sort_unstable();
+                for (at, index, enable) in events.drain(..) {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    if !matches!(
+                        rx.recv_timeout(wait),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                    let (role, replica, id, name) = &targets[index];
+                    if enable {
+                        fail::cfg(name, "return").unwrap();
+                    } else {
+                        fail::remove(name);
+                    }
+                    info!("worker permit rejection"; "suite" => suite, "role" => role,
+                          "replica" => replica, "id" => id, "seed" => seed, "enabled" => enable,
+                          "planned" => ?at.duration_since(origin), "elapsed" => ?origin.elapsed());
+                }
                 period += Duration::from_secs(60);
-                let result = rx.recv_timeout(period.saturating_duration_since(Instant::now()));
-                for ((id, limiter), window) in targets.iter().zip(&windows) {
-                    let (attempts, rejections, excess) = window.counts();
-                    info!("worker admission summary"; "suite" => suite, "id" => id, "seed" => seed, "attempts" => attempts, "rejections" => rejections, "excess" => excess, "used" => limiter.used());
-                }
-                drop(windows);
-                if !matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
-                    break;
-                }
             }
         });
         Self {

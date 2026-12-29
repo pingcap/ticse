@@ -173,75 +173,8 @@ impl HeapSize for kvrpcpb::Context {
     }
 }
 
-/// A scoped test ceiling shared across all clones of one limiter.
-#[cfg(all(feature = "testexport", feature = "failpoints"))]
-pub struct AdmissionWindow {
-    attempts: AtomicU64,
-    rejections: AtomicU64,
-    excess: AtomicU64,
-    name: String,
-    start: std::time::Instant,
-    end: std::time::Instant,
-    bytes: u64,
-}
-
-#[cfg(all(feature = "testexport", feature = "failpoints"))]
-impl AdmissionWindow {
-    /// Arm one instance until expiry or removal of the returned scope.
-    pub fn arm(
-        limiter: &MemoryLimiter,
-        start: std::time::Instant,
-        end: std::time::Instant,
-        bytes: u64,
-    ) -> Arc<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "worker_memory_admission_limit/{}",
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        fail::cfg(&name, "return").unwrap();
-        let window = Arc::new(Self {
-            attempts: AtomicU64::new(0),
-            rejections: AtomicU64::new(0),
-            excess: AtomicU64::new(0),
-            name,
-            start,
-            end,
-            bytes,
-        });
-        *limiter.window.write().unwrap() = Arc::downgrade(&window);
-        window
-    }
-
-    /// Attempts, injection-caused failures and excess bytes in this window.
-    pub fn counts(&self) -> (u64, u64, u64) {
-        (
-            self.attempts.load(Ordering::Relaxed),
-            self.rejections.load(Ordering::Relaxed),
-            self.excess.load(Ordering::Relaxed),
-        )
-    }
-
-    fn limit(&self, now: std::time::Instant) -> Option<u64> {
-        if self.start <= now && now < self.end {
-            fail::eval(&self.name, |_| self.bytes)
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(all(feature = "testexport", feature = "failpoints"))]
-impl Drop for AdmissionWindow {
-    fn drop(&mut self) {
-        fail::remove(&self.name);
-    }
-}
-
 #[derive(Clone)]
 pub struct MemoryLimiter {
-    #[cfg(all(feature = "testexport", feature = "failpoints"))]
-    window: Arc<std::sync::RwLock<std::sync::Weak<AdmissionWindow>>>,
     cap: u64,
     used: Arc<AtomicU64>,
     metric: Option<prometheus::IntGauge>,
@@ -260,8 +193,6 @@ impl MemoryLimiter {
     pub fn new(cap: u64, metric: Option<prometheus::IntGauge>) -> Self {
         Self {
             cap,
-            #[cfg(all(feature = "testexport", feature = "failpoints"))]
-            window: Default::default(),
             used: Default::default(),
             metric,
         }
@@ -289,33 +220,6 @@ impl MemoryLimiter {
     /// headroom for higher-priority callers. The hard capacity still applies.
     pub fn acquire_with_limit(&self, request: u64, limit: u64) -> Result<MemoryLimiterGuard, u64> {
         let limit = limit.min(self.cap);
-        #[cfg(all(feature = "testexport", feature = "failpoints"))]
-        if let Some(window) = self.window.read().unwrap().upgrade() {
-            if let Some(bytes) = window.limit(std::time::Instant::now()) {
-                window.attempts.fetch_add(1, Ordering::Relaxed);
-                let result = self.try_acquire(request, limit.min(bytes));
-                if let Err(excess) = result {
-                    // Attribute only failures whose sampled usage fits the original budget.
-                    if bytes < limit
-                        && (if request > bytes {
-                            self.used()
-                                .checked_add(request)
-                                .is_some_and(|total| total <= limit)
-                        } else {
-                            excess <= limit - bytes
-                        })
-                    {
-                        window.rejections.fetch_add(1, Ordering::Relaxed);
-                        window.excess.fetch_add(excess, Ordering::Relaxed);
-                    }
-                }
-                return result;
-            }
-        }
-        self.try_acquire(request, limit)
-    }
-
-    fn try_acquire(&self, request: u64, limit: u64) -> Result<MemoryLimiterGuard, u64> {
         if request > limit {
             return Err(request - limit);
         }
@@ -623,36 +527,6 @@ mod tests {
             assert_eq!(limiter.used(), 0);
         }
         assert_eq!(limiter.used(), 0);
-    }
-
-    #[cfg(all(feature = "testexport", feature = "failpoints"))]
-    #[test]
-    fn test_independent_admission_windows() {
-        use std::time::{Duration, Instant};
-        let now = Instant::now();
-        let workers = [(); 4].map(|_| MemoryLimiter::new(100, None));
-        let mut guard = workers[0].acquire(10).unwrap();
-        let windows = std::array::from_fn::<_, 4, _>(|i| {
-            AdmissionWindow::arm(
-                &workers[i],
-                now,
-                now + Duration::from_secs(10 + i as u64),
-                5,
-            )
-        });
-        for worker in &workers {
-            assert!(worker.acquire(6).is_err());
-        }
-        assert!(guard.try_grow_to(11).is_err());
-        assert_eq!(workers[0].used(), 10);
-        assert_eq!(windows[0].limit(now + Duration::from_secs(10)), None);
-        assert_eq!(windows[1].limit(now + Duration::from_secs(10)), Some(5));
-        let replacement = AdmissionWindow::arm(&workers[0], now, now + Duration::from_secs(10), 12);
-        drop(windows);
-        guard.try_grow_to(11).unwrap();
-        assert!(workers[0].acquire(2).is_err());
-        drop(replacement);
-        drop(workers[0].acquire(2).unwrap());
     }
 
     #[test]

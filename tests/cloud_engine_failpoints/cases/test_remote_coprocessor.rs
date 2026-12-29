@@ -2266,30 +2266,21 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
 }
 
 #[test]
-fn test_http_worker_read_recovers_after_admission_window() {
+fn test_http_worker_read_recovers_after_permit_rejection() {
     let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
-    let limiter = fixture
-        .cluster
-        .tikv_workers()
-        .values()
-        .next()
-        .unwrap()
-        .memory_limiter();
-    let send = || fixture.runtime.block_on(fixture.send(1)).unwrap();
-    let (status, expected) = send();
-    assert_eq!(status, http::StatusCode::OK);
-    let start = std::time::Instant::now();
-    let window = tikv_util::memory::AdmissionWindow::arm(
-        &limiter,
-        start,
-        start + Duration::from_secs(30),
-        0,
-    );
-    assert_eq!(send().0, http::StatusCode::SERVICE_UNAVAILABLE);
-    drop(window);
-    let (status, actual) = send();
-    assert_eq!(status, http::StatusCode::OK);
-    assert_eq!(actual, expected);
+    let worker = fixture.cluster.tikv_workers().values().next().unwrap();
+    let limiter = worker.memory_limiter();
+    let expected = fixture.finish(fixture.send(1));
+    {
+        let name = worker.permit_failpoint();
+        fail::cfg(name, "return").unwrap();
+        tikv_util::defer!(fail::remove(name));
+        let (status, body) = fixture.runtime.block_on(fixture.send(1)).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&body[..], b"coprocessor request wait queue is full");
+    }
+    let actual = fixture.finish(fixture.send(1));
+    assert_eq!(actual.get_data(), expected.get_data());
     must_wait(
         || limiter.used() == 0,
         5,

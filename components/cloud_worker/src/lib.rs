@@ -789,6 +789,12 @@ pub struct CloudWorker {
 }
 
 impl CloudWorker {
+    /// Failpoint that rejects new permits on this embedded worker.
+    #[cfg(feature = "testexport")]
+    pub fn permit_failpoint(&self) -> &str {
+        self.lifecycle.permit_failpoint()
+    }
+
     /// Shared admission counter for embedded worker tests.
     #[cfg(feature = "testexport")]
     pub fn memory_limiter(&self) -> MemoryLimiter {

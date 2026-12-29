@@ -264,6 +264,8 @@ struct LifecycleState {
 }
 
 struct LifecycleInner {
+    #[cfg(feature = "testexport")]
+    permit_failpoint: String,
     state: Mutex<LifecycleState>,
     changed: Condvar,
     // Signals admission closure (`Draining` or `Drained`), not drain completion.
@@ -278,7 +280,14 @@ pub(crate) struct WorkerLifecycle(Arc<LifecycleInner>);
 
 impl Default for WorkerLifecycle {
     fn default() -> Self {
+        #[cfg(feature = "testexport")]
+        static NEXT_INSTANCE: AtomicI64 = AtomicI64::new(0);
         Self(Arc::new(LifecycleInner {
+            #[cfg(feature = "testexport")]
+            permit_failpoint: format!(
+                "worker_acquire_permit/{}",
+                NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+            ),
             state: Mutex::new(LifecycleState {
                 phase: WorkerPhase::Accepting,
                 outstanding: 0,
@@ -290,6 +299,12 @@ impl Default for WorkerLifecycle {
 }
 
 impl WorkerLifecycle {
+    /// All concurrency queues of one worker share this failpoint.
+    #[cfg(feature = "testexport")]
+    pub fn permit_failpoint(&self) -> &str {
+        &self.0.permit_failpoint
+    }
+
     /// Close when the worker owner exits, including on drop or startup panic.
     /// Ordinary shared lifecycle handles do not close admission on drop.
     pub fn close_on_drop(&self) -> WorkerLifecycleGuard {
@@ -450,9 +465,24 @@ impl WorkerLimiter {
         self
     }
 
+    fn queue_full_error(&self) -> PermitError {
+        // A full queue can still contain waiters that have not woken up
+        // since closure. Do not classify new requests as saturated then.
+        if self.lifecycle.is_accepting() {
+            PermitError::QueueFull
+        } else {
+            PermitError::Closed
+        }
+    }
+
     /// Acquire a permit for the given keyspace id.
     /// Distinguish closure from exhaustion of the bounded wait queue.
     pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+        #[cfg(feature = "testexport")]
+        fail::fail_point!(self.lifecycle.permit_failpoint(), |_| Err(
+            self.queue_full_error()
+        ));
+
         let wait_start = Instant::now_coarse();
 
         // Overflow check.
@@ -469,13 +499,7 @@ impl WorkerLimiter {
             })
             .is_err()
         {
-            // A full queue can still contain waiters that have not woken up
-            // since closure. Do not classify new requests as saturated then.
-            return Err(if self.lifecycle.is_accepting() {
-                PermitError::QueueFull
-            } else {
-                PermitError::Closed
-            });
+            return Err(self.queue_full_error());
         }
 
         defer!({
