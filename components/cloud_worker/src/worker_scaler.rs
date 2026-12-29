@@ -311,8 +311,8 @@ impl WorkerPod {
                 if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
                     if ready_condition.status == "True" {
                         if let Some(t) = &ready_condition.last_transition_time {
-                            self.started_at = t.0.timestamp();
-                            self.updated_at = t.0.timestamp();
+                            self.started_at = t.0.as_second();
+                            self.updated_at = self.started_at;
                             self.svc_name = new_worker_svc_name(task_id);
                         }
                     }
@@ -967,11 +967,8 @@ impl WorkerScaler {
             pvcs.push(pvc_template.clone());
             volume_mounts.push(VolumeMount {
                 mount_path: format!("{}/{}/worker-{}", root_path, task_id, worker_id),
-                mount_propagation: None,
                 name,
-                read_only: None,
-                sub_path: None,
-                sub_path_expr: None,
+                ..Default::default()
             })
         }
 
@@ -2024,10 +2021,11 @@ mod tests {
         pod.status = Some(Default::default());
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
-        let now = chrono::Utc::now();
-        let now_ts = now.timestamp();
+        // Kubernetes sends RFC 3339 times. Cleanup deadlines use Unix seconds.
+        let ready_at: Time = serde_json::from_str(r#""2023-11-14T22:13:20.500Z""#).unwrap();
+        let now_ts = 1_700_000_000;
         status.conditions = Some(vec![PodCondition {
-            last_transition_time: Some(Time(now)),
+            last_transition_time: Some(ready_at),
             message: Some("pod has been ready".to_string()),
             reason: Some("PodReady".to_string()),
             status: "True".to_string(),

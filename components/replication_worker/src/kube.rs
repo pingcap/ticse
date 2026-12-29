@@ -173,7 +173,7 @@ impl KubeApi {
         pd_sts.metadata.resource_version = None;
         let spec = pd_sts.spec.as_mut().unwrap();
         spec.replicas = Some(1);
-        spec.service_name = pd_sts_name.clone();
+        spec.service_name = Some(pd_sts_name.clone());
         spec.selector.match_labels = Some(Self::create_label_name(&pd_sts_name));
         let metadata = spec.template.metadata.as_mut().unwrap();
         Self::patch_labels(metadata, &pd_sts_name);
@@ -224,7 +224,7 @@ impl KubeApi {
         cdc_sts.metadata.resource_version = None;
         let spec = cdc_sts.spec.as_mut().unwrap();
         spec.replicas = Some(1);
-        spec.service_name = cdc_sts_name.clone();
+        spec.service_name = Some(cdc_sts_name.clone());
         spec.selector.match_labels = Some(Self::create_label_name(&cdc_sts_name));
         let metadata = spec.template.metadata.as_mut().unwrap();
         Self::patch_labels(metadata, &cdc_sts_name);
