@@ -549,6 +549,8 @@ impl WorkerHttpFixture {
             // Two response encoders may be paused while other handlers wait
             // for permits. These waits must not depend on a free encoder thread.
             threads_cnt: threads,
+            // Keep waiters queued while the test observes cancellation and releases the gate.
+            coprocessor_wait_timeout: Some(Duration::from_secs(30)),
             coprocessor_concurrency_factors: Some((global_concurrency as f64 / cores, 2.0 / cores)),
             coprocessor_keyspace_metrics: true,
             ia_segment_size: 4096,
