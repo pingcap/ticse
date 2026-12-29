@@ -96,14 +96,13 @@ fn test_random_cdc() {
         keyspace_count,
         &switches,
         &tc,
-        true,
     );
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = std::sync::Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     // Start the CSE and upstream TiDB components before enabling CDC.
-    let tikv_worker_addr = pools.as_ref().unwrap().tikv_workers_endpoint().to_owned();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,

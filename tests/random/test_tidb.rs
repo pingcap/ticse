@@ -49,7 +49,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     table::TableMeta,
     tidb::*,
-    tikv_worker_cop_url, try_wait_async,
+    try_wait_async,
     worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::{PdClientExt, PdWrapper};
@@ -186,13 +186,12 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT,
         &switches,
         &tc,
-        true,
     );
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = pools.as_ref().unwrap().tikv_workers_endpoint().to_owned();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -342,28 +341,17 @@ pub(crate) fn prepare_cluster(
     initial_keyspace_count: usize,
     switches: &Switches,
     tc: &TidbCluster,
-    pooled: bool,
-) -> (ServerCluster, Option<WorkerPools>) {
+) -> (ServerCluster, WorkerPools) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
-    const REPLICATION_WORKERS_COUNT: usize = 5;
-    let tikv_worker_nodes = alloc_node_id_vec(if pooled {
-        super::TIKV_WORKERS_COUNT
-    } else {
-        REPLICATION_WORKERS_COUNT
-    });
-    let cop_worker_nodes = if pooled {
-        alloc_node_id_vec(super::COP_WORKERS_COUNT)
-    } else {
-        Vec::new()
-    };
-    let pools = pooled.then(|| WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes));
+    let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
+    let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
     let update_conf_fn = generate_update_conf_fn(
         dfs_config,
         security_conf,
         nodes_count,
-        &tikv_worker_nodes,
-        pools.as_ref(),
+        &pools,
         switches,
         initial_keyspace_count,
     );
@@ -379,37 +367,31 @@ pub(crate) fn prepare_cluster(
         backup_skip_keyspace_meta: false,
         ..Default::default()
     };
-    if let Some(pool) = &pools {
-        cluster.set_txn_endpoint(pool.tikv_workers_endpoint().to_owned());
-        test_cloud_server::generate_worker_pools(
-            &mut cluster,
-            &tikv_worker_nodes,
-            &cop_worker_nodes,
-            opts.clone(),
-        );
-        cluster.start_tikv_workers_on_existed_configs(opts.threads_cnt);
-        cluster.start_tikv_api_worker(
-            alloc_node_id(),
-            cloud_worker::native_br::NativeBrConfig {
-                packed_backup_schedule_enabled: true,
-                backup_interval: tikv_util::config::ReadableDuration(opts.backup_interval),
-                backup_delay: tikv_util::config::ReadableDuration(opts.backup_delay),
-                backup_batch_interval: tikv_util::config::ReadableDuration::secs(1),
-                backup_skip_keyspace_meta: false,
-                backup_tolerate_err: true,
-                ..Default::default()
-            },
-        );
-    } else {
-        cluster.start_tikv_workers(tikv_worker_nodes, opts);
-    }
+    cluster.set_txn_endpoint(pools.tikv_workers_endpoint().to_owned());
+    test_cloud_server::generate_worker_pools(
+        &mut cluster,
+        &tikv_worker_nodes,
+        &cop_worker_nodes,
+        opts.clone(),
+    );
+    cluster.start_tikv_workers_on_existed_configs(opts.threads_cnt);
+    cluster.start_tikv_api_worker(
+        alloc_node_id(),
+        cloud_worker::native_br::NativeBrConfig {
+            packed_backup_schedule_enabled: true,
+            backup_interval: tikv_util::config::ReadableDuration(opts.backup_interval),
+            backup_delay: tikv_util::config::ReadableDuration(opts.backup_delay),
+            backup_batch_interval: tikv_util::config::ReadableDuration::secs(1),
+            backup_skip_keyspace_meta: false,
+            backup_tolerate_err: true,
+            ..Default::default()
+        },
+    );
     if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
-    if let Some(pool) = &pools {
-        pool.check_routes(&cluster);
-        block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
-    }
+    pools.check_routes(&cluster);
+    block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
     cluster.wait_region_replicated(&[], 3);
 
     let pd_control = tc.pd.get_pd_control();
@@ -446,17 +428,12 @@ pub(crate) fn generate_update_conf_fn<'a>(
     dfs_config: &'a DFSConfig,
     security_conf: &'a SecurityConfig,
     tikv_server_nodes_count: usize,
-    tikv_worker_nodes: &'a [u16],
-    pools: Option<&WorkerPools>,
+    pools: &WorkerPools,
     switches: &'a Switches,
     initial_keyspace_count: usize,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
-    let pools = pools.map(|pool| {
-        (
-            pool.tikv_workers_endpoint().to_owned(),
-            pool.cop_workers_endpoint().to_owned(),
-        )
-    });
+    let tikv_workers = pools.tikv_workers_endpoint().to_owned();
+    let cop_workers = pools.cop_workers_endpoint().to_owned();
     let cpu_cores = SysQuota::cpu_cores_quota() as u64;
     // It's 512 for 4 cores & 4 nodes.
     let dfs_load_concurrency_per_core =
@@ -564,18 +541,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.cdc.enable = switches.enable_tikv_cdc;
 
-        if let Some((tikv, _)) = &pools {
-            conf.dfs.remote_compactor_addr = format!("http://{tikv}/compact");
-        }
+        conf.dfs.remote_compactor_addr = format!("http://{tikv_workers}/compact");
         if switches.remote_cop_min_block_size > 0 {
-            if let Some((tikv, cop)) = &pools {
-                conf.kvengine.remote_worker_addr = format!("http://{tikv}/coprocessor");
-                conf.kvengine.remote_coprocessor_addr = format!("http://{cop}/coprocessor");
-            } else {
-                let url = tikv_worker_cop_url(*tikv_worker_nodes.choose(&mut rng).unwrap());
-                conf.kvengine.remote_worker_addr = url.clone();
-                conf.kvengine.remote_coprocessor_addr = url;
-            }
+            conf.kvengine.remote_worker_addr = format!("http://{tikv_workers}/coprocessor");
+            conf.kvengine.remote_coprocessor_addr = format!("http://{cop_workers}/coprocessor");
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
             // Keep requests on the offload path regardless of local CPU.
             conf.kvengine.remote_coprocessor_load_aware = false;

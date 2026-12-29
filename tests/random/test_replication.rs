@@ -87,14 +87,13 @@ fn test_random_replication() {
     let (_temp_dir, oss, dfs_conf) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf, &switches, KEYSPACE_COUNT);
-    let (mut cluster, _pools) = prepare_cluster(
+    let (mut cluster, pools) = prepare_cluster(
         &dfs_conf,
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         &switches,
         &tc,
-        false,
     );
     let keyspace_manager = cluster.keyspace_manager().clone();
     let workload_keyspace_id = keyspace_manager
@@ -117,7 +116,7 @@ fn test_random_replication() {
         local_provider
     });
 
-    let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,

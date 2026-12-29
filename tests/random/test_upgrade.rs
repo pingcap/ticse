@@ -316,8 +316,7 @@ fn prepare_cluster(
         dfs_config,
         security_conf,
         nodes_count,
-        &tikv_worker_nodes,
-        Some(&pools),
+        &pools,
         switches,
         initial_keyspace_count,
     );
