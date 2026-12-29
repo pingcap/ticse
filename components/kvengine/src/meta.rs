@@ -2599,17 +2599,30 @@ pub fn validate_pending_ingests(snap: &pb::Snapshot) -> Result<()> {
     if snap.unconverted_ingest_files.is_empty() {
         return Ok(());
     }
-    let mut missing: HashSet<_> = snap.unconverted_ingest_files.iter().copied().collect();
-    if missing.len() != snap.unconverted_ingest_files.len() || snap.columnar_table_ids.is_empty() {
+    let mut pending: HashMap<_, _> = snap
+        .unconverted_ingest_files
+        .iter()
+        .map(|&id| (id, false))
+        .collect();
+    if pending.len() != snap.unconverted_ingest_files.len()
+        || pending.contains_key(&0)
+        || snap.columnar_table_ids.is_empty()
+    {
         return Err(box_err!("invalid pending ingest list"));
     }
     for file in snap.get_table_creates() {
-        if file.cf == WRITE_CF as i32 && (1..=WRITE_CF_BOTTOM_LEVEL).contains(&file.level) {
-            missing.remove(&file.id);
+        if let Some(found) = pending.get_mut(&file.id) {
+            if *found
+                || file.cf != WRITE_CF as i32
+                || !(1..=WRITE_CF_BOTTOM_LEVEL).contains(&file.level)
+            {
+                return Err(box_err!("invalid pending ingest SST {}", file.id));
+            }
+            *found = true;
         }
     }
-    if !missing.is_empty() {
-        return Err(box_err!("missing pending ingest files {:?}", missing));
+    if let Some((id, _)) = pending.into_iter().find(|(_, found)| !found) {
+        return Err(box_err!("missing pending ingest SST {}", id));
     }
     Ok(())
 }

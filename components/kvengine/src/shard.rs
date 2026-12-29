@@ -524,13 +524,12 @@ impl Shard {
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if prepare_sst {
-            for ln in snap.get_table_creates() {
-                ids.insert(ln.id, FileMeta::from_table(ln));
-            }
-            for blob in snap.get_blob_creates() {
-                ids.insert(blob.id, FileMeta::from_blob_table(blob));
-            }
+        let (tables, blobs) = snapshot_row_files(snap, prepare_type);
+        for ln in tables {
+            ids.insert(ln.id, FileMeta::from_table(ln));
+        }
+        for blob in blobs {
+            ids.insert(blob.id, FileMeta::from_blob_table(blob));
         }
         if prepare_columnar {
             for columnar in snap.get_columnar_creates() {
@@ -585,11 +584,6 @@ impl Shard {
         let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
-            if matches!(ctx.prepare_type, PrepareType::ColumnarOnly)
-                && !snap.unconverted_ingest_files.is_empty()
-            {
-                return Err(box_err!("columnar-only snapshot has pending ingest files"));
-            }
             crate::meta::validate_pending_ingests(snap)?;
             crate::table::blobtable::validate_blob_id_map(
                 &snap.blob_id_map,

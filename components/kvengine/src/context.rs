@@ -59,9 +59,9 @@ pub struct SnapCtx {
     pub strict_file_memory_quota_wait_timeout: Duration,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 impl SnapCtx {
-    pub(crate) fn for_test(dfs: Arc<dyn dfs::Dfs>, txn_chunk_manager: TxnChunkManager) -> Self {
+    pub fn for_test(dfs: Arc<dyn dfs::Dfs>, txn_chunk_manager: TxnChunkManager) -> Self {
         Self {
             dfs,
             master_key: MasterKey::new(&[1u8; 32]),

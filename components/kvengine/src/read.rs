@@ -1252,6 +1252,16 @@ impl SnapAccessCore {
         self.write_sequence
     }
 
+    /// Ingest and columnar conversion install ShardData before publishing
+    /// their sequences. A capture in that window must miss the old cache
+    /// entry even if both sampled sequences still match it.
+    pub fn matches_snapshot_cache(&self, meta_seq: u64, write_seq: u64) -> bool {
+        self.meta_seq == meta_seq
+            && self.write_sequence == write_seq
+            && self.data.persisted_version <= self.get_mem_table_snap_version()
+            && self.data.col_levels.revision <= meta_seq
+    }
+
     /// Reports writes that started after this snapshot's captured apply
     /// boundary. Read this after checking locks, from the captured memtable
     /// generation; the shard may already have switched to a new, empty

@@ -486,7 +486,9 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     use std::sync::Mutex;
 
     use kvengine::{
-        SnapAccess, dfs,
+        SnapAccess,
+        context::{PrepareType, SnapCtx},
+        dfs,
         table::{
             fts::{IntPk, test_util::SchemaBuilder},
             schema_file::build_schema_file,
@@ -499,8 +501,9 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     };
     use test_coprocessor::DagChunkSpliter;
     use tidb_query_datatype::{FieldTypeTp, codec::Datum, expr::EvalContext};
+    use tikv_util::memory::MemoryLimiter;
 
-    use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null};
+    use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null, gen_str_val};
 
     let ctx = setup_cluster("pending-ingest", true);
     let cluster = &ctx.cluster;
@@ -566,6 +569,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     let mut files = data.chunks(10).map(|rows| write_sst(cluster, rows, 200));
     let first = files.next().unwrap();
     ingest_sst(cluster, &[node], &first, &probe);
+    let first_snap = shard.new_snap_access();
     let addr = cluster.status_addr(node);
     let cluster_id = pd.get_cluster_id().unwrap();
     let url = format!(
@@ -639,38 +643,75 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     };
     check_dag(leader);
 
-    // A matching cache tuple cannot bypass the snapshot gate.
-    let status = |node, ts, query: &str| {
+    let request = |node, ts, query: &str| {
         let addr = cluster.status_addr(node);
         let url =
             format!("http://{addr}/kvengine/snapshot/{id}?shard_ver={ver}&start_ts={ts}&{query}");
-        let response = runtime.block_on(http.get(url.parse().unwrap())).unwrap();
-        response.status()
+        runtime.block_on(http.get(url.parse().unwrap())).unwrap()
     };
+    let status = |node, ts, query: &str| request(node, ts, query).status();
     let cache = |snap: &SnapAccess| {
         let (meta, write) = (snap.get_meta_seq(), snap.get_write_sequence());
         format!("meta_seq={meta}&write_seq={write}")
     };
     for ts in [u64::MAX, 300] {
-        assert_eq!(status(node, ts, ""), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            status(node, ts, &cache(&snap)),
-            StatusCode::SERVICE_UNAVAILABLE
+        let response = request(node, ts, "");
+        let cached = status(node, ts, &cache(&snap));
+        if !pending {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(cached, StatusCode::SERVICE_UNAVAILABLE);
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(cached, StatusCode::NOT_MODIFIED);
+        assert_eq!(status(node, ts, &cache(&first_snap)), StatusCode::OK);
+        let body = runtime.block_on(hyper::body::to_bytes(response)).unwrap();
+        let payload: kvproto::coprocessor::DelegateResponse =
+            protobuf::parse_from_bytes(&body).unwrap();
+        let mut ctx = SnapCtx::for_test(dfs.clone(), engine.get_txn_chunk_manager());
+        ctx.prepare_type = PrepareType::ColumnarOnly;
+        let (remote, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
+                "pending",
+                &ctx,
+                payload.get_mem_table_data(),
+                payload.get_snapshot(),
+                MemoryLimiter::new(u64::MAX, None),
+            ))
+            .unwrap();
+        assert_eq!(remote.get_meta_seq(), snap.get_meta_seq());
+        assert_eq!(payload.get_mem_table_sequence(), snap.get_write_sequence());
+        assert!(
+            remote
+                .filter_columnar_table_ids_not_empty(&[30])
+                .unwrap()
+                .contains(&30)
         );
+        let mut reader = remote
+            .new_columnar_mvcc_reader(30, &schema.columns, None, ts, None)
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(reader.set_int_handle_range(0, None))
+            .unwrap();
+        let rows = runtime.block_on(reader.read_all());
+        assert_eq!(rows.length(), data.len());
+        for i in 0..data.len() {
+            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(rows.get_columns()[1].get_not_null_value(i), gen_str_val(i));
+        }
     }
-    // Only the first-build gate is range-specific.
+    // Index-only and neighboring ranges never need this table's baseline.
     let prefix = key(0);
     let indexes = hex::encode(&prefix[..prefix.len() - 8]);
     let neighbor = hex::encode(gen_row_key(KEYSPACE_ID, 31, 0));
-    let expected = if pending {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
+    assert_eq!(
+        status(node, 300, &format!("end_key={indexes}")),
         StatusCode::OK
-    };
-    assert_eq!(status(node, 300, &format!("end_key={indexes}")), expected);
+    );
     assert_eq!(
         status(node, 300, &format!("start_key={neighbor}")),
-        expected
+        StatusCode::OK
     );
 
     // The new leader drains the queue and both cache protocols can reuse the
@@ -689,6 +730,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     assert!(try_wait(drained, 15));
     check_dag(next);
     for ts in [u64::MAX, 300] {
+        assert_eq!(status(node, ts, &cache(&snap)), StatusCode::OK);
         let cached =
             || status(node, ts, &cache(&current.new_snap_access())) == StatusCode::NOT_MODIFIED;
         assert!(try_wait(cached, 5), "cache miss for start_ts={}", ts);

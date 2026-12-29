@@ -21,7 +21,7 @@ use crate::{
     meta::is_move_down,
     metrics::*,
     table::{
-        BoundedDataSet, SnapVersion, TxnFile,
+        BoundedDataSet, DataBound, InnerKey, SnapVersion, TxnFile,
         blobtable::{BlobTables, blobtable::BlobTable},
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
@@ -250,6 +250,63 @@ impl ChangeSet {
     }
 }
 
+/// Use the same row inputs for admission, file preparation and ShardData.
+/// The exporter has already projected pending IDs onto the requested ranges.
+pub(crate) fn snapshot_row_files(
+    snap: &pb::Snapshot,
+    prepare_type: PrepareType,
+) -> (
+    impl Iterator<Item = &pb::TableCreate>,
+    impl Iterator<Item = &pb::BlobCreate>,
+) {
+    let all = prepare_type != PrepareType::ColumnarOnly;
+    let (tables, blobs) = if all || !snap.unconverted_ingest_files.is_empty() {
+        (snap.get_table_creates(), snap.get_blob_creates())
+    } else {
+        (&[][..], &[][..])
+    };
+    let pending: HashSet<_> = if all {
+        HashSet::new()
+    } else {
+        snap.unconverted_ingest_files.iter().copied().collect()
+    };
+    let shard = DataBound::new(
+        InnerKey::from_outer_key(snap.get_outer_start()),
+        InnerKey::from_outer_end_key(snap.get_outer_end()),
+        false,
+    );
+    let mut ranges = Vec::new();
+    if !all && !blobs.is_empty() {
+        // SSTs across levels can overlap. Coalesce their closed intervals
+        // before looking up the physical blobs shared by split children.
+        ranges.extend(
+            tables
+                .iter()
+                .filter(|t| pending.contains(&t.id) && t.overlap_bound(shard))
+                .map(|t| t.data_bound()),
+        );
+        ranges.sort_unstable_by_key(|range| range.lower_bound);
+        ranges.dedup_by(|next, prev| {
+            if !prev.overlap_bound(*next) {
+                return false;
+            }
+            prev.upper_bound = prev.upper_bound.max(next.upper_bound);
+            true
+        });
+    }
+    let tables = tables
+        .iter()
+        .filter(move |t| all || pending.contains(&t.id));
+    let blobs = blobs.iter().filter(move |blob| {
+        if all {
+            return true;
+        }
+        let pos = ranges.partition_point(|range| range.less_than_key(blob.lower_bound()));
+        blob.overlap_bound(shard) && ranges.get(pos).is_some_and(|r| blob.overlap_bound(*r))
+    });
+    (tables, blobs)
+}
+
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
 // `tables`. Should only happen in "ignore lock" or restoration (`for_restore`).
 // Note: keep consistency with `estimate_tables_size_from_snapshot`.
@@ -265,11 +322,7 @@ pub(crate) fn create_snapshot_tables(
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.
-    let blob_creates = snap.get_blob_creates();
-    let mut blob_tbl_map = BlobTables {
-        files: HashMap::new(),
-        id_map: snap.blob_id_map.clone(),
-    };
+    let mut blob_tbl_map = BlobTables::default();
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -292,7 +345,8 @@ pub(crate) fn create_snapshot_tables(
     }
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
 
-    if prepare_sst {
+    if prepare_sst || !snap.unconverted_ingest_files.is_empty() {
+        let (table_creates, blob_creates) = snapshot_row_files(snap, prepare_type);
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
                 blob_tbl_map.files.insert(blob_create.id, blob_tbl.clone());
@@ -304,12 +358,16 @@ pub(crate) fn create_snapshot_tables(
                 );
             }
         }
+        blob_tbl_map.id_map = snap.blob_id_map.clone();
+        if !prepare_sst {
+            blob_tbl_map.retain_id_map();
+        }
 
         for cf in 0..NUM_CFS {
             let scf = ShardCfBuilder::new(cf);
             scf_builders.push(scf);
         }
-        for table_create in snap.get_table_creates() {
+        for table_create in table_creates {
             if let Some(tbl) = tables.ln_tables.get(&table_create.id) {
                 let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
                 scf.add_table(tbl.clone(), table_create.level as usize);
@@ -453,18 +511,9 @@ pub(crate) fn estimate_tables_size_from_snapshot(
         }
         tables_size += l0_create.size as usize;
     }
-    if prepare_sst {
-        tables_size += snap
-            .get_table_creates()
-            .iter()
-            .map(|t| t.meta_offset as usize)
-            .sum::<usize>();
-        tables_size += snap
-            .get_blob_creates()
-            .iter()
-            .map(|t| t.meta_offset as usize)
-            .sum::<usize>();
-    }
+    let (tables, blobs) = snapshot_row_files(snap, prepare_type);
+    tables_size += tables.map(|t| t.meta_offset as usize).sum::<usize>();
+    tables_size += blobs.map(|t| t.meta_offset as usize).sum::<usize>();
     if prepare_columnar {
         tables_size += snap
             .get_columnar_creates()
@@ -1774,21 +1823,37 @@ mod tests {
         // admission must reserve their size too.
         let mut snap = pb::Snapshot::default();
         snap.mut_table_creates().push(pb::TableCreate {
+            id: 1,
+            level: 2,
+            cf: WRITE_CF as i32,
+            smallest: b"a".to_vec(),
+            biggest: b"b".to_vec(),
             meta_offset: 100,
             ..Default::default()
         });
+        snap.unconverted_ingest_files.push(1);
         snap.mut_blob_creates().push(pb::BlobCreate {
+            id: 2,
+            smallest: b"b".to_vec(),
+            biggest: b"c".to_vec(),
             meta_offset: 5000,
+            ..Default::default()
+        });
+        snap.mut_blob_creates().push(pb::BlobCreate {
+            id: 3,
+            smallest: b"d".to_vec(),
+            biggest: b"e".to_vec(),
+            meta_offset: 6000,
             ..Default::default()
         });
 
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::SstOnly),
-            100 + 5000
+            100 + 5000 + 6000
         );
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::ColumnarOnly),
-            0
+            100 + 5000
         );
     }
 }

@@ -1184,8 +1184,7 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
     }
 
     // Compare merged columnar reads with point reads and the row iterator.
-    let check = |snap: &SnapAccess, ts| {
-        let block = read_ingest_rows(snap, &schema, ts, Some(30));
+    let check_rows = |snap: &SnapAccess, ts, block: Block| {
         let changed = flush && ts >= 120;
         assert_eq!(block.length(), 30 - usize::from(changed));
         let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(ts), false);
@@ -1208,6 +1207,9 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
             assert_eq!(block.columns[1].get_not_null_value(row), text.as_bytes());
         }
         assert!(!iter.valid());
+    };
+    let check = |snap: &SnapAccess, ts| {
+        check_rows(snap, ts, read_ingest_rows(snap, &schema, ts, Some(30)));
     };
     let before = shard.new_snap_access();
     let visible = before.filter_columnar_table_ids_not_empty(&[30]);
@@ -1237,17 +1239,24 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
         assert_eq!(state.columnar_revision, frozen.sequence);
         assert!(state.is_duplicated_columnar_compaction(frozen.get_columnar_compaction()));
     }
+    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
+    let runtime = engine.fs.get_runtime();
+    let restore =
+        |ctx: &SnapCtx, cs| runtime.block_on(SnapAccess::from_change_set("pending", ctx, cs, true));
+    ctx.prepare_type = PrepareType::ColumnarOnly;
+    let columnar = restore(&ctx, saved.clone()).unwrap();
+    let files = columnar.get_all_sst_files();
+    assert_eq!(files.len(), pending.len() + usize::from(flush));
+    assert!(!files.contains(&first.id()));
+    check_rows(
+        &after,
+        150,
+        read_ingest_rows(&columnar, &schema, 150, Some(30)),
+    );
     if built && !flush {
-        let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
-        let runtime = engine.fs.get_runtime();
-        let restore = |ctx: &SnapCtx, cs| {
-            runtime.block_on(SnapAccess::from_change_set("pending", ctx, cs, true))
-        };
-        ctx.prepare_type = PrepareType::ColumnarOnly;
-        let err = restore(&ctx, saved.clone()).unwrap_err();
-        assert!(err.to_string().contains("columnar-only snapshot"));
         ctx.prepare_type = PrepareType::All;
         check(&restore(&ctx, saved.clone()).unwrap(), 150);
+        ctx.prepare_type = PrepareType::ColumnarOnly;
         // A split inside the pending SST must bound a full-table read.
         let mut child = before.display();
         let snap = child.mut_snapshot();
@@ -1275,6 +1284,11 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
     for ts in [110, 150] {
         check(&after, ts);
         check(&drained, ts);
+        check_rows(
+            &after,
+            ts,
+            read_ingest_rows(&columnar, &schema, ts, Some(30)),
+        );
     }
 }
 
@@ -2682,8 +2696,19 @@ fn test_legacy_ingest_preserves_existing_blob_mapping() {
 #[case::missing(false)]
 fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
     let (engine, shard, schema) = setup_blob_ingest(2, with_blob);
+    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
+    ctx.prepare_type = PrepareType::ColumnarOnly;
+    let snap = engine
+        .fs
+        .get_runtime()
+        .block_on(SnapAccess::from_change_set(
+            "blob ingest",
+            &ctx,
+            shard.new_snap_access().display(),
+            true,
+        ))
+        .unwrap();
     if !with_blob {
-        let snap = shard.new_snap_access();
         let mut reader = snap
             .new_columnar_mvcc_reader(30, &schema.columns, None, 150, None)
             .unwrap()
@@ -2697,20 +2722,21 @@ fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
         assert!(err.to_string().contains("blob table not found"));
         return;
     }
-    let check = || {
-        let block = read_ingest_rows(&shard.new_snap_access(), &schema, 150, None);
+    let check = |snap: &SnapAccess| {
+        let block = read_ingest_rows(snap, &schema, 150, None);
         assert_eq!(block.length(), 10);
         let column = &block.columns[0];
         for i in 0..10 {
             assert_eq!(column.get_not_null_value(i).get_i64_le(), i as i64);
         }
     };
-    check();
+    check(&snap);
     engine.set_shard_active(shard.id, true);
     assert!(wait_columnar_compaction_idle(&engine, &shard));
     assert!(!shard.get_data().has_pending_columnar_inputs());
     assert!(!shard.get_data().col_levels.levels[0].files.is_empty());
-    check();
+    check(&shard.new_snap_access());
+    check(&snap);
 }
 
 #[test]
