@@ -883,6 +883,9 @@ fn build_fulltext_index_field_option(
         TiDbFullTextIndexFieldOption::MultilingualV1 { .. } => {
             FullTextAnalyzerType::FtsAnalyzerMultilingualV1
         }
+        TiDbFullTextIndexFieldOption::JapaneseV1 { .. } => {
+            FullTextAnalyzerType::FtsAnalyzerJapaneseV1
+        }
         TiDbFullTextIndexFieldOption::NgramV1 { .. } => FullTextAnalyzerType::FtsAnalyzerNgramV1,
         TiDbFullTextIndexFieldOption::PathHierarchyV1 { .. } => {
             FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1

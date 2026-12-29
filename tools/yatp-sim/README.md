@@ -11,7 +11,8 @@ It supports:
 - the real keyspace-fair and regular multilevel YATP queues;
 - open-loop and closed-loop arrivals;
 - independent concurrency for every keyspace and task class;
-- CPU work and synchronous blocking inside each task slice;
+- real coprocessor DAGs over in-memory TiDB rows;
+- synthetic CPU work and synchronous blocking inside each task slice;
 - deterministic jitter for task, slice, and blocking durations;
 - draining or cooperative cancellation when generation stops;
 - a configurable idle cooldown before the read pool shuts down;
@@ -137,8 +138,11 @@ cargo run -p yatp-sim --release -- \
 
 `--set` accepts the simulator fields and full `read-pool.*` paths listed below.
 `--set-keyspace` selects an existing keyspace group by `name` and currently
-accepts `count`. `--set-task` selects an existing task by its group name and
-task name and accepts every task field except `name`. Selectors are exact and
+accepts `count`, `prepare.rows` and `prepare.columns.NAME.length`. `--set-task` selects an existing task by its group name and
+task name. It accepts the scalar task fields except `name`, plus
+operator fields under `coprocessor.`. Follow the tree with one `child.` per level,
+then use `start` or `rows` on a scan, `condition.terms` on a selection, or
+`count` on a limit. Selectors are exact and
 case-sensitive. Overrides cannot add, delete, or rename groups and tasks.
 
 The selector and assignment are separate command-line values. Quote a selector
@@ -225,7 +229,6 @@ blocking-wall-jitter-us = 0
 priority = "normal"
 start-time = "0s"
 duration = "60s"
-slow-threshold = "250ms"
 
 [[keyspace-groups]]
 name = "victim"
@@ -237,6 +240,7 @@ arrival-mode = "closed-loop"
 concurrency = 4
 task-cpu-us = 100000
 slice-cpu-us = 1000
+slow-threshold = "250ms"
 ```
 
 Fields that are omitted from the second task use the defaults below.
@@ -275,7 +279,7 @@ When fair global CPU admission is enabled, the simulator constructs the real
 `CpuThrottleManager`, `ReadLimiter`, and `FairGlobalCpuAdmissionController`.
 Before the fair queue pops a task, the controller waits until the global bucket
 has positive tokens. A popped task receives a permit unless its
-`request-timeout` has expired. While a poll slice runs, the simulator calls the
+`request-timeout` has expired. While a synthetic poll slice runs, the simulator calls the
 production `fair_cpu_checkpoint()` function after each
 `admit-interval-us` deadline and after the final remainder. For example, a
 `120us` slice with a `50us` interval has checkpoint deadlines at approximately
@@ -313,6 +317,9 @@ count = 10
 | --- | --- | --- |
 | `name` | required | Unique group label used to identify the configuration. It is not the scheduling key. |
 | `count` | `1` | Number of keyspaces created from the group. |
+| `prepare.rows` | required for coprocessor tasks | Positive row count in the shared in-memory table. |
+| `prepare.columns` | `[]` | Additional columns in table order. The integer primary key `id` is implicit. |
+| `prepare.index` | absent | Name of an integer column for a non-unique secondary index. Required for `index-scan`. |
 
 Every generated keyspace receives a distinct `u32` keyspace ID. All task
 classes inside one expanded group instance share that keyspace ID. Fair
@@ -336,9 +343,10 @@ shared by all keyspaces in a group.
 | `arrival-mode` | required | `open-loop` or `closed-loop`. |
 | `qps` | required for open-loop | Offered arrivals per second for each keyspace. It is rejected in closed-loop mode. |
 | `concurrency` | required | Maximum outstanding tasks of this class for each keyspace. |
-| `task-cpu-us` | required | Total actual task thread CPU target. The caller caps each poll's slice target by the task CPU still remaining. |
+| `coprocessor` | absent | Run a DAG instead of the synthetic task loop. |
+| `task-cpu-us` | required for synthetic tasks | Total actual task thread CPU target. The caller caps each poll's slice target by the task CPU still remaining. |
 | `task-cpu-jitter-us` | `0` | Maximum random deviation applied once to a task's total CPU target. |
-| `slice-cpu-us` | required | Actual task thread CPU target for one logical slice. Reaching it reschedules the task. |
+| `slice-cpu-us` | required for synthetic tasks | Actual task thread CPU target for one logical slice. Reaching it reschedules the task. |
 | `slice-cpu-jitter-us` | `0` | Maximum random deviation sampled independently for every logical slice. |
 | `blocking-wall-us` | `0` | Synchronous non-CPU work assigned to every logical slice. |
 | `blocking-wall-jitter-us` | `0` | Maximum random deviation sampled for each logical slice's blocking time. |
@@ -426,7 +434,120 @@ For example, a group with `count = 10` and a closed-loop task with
 `concurrency = 4` maintains up to four outstanding tasks for each keyspace, or
 40 tasks in total.
 
-#### Task slices
+#### Coprocessor tasks
+
+Run [the sample](configs/coprocessor.toml) with two workers and three keyspaces.
+Each task class allows four outstanding requests per keyspace. All baselines
+use fixed open-loop rates for 90 seconds. The offender offers 250 QPS with
+a filtered lookup. `victim-1` scans 64 table rows at 100 QPS. `victim-2` scans
+32 entries of the secondary index on `category` at 80 QPS.
+Compare poll wall times during the first 10 seconds to check how much virtual
+time each keyspace accumulates before the burst.
+
+The offender's baseline and burst share a table with a 10,000-byte `body`
+column. Each burst request scans 176 rows (1.76 MB of text). Changing this
+column's length also changes the row size for the baseline scan.
+
+At 10 seconds `offender/burst` starts four concurrent closed-loop LIKE
+requests. It stops issuing requests at 80 seconds, leaving 10 seconds to
+observe recovery. Both victims trace requests over 10 ms. Inspect queue
+wait in their poll timelines to see how long they waited for a worker.
+
+Adjust data volume and predicate size independently:
+
+```bash
+cargo run -p yatp-sim --release -- --config configs/coprocessor.toml \
+  --set-keyspace offender prepare.rows=176 \
+  --set-keyspace offender prepare.columns.body.length=96591 \
+  --set-task offender burst coprocessor.condition.terms=15
+```
+
+Use dotted keys inside each group so each table definition stays next to
+its group name. This example prepares a table and scans 176 rows per request:
+
+```toml
+[[keyspace-groups]]
+name = "search"
+prepare.rows = 1024
+prepare.columns = [
+  { name = "category", type = "int" },
+  { name = "body", type = "text", length = 10000 },
+]
+
+[[keyspace-groups.tasks]]
+name = "contains"
+arrival-mode = "closed-loop"
+concurrency = 1
+coprocessor = '''
+{
+  "type": "selection",
+  "condition": { "op": "like", "column": "body", "terms": 15 },
+  "child": { "type": "table-scan", "rows": 176 }
+}
+'''
+```
+
+The simulator builds one immutable table per group with enabled DAG tasks
+before timing starts. All expanded keyspaces in the group share its backing
+map. Each request has an independent cursor. Size memory for the encoded
+rows, B-tree overhead and in-flight batches. Column names must be unique.
+Integer columns contain the zero-based row ID. Text columns repeat the ASCII
+string `keyword99: sample information. ` truncated to exactly `length` bytes.
+This fixture keeps input deterministic across runs.
+
+Use a TOML literal string containing a JSON object for `coprocessor`.
+A native TOML table with the same fields is also accepted. Both forms
+produce a structured plan in the report and support the same CLI overrides.
+
+Describe the plan from its root down to the scan. Selection and Limit each
+take one `child`. They can repeat in any order. The runner receives the
+executors in child-first order. For example, this limits the result of a
+selection to four rows:
+
+```toml
+coprocessor = '''
+{
+  "type": "limit",
+  "count": 4,
+  "child": {
+    "type": "selection",
+    "condition": { "op": "eq", "column": "category", "terms": 8 },
+    "child": { "type": "table-scan", "rows": 32 }
+  }
+}
+'''
+```
+
+| Node type | Fields |
+| --- | --- |
+| `table-scan` | `start` is the first row ID (default 0). `rows` is a positive count within the table (default all remaining rows). |
+| `index-scan` | Same range fields as `table-scan`. Reads the index defined by `prepare.index` and returns the handle without a table lookup. Parent predicates can use the indexed column and `id`. |
+| `selection` | `condition.op` is `eq`, `like` or `regexp`. `condition.column` selects an integer for EQ (default `id`) or a required text column for LIKE/REGEXP. `condition.terms` sets the number of terms in a balanced OR tree (default 1). |
+| `limit` | `count` is required and must be positive. It caps the number of output rows. |
+
+For example, with `prepare.index = "category"` and an integer `category`
+column, use `coprocessor = '{"type":"index-scan","start":128,"rows":32}'`.
+The fixture encodes each key with the column value followed by its integer
+handle. Generated integer values equal the row ID, so index order is row
+ID order. The index is built once alongside the table before timing starts.
+
+Term indices begin at zero. EQ compares against the index. LIKE searches
+for `%keyword00%`, `%keyword01%`, etc. REGEXP uses `keyword00[a-z]+`, etc.
+The 15-term sample produces misses. Every request constructs a
+`BatchExecutorsRunner` from the DAG template and executes it through response
+encoding, returning only `id`. The request deadline is 300 seconds. The
+fixture bypasses RPC, MVCC and disk I/O.
+
+Synthetic and DAG tasks can coexist. Omit all synthetic CPU, blocking and
+jitter fields on DAG tasks. Nonzero values are rejected. DAG tasks use the
+operators' cooperative checkpoints and production scan defaults. The
+synthetic `admit-interval-us` loop does not wrap them. With fairness enabled,
+the read pool installs its default wall-time slice. A long synchronous
+operation can exceed that slice. Enable `slow-threshold` to compare poll
+durations, immediate repolls and dispatches. Cancellation is checked at poll
+boundaries.
+
+#### Synthetic task slices
 
 A task samples its total `task-cpu-us` once, then consumes that actual thread CPU
 target in logical slices. Each slice samples `slice-cpu-us` and
