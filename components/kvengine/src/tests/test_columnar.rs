@@ -1370,6 +1370,46 @@ fn test_stale_schema_clear_retains_unbuilt_table_on_replay() {
     }
 }
 
+#[test]
+fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
+    use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+    let (engine, tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    engine.opts.set_build_columnar(true);
+    let schema = new_schema(30, false);
+    let (shard, _) = install_table_schema(&engine, &tx, &schema, true);
+    // Keep the index flush pending until the unmarked ingest invalidates table 30.
+    shard.set_outdated_schema_ver(10);
+    let mut key = keyspace_prefix(KEYSPACE_ID);
+    key.extend(encode_index_seek_key(30, 1, b"index"));
+    let mut wb = WriteBatch::new(shard.id);
+    wb.put(WRITE_CF, &key, b"v", 0, &[], 100);
+    wb.set_switch_mem_table();
+    write_data(wb, &tx);
+    assert!(try_wait(|| shard.has_unconverted_l0s(), 5));
+
+    let mut cs = crate::new_change_set(shard.id, shard.ver);
+    add_ingest_sst(&engine, &mut cs, 0..10, 3);
+    // Reserve the next apply sequence for the pre-upgrade Raft entry.
+    cs.sequence = write_data(WriteBatch::new(shard.id), &tx);
+    shard.set_active(false);
+    shard.set_outdated_schema_ver(0);
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_raft_change_set(&prepared).unwrap();
+    assert!(matches!(
+        shard.get_compaction_priority(),
+        Some(CompactionPriority::ColumnarClear)
+    ));
+    assert!(block_on(engine.trigger_l0_to_columnar(&shard)).is_none());
+
+    engine.set_shard_active(shard.id, true);
+    assert!(wait_columnar_compaction_idle(&engine, &shard));
+    assert!(!shard.get_data().has_pending_columnar_inputs());
+    assert_eq!(shard.get_data().columnar_table_ids, [30]);
+    let rows = read_ingest_rows(&shard.new_snap_access(), &schema, 150, None);
+    assert_eq!(rows.length(), 10);
+}
+
 #[rstest::rstest]
 #[case(1)]
 #[case(4)]

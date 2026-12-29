@@ -3494,11 +3494,11 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if !data.has_pending_columnar_inputs() {
-            info!("{} no pending columnar inputs", tag);
+        // A legacy ingest may invalidate the last table after scheduling.
+        if !data.has_pending_columnar_inputs() || data.columnar_table_ids.is_empty() {
+            info!("{} no columnar inputs ready for conversion", tag);
             return None;
         }
-        debug_assert!(!data.columnar_table_ids.is_empty());
 
         let schema_file = data.schema_file.as_ref()?;
         if !data.col_levels.unconverted_ingest_files.is_empty() {

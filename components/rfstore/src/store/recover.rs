@@ -426,7 +426,7 @@ fn recover_change_set(
         cs.sequence = e.get_index();
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_raft_change_set(&mut cs) {
             // A rejected entry can be newer than the last persisted metadata
-            // change. Reapply the same ingest checks after file-ID dedup.
+            // change. Repeat the peer's overlap checks after file-ID dedup.
             if cs.has_ingest_files() {
                 let ingest = cs.get_ingest_files();
                 if meta.check_raft_ingest_overlap(&cs).is_some()
@@ -438,6 +438,8 @@ fn recover_change_set(
                 {
                     return Ok(cs);
                 }
+            } else if meta.check_overlap_for_compaction(&cs).is_some() {
+                return Ok(cs);
             }
             // We don't have a background region worker now, should do it
             // synchronously.
@@ -715,4 +717,36 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[test]
+fn test_recover_skips_overlapping_compaction_before_prepare() {
+    use kvengine::{FileMeta, WRITE_CF, util::new_table_create_pb};
+
+    let (engines, _dir) = crate::store::tests::new_test_engines();
+    let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+    let mut meta = crate::store::load_engine_meta(&engines.raft, 1, 1).unwrap();
+    let table = |id, lo, hi| new_table_create_pb(id, 3, WRITE_CF as i32, vec![lo], vec![hi], 0);
+    meta.add_file(903, FileMeta::from_table(&table(903, 4, 5)));
+    let mut entry = eraftpb::Entry::default();
+    entry.set_index(meta.seq + 1);
+
+    // The rejected output may already have been garbage collected.
+    for major in [false, true] {
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        let creates = if major {
+            cs.mut_major_compaction()
+                .mut_sstable_change()
+                .mut_table_creates()
+        } else {
+            cs.mut_compaction().level = 2;
+            cs.mut_compaction().mut_table_creates()
+        };
+        creates.push(table(904, 1, 9));
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_proposed_change_set(&mut cs);
+        let req = builder.build();
+        let log = CustomRaftLog::new_from_data(req.get_data());
+        recover_change_set(&mut ctx, &entry, &meta, None, &log, None).unwrap();
+    }
 }
