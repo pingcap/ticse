@@ -40,7 +40,7 @@ use kvengine::{
     dfs::{self, Dfs, FileType, Options},
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::BlockCache,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -332,6 +332,7 @@ impl PackedBackupReader {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -385,23 +386,15 @@ impl PackedBackupReader {
                 .map_err(|source| invalid_data(format!("load packed shard {}: {source}", meta.id)))?;
             shard_observation.finish_snapshot();
 
-            let mut iter = snap
-                .new_iterator_async(
-                    WRITE_CF,
-                    false,
-                    false,
-                    Some(self.read_ts.into_inner()),
-                    false,
-                )
-                .await;
+            let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(self.read_ts.into_inner()), false);
             let mut batch = PackedScanBatch::default();
             let mut key_buffer = Vec::new();
             shard_observation.start_phase();
-            iter.seek_async(&task.start).await;
+            iter.seek_async(&task.start).await.map_err(kvengine::Error::from)?;
             while iter.valid() && iter.key() < task.end.as_ref() {
                 key_buffer.clear();
                 key_buffer.extend_from_slice(iter.key());
-                let value = iter.val();
+                let value = iter.val().map_err(kvengine::Error::from)?;
                 if !value.is_empty() {
                     let inner_key = key_buffer
                         .as_slice()
@@ -418,7 +411,7 @@ impl PackedBackupReader {
                         yield mem::take(&mut batch);
                     }
                 }
-                iter.next_async().await;
+                iter.next_async().await.map_err(kvengine::Error::from)?;
             }
             if !batch.is_empty() {
                 yield batch;

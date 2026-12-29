@@ -41,6 +41,7 @@ pub const MAX_COLUMNAR_LEVEL: usize = 2;
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
 pub const PROP_KEY_MAX_VERSION: &[u8] = b"max_ver";
+pub(crate) const PROP_KEY_ROW_COUNTS: &[u8] = b"row_counts";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"snap_ver";
 pub const PROP_KEY_ESTIMATED_KV_SIZE: &[u8] = b"estimated_kv_size";
 /// Original physical file ID used as the high half of encrypted pack IVs.
@@ -105,7 +106,10 @@ impl TableOffsets {
         self.index_offsets.push(index_end_offset as u32);
     }
 
-    pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> Self {
+    pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> crate::table::Result<Self> {
+        if buf.len() != Self::compute_size(num_tables as usize) {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
         let mut table_offsets = TableOffsets::new();
         for _ in 0..num_tables {
             let table_id = buf.get_i64_le();
@@ -113,7 +117,10 @@ impl TableOffsets {
             let index_offset = buf.get_u32_le();
             table_offsets.push(table_id, packs_offset as usize, index_offset as usize);
         }
-        table_offsets
+        if !table_offsets.packs_offsets.is_sorted() || !table_offsets.index_offsets.is_sorted() {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        Ok(table_offsets)
     }
 
     pub(crate) fn compute_size(num_tables: usize) -> usize {
@@ -126,6 +133,10 @@ impl TableOffsets {
             buf.put_u32_le(self.packs_offsets[i + 1]);
             buf.put_u32_le(self.index_offsets[i + 1]);
         }
+    }
+
+    pub(crate) fn pack_range(&self, i: usize) -> std::ops::Range<u32> {
+        self.packs_offsets[i]..self.packs_offsets[i + 1]
     }
 
     pub(crate) fn get_index_range(&self, i: usize) -> (u32, u32) {
@@ -195,12 +206,16 @@ impl ColumnarFileBuilder {
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
 
         let mut max_version = 0;
+        let mut rows = 0u64;
+        let mut reclaimable = 0u64;
         let mut packs_total_size = 0;
         let mut index_total_size = 0;
         let mut tables_offsets = TableOffsets::new();
         for table in &mut self.tables {
             table.finish_table();
             max_version = max_version.max(table.max_version);
+            rows += u64::from(table.row_count());
+            reclaimable += table.pack_mvcc_stats_builder.reclaimable;
             let table_size = table.compute_size();
             packs_total_size += table_size.packs_data_size;
             index_total_size += table_size.index_size;
@@ -212,6 +227,10 @@ impl ColumnarFileBuilder {
         self.biggest = biggest;
         add_property(&mut property_buf, PROP_KEY_SMALLEST, &self.smallest);
         add_property(&mut property_buf, PROP_KEY_BIGGEST, &self.biggest);
+        let mut counts = [0; 16];
+        counts[..8].copy_from_slice(&rows.to_le_bytes());
+        counts[8..].copy_from_slice(&reclaimable.to_le_bytes());
+        add_property(&mut property_buf, PROP_KEY_ROW_COUNTS, &counts);
         add_property(
             &mut property_buf,
             PROP_KEY_MAX_VERSION,
@@ -324,6 +343,7 @@ pub struct ColumnarTableBuilder {
 }
 
 struct PackMvccStatsBuilder {
+    reclaimable: u64,
     flags: Vec<u8>,
     current_flags: u8,
     last_handle: Vec<u8>,
@@ -333,6 +353,7 @@ struct PackMvccStatsBuilder {
 impl PackMvccStatsBuilder {
     fn new() -> Self {
         Self {
+            reclaimable: 0,
             flags: vec![],
             current_flags: 0,
             last_handle: vec![],
@@ -343,11 +364,16 @@ impl PackMvccStatsBuilder {
     fn append(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
         for row_idx in start_offset..end_offset {
             let handle = block.handles.get_not_null_value(row_idx);
-            if self.current_rows > 0 && self.last_handle == handle {
+            let same_handle = self.current_rows > 0 && self.last_handle == handle;
+            let is_delete = block.versions.is_null(row_idx);
+            if same_handle {
                 self.current_flags |= PACK_HAS_MULTI_VERSION;
             }
-            if block.versions.is_null(row_idx) {
+            if is_delete {
                 self.current_flags |= PACK_HAS_DELETE;
+            }
+            if same_handle || is_delete {
+                self.reclaimable += 1;
             }
             self.last_handle.clear();
             self.last_handle.extend_from_slice(handle);

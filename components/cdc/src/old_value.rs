@@ -185,7 +185,7 @@ pub fn get_old_value(
                             key,
                             start_ts.into_inner() - 1,
                             statistics,
-                        );
+                        )?;
                         Ok(value)
                     }
                     // Unspecified and SeekWrite should not be added into cache.
@@ -198,7 +198,7 @@ pub fn get_old_value(
 
     // Cannot get old value from cache, seek for it in engine.
     old_value_cache.miss_count += 1;
-    let value = get_value_from_kvengine(snapshot, key, query_ts.into_inner() - 1, statistics);
+    let value = get_value_from_kvengine(snapshot, key, query_ts.into_inner() - 1, statistics)?;
     if value.is_none() {
         old_value_cache.miss_none_count += 1;
     }
@@ -210,7 +210,7 @@ fn get_value_from_kvengine(
     key: Key,
     ts: u64,
     statistics: &mut Statistics,
-) -> Option<Value> {
+) -> Result<Option<Value>> {
     let start = Instant::now();
     tikv_util::defer!(
         CDC_OLD_VALUE_DURATION_HISTOGRAM
@@ -219,13 +219,21 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
-    let item = snapshot.get(WRITE_CF, &key.into_raw().unwrap(), ts);
+    // TODO: Before enabling CDC with IA, resolve cold old-value reads
+    // asynchronously while preserving per-region event order.
+    let item = snapshot
+        .get(
+            WRITE_CF,
+            &key.into_raw().map_err(tikv::storage::mvcc::Error::from)?,
+            ts,
+        )
+        .map_err(tikv::storage::mvcc::Error::from)?;
     let val = item.get_value();
-    if val.is_empty() {
+    Ok(if val.is_empty() {
         None
     } else {
         Some(val.to_vec())
-    }
+    })
 }
 
 #[cfg(test)]
@@ -242,7 +250,7 @@ mod tests {
         let raw_key = key.clone().into_raw().unwrap();
         let snapshot = kv_engine.get_shard(1).unwrap().new_snap_access();
 
-        let item = snapshot.get(WRITE_CF, &raw_key, ts - 1);
+        let item = snapshot.get(WRITE_CF, &raw_key, ts - 1).unwrap();
         match value {
             Some(v) => {
                 assert_eq!(&*v, item.get_value());
@@ -369,117 +377,6 @@ mod tests {
         must_pessimistic_prewrite_put(&mut engine, k, b"v5", k, 8, 10, DoPessimisticCheck);
         must_get_eq(&kv_engine, &key, 10, Some(b"v4".to_vec()));
         must_commit(&mut engine, k, 8, 11);
-    }
-
-    #[test]
-    #[ignore = "next gen does not support gc delete kv. old key can only be removed via compaction"]
-    fn test_old_value_reader_check_gc_fence() {
-        let mut engine = TestKvEngine::new().unwrap();
-        let kv_engine = engine.engine.clone();
-
-        // PUT,      Read
-        //  `--------------^
-        let k1 = api_v2_key(b"k1");
-        must_prewrite_put(&mut engine, &k1, b"v1", &k1, 10);
-        must_commit(&mut engine, &k1, 10, 20);
-        must_get_eq(&kv_engine, &Key::from_raw(&k1), 40, Some(b"v1".to_vec()));
-        must_cleanup_with_gc_fence(&mut engine, &k1, 20, 0, 50, true);
-        must_get_eq(&kv_engine, &Key::from_raw(&k1), 40, Some(b"v1".to_vec()));
-
-        // PUT,      Read
-        //  `---------^
-        let k2 = api_v2_key(b"k2");
-        must_prewrite_put(&mut engine, &k2, b"v2", &k2, 11);
-        must_commit(&mut engine, &k2, 11, 20);
-        must_cleanup_with_gc_fence(&mut engine, &k2, 20, 0, 40, true);
-
-        // PUT,      Read
-        //  `-----^
-        let k3 = api_v2_key(b"k3");
-        must_prewrite_put(&mut engine, &k3, b"v3", &k3, 12);
-        must_commit(&mut engine, &k3, 12, 20);
-        must_cleanup_with_gc_fence(&mut engine, &k3, 20, 0, 30, true);
-
-        // PUT,   PUT,       Read
-        //  `-----^ `----^
-        let k4 = api_v2_key(b"k4");
-        must_prewrite_put(&mut engine, &k4, b"v4", &k4, 13);
-        must_commit(&mut engine, &k4, 13, 14);
-        must_prewrite_put(&mut engine, &k4, b"v4x", &k4, 15);
-        must_commit(&mut engine, &k4, 15, 20);
-        must_cleanup_with_gc_fence(&mut engine, &k4, 14, 0, 20, false);
-        must_cleanup_with_gc_fence(&mut engine, &k4, 20, 0, 30, true);
-
-        // PUT,   DEL,       Read
-        //  `-----^ `----^
-        let k5 = api_v2_key(b"k5");
-        must_prewrite_put(&mut engine, &k5, b"v5", &k5, 13);
-        must_commit(&mut engine, &k5, 13, 14);
-        must_prewrite_delete(&mut engine, &k5, b"v5", 15);
-        must_commit(&mut engine, &k5, 15, 20);
-        must_cleanup_with_gc_fence(&mut engine, &k5, 14, 0, 20, false);
-        must_cleanup_with_gc_fence(&mut engine, &k5, 20, 0, 30, true);
-
-        // PUT, LOCK, LOCK,   Read
-        //  `------------------------^
-        let k6 = api_v2_key(b"k6");
-        must_prewrite_put(&mut engine, &k6, b"v6", &k6, 16);
-        must_commit(&mut engine, &k6, 16, 20);
-        must_prewrite_lock(&mut engine, &k6, &k6, 25);
-        must_commit(&mut engine, &k6, 25, 26);
-        must_prewrite_lock(&mut engine, &k6, &k6, 28);
-        must_commit(&mut engine, &k6, 28, 29);
-        must_cleanup_with_gc_fence(&mut engine, &k6, 20, 0, 50, true);
-
-        // PUT, LOCK,   LOCK,   Read
-        //  `---------^
-        let k7 = api_v2_key(b"k7");
-        must_prewrite_put(&mut engine, &k7, b"v7", &k7, 16);
-        must_commit(&mut engine, &k7, 16, 20);
-        must_prewrite_lock(&mut engine, &k7, &k7, 25);
-        must_commit(&mut engine, &k7, 25, 26);
-        // gc_fence should >= commit_ts + 2
-        must_cleanup_with_gc_fence(&mut engine, &k7, 20, 0, 28, true);
-        must_prewrite_lock(&mut engine, &k7, &k7, 29);
-        must_commit(&mut engine, &k7, 29, 30);
-
-        // PUT,  Read
-        //  * (GC fence ts is 0)
-        let k8 = api_v2_key(b"k8");
-        must_prewrite_put(&mut engine, &k8, b"v8", &k8, 17);
-        must_commit(&mut engine, &k8, 17, 30);
-        must_cleanup_with_gc_fence(&mut engine, &k8, 30, 0, 0, true);
-
-        // PUT, LOCK,     Read
-        // `-----------^
-        let k9 = api_v2_key(b"k9");
-        must_prewrite_put(&mut engine, &k9, b"v9", &k9, 18);
-        must_commit(&mut engine, &k9, 18, 20);
-        must_prewrite_lock(&mut engine, &k9, &k9, 25);
-        must_commit(&mut engine, &k9, 25, 26);
-        must_cleanup_with_gc_fence(&mut engine, &k9, 20, 0, 28, true);
-
-        let expected_results = vec![
-            (b"k1", Some(b"v1")),
-            (b"k2", None),
-            (b"k3", None),
-            (b"k4", None),
-            (b"k5", None),
-            (b"k6", Some(b"v6")),
-            (b"k7", None),
-            (b"k8", Some(b"v8")),
-            (b"k9", None),
-        ];
-
-        for (k, v) in expected_results {
-            let enc_key = api_v2_key(k);
-            must_get_eq(
-                &kv_engine,
-                &Key::from_raw(&enc_key),
-                40,
-                v.map(|v| v.to_vec()),
-            );
-        }
     }
 
     #[test]

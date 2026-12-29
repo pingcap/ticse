@@ -17,7 +17,7 @@ use std::{
     mem::size_of,
     ops::RangeInclusive,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant as StdInstant,
@@ -30,12 +30,20 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
-pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
+use metrics::YATP_POOL_KEYSPACE_LAST_ACTIVE_TS;
+pub use metrics::{
+    RpcTaskMetricType, YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics,
+};
 use parking_lot::{Mutex, RwLock};
 pub use poll_fairness::{KeyspaceFairnessLedger, KeyspaceFairnessRecorder, PollCharge};
-use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
+use prometheus::{
+    Counter, Histogram, HistogramVec, IntCounterVec, IntGauge, local::LocalHistogram,
+};
 use rand::prelude::*;
-pub use task_metrics::KeyspaceTaskObserver;
+pub use task_metrics::{
+    KeyspaceMetricsKeyResolver, KeyspaceTaskObserver, WeakKeyspaceMetricsHandle,
+    keyspace_metrics_key_resolver,
+};
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     ThreadPool,
@@ -51,11 +59,14 @@ pub use crate::yatp_pool::context::YatpDispatchContext;
 use crate::{
     fairness::{FairnessRecorder, GroupInnerQueue, MultiGroupFairQueue},
     thread_group::GroupProperties,
-    time::{Duration, Instant, LazyInstant},
+    time::{Duration, Instant, LazyInstant, get_time},
     yatp_pool::context::YatpDispatchPrepareContext,
 };
 
+#[cfg(not(test))]
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(crate) const TICK_INTERVAL: Duration = Duration::from_millis(400);
 /// Valid nonzero values of a keyspace fair queue's `max_active_keyspaces`.
 /// The lower bound leaves at least one shared lane. The upper bound keeps the
 /// promotion threshold of `1 / K` usage share high enough that active-set
@@ -1004,39 +1015,57 @@ impl From<KeyspaceGroupKey> for KeyspaceMetricsKey {
     }
 }
 
+type KeyspaceNameResolver = dyn Fn(u32) -> Option<Arc<String>> + Send + Sync;
+
 pub struct KeyspaceMetrics {
     /// Gauge tracking the current number of keyspace groups in the pool.
     fair_queue_keyspace_count_gauge: IntGauge,
+    /// Unix timestamp of the last completed maintenance pass for this pool.
+    last_maintain_ts: IntGauge,
     // keyspace metrics handles
     handles: RwLock<HashMap<KeyspaceMetricsKey, Arc<KeyspaceInnerMetricsHandle>>>,
     // per-slot locks serialize metric create/unregister for mapped keyspaces.
     slots: [Mutex<()>; KeyspaceMetrics::KEYSPACE_METRICS_SLOT_COUNT],
     // creates KeyspaceInnerMetrics for a `keyspace_id` label value
     create_keyspace_metrics: Box<dyn Fn(&str) -> KeyspaceInnerMetrics + Send + Sync>,
-    // unregisters KeyspaceInnerMetrics of a `keyspace_id` label value
-    unregister_keyspace_metrics: Box<dyn Fn(&str) + Send + Sync>,
-    /// Last second when inactive inner metrics cleanup was attempted.
-    last_inactive_metrics_cleanup_secs: AtomicU64,
+    // Unregisters a keyspace's series by ID and its recorded name, if any.
+    unregister_keyspace_metrics: Box<dyn Fn(&str, Option<&str>) + Send + Sync>,
+    keyspace_name_resolver: Box<KeyspaceNameResolver>,
+    /// Last second when keyspace metrics maintenance was attempted.
+    last_metrics_maintenance_secs: AtomicU64,
+    #[cfg(test)]
+    before_metrics_claim_hook:
+        Mutex<Option<Box<dyn FnOnce(KeyspaceMetricsKey, &Arc<KeyspaceInnerMetricsHandle>) + Send>>>,
 }
 
 impl KeyspaceMetrics {
     const KEYSPACE_METRICS_SLOT_COUNT: usize = 4096;
     const MAX_KEYSPACE_METRICS_INACTIVE_SECS: u64 = 600;
-    const KEYSPACE_METRICS_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+    const KEYSPACE_METRICS_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
+    /// Creates a metrics registry whose unregister callback receives the
+    /// keyspace ID label and the name used for its last-activity gauge, if any.
+    /// The resolver is called during maintenance for keyspaces without a name.
     pub fn new(
         fair_queue_keyspace_count_gauge: IntGauge,
+        last_maintain_ts: IntGauge,
         create_keyspace_metrics: impl Fn(&str) -> KeyspaceInnerMetrics + Send + Sync + 'static,
-        unregister_keyspace_metrics: impl Fn(&str) + Send + Sync + 'static,
+        unregister_keyspace_metrics: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+        keyspace_name_resolver: impl Fn(u32) -> Option<Arc<String>> + Send + Sync + 'static,
     ) -> Arc<Self> {
         fair_queue_keyspace_count_gauge.set(0);
+        last_maintain_ts.set(0);
         Arc::new(Self {
             fair_queue_keyspace_count_gauge,
+            last_maintain_ts,
             handles: RwLock::new(HashMap::new()),
             slots: array::from_fn(|_| Mutex::new(())),
             create_keyspace_metrics: Box::new(create_keyspace_metrics),
             unregister_keyspace_metrics: Box::new(unregister_keyspace_metrics),
-            last_inactive_metrics_cleanup_secs: AtomicU64::new(now_coarse_secs()),
+            keyspace_name_resolver: Box::new(keyspace_name_resolver),
+            last_metrics_maintenance_secs: AtomicU64::new(now_coarse_secs()),
+            #[cfg(test)]
+            before_metrics_claim_hook: Mutex::new(None),
         })
     }
 
@@ -1061,36 +1090,90 @@ impl KeyspaceMetrics {
             return metrics.clone();
         }
 
-        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(self.clone(), key));
+        let metrics = Arc::new(KeyspaceInnerMetricsHandle::new(self, key));
         metrics.renew_active();
         let mut guard = self.handles.write();
         guard.insert(key, metrics.clone());
         metrics
     }
 
-    pub fn clear_inactive_keyspace_metrics_if_needed(&self) -> usize {
+    /// Periodically removes inactive series, publishes last-activity
+    /// timestamps, and resolves names for keyspaces that still need a
+    /// last-activity gauge.
+    pub fn maintain_keyspace_metrics_if_needed(&self) {
         let now_secs = now_coarse_secs();
-        let last_cleanup_secs = self
-            .last_inactive_metrics_cleanup_secs
-            .load(Ordering::Relaxed);
-        if now_secs.saturating_sub(last_cleanup_secs)
-            < Self::KEYSPACE_METRICS_CLEANUP_INTERVAL.as_secs()
+        let last_maintenance_secs = self.last_metrics_maintenance_secs.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(last_maintenance_secs)
+            < Self::KEYSPACE_METRICS_MAINTENANCE_INTERVAL.as_secs()
         {
-            return 0;
+            return;
         }
         if self
-            .last_inactive_metrics_cleanup_secs
+            .last_metrics_maintenance_secs
             .compare_exchange(
-                last_cleanup_secs,
+                last_maintenance_secs,
                 now_secs,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             )
             .is_err()
         {
-            return 0;
+            return;
         }
-        self.clear_inactive_keyspace_metrics(now_secs, Self::MAX_KEYSPACE_METRICS_INACTIVE_SECS)
+        self.clear_inactive_keyspace_metrics(now_secs, Self::MAX_KEYSPACE_METRICS_INACTIVE_SECS);
+        self.refresh_keyspace_activity_gauges();
+        self.last_maintain_ts.set(get_time().sec);
+    }
+
+    fn refresh_keyspace_activity_gauges(&self) {
+        // Convert the existing monotonic activity times to Unix seconds once
+        // per pass without reading the wall clock on the task path.
+        let now_secs = now_coarse_secs();
+        let now_unix_secs = get_time().sec as u64;
+        let last_active_ts = |handle: &KeyspaceInnerMetricsHandle| {
+            now_unix_secs.saturating_sub(handle.secs_since_last_active(now_secs)) as i64
+        };
+        let unregistered = self
+            .handles
+            .read()
+            .iter()
+            .filter_map(|(key, handle)| {
+                if let Some(metric) = handle.metrics.last_active_ts.get() {
+                    metric.gauge.set(last_active_ts(handle));
+                    return None;
+                }
+                Some((*key, handle.clone()))
+            })
+            .collect::<Vec<_>>();
+
+        // Resolve names outside the registry lock. The strong handle keeps
+        // its series alive until registration completes.
+        for (key, handle) in unregistered {
+            let keyspace_name = match key {
+                KeyspaceMetricsKey::Keyspace(keyspace_id) => {
+                    (self.keyspace_name_resolver)(keyspace_id).filter(|name| !name.is_empty())
+                }
+                KeyspaceMetricsKey::Tail => Some(Arc::new(String::new())),
+            };
+
+            let Some(keyspace_name) = keyspace_name else {
+                continue;
+            };
+
+            let metrics = &handle.metrics;
+            metrics.last_active_ts.get_or_init(|| {
+                let gauge = YATP_POOL_KEYSPACE_LAST_ACTIVE_TS.with_label_values(&[
+                    &metrics.rpc_worker_codec.pool_name,
+                    &metrics.rpc_worker_codec.keyspace_label,
+                    keyspace_name.as_str(),
+                ]);
+                gauge.set(last_active_ts(&handle));
+                KeyspaceActivityMetric {
+                    keyspace_name,
+                    gauge,
+                }
+            });
+        }
     }
 
     fn clear_inactive_keyspace_metrics(&self, now_secs: u64, inactive_secs: u64) -> usize {
@@ -1112,29 +1195,67 @@ impl KeyspaceMetrics {
         let mut removed_keyspace_count = 0;
         for key in inactive_keys {
             let _slot_guard = self.lock_metrics_slot(key);
-            let removed = {
-                let mut metrics = self.handles.write();
-                let should_remove = match metrics.get(&key) {
-                    Some(metrics) => {
-                        Arc::strong_count(metrics) == 1
-                            && metrics.secs_since_last_active(now_secs) > inactive_secs
+            let Some(metrics) = self.handles.write().remove(&key) else {
+                continue;
+            };
+
+            #[cfg(test)]
+            self.run_before_metrics_claim_hook(key, &metrics);
+
+            // Claim the last strong reference atomically. Once `try_unwrap`
+            // succeeds, existing weak handles cannot recreate a strong handle
+            // for the removed metrics.
+            let (removed, keyspace_name) = match Arc::try_unwrap(metrics) {
+                Ok(metrics) => {
+                    // A task may have upgraded and dropped its weak handle
+                    // after the candidate scan. Recheck activity before
+                    // retiring the now-exclusive metrics handle.
+                    if metrics.secs_since_last_active(now_secs) > inactive_secs {
+                        let keyspace_name = metrics
+                            .metrics
+                            .last_active_ts
+                            .into_inner()
+                            .map(|metric| metric.keyspace_name);
+                        (true, keyspace_name)
+                    } else {
+                        self.handles.write().insert(key, Arc::new(metrics));
+                        (false, None)
                     }
-                    None => false,
-                };
-                if should_remove {
-                    metrics.remove(&key);
-                    true
-                } else {
-                    false
+                }
+                Err(metrics) => {
+                    self.handles.write().insert(key, metrics);
+                    (false, None)
                 }
             };
 
             if removed {
-                (self.unregister_keyspace_metrics)(&key.label());
+                (self.unregister_keyspace_metrics)(
+                    &key.label(),
+                    keyspace_name.as_ref().map(|name| name.as_str()),
+                );
                 removed_keyspace_count += 1;
             }
         }
         removed_keyspace_count
+    }
+
+    #[cfg(test)]
+    fn set_before_metrics_claim_hook(
+        &self,
+        hook: impl FnOnce(KeyspaceMetricsKey, &Arc<KeyspaceInnerMetricsHandle>) + Send + 'static,
+    ) {
+        *self.before_metrics_claim_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_metrics_claim_hook(
+        &self,
+        key: KeyspaceMetricsKey,
+        metrics: &Arc<KeyspaceInnerMetricsHandle>,
+    ) {
+        if let Some(hook) = self.before_metrics_claim_hook.lock().take() {
+            hook(key, metrics);
+        }
     }
 
     #[inline]
@@ -1153,7 +1274,36 @@ impl KeyspaceMetrics {
     }
 }
 
+/// Shared RPC codec metrics whose keyspace series are created on
+/// observation.
+pub struct RpcWorkerCodecMetrics {
+    /// Cached pool name used by all codec metric labels.
+    pub pool_name: String,
+    /// Cached keyspace label used by all codec metric labels.
+    pub keyspace_label: String,
+    /// Poll CPU histogram shared by stream and codec tasks.
+    pub poll_cpu_duration: HistogramVec,
+    /// Combined async wait for keyspace backlog and global execution permits,
+    /// in seconds. Excludes uncontended acquisitions and worker queueing.
+    pub heavy_codec_permit_wait_duration: HistogramVec,
+    /// Sum of keyspace codec backlogs observed at heavy-codec offload entry.
+    /// Each snapshot includes waiting acquisitions and live permits.
+    pub heavy_codec_backlog_at_entry: IntCounterVec,
+    /// Heavy-codec offload entries, including attempts later cancelled or
+    /// failing to spawn.
+    pub heavy_codec: IntCounterVec,
+    /// Actual bytes processed by offloaded codecs, labeled by codec type.
+    pub heavy_codec_bytes: HistogramVec,
+}
+
+struct KeyspaceActivityMetric {
+    keyspace_name: Arc<String>,
+    gauge: IntGauge,
+}
+
 pub struct KeyspaceInnerMetrics {
+    /// The last-activity gauge and its registered keyspace name, if available.
+    last_active_ts: OnceLock<KeyspaceActivityMetric>,
     /// The queue-length histogram.
     fair_queue_keyspace_queue_len: Histogram,
     /// The task-slice wait count histogram.
@@ -1168,11 +1318,17 @@ pub struct KeyspaceInnerMetrics {
     keyspace_task_wall_time_counter: Counter,
     /// Total time inside all polls of a completed task.
     keyspace_task_active_wall_duration: Histogram,
+    /// CPU time of each RPC receive task poll.
+    rpc_worker_stream_recv_poll_cpu_duration: Histogram,
+    /// CPU time of each RPC send task poll.
+    rpc_worker_stream_send_poll_cpu_duration: Histogram,
+    /// Metrics for offloaded RPC codecs.
+    rpc_worker_codec: RpcWorkerCodecMetrics,
 }
 
 impl KeyspaceInnerMetrics {
-    /// Creates the complete per-keyspace metric set. Metric enablement is
-    /// controlled by installing `KeyspaceMetrics` on the pool.
+    /// Creates the per-keyspace metric set and caches the two stream poll
+    /// histograms. Codec histograms are created on first observation.
     pub fn new(
         fair_queue_keyspace_queue_len: Histogram,
         fair_queue_keyspace_task_slice_waits: Histogram,
@@ -1181,8 +1337,13 @@ impl KeyspaceInnerMetrics {
         keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_wall_time_counter: Counter,
         keyspace_task_active_wall_duration: Histogram,
+        rpc_worker_codec: RpcWorkerCodecMetrics,
     ) -> Self {
+        let pool_name = rpc_worker_codec.pool_name.as_str();
+        let keyspace_label = rpc_worker_codec.keyspace_label.as_str();
+        let poll_cpu_duration = &rpc_worker_codec.poll_cpu_duration;
         Self {
+            last_active_ts: OnceLock::new(),
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
             keyspace_task_dispatch_wait_duration,
@@ -1190,6 +1351,17 @@ impl KeyspaceInnerMetrics {
             keyspace_task_slice_cpu_duration,
             keyspace_task_wall_time_counter,
             keyspace_task_active_wall_duration,
+            rpc_worker_stream_recv_poll_cpu_duration: poll_cpu_duration.with_label_values(&[
+                pool_name,
+                keyspace_label,
+                RpcTaskMetricType::StreamRecv.label(),
+            ]),
+            rpc_worker_stream_send_poll_cpu_duration: poll_cpu_duration.with_label_values(&[
+                pool_name,
+                keyspace_label,
+                RpcTaskMetricType::StreamSend.label(),
+            ]),
+            rpc_worker_codec,
         }
     }
 }
@@ -1201,11 +1373,10 @@ pub struct KeyspaceInnerMetricsHandle {
 }
 
 impl KeyspaceInnerMetricsHandle {
-    fn new(parent: Arc<KeyspaceMetrics>, key: KeyspaceMetricsKey) -> Self {
-        let metrics = (parent.create_keyspace_metrics)(&key.label());
+    fn new(parent: &KeyspaceMetrics, key: KeyspaceMetricsKey) -> Self {
         Self {
             last_active_seconds: AtomicU64::new(now_coarse_secs()),
-            metrics,
+            metrics: (parent.create_keyspace_metrics)(&key.label()),
         }
     }
 
@@ -1246,6 +1417,83 @@ impl KeyspaceInnerMetricsHandle {
         self.metrics
             .keyspace_task_slice_cpu_duration
             .observe(cpu_duration.as_secs_f64());
+    }
+
+    #[inline]
+    pub fn observe_rpc_worker_poll_cpu_duration(
+        &self,
+        task_type: RpcTaskMetricType,
+        cpu_duration: Duration,
+    ) {
+        self.renew_active();
+        let seconds = cpu_duration.as_secs_f64();
+        match task_type {
+            RpcTaskMetricType::StreamRecv => self
+                .metrics
+                .rpc_worker_stream_recv_poll_cpu_duration
+                .observe(seconds),
+            RpcTaskMetricType::StreamSend => self
+                .metrics
+                .rpc_worker_stream_send_poll_cpu_duration
+                .observe(seconds),
+            RpcTaskMetricType::ServerDecode
+            | RpcTaskMetricType::ServerEncode
+            | RpcTaskMetricType::RemoteCopDecode => {
+                let codec = &self.metrics.rpc_worker_codec;
+                codec
+                    .poll_cpu_duration
+                    .with_label_values(&[
+                        &codec.pool_name,
+                        &codec.keyspace_label,
+                        task_type.label(),
+                    ])
+                    .observe(seconds);
+            }
+        }
+    }
+
+    /// Records the combined async permit wait once before codec execution.
+    /// Uncontended acquisitions and worker queueing are excluded.
+    #[inline]
+    pub fn observe_rpc_worker_heavy_codec_permit_wait_duration(&self, wait: Duration) {
+        self.renew_active();
+        let codec = &self.metrics.rpc_worker_codec;
+        codec
+            .heavy_codec_permit_wait_duration
+            .with_label_values(&[&codec.pool_name, &codec.keyspace_label])
+            .observe(wait.as_secs_f64());
+    }
+
+    /// Records entry into heavy-codec offload admission and the keyspace
+    /// backlog observed at entry. The snapshot includes waiting
+    /// acquisitions and live permits, excluding this attempt. Record before
+    /// waiting; later cancellation or submission failure does not undo
+    /// either counter.
+    #[inline]
+    pub fn observe_rpc_worker_heavy_codec_entry(&self, backlog: usize) {
+        self.renew_active();
+        let codec = &self.metrics.rpc_worker_codec;
+        let labels = [codec.pool_name.as_str(), codec.keyspace_label.as_str()];
+        codec
+            .heavy_codec_backlog_at_entry
+            .with_label_values(&labels)
+            .inc_by(backlog as u64);
+        codec.heavy_codec.with_label_values(&labels).inc();
+    }
+
+    /// Records actual bytes processed by heavy-codec tasks.
+    /// Stream receive/send task types do not record codec-byte samples.
+    #[inline]
+    pub fn observe_rpc_worker_heavy_codec_bytes(&self, task_type: RpcTaskMetricType, bytes: usize) {
+        if !task_type.is_codec() {
+            return;
+        }
+        self.renew_active();
+        let codec = &self.metrics.rpc_worker_codec;
+        codec
+            .heavy_codec_bytes
+            .with_label_values(&[&codec.pool_name, &codec.keyspace_label, task_type.label()])
+            .observe(bytes as f64);
     }
 
     #[inline]
@@ -1484,6 +1732,15 @@ impl YatpKeyspaceFairQueue {
     /// to [`KeyspaceMetricsKey::Tail`].
     pub fn metrics_key(&self, keyspace_id: u32) -> KeyspaceMetricsKey {
         KeyspaceMetricsKey::from(self.route(keyspace_id))
+    }
+
+    /// Builds a resolver that shares only the classifier, without retaining the
+    /// task queue. Shared lanes resolve to [`KeyspaceMetricsKey::Tail`].
+    pub fn get_metrics_key_resolver(&self) -> KeyspaceMetricsKeyResolver {
+        let classifier = self.classifier.clone();
+        Arc::new(move |keyspace_id| {
+            KeyspaceMetricsKey::from(route_keyspace(classifier.as_deref(), keyspace_id))
+        })
     }
 
     #[inline]
@@ -1904,6 +2161,51 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
+        let rpc_worker_poll_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_rpc_worker_poll_cpu_duration_seconds",
+                "CPU time consumed by each RPC worker task poll",
+            ),
+            &["name", "keyspace_id", "type"],
+        )
+        .unwrap();
+        let heavy_codec_permit_wait_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_rpc_worker_heavy_codec_permit_wait_duration_seconds",
+                "Combined heavy codec async permit wait",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let heavy_codec_bytes = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_rpc_worker_heavy_codec_bytes",
+                "Actual heavy codec bytes",
+            ),
+            &["name", "keyspace_id", "type"],
+        )
+        .unwrap();
+        let remove_heavy_codec_permit_wait_duration = heavy_codec_permit_wait_duration.clone();
+        let heavy_codec_backlog_at_entry = IntCounterVec::new(
+            prometheus::Opts::new(
+                "test_rpc_worker_heavy_codec_backlog_at_entry_total",
+                "Sum of keyspace codec backlogs observed at heavy codec entry",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let remove_heavy_codec_backlog_at_entry = heavy_codec_backlog_at_entry.clone();
+        let heavy_codec = IntCounterVec::new(
+            prometheus::Opts::new(
+                "test_rpc_worker_heavy_codec_total",
+                "Heavy codec offload entries",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let remove_heavy_codec = heavy_codec.clone();
+        let remove_heavy_codec_bytes = heavy_codec_bytes.clone();
+        let remove_rpc_worker_poll_cpu_duration = rpc_worker_poll_cpu_duration.clone();
         let remove_task_active_wall_duration = task_active_wall_duration.clone();
         let remove_queue_length = queue_length.clone();
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
@@ -1913,6 +2215,11 @@ mod tests {
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
             group_count,
+            IntGauge::new(
+                "test_keyspace_last_maintain_ts",
+                "Last maintenance timestamp",
+            )
+            .unwrap(),
             move |keyspace_id: &str| {
                 if let Some(count) = &queue_length_resolve_count {
                     count.fetch_add(1, Ordering::Relaxed);
@@ -1925,9 +2232,18 @@ mod tests {
                     task_slice_cpu_duration.with_label_values(&[pool_name, keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, keyspace_id]),
                     task_active_wall_duration.with_label_values(&[pool_name, keyspace_id]),
+                    RpcWorkerCodecMetrics {
+                        pool_name: pool_name.to_owned(),
+                        keyspace_label: keyspace_id.to_owned(),
+                        poll_cpu_duration: rpc_worker_poll_cpu_duration.clone(),
+                        heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
+                        heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
+                        heavy_codec: heavy_codec.clone(),
+                        heavy_codec_bytes: heavy_codec_bytes.clone(),
+                    },
                 )
             },
-            move |keyspace_id: &str| {
+            move |keyspace_id: &str, _| {
                 if let Some(count) = &metrics_remove_count {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1939,8 +2255,102 @@ mod tests {
                 let _ = remove_task_slice_cpu_duration.remove_label_values(&labels);
                 let _ = remove_task_wall_time.remove_label_values(&labels);
                 let _ = remove_task_active_wall_duration.remove_label_values(&labels);
+                let _ = remove_heavy_codec_permit_wait_duration.remove_label_values(&labels);
+                let _ = remove_heavy_codec_backlog_at_entry.remove_label_values(&labels);
+                let _ = remove_heavy_codec.remove_label_values(&labels);
+                for task_type in RpcTaskMetricType::ALL {
+                    let labels = [pool_name, keyspace_id, task_type.label()];
+                    let _ = remove_rpc_worker_poll_cpu_duration.remove_label_values(&labels);
+                    if task_type.is_codec() {
+                        let _ = remove_heavy_codec_bytes.remove_label_values(&labels);
+                    }
+                }
             },
+            |_| None,
         )
+    }
+
+    struct CleanupMetricsFixture {
+        registry: Arc<KeyspaceMetrics>,
+        resolve_count: Arc<AtomicUsize>,
+        remove_count: Arc<AtomicUsize>,
+        task_slice_cpu_duration: HistogramVec,
+    }
+
+    fn new_cleanup_metrics_fixture(pool_name: &'static str) -> CleanupMetricsFixture {
+        let group_count = IntGauge::new(
+            format!("{pool_name}_group_count"),
+            "test keyspace metrics cleanup group count",
+        )
+        .unwrap();
+        let queue_length = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                format!("{pool_name}_queue_length"),
+                "test keyspace metrics cleanup queue length",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let queue_task_slice_waits = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                format!("{pool_name}_task_slice_waits"),
+                "test keyspace metrics cleanup task slice waits",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_dispatch_wait_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                format!("{pool_name}_dispatch_wait_duration_seconds"),
+                "test keyspace metrics cleanup dispatch wait duration",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_slice_schedule_interval = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                format!("{pool_name}_schedule_interval_seconds"),
+                "test keyspace metrics cleanup schedule interval",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_slice_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                format!("{pool_name}_cpu_duration_seconds"),
+                "test keyspace metrics cleanup task cpu duration",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_wall_time = prometheus::CounterVec::new(
+            prometheus::Opts::new(
+                format!("{pool_name}_wall_seconds_total"),
+                "test keyspace metrics cleanup task wall time",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let resolve_count = Arc::new(AtomicUsize::new(0));
+        let remove_count = Arc::new(AtomicUsize::new(0));
+        let registry = new_test_keyspace_metrics(
+            pool_name,
+            group_count,
+            queue_length,
+            queue_task_slice_waits,
+            task_dispatch_wait_duration,
+            task_slice_schedule_interval,
+            task_slice_cpu_duration.clone(),
+            task_wall_time,
+            Some(resolve_count.clone()),
+            Some(remove_count.clone()),
+        );
+        CleanupMetricsFixture {
+            registry,
+            resolve_count,
+            remove_count,
+            task_slice_cpu_duration,
+        }
     }
 
     fn assert_inner_queue_task_level(queue: &KeyspaceInnerQueue, expected_level: usize) {
@@ -2128,7 +2538,7 @@ mod tests {
             burn_thread_cpu(Duration::from_millis(1));
             let mut now = crate::time::LazyInstant::default();
             assert!(
-                crate::task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await,
+                crate::task_reschedule::reschedule_if_time_slice_exhausted_with_now(&mut now).await,
                 "the synthetic poll start should request wall rescheduling"
             );
             target_resumed.store(true, Ordering::SeqCst);
@@ -2733,42 +3143,152 @@ mod tests {
         let metrics =
             keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID));
         assert_eq!(metrics_resolve_count.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            keyspace_metrics.clear_inactive_keyspace_metrics_if_needed(),
-            0
-        );
+        keyspace_metrics.maintain_keyspace_metrics_if_needed();
+        assert_eq!(metrics_remove_count.load(Ordering::Relaxed), 0);
 
         set_mock_now_coarse_secs(
             KeyspaceMetrics::MAX_KEYSPACE_METRICS_INACTIVE_SECS
-                + KeyspaceMetrics::KEYSPACE_METRICS_CLEANUP_INTERVAL.as_secs()
+                + KeyspaceMetrics::KEYSPACE_METRICS_MAINTENANCE_INTERVAL.as_secs()
                 + 1,
         );
-        assert_eq!(
-            keyspace_metrics.clear_inactive_keyspace_metrics_if_needed(),
-            0
-        );
+        keyspace_metrics.maintain_keyspace_metrics_if_needed();
         assert_eq!(metrics_remove_count.load(Ordering::Relaxed), 0);
 
         drop(metrics);
-        assert_eq!(
-            keyspace_metrics.clear_inactive_keyspace_metrics_if_needed(),
-            0
-        );
+        keyspace_metrics.maintain_keyspace_metrics_if_needed();
+        assert_eq!(metrics_remove_count.load(Ordering::Relaxed), 0);
 
         set_mock_now_coarse_secs(
             KeyspaceMetrics::MAX_KEYSPACE_METRICS_INACTIVE_SECS
-                + KeyspaceMetrics::KEYSPACE_METRICS_CLEANUP_INTERVAL.as_secs() * 2
+                + KeyspaceMetrics::KEYSPACE_METRICS_MAINTENANCE_INTERVAL.as_secs() * 2
                 + 1,
         );
-        assert_eq!(
-            keyspace_metrics.clear_inactive_keyspace_metrics_if_needed(),
-            1
-        );
+        keyspace_metrics.maintain_keyspace_metrics_if_needed();
         assert_eq!(metrics_remove_count.load(Ordering::Relaxed), 1);
 
         let _metrics =
             keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID));
         assert_eq!(metrics_resolve_count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_cleanup_keeps_metrics_when_strong_reference_is_held() {
+        const POOL_NAME: &str = "test_cleanup_keeps_metrics_with_strong_reference";
+        const KEYSPACE_ID: u32 = 43;
+
+        let _mock_now = mock_now_coarse_secs(0);
+        let fixture = new_cleanup_metrics_fixture(POOL_NAME);
+        let key = KeyspaceMetricsKey::Keyspace(KEYSPACE_ID);
+        let metrics = fixture.registry.get_keyspace_metrics(key);
+        let weak = Arc::downgrade(&metrics);
+        drop(metrics);
+
+        let held: Arc<Mutex<Option<Arc<KeyspaceInnerMetricsHandle>>>> = Arc::new(Mutex::new(None));
+        let held_for_hook = held.clone();
+        fixture.registry.set_before_metrics_claim_hook(move |_, _| {
+            *held_for_hook.lock().unwrap() = Some(weak.upgrade().unwrap());
+        });
+
+        assert_eq!(
+            fixture.registry.clear_inactive_keyspace_metrics(700, 600),
+            0
+        );
+        let held = held.lock().unwrap().as_ref().unwrap().clone();
+        let restored = fixture.registry.handles.read().get(&key).cloned().unwrap();
+        assert!(Arc::ptr_eq(&restored, &held));
+        assert_eq!(fixture.resolve_count.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.remove_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_cleanup_restores_metrics_when_woken_before_claim() {
+        const POOL_NAME: &str = "test_cleanup_restores_woken_metrics";
+        const KEYSPACE_ID: u32 = 44;
+        const KEYSPACE_LABEL: &str = "44";
+        const NOW_SECS: u64 = 700;
+        const INACTIVE_SECS: u64 = 600;
+
+        let _mock_now = mock_now_coarse_secs(0);
+        let fixture = new_cleanup_metrics_fixture(POOL_NAME);
+        let key = KeyspaceMetricsKey::Keyspace(KEYSPACE_ID);
+        let mut lazy = WeakKeyspaceMetricsHandle::new(
+            fixture.registry.clone(),
+            KEYSPACE_ID,
+            keyspace_metrics_key_resolver(None),
+        );
+        let metrics = lazy.get();
+        let weak = Arc::downgrade(&metrics);
+        drop(metrics);
+
+        let weak_for_hook = weak.clone();
+        fixture.registry.set_before_metrics_claim_hook(move |_, _| {
+            // Simulate a task that upgrades, records activity, and drops its
+            // temporary strong handle before cleanup claims the map reference.
+            let temporary = weak_for_hook.upgrade().unwrap();
+            temporary.observe_task_slice_cpu_duration(Duration::from_micros(10));
+        });
+
+        set_mock_now_coarse_secs(NOW_SECS);
+        assert_eq!(
+            fixture
+                .registry
+                .clear_inactive_keyspace_metrics(NOW_SECS, INACTIVE_SECS),
+            0
+        );
+        assert_eq!(fixture.resolve_count.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.remove_count.load(Ordering::Relaxed), 0);
+        assert!(
+            weak.upgrade().is_none(),
+            "the claimed allocation must no longer accept weak upgrades"
+        );
+
+        let restored = fixture.registry.handles.read().get(&key).cloned().unwrap();
+        let cpu_duration = fixture
+            .task_slice_cpu_duration
+            .with_label_values(&[POOL_NAME, KEYSPACE_LABEL]);
+        assert_eq!(cpu_duration.get_sample_count(), 1);
+        restored.observe_task_slice_cpu_duration(Duration::from_micros(20));
+        assert_eq!(cpu_duration.get_sample_count(), 2);
+
+        assert!(Arc::ptr_eq(&lazy.get(), &restored));
+        assert_eq!(fixture.resolve_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_cleanup_claim_invalidates_weak_and_allows_recreation() {
+        const POOL_NAME: &str = "test_cleanup_claim_invalidates_weak";
+        const KEYSPACE_ID: u32 = 45;
+
+        let _mock_now = mock_now_coarse_secs(0);
+        let fixture = new_cleanup_metrics_fixture(POOL_NAME);
+        let key = KeyspaceMetricsKey::Keyspace(KEYSPACE_ID);
+        let mut lazy = WeakKeyspaceMetricsHandle::new(
+            fixture.registry.clone(),
+            KEYSPACE_ID,
+            keyspace_metrics_key_resolver(None),
+        );
+        let metrics = lazy.get();
+        let weak = Arc::downgrade(&metrics);
+        drop(metrics);
+
+        assert_eq!(
+            fixture.registry.clear_inactive_keyspace_metrics(700, 600),
+            1
+        );
+        assert_eq!(fixture.remove_count.load(Ordering::Relaxed), 1);
+        assert!(
+            weak.upgrade().is_none(),
+            "a successful claim must seal existing weak handles"
+        );
+        assert!(!fixture.registry.handles.read().contains_key(&key));
+
+        let recreated = lazy.get();
+        assert_eq!(fixture.resolve_count.load(Ordering::Relaxed), 2);
+        assert!(weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(
+            &fixture.registry.handles.read().get(&key).cloned().unwrap(),
+            &recreated
+        ));
     }
 
     #[test]
@@ -2860,7 +3380,9 @@ mod tests {
                 },
             );
             let mut observer = KeyspaceTaskObserver::new(
-                keyspace_metrics.get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)),
+                keyspace_metrics.clone(),
+                KEYSPACE_ID,
+                keyspace_metrics_key_resolver(None),
             );
             pool.spawn(TaskCell::new(
                 futures::future::poll_fn(move |_| {
@@ -3428,5 +3950,19 @@ mod tests {
         drop(pool);
         let histogram = metrics::YATP_POOL_SCHEDULE_WAIT_DURATION_VEC.with_label_values(&[name]);
         assert_eq!(histogram.get_sample_count() as u32, 6, "{:?}", histogram);
+    }
+
+    #[test]
+    fn test_rpc_task_metric_type_labels() {
+        assert_eq!(
+            RpcTaskMetricType::ALL.map(RpcTaskMetricType::label),
+            [
+                "stream_recv",
+                "stream_send",
+                "server_decode",
+                "server_encode",
+                "client_decode",
+            ]
+        );
     }
 }

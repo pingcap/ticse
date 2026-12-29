@@ -15,6 +15,7 @@ fn test_l0_builder_writes_and_reads_selected_cf_formats() {
             file_id,
             1024,
             1.into(),
+            NO_COMPRESSION,
             ChecksumType::Crc32c,
             None,
         );
@@ -61,13 +62,15 @@ fn test_l0_builder_writes_and_reads_selected_cf_formats() {
             let sst = table.get_cf(cf).as_ref().unwrap();
             assert_eq!(sst.data_block_format(), expected_format);
             let mut owner = Vec::new();
-            let value = sst.get(
-                InnerKey::from_inner_buf(key),
-                u64::MAX,
-                farmhash::fingerprint64(key),
-                &mut owner,
-                0,
-            );
+            let value = sst
+                .get(
+                    InnerKey::from_inner_buf(key),
+                    u64::MAX,
+                    farmhash::fingerprint64(key),
+                    &mut owner,
+                    0,
+                )
+                .unwrap();
             assert_eq!(value.get_value(), expected_value);
         }
     }

@@ -8,7 +8,7 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use http::{StatusCode, header::CONTENT_TYPE, request::Parts};
+use http::{StatusCode, request::Parts};
 use hyper::{Body, body::HttpBody};
 use kvengine::SnapAccess;
 use protobuf::Message;
@@ -21,8 +21,7 @@ use tikv::coprocessor::{
     remote_dispatcher::{decode_remote_analyze_batch, decode_remote_cop_request},
 };
 use tikv_util::{
-    deadline::Deadline, http::CONTENT_TYPE_PROTOBUF, http_response, info,
-    memory::MemoryLimiterGuard, time::Instant, warn,
+    deadline::Deadline, http_response, info, memory::MemoryLimiterGuard, time::Instant, warn,
 };
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
@@ -33,10 +32,11 @@ use crate::{
     metrics::*,
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     server::{
-        Context, DEFAULT_COP_TIMEOUT, get_cop_req_tag, get_dfs_remote_cache_addr,
-        is_strict_file_memory_quota_err,
+        Context, DEFAULT_COP_TIMEOUT, coprocessor_draining_response, get_cop_req_tag,
+        get_dfs_remote_cache_addr, is_strict_file_memory_quota_err, make_coprocessor_response,
+        memory_pressure_response, receive_body_while_accepting,
     },
-    worker_limiter::Permit,
+    worker_limiter::{AcceptedWork, Permit, PermitError},
 };
 
 /// One batch request body and the worker memory-limiter charge that covers
@@ -118,6 +118,16 @@ pub(crate) async fn handle_remote_coprocessor_batch(
     ctx: Arc<Context>,
     request: hyper::Request<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
+    // Reject new batches before reading their body, as the unary route does.
+    // No item has run, so the store's 503 retry repeats no work.
+    if ctx.memory_pressure() {
+        record_remote_cop_outcome(
+            RemoteCopRequestType::Unknown,
+            RemoteCopRequestOutcome::failure,
+        );
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
     // The store sends a fixed-length body that stays alive for the whole
     // batch. Charge it before reading, and reject chunked bodies rather than
     // buffering them without a bound.
@@ -140,9 +150,18 @@ pub(crate) async fn handle_remote_coprocessor_batch(
         );
     };
     let (parts, body) = request.into_parts();
+    let Some(bytes) =
+        receive_body_while_accepting(&ctx.lifecycle, hyper::body::to_bytes(body)).await
+    else {
+        return Ok(coprocessor_draining_response());
+    };
     let body = BoundedCoprocessorBatchBody {
-        bytes: hyper::body::to_bytes(body).await?,
+        bytes: bytes?,
         _guard: guard,
+    };
+    fail::fail_point!("worker_cop_before_http_admission");
+    let Some(work) = ctx.lifecycle.try_admit() else {
+        return Ok(coprocessor_draining_response());
     };
 
     // A plain JoinHandle detaches when this HTTP future is dropped. JoinSet
@@ -153,6 +172,7 @@ pub(crate) async fn handle_remote_coprocessor_batch(
             Arc::clone(&ctx),
             parts,
             body,
+            work,
         )),
         &ctx.thread_pool,
     );
@@ -457,17 +477,28 @@ async fn execute_remote_coprocessor_batch_item(
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(request.get_ranges().len() as f64);
     // The batch executor aborts this item at the batch deadline, so the
     // permit wait needs no timer of its own.
-    let permit = ctx
-        .coprocessor_limiter
-        .acquire_permit(keyspace_id)
-        .await
-        .ok_or_else(|| {
-            BatchHttpError::new(
+    let permit = match ctx.coprocessor_limiter.acquire_permit(keyspace_id).await {
+        Ok(permit) => permit,
+        Err(PermitError::Closed) => {
+            // Closing one item's wait must not turn normal termination into an
+            // infrastructure failure that aborts the batch's accepted items.
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.draining.inc();
+            return Ok(Err(tikv::coprocessor::Error::MaxPendingTasksExceeded));
+        }
+        Err(PermitError::QueueFull) => {
+            return Err(BatchHttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "coprocessor request wait queue is full",
             )
-            .with_reason(RemoteCopFailureType::queue_full)
-        })?;
+            .with_reason(RemoteCopFailureType::queue_full));
+        }
+    };
+    // Recheck after the permit wait, as the unary route does, and fail only
+    // this item, like a snapshot that the memory limiter rejects.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(Err(tikv::coprocessor::Error::MemoryQuotaExceeded));
+    }
     let admission = BatchItemAdmission::new(data, permit);
 
     let snap_start = Instant::now_coarse();
@@ -525,8 +556,9 @@ async fn execute_remote_coprocessor_batch_item(
             .inc();
         return Ok(Err(tikv::coprocessor::Error::DeadlineExceeded));
     };
-    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+    let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
+    fail::fail_point!("worker_cop_batch_before_execute");
     let output = parse_request_and_handle_remote_cop_for_batch(
         request,
         None,
@@ -572,6 +604,7 @@ fn make_remote_coprocessor_batch_item_future(
     deadline: Deadline,
     item_tracker: Arc<BatchTrackerGuard>,
     resource_tag: resource_metering::ResourceMeteringTag,
+    work: Arc<AcceptedWork>,
 ) -> impl Future<Output = Result<RemoteBatchItemOutput, BatchHttpError>> + Send + 'static {
     // `TrackedFuture::new` captures the thread-local token and reinstalls it
     // on every poll, so the token is set only around the construction; the
@@ -584,7 +617,10 @@ fn make_remote_coprocessor_batch_item_future(
     })
     .in_resource_metering_tag(resource_tag);
     clear_tls_tracker_token();
-    future
+    async move {
+        let _work = work;
+        future.await
+    }
 }
 
 fn remote_batch_response_data_bytes(response: &kvproto::coprocessor::Response) -> u64 {
@@ -600,7 +636,11 @@ async fn try_execute_remote_coprocessor_batch(
     ctx: Arc<Context>,
     parts: Parts,
     body: BoundedCoprocessorBatchBody,
+    work: AcceptedWork,
 ) -> Result<hyper::Response<hyper::Body>, BatchHttpError> {
+    // The coordinator owns merge/encoding after every item's slot is released.
+    // Items also retain ownership until cancellation has actually dropped them.
+    let work = Arc::new(work);
     let body = Arc::new(body);
     let decoded = decode_remote_analyze_batch(&body.bytes)
         .map_err(|error| BatchHttpError::new(StatusCode::BAD_REQUEST, format!("{error:?}")))?;
@@ -646,6 +686,7 @@ async fn try_execute_remote_coprocessor_batch(
         deadline,
         Arc::clone(&top_tracker),
         ctx.resource_tag_factory.new_tag(&top_context),
+        work.clone(),
     ));
     for (task_id, item) in prepared.children {
         let item_tracker = Arc::new(BatchTrackerGuard::new(&item.request, Some(task_id)));
@@ -658,6 +699,7 @@ async fn try_execute_remote_coprocessor_batch(
             deadline,
             item_tracker,
             resource_tag,
+            work.clone(),
         ));
     }
     // Items own their `Arc`s; dropping the coordinator's here lets the body
@@ -698,24 +740,22 @@ async fn try_execute_remote_coprocessor_batch(
     //
     // No deadline applies either: the deadline stops scans, and discarding their
     // finished results here would make the client repeat them.
+    let memory_limiter = ctx.memory_limiter.clone();
     set_tls_tracker_token(top_tracker.token());
     let finalize = TrackedFuture::new(async move {
         let _top_tracker = top_tracker;
+        fail::fail_point!("worker_cop_batch_before_finalize");
         let response = finalize_remote_cop_batch(top, children).await;
         let response_bytes = remote_batch_response_data_bytes(&response);
-        // No size cap is applied: the unary Analyze route has no response cap
-        // either, since `cop_max_resp_size` only bounds DAG handlers, and
-        // capping the combined response would reject work the store would then
-        // redo over V1.
-        let data = response.write_to_bytes().map_err(|error| {
+        let response = make_coprocessor_response(&response, &memory_limiter).map_err(|error| {
             BatchHttpError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:?}"))
                 .with_reason(RemoteCopFailureType::response_encode_error)
         })?;
-        Ok::<_, BatchHttpError>((response_bytes, data))
+        Ok::<_, BatchHttpError>((response_bytes, response))
     })
     .in_resource_metering_tag(ctx.resource_tag_factory.new_tag(&top_context));
     clear_tls_tracker_token();
-    let (response_bytes, data) = finalize.await?;
+    let (response_bytes, response) = finalize.await?;
     // One request duration per batch, covering the items, merge, and encode,
     // so the histogram keeps counting HTTP requests.
     let handle_duration = started_at.saturating_elapsed();
@@ -729,11 +769,7 @@ async fn try_execute_remote_coprocessor_batch(
     REMOTE_ANALYZE_REQ_COUNTER.inc();
     REMOTE_ANALYZE_RESP_SIZE.inc_by(response_bytes);
     request_outcome.succeed();
-    Ok(hyper::Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-        .body(Body::from(data))
-        .unwrap())
+    Ok(response)
 }
 
 #[cfg(test)]

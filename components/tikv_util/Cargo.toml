@@ -12,6 +12,7 @@ testexport = []
 
 [dependencies]
 arc-swap = { workspace = true }
+async-channel = { workspace = true }
 async-speed-limit = { workspace = true }
 backtrace = { workspace = true }
 byteorder = { workspace = true }
@@ -22,6 +23,7 @@ collections = { workspace = true }
 cpu-time = { workspace = true }
 crc32fast = { workspace = true }
 crossbeam = { workspace = true }
+dashmap = { workspace = true }
 derive_more = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
@@ -55,6 +57,7 @@ slog-envlogger = { workspace = true, optional = true }
 slog-global = { workspace = true }
 slog-json = { workspace = true }
 slog-term = { workspace = true }
+static_assertions = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tikv_alloc = { workspace = true }
@@ -79,11 +82,11 @@ panic_hook = { workspace = true }
 protobuf = { workspace = true }
 regex = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 utime = { workspace = true }
 
 [[bench]]
 name = "channel"
 path = "benches/channel/mod.rs"
-test = true
+test = false

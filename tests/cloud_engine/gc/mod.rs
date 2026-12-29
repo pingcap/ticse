@@ -8,10 +8,8 @@ use kvengine::{
     ShardStats, new_schema_filename, new_tmp_filename, new_vector_index_filename,
     table::{get_local_dir, sstable::new_filename},
 };
-use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::rlog::*;
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -148,7 +146,7 @@ fn test_raft_log_gc() {
         cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.hibernate_regions = false;
-        cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(2);
+        cfg.raft_store.max_peer_down_duration = ReadableDuration::hours(1);
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     });
     cluster.wait_region_replicated(&[], 3);
@@ -238,21 +236,7 @@ fn test_raft_log_gc() {
 
     // Trigger switching and flushing memtable.
     let flush_memtable = |cluster: &ServerCluster, node_ids: &[u16]| {
-        let mut client = cluster.new_client();
-        let region_id = client.get_region_id(&[]);
-        let ctx = client.new_rpc_ctx(region_id, b"").unwrap();
-        ctx.get_peer().get_store_id();
-        let mut req = RaftCmdRequest::default();
-        let mut header = RaftRequestHeader::default();
-        header.set_region_id(ctx.get_region_id());
-        header.set_peer(ctx.get_peer().clone());
-        header.set_region_epoch(ctx.get_region_epoch().clone());
-        header.set_term(6);
-        req.set_header(header);
-        let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_switch_mem_table(1);
-        req.set_custom_request(custom_builder.build());
-        cluster.send_raft_command(req);
+        cluster.flush_memtable(region_id).unwrap();
 
         let (flushed, curr_shard_stats) =
             wait_for_memtable_flush(cluster, node_ids, Duration::from_secs(6));
@@ -285,9 +269,20 @@ fn test_raft_log_gc() {
         curr_shard_stats
     );
 
-    // Stop one node, and leader shouldn't truncate logs immediately.
-    cluster.stop_node(node_ids[2]);
-    node_ids.pop();
+    // Keep the leader and stop a follower. Prevent marking it down until the
+    // retention assertion has run, regardless of how long flushing takes.
+    let leader = cluster.leader_of_region(region_id).unwrap();
+    let stopped_node = node_ids
+        .iter()
+        .copied()
+        .find(|&node| cluster.get_store_id(node) != leader.get_store_id())
+        .unwrap();
+    let stopped_engine = cluster.get_rfengine(stopped_node);
+    cluster.stop_node(stopped_node);
+    let stopped_last_index =
+        rfstore::store::load_last_raft_state(&stopped_engine, peer_ids[&stopped_node]).unwrap();
+    let stopped_last_index = stopped_last_index.get_last_index();
+    node_ids.retain(|&node| node != stopped_node);
     let mut client = cluster.new_client();
     for i in 1000..1010 {
         client.put_kv(i..i + 1, gen_key, gen_val);
@@ -306,7 +301,28 @@ fn test_raft_log_gc() {
         .get_rfengine(leader_peer_node)
         .get_peer_stats(leader_peer_id)
         .truncated_idx;
-    assert_eq!(leader_truncate_idx, curr_truncated_idxes[0]);
+    assert!(
+        leader_truncate_idx <= stopped_last_index,
+        "leader truncated {} past live follower's last index {}",
+        leader_truncate_idx,
+        stopped_last_index
+    );
+    // Now permit down-peer detection through the normal online configuration
+    // path, then verify that GC can pass the stopped follower's log boundary.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for &node in &node_ids {
+        let status_addr = cluster.status_addr(node);
+        runtime.block_on(async {
+            let req = hyper::Request::post(format!("http://{status_addr}/config"))
+                .body(hyper::Body::from(
+                    r#"{"raftstore.max-peer-down-duration":"0s"}"#,
+                ))
+                .unwrap();
+            let resp = hyper::Client::new().request(req).await.unwrap();
+            assert!(resp.status().is_success());
+            hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        });
+    }
     // Wait for marking down peer.
     must_wait(
         || {
@@ -314,7 +330,7 @@ fn test_raft_log_gc() {
                 .get_rfengine(leader_peer_node)
                 .get_peer_stats(leader_peer_id)
                 .truncated_idx;
-            leader_truncate_idx > curr_truncated_idxes[0]
+            leader_truncate_idx > stopped_last_index
         },
         10,
         || {
@@ -322,7 +338,7 @@ fn test_raft_log_gc() {
                 .get_rfengine(leader_peer_node)
                 .get_peer_stats(leader_peer_id)
                 .truncated_idx;
-            format!("{:?} {:?}", leader_truncate_idx, curr_truncated_idxes[0])
+            format!("{:?} {:?}", leader_truncate_idx, stopped_last_index)
         },
     );
     cluster.stop();

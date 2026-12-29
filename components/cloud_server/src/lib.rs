@@ -19,6 +19,7 @@ extern crate tikv_alloc;
 
 #[macro_use]
 pub mod setup;
+pub mod config_reload;
 mod node;
 pub use node::Node;
 mod raftkv;
@@ -26,6 +27,7 @@ pub mod server;
 pub mod service;
 pub mod signal_handler;
 pub use raftkv::*;
+mod ia_cache_ratio;
 mod io_capacity;
 pub use io_capacity::spawn as spawn_io_capacity_observer;
 mod memory;

@@ -670,6 +670,7 @@ fn test_executor_with_reschedule(
             is_key_only: false,
             accept_prefix_next_point: true,
             load_commit_ts: false,
+            skip_scan: None,
             reschedule,
         },
         None,
@@ -856,7 +857,7 @@ fn test_row_sampling_counts_scanned_rows_without_materializing_values() {
         column_count: Arc::new(Mutex::new(None)),
         view_reads: reads.clone(),
     });
-    executor.sample_rows(0.0);
+    executor.sample_rows(0.0).unwrap();
     let first = block_on(executor.next_batch(2));
     assert!(!first.is_drained.unwrap().stop());
     assert_eq!(first.physical_columns.rows_len(), 0);

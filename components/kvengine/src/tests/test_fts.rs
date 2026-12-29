@@ -29,7 +29,10 @@ use kvenginepb::fts::{
 };
 use rstest::rstest;
 use tidb_query_datatype::{FieldTypeTp, codec::table::encode_row_key};
-use tikv_util::{config::ReadableSize, time::Instant};
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    time::Instant,
+};
 use tipb::{Executor, KeyRange, TableScan};
 use txn_types::{ClusterGcStates, GcState};
 
@@ -44,12 +47,12 @@ use crate::{
     shard::{MajorCompactionType, ShardDataBuilder},
     table::{
         SnapVersion,
-        columnar::{ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
+        columnar::{Block, ColumnarFile, ColumnarLevels, ColumnarMetaCache, filter::TableScanCtx},
         file::{File, InMemFile},
         fts::{
             ColumnarToFtsL0Opts, EDedicatedFile, FtsCache, FtsDeltaCache, FtsDeltaKind, FtsLevels,
-            IntPk, OrderedPkIterator, PackedFile, PkReader, PkType, columnar_to_fts_l0, lp_key,
-            new_tracked_index_meta,
+            FtsPreparedDocCache, FtsPreparedDocCacheConfig, IntPk, OrderedPkIterator, PackedFile,
+            PkReader, PkType, columnar_to_fts_l0, lp_key, new_tracked_index_meta,
             test_util::{
                 SchemaBuilder, TestColumnarFileBuilder, TestDedicatedFileBuilder,
                 TestPackedFileBuilder, new_block, new_columnar, new_ded, new_packed,
@@ -1288,6 +1291,33 @@ fn test_fts_schema_drop_untracks_and_cleans_files() {
         "tracked index is still tracked until FtsDropIndex is applied"
     );
 
+    // An outstanding request can still resolve the old layout during cleanup.
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "apple".to_string(),
+        column_id: 2,
+        index_id,
+        ..Default::default()
+    });
+    let snap = SnapAccess::new(&shard).unwrap();
+    let output_schema = snap
+        .new_schema_from_columns(table_id, &schema_without_fts.columns)
+        .unwrap();
+    let error = match snap.new_fts_reader(
+        engine.fs.get_runtime().handle(),
+        table_id,
+        query.info(),
+        output_schema,
+        800,
+        None,
+        None,
+    ) {
+        Ok(_) => panic!("FTS reader was created for a dropped index"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains(&format!(
+        "index {index_id} is missing from table {table_id} schema"
+    )));
+
     shard.refresh_states();
     let priority = shard
         .get_compaction_priority()
@@ -2300,297 +2330,58 @@ fn test_fts_merge_keeps_source_unindexed_columnar_l0_pending() {
 }
 
 #[test]
-fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
+fn test_fts_reader_rejects_disabled_columnar_reads() {
     ::test_util::init_log_for_test();
 
-    let keyspace_id = KEYSPACE_ID;
     let table_id = 150;
     let index_id = 1;
     let text_col_id = 2;
-
     let (engine, apply_tx) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
             opts.read_columnar = false;
         });
-    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
-    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
-
-    // The tracked layout remains required even though columnar reads are disabled
-    // and execution must use the whole-table brute-force reader.
     let index_def = FullTextIndexDef {
         index_id,
         col_id: text_col_id,
         parser_type: "STANDARD_V1".to_string(),
         ..Default::default()
     };
-    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
         .column(text_col_id, FieldTypeTp::String)
-        .fts_index(index_def.clone())
+        .fts_index(index_def)
         .schema();
-    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
-
-    // Columnar L0 data (converted).
-    let col_file_id = id();
-    let col_file = put_columnar(
-        &engine,
-        new_columnar(col_file_id, 5).table::<IntPk>(&table_schema, |row| {
-            row(1, 10, false, |datum| {
-                datum(101);
-                datum("alpha from columnar");
-            });
-            row(2, 12, false, |datum| {
-                datum(202);
-                datum("alpha from columnar");
-            });
-            row(3, 11, false, |datum| {
-                datum(303);
-                datum("beta from columnar");
-            });
-        }),
-    );
-    let mut col_levels = ColumnarLevels::new();
-    col_levels.add_file(0, col_file);
-
-    // Memtable row data (unconverted).
-    let mem = new_write_batch()
-        .table::<IntPk>(&table_schema, |row| {
-            row.v2(4, 13, |datum| {
-                datum(404);
-                datum("alpha from memtable");
-            });
-        })
-        .finish_as_cf();
-
+    let schema_file_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let schema_file = put_schema_file(&engine, schema_file_id, &[&schema]);
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index(table_id, index_id);
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
-    builder.set_columnar_levels(col_levels);
     builder.set_columnar_table_ids(vec![table_id]);
-    builder.set_mem_tbls(vec![mem]);
-    builder.set_fts_levels(FtsLevels::default());
+    builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
-    let read_ts = 20;
-    let runtime = engine.fs.get_runtime().handle().clone();
-
-    // ========================
-    // WithScore (output schema excludes text column).
-    // ========================
-    let scored_query = make_scored_query(&PlainFtsQueryInfo {
+    let query = make_unscored_query(&PlainFtsQueryInfo {
         query: "alpha".to_string(),
-        top_k: 10,
         column_id: text_col_id,
         index_id,
         ..Default::default()
     });
-    let scored_schema_no_text = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
-        .fts_score_column(false)
-        .schema();
-    crate::table::fts::validate_schema(&scored_schema_no_text, &scored_query).unwrap();
+    let snap = SnapAccess::new(&shard).unwrap();
     let error = match snap.new_fts_reader(
-        &runtime,
+        engine.fs.get_runtime().handle(),
         table_id,
-        scored_query.info(),
-        scored_schema_no_text.clone(),
-        read_ts,
+        query.info(),
+        schema,
+        20,
         None,
         None,
     ) {
-        Ok(_) => panic!("legacy query unexpectedly executed without a tracked layout"),
+        Ok(_) => panic!("FTS reader was created with columnar reads disabled"),
         Err(error) => error,
     };
-    assert!(
-        error
-            .to_string()
-            .contains("unresolved tracked FTS layout for query")
-    );
-
-    let mut fts_levels = FtsLevels::default();
-    fts_levels.track_index_meta(
-        table_id,
-        index_id,
-        tracked_index_meta_from_index_def(
-            table_id,
-            &index_def,
-            FtsFieldLayout::FtsFieldLayoutLegacyBody,
-        ),
-    );
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_fts_levels(fts_levels);
-    shard.set_data(builder.build());
-    let snap = SnapAccess::new(&shard);
-
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            scored_query.info(),
-            scored_schema_no_text.clone(),
-            read_ts,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut out = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    out.sort();
-    let expected = new_block::<IntPk>(&scored_schema_no_text, |row| {
-        row(1, 10, false, |datum| {
-            datum(101);
-            datum(0.0);
-        });
-        row(2, 12, false, |datum| {
-            datum(202);
-            datum(0.0);
-        });
-        row(4, 13, false, |datum| {
-            datum(404);
-            datum(0.0);
-        });
-    });
-    assert!(out.cols_eq(&expected, true, &[1]));
-    let score_col = out.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
-    for row in 0..out.length() {
-        let score = f64::from_le_bytes(score_col.get_value(row).unwrap().try_into().unwrap());
-        assert!(score > 0.0, "scores must be positive for matched rows");
-    }
-
-    // ========================
-    // WithScore (output schema includes text column).
-    // ========================
-    let scored_schema_with_text = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
-        .column(text_col_id, FieldTypeTp::String)
-        .fts_score_column(false)
-        .schema();
-    crate::table::fts::validate_schema(&scored_schema_with_text, &scored_query).unwrap();
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            scored_query.info(),
-            scored_schema_with_text.clone(),
-            read_ts,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut out = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    out.sort();
-    let expected = new_block::<IntPk>(&scored_schema_with_text, |row| {
-        row(1, 10, false, |datum| {
-            datum(101);
-            datum("alpha from columnar");
-            datum(0.0);
-        });
-        row(2, 12, false, |datum| {
-            datum(202);
-            datum("alpha from columnar");
-            datum(0.0);
-        });
-        row(4, 13, false, |datum| {
-            datum(404);
-            datum("alpha from memtable");
-            datum(0.0);
-        });
-    });
-    assert!(out.cols_eq(&expected, true, &[1, text_col_id]));
-    let score_col = out.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
-    for row in 0..out.length() {
-        let score = f64::from_le_bytes(score_col.get_value(row).unwrap().try_into().unwrap());
-        assert!(score > 0.0, "scores must be positive for matched rows");
-    }
-
-    // ========================
-    // NoScore (output schema excludes both text and score).
-    // ========================
-    let noscore_query = make_unscored_query(&PlainFtsQueryInfo {
-        query: "alpha".to_string(),
-        top_k: 0,
-        column_id: text_col_id,
-        index_id,
-        ..Default::default()
-    });
-    let noscore_schema_no_text = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
-        .schema();
-    crate::table::fts::validate_schema(&noscore_schema_no_text, &noscore_query).unwrap();
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            noscore_query.info(),
-            noscore_schema_no_text.clone(),
-            read_ts,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut out = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    out.sort();
-    let expected = new_block::<IntPk>(&noscore_schema_no_text, |row| {
-        row(1, 10, false, |datum| {
-            datum(101);
-        });
-        row(2, 12, false, |datum| {
-            datum(202);
-        });
-        row(4, 13, false, |datum| {
-            datum(404);
-        });
-    });
-    assert!(out.eq(&expected));
-
-    // ========================
-    // NoScore (output schema includes text column).
-    // ========================
-    let noscore_schema_with_text = SchemaBuilder::<IntPk>::new(table_id)
-        .column(1, FieldTypeTp::LongLong)
-        .column(text_col_id, FieldTypeTp::String)
-        .schema();
-    crate::table::fts::validate_schema(&noscore_schema_with_text, &noscore_query).unwrap();
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            noscore_query.info(),
-            noscore_schema_with_text.clone(),
-            read_ts,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut out = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    out.sort();
-    let expected = new_block::<IntPk>(&noscore_schema_with_text, |row| {
-        row(1, 10, false, |datum| {
-            datum(101);
-            datum("alpha from columnar");
-        });
-        row(2, 12, false, |datum| {
-            datum(202);
-            datum("alpha from columnar");
-        });
-        row(4, 13, false, |datum| {
-            datum(404);
-            datum("alpha from memtable");
-        });
-    });
-    assert!(out.eq(&expected));
+    assert!(error.to_string().contains("columnar reads are disabled"));
 }
 
 fn exact_index_field(column_id: i64) -> FullTextIndexFieldDef {
@@ -2639,7 +2430,7 @@ fn match_expr_query_info(
 }
 
 #[test]
-fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
+fn test_fts_reader_matches_unindexed_exact_source_omitted_from_projection() {
     ::test_util::init_log_for_test();
 
     let table_id = 151;
@@ -2657,10 +2448,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         .fts_index(index_def.clone())
         .schema();
 
-    let (engine, apply_tx) =
-        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
-            opts.read_columnar = false;
-        });
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
@@ -2694,7 +2482,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_index(index_def.clone())
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
     // The coordinator validates and retains only the request-level info. It
     // does not resolve a physical query before constructing a table reader.
@@ -2723,7 +2511,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         None,
         None,
     ) {
-        Ok(_) => panic!("fallback match_expr unexpectedly resolved without tracked layout"),
+        Ok(_) => panic!("match expression unexpectedly resolved without tracked layout"),
         Err(error) => error,
     };
     assert!(
@@ -2746,7 +2534,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut reader = snap
         .new_fts_reader(
             &runtime,
@@ -2771,7 +2559,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
 }
 
 #[test]
-fn test_fts_reader_fallback_resolves_tracked_legacy_body_layout() {
+fn test_fts_reader_matches_unindexed_rows_with_legacy_body_layout() {
     ::test_util::init_log_for_test();
 
     let table_id = 153;
@@ -2790,10 +2578,7 @@ fn test_fts_reader_fallback_resolves_tracked_legacy_body_layout() {
         .fts_index(index_def.clone())
         .schema();
 
-    let (engine, apply_tx) =
-        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
-            opts.read_columnar = false;
-        });
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
@@ -2832,7 +2617,7 @@ fn test_fts_reader_fallback_resolves_tracked_legacy_body_layout() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_index(index_def)
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
     let mut reader = snap
         .new_fts_reader(
@@ -2958,7 +2743,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let read_ts = 20;
 
     // Multi-range scan: range 1 contains matched rows 1 & 2; range 2 contains
@@ -3277,7 +3062,7 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
         .build()
         .unwrap();
     let runtime_handle = runtime.handle().clone();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let score_from_independent_reader = |table_id| {
         let schema = output_schema(table_id);
         let mut reader = snap
@@ -3371,7 +3156,7 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
 }
 
 #[test]
-fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
+fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
     ::test_util::init_log_for_test();
 
     let keyspace_id = KEYSPACE_ID;
@@ -3379,16 +3164,11 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     let index_id = 1;
     let text_col_id = 2;
 
-    let (engine, apply_tx) =
-        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
-            opts.read_columnar = false;
-        });
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
 
-    // The tracked layout remains required even though columnar reads are disabled
-    // and execution must use the whole-table brute-force reader.
     let index_def = FullTextIndexDef {
         index_id,
         col_id: text_col_id,
@@ -3424,7 +3204,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
 
     // Keep an older version in an "old" memtable so tombstones are preserved and
@@ -3623,7 +3403,10 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
 #[rstest]
 #[case::delta_cache_off(false)]
 #[case::delta_cache_on(true)]
-fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_enabled: bool) {
+fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
+    #[case] delta_cache_enabled: bool,
+    #[values(false, true)] prepared_cache_enabled: bool,
+) {
     ::test_util::init_log_for_test();
 
     let keyspace_id = KEYSPACE_ID;
@@ -3789,7 +3572,17 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     } else {
         FtsDeltaCache::disabled()
     };
-    let snap = SnapAccess::new_with_fts_delta_cache(&shard, fts_delta_cache.clone());
+    let prepared_cache = if prepared_cache_enabled {
+        FtsPreparedDocCache::new(FtsPreparedDocCacheConfig {
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+            ..Default::default()
+        })
+        .unwrap()
+    } else {
+        FtsPreparedDocCache::disabled()
+    };
+    let snap =
+        SnapAccess::new_with_fts_caches(&shard, fts_delta_cache.clone(), prepared_cache.clone());
     let runtime = engine.fs.get_runtime().handle().clone();
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
@@ -3850,8 +3643,8 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
         .fts_score_column(false)
         .schema();
     crate::table::fts::validate_schema(&scored_schema, &scored_query).unwrap();
-    let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
-        let mut reader = snap
+    let read_scored = |snapshot: &SnapAccess, read_ts: u64| -> Block {
+        let mut reader = snapshot
             .new_fts_reader(
                 &runtime,
                 table_id,
@@ -3869,7 +3662,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     };
 
     // MVCC / visibility assertions for WithScore.
-    let mut scored_before = read_scored(read_ts_before);
+    let mut scored_before = read_scored(&snap, read_ts_before);
     scored_before.sort();
     let expected_before = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3910,7 +3703,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     });
     assert!(scored_before.cols_eq(&expected_before, true, &[1, text_col_id]));
 
-    let mut scored_after = read_scored(read_ts_after);
+    let mut scored_after = read_scored(&snap, read_ts_after);
     scored_after.sort();
     let expected_after = new_block::<IntPk>(&scored_schema, |row| {
         row(1001, 50, false, |datum| {
@@ -3946,6 +3739,62 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     for row in 0..scored_after.length() {
         let score = f64::from_le_bytes(score_col_after.get_value(row).unwrap().try_into().unwrap());
         assert!(score > 0.0, "scores must be positive for matched rows");
+    }
+
+    // Recreate the snapshot reader to prove reuse is not tied to QueryCore or
+    // SnapAccess addresses. Prepared rows must use the new reader's statistics.
+    if prepared_cache_enabled {
+        let before = prepared_cache.stats();
+        // Only visible NULL-score rows are prepared: two memtable versions,
+        // plus two immutable sources when their delta index is disabled.
+        assert_eq!(before.preparations, if delta_cache_enabled { 2 } else { 4 });
+        // A new unrelated write outside this read's bounds must not invalidate
+        // preparation for unchanged visible versions.
+        new_write_batch()
+            .table::<IntPk>(&table_schema, |row| {
+                row.v2(2000, 65, |datum| {
+                    datum(2000);
+                    datum("alpha unrelated write");
+                });
+            })
+            .apply_to_cf(&mem, Some(&snap));
+        let reconstructed = SnapAccess::new_with_fts_caches(
+            &shard,
+            fts_delta_cache.clone(),
+            prepared_cache.clone(),
+        );
+        let mut warm_before = read_scored(&reconstructed, read_ts_before);
+        warm_before.sort();
+        let mut warm_after = read_scored(&reconstructed, read_ts_after);
+        warm_after.sort();
+        assert!(warm_before.eq(&scored_before));
+        assert!(warm_after.eq(&scored_after));
+        // Query text changes must still reuse query-independent prepared data.
+        let mut missing = scored_query.info().clone();
+        missing.set_query_text("nonexistenttoken".to_string());
+        let mut missing_reader = reconstructed
+            .new_fts_reader(
+                &runtime,
+                table_id,
+                &missing,
+                scored_schema.clone(),
+                read_ts_after,
+                Some(start_bytes.clone()),
+                end_bytes.clone(),
+            )
+            .unwrap();
+        let missing_output = block_on(async {
+            missing_reader
+                .set_int_handle_range(start, end)
+                .await
+                .unwrap();
+            missing_reader.read_all().await
+        });
+        assert_eq!(missing_output.length(), 0);
+        drop(missing_reader);
+        let after = prepared_cache.stats();
+        assert_eq!(before.preparations, after.preparations);
+        assert!(after.hits > before.hits);
     }
 
     // ========================
@@ -4074,8 +3923,10 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(#[case] delta_cache_en
     }
 }
 
-#[test]
-fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
+#[rstest]
+fn test_fts_reader_multi_column_match_expr_conditional_fallback(
+    #[values(false, true)] prepared_cache_enabled: bool,
+) {
     ::test_util::init_log_for_test();
 
     fn standard_index_field(column_id: i64) -> FullTextIndexFieldDef {
@@ -4240,24 +4091,38 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_score_column(false)
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let prepared_cache = if prepared_cache_enabled {
+        FtsPreparedDocCache::new(FtsPreparedDocCacheConfig {
+            cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+            ..Default::default()
+        })
+        .unwrap()
+    } else {
+        FtsPreparedDocCache::disabled()
+    };
+    let snap =
+        SnapAccess::new_with_fts_caches(&shard, FtsDeltaCache::disabled(), prepared_cache.clone());
     let runtime = engine.fs.get_runtime().handle().clone();
-    let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            &info,
-            output_schema.clone(),
-            70,
-            None,
-            None,
-        )
-        .unwrap();
-    let mut output = block_on(async {
-        reader.set_unbounded_handle_range().await.unwrap();
-        reader.read_all().await
-    });
-    output.sort();
+    let read = |snapshot: &SnapAccess| {
+        let mut reader = snapshot
+            .new_fts_reader(
+                &runtime,
+                table_id,
+                &info,
+                output_schema.clone(),
+                70,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut output = block_on(async {
+            reader.set_unbounded_handle_range().await.unwrap();
+            reader.read_all().await
+        });
+        output.sort();
+        output
+    };
+    let output = read(&snap);
 
     let expected = new_block::<IntPk>(&output_schema, |row| {
         row(2, 50, false, |datum| {
@@ -4276,6 +4141,18 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback() {
     let fallback_score = f64::from_le_bytes(score_column.get_value(1).unwrap().try_into().unwrap());
     assert!(indexed_score > 0.0);
     assert_eq!(indexed_score, fallback_score);
+    if prepared_cache_enabled {
+        let before = prepared_cache.stats();
+        let next = SnapAccess::new_with_fts_caches(
+            &shard,
+            FtsDeltaCache::disabled(),
+            prepared_cache.clone(),
+        );
+        assert!(read(&next).eq(&output));
+        let after = prepared_cache.stats();
+        assert_eq!(after.preparations, before.preparations);
+        assert!(after.hits > before.hits);
+    }
 }
 
 #[test]

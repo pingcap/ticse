@@ -23,7 +23,7 @@ struct RocksEntriesIterator {
 }
 
 impl table::Iterator for RocksEntriesIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> table::Result<()> {
         let res = self.move_to_next_entry().and_then(|has_next| {
             if has_next {
                 self.fill_cur_entry()
@@ -32,21 +32,23 @@ impl table::Iterator for RocksEntriesIterator {
                 Ok(())
             }
         });
-        self.handle_result(res)
+        self.handle_result(res);
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> table::Result<bool> {
         unreachable!()
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> table::Result<()> {
         self.result = Ok(());
 
         let res = self.rewind_impl().and_then(|_| self.fill_cur_entry());
         self.handle_result(res);
+        Ok(())
     }
 
-    fn seek(&mut self, _key: InnerKey<'_>) {
+    fn seek(&mut self, _key: InnerKey<'_>) -> table::Result<()> {
         unreachable!()
     }
 
@@ -473,10 +475,10 @@ mod tests {
         entries.push(write_entry(b"b", write_type, short_value));
         let meta = new_sst(&importer, CF_WRITE, &entries);
         let mut iter = RocksEntriesIterator::new(importer, &new_request(vec![meta])).unwrap();
-        iter.rewind();
+        iter.rewind().unwrap();
         if after_valid_entry {
             assert!(iter.valid());
-            iter.next();
+            iter.next().unwrap();
         }
         assert!(!iter.valid());
         let err = iter.result.unwrap_err();
@@ -512,7 +514,7 @@ mod tests {
         }
         let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
         assert_eq!(iter.ingest_id().unwrap(), uuid);
-        iter.rewind();
+        iter.rewind().unwrap();
         assert!(iter.valid());
         assert_eq!(iter.cur_entry.as_ref().unwrap().key, b"key");
         let expected = if write_type == WriteType::Put {
@@ -524,7 +526,7 @@ mod tests {
             iter.cur_entry.as_ref().unwrap().val,
             encode_table_value(UserMeta::new(10, 20), expected)
         );
-        iter.next();
+        iter.next().unwrap();
         assert!(!iter.valid());
         iter.result.unwrap();
     }
@@ -554,7 +556,7 @@ mod tests {
             metas.push(new_sst(&importer, CF_DEFAULT, &entries));
         }
         let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
-        iter.rewind();
+        iter.rewind().unwrap();
         assert!(!iter.valid());
         let err = iter.result.unwrap_err();
         assert!(err.to_string().contains("default not found for key"));

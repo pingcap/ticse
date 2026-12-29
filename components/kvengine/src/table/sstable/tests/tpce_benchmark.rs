@@ -209,7 +209,7 @@ struct Measurement {
 }
 
 fn count_split_block_layouts(table: &SsTable) -> [usize; 4] {
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
     let mut counts = [0; 4];
     let mut block_buf = Vec::new();
     let mut decryption_buf = Vec::new();
@@ -279,7 +279,7 @@ fn measure(
     .unwrap();
 
     let mut iterator = table.new_iterator(false, false);
-    iterator.rewind();
+    iterator.rewind().unwrap();
     for (key, encoded) in rows {
         assert!(iterator.valid());
         assert_eq!(iterator.key(), InnerKey::from_inner_buf(key));
@@ -287,14 +287,14 @@ fn measure(
         let actual = iterator.value();
         assert_eq!(actual.version, expected.version);
         assert_eq!(actual.get_value(), expected.get_value());
-        iterator.next();
+        iterator.next().unwrap();
     }
     assert!(!iterator.valid());
 
     Measurement {
         whole_sst_bytes,
         data_bytes: table.footer().data_len(),
-        blocks: table.load_index(false).num_blocks(),
+        blocks: table.try_load_index(false).unwrap().num_blocks(),
         layouts: if format == BlockFormat::SplitColumnsBlock {
             count_split_block_layouts(&table)
         } else {
@@ -614,7 +614,7 @@ fn benchmark_format_costs(
         let layout = Layout {
             whole_sst_bytes,
             data_bytes: table.footer().data_len(),
-            blocks: table.load_index(false).num_blocks(),
+            blocks: table.try_load_index(false).unwrap().num_blocks(),
             modes: if format == BlockFormat::SplitColumnsBlock {
                 count_split_block_layouts(&table)
             } else {
@@ -626,7 +626,7 @@ fn benchmark_format_costs(
 
     fn assert_rows(table: &SsTable, rows: &[(Vec<u8>, Vec<u8>)]) {
         let mut iter = table.new_iterator(false, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         for (key, encoded) in rows {
             assert!(iter.valid());
             assert_eq!(iter.key(), InnerKey::from_inner_buf(key));
@@ -636,7 +636,7 @@ fn benchmark_format_costs(
             assert_eq!(actual.version, expected.version);
             assert_eq!(actual.user_meta(), expected.user_meta());
             assert_eq!(actual.get_value(), expected.get_value());
-            iter.next();
+            iter.next().unwrap();
         }
         assert!(!iter.valid());
     }
@@ -661,13 +661,13 @@ fn benchmark_format_costs(
 
     fn warm_quick_cache(table: &SsTable, rows: &[(Vec<u8>, Vec<u8>)], probes: &[(usize, u64)]) {
         let mut iter = table.new_iterator(false, true);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut count = 0;
         while iter.valid() {
             black_box(iter.key());
             black_box(iter.value().get_value());
             count += 1;
-            iter.next();
+            iter.next().unwrap();
         }
         assert_eq!(count, rows.len());
 
@@ -677,7 +677,7 @@ fn benchmark_format_costs(
         for &(index, key_hash) in probes {
             owner.clear();
             let key = InnerKey::from_inner_buf(&rows[index].0);
-            table.get(key, u64::MAX, key_hash, &mut owner, 1);
+            table.get(key, u64::MAX, key_hash, &mut owner, 1).unwrap();
             assert_eq!(owner.as_slice(), rows[index].1.as_slice());
         }
     }
@@ -688,13 +688,13 @@ fn benchmark_format_costs(
         let mut count = 0;
         for _ in 0..repetitions {
             let mut iter = table.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind().unwrap();
             while iter.valid() {
                 black_box(iter.key());
                 let value = iter.value();
                 black_box(value.get_value());
                 count += 1;
-                iter.next();
+                iter.next().unwrap();
             }
         }
         let wall = started.elapsed();
@@ -726,7 +726,7 @@ fn benchmark_format_costs(
         for &(index, key_hash) in probes {
             owner.clear();
             let key = InnerKey::from_inner_buf(&rows[index].0);
-            table.get(key, u64::MAX, key_hash, &mut owner, 1);
+            table.get(key, u64::MAX, key_hash, &mut owner, 1).unwrap();
             assert_eq!(owner.as_slice(), rows[index].1.as_slice());
         }
 
@@ -736,7 +736,7 @@ fn benchmark_format_costs(
                 owner.clear();
                 let key = InnerKey::from_inner_buf(&rows[index].0);
                 let started = Instant::now();
-                table.get(key, u64::MAX, key_hash, &mut owner, 1);
+                table.get(key, u64::MAX, key_hash, &mut owner, 1).unwrap();
                 samples.push(started.elapsed());
                 // Exact encoded Value validation is outside the timed region.
                 assert_eq!(owner.as_slice(), rows[index].1.as_slice());

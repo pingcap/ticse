@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc,
@@ -25,7 +26,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
         DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
-        DEFAULT_WRITE_CF_BLOCK_FORMAT,
+        DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO, DEFAULT_WRITE_CF_BLOCK_FORMAT,
     },
     ia::util::IaConfig,
     table::{
@@ -59,6 +60,9 @@ pub struct Options {
 
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
+    /// Enables local-first background compaction with the requested local
+    /// limit.
+    pub num_local_compactors: Option<NonZeroUsize>,
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
@@ -122,8 +126,10 @@ pub struct Options {
     /// File-level reclaimable-entries ratio that triggers a file-level GC
     /// compaction. f64 bits in an atomic so online config can update it.
     file_gc_compaction_ratio: AtomicU64,
+    file_gc_l1_input_reclaim_ratio: AtomicU64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
-    /// multiple of its own size. f64 bits in an atomic so online config can
+    /// multiple of its own size, unless a reclaimable L1 input qualifies by
+    /// entry count. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,
     /// Monotonic-ns time of the last online change to a file-GC knob the
@@ -153,6 +159,11 @@ pub struct Options {
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table.
     build_columnar: AtomicBool,
+    /// Enable reclaimable-ratio columnar L2 GC. Atomic so online config can
+    /// update it.
+    enable_columnar_gc: AtomicBool,
+    /// Export row-to-columnar sync bytes by keyspace in addition to the total.
+    pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index.
     build_fts_index: AtomicBool,
     /// Format for data blocks in newly written WRITE_CF SSTs.
@@ -180,6 +191,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
+            num_local_compactors: None,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),
@@ -206,6 +218,9 @@ impl Default for Options {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: AtomicU64::new(DEFAULT_FILE_GC_COMPACTION_RATIO.to_bits()),
+            file_gc_l1_input_reclaim_ratio: AtomicU64::new(
+                DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO.to_bits(),
+            ),
             file_gc_compaction_max_overlap_ratio: AtomicU64::new(
                 DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO.to_bits(),
             ),
@@ -223,6 +238,8 @@ impl Default for Options {
             ia: IaConfig::disabled(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
+            enable_columnar_gc: AtomicBool::new(false),
+            enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: AtomicBool::new(false),
             block_format: AtomicCell::new(DEFAULT_WRITE_CF_BLOCK_FORMAT),
             read_columnar: false,
@@ -241,6 +258,14 @@ impl Options {
 
     pub fn set_build_columnar(&self, switch: bool) -> bool /* previous */ {
         self.build_columnar.swap(switch, Ordering::Relaxed)
+    }
+
+    pub fn enable_columnar_gc(&self) -> bool {
+        self.enable_columnar_gc.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enable_columnar_gc(&self, enable: bool) {
+        self.enable_columnar_gc.store(enable, Ordering::Relaxed);
     }
 
     pub fn build_fts_index(&self) -> bool {
@@ -283,6 +308,15 @@ impl Options {
 
     pub fn set_file_gc_compaction_ratio(&self, ratio: f64) {
         self.file_gc_compaction_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn file_gc_l1_input_reclaim_ratio(&self) -> f64 {
+        f64::from_bits(self.file_gc_l1_input_reclaim_ratio.load(Ordering::Relaxed))
+    }
+
+    pub fn set_file_gc_l1_input_reclaim_ratio(&self, ratio: f64) {
+        self.file_gc_l1_input_reclaim_ratio
             .store(ratio.to_bits(), Ordering::Relaxed);
     }
 
@@ -432,6 +466,11 @@ pub trait MetaIterator {
 
 pub trait MetaChangeListener: DynClone + Sync + Send {
     fn on_change_set(&self, cs: kvenginepb::ChangeSet);
+
+    /// Raft listeners keep the task ID local through proposal completion.
+    fn on_columnar_gc(&self, cs: kvenginepb::ChangeSet, _task_id: u64) {
+        self.on_change_set(cs);
+    }
 }
 
 dyn_clone::clone_trait_object!(MetaChangeListener);

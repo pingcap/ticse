@@ -16,6 +16,7 @@ extern crate test;
 pub mod apply;
 pub mod codecutil;
 pub mod compaction;
+mod compactor;
 mod concat_iterator;
 pub mod config;
 pub mod config_manager;
@@ -24,6 +25,7 @@ pub use config::{
     Config as KvEngineConfig, MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
 };
+pub mod columnar_cancel;
 pub mod context;
 pub mod dfs;
 pub mod engine;

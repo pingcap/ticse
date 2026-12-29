@@ -18,6 +18,7 @@ use std::{
 
 use chrono::Local;
 use clap::ArgMatches;
+use cloud::{LocalDeviceRole, discover_local_device};
 use collections::HashMap;
 use health_controller::slow_score::NETWORK_TIMEOUT_THRESHOLD;
 use lazy_static::lazy_static;
@@ -26,7 +27,7 @@ use prometheus::{
 };
 use tikv::{
     config::{
-        MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
+        LogLevel, MEMORY_USAGE_THROTTLING_RATE, MetricConfig, TikvConfig, check_critical_config,
         persist_config,
     },
     server::metrics::ADVERTISE_ADDR_PROBE_FAILURE_COUNTER,
@@ -310,7 +311,7 @@ fn write_empty_metrics_for_metrics_checker() {
 /// part of compatibility checks. Registering from those normalized or persisted
 /// configs would let a secondary validation pass overwrite the live
 /// throttling threshold.
-fn configured_memory_usage_throttling_level(
+pub fn configured_memory_usage_throttling_level(
     configured_memory_usage_limit: Option<ReadableSize>,
 ) -> u64 {
     let total_mem_quota = configured_memory_usage_limit
@@ -320,89 +321,128 @@ fn configured_memory_usage_throttling_level(
     (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64
 }
 
-pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
-    if let Some(level) = matches.value_of("log-level") {
-        config.log.level = logger::get_level_by_string(level).unwrap().into();
-        config.log_level = slog::Level::Info.into();
-    }
+/// Owned, parsed startup arguments, including values defaulted by clap.
+/// Programmatic servers use `Default` rather than parsing process arguments.
+#[derive(Clone, Default)]
+pub struct CommandLineOverrides {
+    log_level: Option<LogLevel>,
+    log_file: Option<String>,
+    addr: Option<String>,
+    advertise_addr: Option<String>,
+    status_addr: Option<String>,
+    advertise_status_addr: Option<String>,
+    data_dir: Option<String>,
+    pd_endpoints: Option<Vec<String>>,
+    labels: Option<HashMap<String, String>>,
+    capacity: Option<ReadableSize>,
+    push_metrics_addr: Option<String>,
+    push_metrics_interval: Option<ReadableDuration>,
+}
 
-    if let Some(file) = matches.value_of("log-file") {
-        config.log.file.filename = file.to_owned();
-        config.log_file = "".to_owned();
-    }
-
-    if let Some(addr) = matches.value_of("addr") {
-        config.server.addr = addr.to_owned();
-    }
-
-    if let Some(advertise_addr) = matches.value_of("advertise-addr") {
-        config.server.advertise_addr = advertise_addr.to_owned();
-    }
-
-    if let Some(status_addr) = matches.value_of("status-addr") {
-        config.server.status_addr = status_addr.to_owned();
-    }
-
-    if let Some(advertise_status_addr) = matches.value_of("advertise-status-addr") {
-        config.server.advertise_status_addr = advertise_status_addr.to_owned();
-    }
-
-    if let Some(data_dir) = matches.value_of("data-dir") {
-        config.storage.data_dir = data_dir.to_owned();
-    }
-
-    if let Some(endpoints) = matches.values_of("pd-endpoints") {
-        config.pd.endpoints = endpoints.map(ToOwned::to_owned).collect();
-    }
-
-    if let Some(labels_vec) = matches.values_of("labels") {
-        let mut labels = HashMap::default();
-        for label in labels_vec {
-            let mut parts = label.split('=');
-            let key = parts.next().unwrap().to_owned();
-            let value = match parts.next() {
-                None => fatal!("invalid label: {}", label),
-                Some(v) => v.to_owned(),
-            };
-            if parts.next().is_some() {
-                fatal!("invalid label: {}", label);
+impl CommandLineOverrides {
+    /// Captures the existing parser's precedence and fatal argument errors
+    /// once.
+    pub fn from_matches(matches: &ArgMatches<'_>) -> Self {
+        let labels = matches.values_of("labels").map(|labels_vec| {
+            let mut labels = HashMap::default();
+            for label in labels_vec {
+                let mut parts = label.split('=');
+                let key = parts.next().unwrap().to_owned();
+                let value = match parts.next() {
+                    None => fatal!("invalid label: {}", label),
+                    Some(v) => v.to_owned(),
+                };
+                if parts.next().is_some() {
+                    fatal!("invalid label: {}", label);
+                }
+                labels.insert(key, value);
             }
-            labels.insert(key, value);
-        }
-        config.server.labels = labels;
-    }
-
-    if let Some(capacity_str) = matches.value_of("capacity") {
-        let capacity = capacity_str.parse().unwrap_or_else(|e| {
-            fatal!("invalid capacity: {}", e);
+            labels
         });
-        config.raft_store.capacity = capacity;
-    }
-
-    if matches.value_of("metrics-addr").is_some() {
-        warn!("metrics push is not supported any more.");
-    }
-
-    if let Some(addr) = matches.value_of("push-metrics-addr") {
-        config.server.push_metrics_addr = addr.to_owned();
-    }
-
-    if let Some(interval) = matches.value_of("push-metrics-interval") {
-        let push_metrics_interval =
+        let capacity = matches.value_of("capacity").map(|capacity| {
+            capacity
+                .parse()
+                .unwrap_or_else(|e| fatal!("invalid capacity: {}", e))
+        });
+        if matches.value_of("metrics-addr").is_some() {
+            warn!("metrics push is not supported any more.");
+        }
+        let push_metrics_interval = matches.value_of("push-metrics-interval").map(|interval| {
             ReadableDuration::secs(interval.parse().unwrap_or_else(|e: ParseIntError| {
                 fatal!("invalid push-metrics-interval: {}", e);
-            }));
-        config.server.push_metrics_interval = push_metrics_interval;
+            }))
+        });
+        Self {
+            log_level: matches
+                .value_of("log-level")
+                .map(|level| logger::get_level_by_string(level).unwrap().into()),
+            log_file: matches.value_of("log-file").map(ToOwned::to_owned),
+            addr: matches.value_of("addr").map(ToOwned::to_owned),
+            advertise_addr: matches.value_of("advertise-addr").map(ToOwned::to_owned),
+            status_addr: matches.value_of("status-addr").map(ToOwned::to_owned),
+            advertise_status_addr: matches
+                .value_of("advertise-status-addr")
+                .map(ToOwned::to_owned),
+            data_dir: matches.value_of("data-dir").map(ToOwned::to_owned),
+            pd_endpoints: matches
+                .values_of("pd-endpoints")
+                .map(|values| values.map(ToOwned::to_owned).collect()),
+            labels,
+            capacity,
+            push_metrics_addr: matches.value_of("push-metrics-addr").map(ToOwned::to_owned),
+            push_metrics_interval,
+        }
     }
+
+    /// Applies the captured arguments without reparsing or startup side
+    /// effects.
+    pub fn apply(&self, config: &mut TikvConfig) {
+        if let Some(level) = self.log_level {
+            config.log.level = level;
+            config.log_level = slog::Level::Info.into();
+        }
+        if let Some(file) = &self.log_file {
+            config.log.file.filename.clone_from(file);
+            config.log_file.clear();
+        }
+        macro_rules! assign {
+            ($($source:ident => $target:expr),* $(,)?) => {
+                $(if let Some(value) = &self.$source { $target = value.clone(); })*
+            };
+        }
+        assign!(
+            addr => config.server.addr,
+            advertise_addr => config.server.advertise_addr,
+            status_addr => config.server.status_addr,
+            advertise_status_addr => config.server.advertise_status_addr,
+            data_dir => config.storage.data_dir,
+            pd_endpoints => config.pd.endpoints,
+            labels => config.server.labels,
+            push_metrics_addr => config.server.push_metrics_addr,
+        );
+        if let Some(capacity) = self.capacity {
+            config.raft_store.capacity = capacity;
+        }
+        if let Some(interval) = self.push_metrics_interval {
+            config.server.push_metrics_interval = interval;
+        }
+    }
+}
+
+pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatches<'_>) {
+    CommandLineOverrides::from_matches(matches).apply(config);
+}
+
+/// Whether startup should enforce Kubernetes disk checks.
+pub fn is_kubernetes_environment() -> bool {
+    std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
 }
 
 pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     // Preserve whether the operator explicitly configured `memory_usage_limit`
     // before validation materializes derived defaults.
     let configured_memory_usage_limit = config.memory_usage_limit;
-    config.compatible_adjust();
-    config.adjust_cpu_limited_worker_counts();
-    if let Err(e) = config.validate() {
+    if let Err(e) = normalize_and_validate_config(config) {
         fatal!("invalid configuration: {}", e);
     }
     // Initialize the global throttling level exactly once for the live server
@@ -415,12 +455,76 @@ pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
     if let Err(e) = check_critical_config(config) {
         fatal!("critical config check failed: {}", e);
     }
+    // Don't persist an immutable layout if the pod's volumes are misconfigured.
+    if !config.kvengine.extra_dirs.is_empty() && is_kubernetes_environment() {
+        if let Err(e) = check_extra_dir_volumes(config) {
+            fatal!("invalid kvengine.extra-dirs: {}", e);
+        }
+    }
+    config.server.record_compression_metrics();
 
     if persist {
         if let Err(e) = persist_config(config) {
             fatal!("persist critical config failed: {}", e);
         }
     }
+}
+
+// The engine may create a subdirectory under a mounted volume on first startup.
+// Inspect the nearest existing ancestor so --config-check stays read-only.
+fn directory_device(path: &Path) -> io::Result<u64> {
+    let absolute = std::path::absolute(path)?;
+    // Strip trailing separators so symlink_metadata sees the link itself.
+    for ancestor in absolute.components().as_path().ancestors() {
+        // Only ordinary missing children inherit the parent's device. Creating
+        // them can change where an unresolved '..' or dangling symlink leads.
+        let meta = match ancestor.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => ancestor.metadata()?,
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !ancestor.ends_with("..") => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        // Resolve partitions to the same disk as the I/O capacity observer.
+        return Ok(discover_local_device(ancestor, LocalDeviceRole::Data)?.disk_dev);
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+fn check_extra_dir_volumes(config: &TikvConfig) -> Result<(), String> {
+    let device = |path: &Path| {
+        directory_device(path).map_err(|err| format!("cannot inspect {}: {err}", path.display()))
+    };
+    // A missing mount may leave a directory on the container root filesystem.
+    let mut volumes = HashMap::default();
+    let db = crate::TikvServer::kv_engine_path(config);
+    for path in [
+        Path::new("/"),
+        db.as_path(),
+        Path::new(&config.storage.data_dir),
+    ] {
+        volumes.insert(device(path)?, path);
+    }
+    for dir in &config.kvengine.extra_dirs {
+        let path = Path::new(dir);
+        if let Some(previous) = volumes.insert(device(path)?, path) {
+            return Err(format!("{dir} shares a volume with {}", previous.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves compatibility and resource-dependent defaults without
+/// initialization, persistence, global metric writes, or fatal startup error
+/// handling.
+pub fn normalize_and_validate_config(
+    config: &mut TikvConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    config.compatible_adjust();
+    config.adjust_cpu_limited_worker_counts();
+    config.validate()
 }
 
 #[derive(Debug, PartialEq)]
@@ -576,6 +680,208 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_extra_dirs_only_inherit_device_for_missing_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let missing = base.join("missing");
+        let device = directory_device(base).unwrap();
+        assert_eq!(directory_device(&missing.join("cache")).unwrap(), device);
+
+        std::os::unix::fs::symlink("/dev", base.join("alias")).unwrap();
+        directory_device(&missing.join("../alias")).unwrap_err();
+        std::os::unix::fs::symlink(&missing, base.join("dangling")).unwrap();
+        for path in ["dangling", "dangling/", "dangling/cache"] {
+            directory_device(&base.join(path)).unwrap_err();
+        }
+        assert!(!missing.exists());
+
+        // Once the paths resolve, use the actual target device.
+        std::fs::create_dir(&missing).unwrap();
+        assert_eq!(
+            directory_device(&missing.join("../alias")).unwrap(),
+            directory_device(Path::new("/dev")).unwrap()
+        );
+        assert_eq!(
+            directory_device(&base.join("dangling/cache")).unwrap(),
+            device
+        );
+    }
+
+    #[test]
+    fn test_extra_dirs_require_distinct_kubernetes_volumes() {
+        let (mut cfg, data_dir) = TikvConfig::with_tmp().unwrap();
+        let extra = data_dir.path().join("extra");
+        cfg.kvengine.extra_dirs = vec![extra.display().to_string()];
+        assert!(
+            check_extra_dir_volumes(&cfg)
+                .unwrap_err()
+                .contains(&cfg.storage.data_dir)
+        );
+        assert!(!extra.exists());
+
+        // /dev is a separate filesystem on Linux and macOS. Use a symlink to
+        // simulate two different paths backed by the same volume.
+        std::os::unix::fs::symlink("/dev", &extra).unwrap();
+        check_extra_dir_volumes(&cfg).unwrap();
+        cfg.kvengine.extra_dirs.push("/dev".into());
+        let err = check_extra_dir_volumes(&cfg).unwrap_err();
+        assert!(err.contains("/dev") && err.contains(&cfg.kvengine.extra_dirs[0]));
+
+        cfg.kvengine.extra_dirs = vec!["/".into()];
+        check_extra_dir_volumes(&cfg).unwrap_err();
+        let file = data_dir.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        cfg.kvengine.extra_dirs = vec![file.display().to_string()];
+        assert!(
+            check_extra_dir_volumes(&cfg)
+                .unwrap_err()
+                .contains("cannot inspect")
+        );
+    }
+
+    #[test]
+    fn test_owned_cli_overrides_preserve_precedence_and_defaulted_flags() {
+        let mut app = clap::App::new("test");
+        for name in [
+            "log-level",
+            "log-file",
+            "addr",
+            "advertise-addr",
+            "status-addr",
+            "advertise-status-addr",
+            "data-dir",
+            "pd-endpoints",
+            "labels",
+            "capacity",
+            "metrics-addr",
+            "push-metrics-addr",
+        ] {
+            app = app.arg(clap::Arg::with_name(name).long(name).takes_value(true));
+        }
+        let matches = app
+            .arg(
+                clap::Arg::with_name("push-metrics-interval")
+                    .long("push-metrics-interval")
+                    .default_value("30"),
+            )
+            .get_matches_from(vec![
+                "test",
+                "--log-level",
+                "debug",
+                "--log-file",
+                "cli.log",
+                "--addr",
+                "127.0.0.1:20260",
+                "--labels",
+                "zone=test",
+                "--capacity",
+                "1GB",
+            ]);
+        let overrides = CommandLineOverrides::from_matches(&matches);
+        let text = "log-level = 'error'\nlog-file = 'legacy.log'\n[log]\nlevel = 'warn'\n[log.file]\nfilename = 'new.log'\n[server]\npush-metrics-interval = '60s'\n";
+        let mut config = TikvConfig::from_toml_str(text, Path::new("file.toml"), None).unwrap();
+        let mut wrapped = config.clone();
+        overwrite_config_with_cmd_args(&mut wrapped, &matches);
+        drop(matches);
+        overrides.apply(&mut config);
+        assert_eq!(wrapped, config);
+        config.logger_compatible_adjust();
+        assert_eq!(config.log.level, slog::Level::Debug.into());
+        assert_eq!(config.log.file.filename, "cli.log");
+        assert_eq!(config.server.addr, "127.0.0.1:20260");
+        assert_eq!(config.server.labels.get("zone").unwrap(), "test");
+        assert_eq!(config.raft_store.capacity, ReadableSize::gb(1));
+        assert_eq!(
+            config.server.push_metrics_interval,
+            ReadableDuration::secs(30)
+        );
+        let mut programmatic = TikvConfig::default();
+        programmatic.server.push_metrics_interval = ReadableDuration::secs(60);
+        CommandLineOverrides::default().apply(&mut programmatic);
+        assert_eq!(
+            programmatic.server.push_metrics_interval,
+            ReadableDuration::secs(60)
+        );
+    }
+
+    #[test]
+    fn test_shared_normalization_does_not_register_memory_threshold() {
+        let _guard = MEMORY_USAGE_THROTTLING_LEVEL_GUARD.lock().unwrap();
+        let before = memory_usage_throttling_level();
+        let (mut config, dir) = TikvConfig::with_tmp().unwrap();
+        config.storage.data_dir = dir.path().join("not-created").display().to_string();
+        normalize_and_validate_config(&mut config).unwrap();
+        assert_eq!(memory_usage_throttling_level(), before);
+        assert!(!dir.path().join("not-created").exists());
+        assert!(!dir.path().join("last_tikv.toml").exists());
+    }
+
+    #[test]
+    fn test_startup_publishes_only_current_compression_metrics() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "setup::tests::test_startup_compression_metrics_child",
+                "--nocapture",
+            ])
+            .env("CSE_STARTUP_COMPRESSION_METRICS_TEST", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn test_startup_compression_metrics_child() {
+        use tikv::server::{
+            config::GrpcCompressionType,
+            metrics::{GRPC_COMPRESSION_TYPE_FOR_MSG, GRPC_COMPRESSION_TYPE_FOR_RAFT},
+        };
+
+        if std::env::var_os("CSE_STARTUP_COMPRESSION_METRICS_TEST").is_none() {
+            return;
+        }
+
+        // Isolate process-wide gauges from concurrent startup tests.
+        GRPC_COMPRESSION_TYPE_FOR_MSG.set(123);
+        GRPC_COMPRESSION_TYPE_FOR_RAFT.set(124);
+        let (mut previous, _dir) = TikvConfig::with_tmp().unwrap();
+        previous.server.grpc_compression_type = GrpcCompressionType::Deflate;
+        previous.server.raft_client_grpc_compression_type = GrpcCompressionType::Gzip;
+        normalize_and_validate_config(&mut previous).unwrap();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), 123);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), 124);
+        persist_config(&previous).unwrap();
+
+        // A failure after server validation must not publish candidate settings.
+        let mut invalid = previous.clone();
+        invalid.memory_usage_limit = Some(ReadableSize(u64::MAX));
+        invalid.validate().unwrap_err();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), 123);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), 124);
+
+        // Startup must publish the current settings, not last_tikv.toml's.
+        let mut current = previous.clone();
+        current.server.grpc_compression_type = GrpcCompressionType::Gzip;
+        current.server.raft_client_grpc_compression_type = GrpcCompressionType::None;
+        validate_and_persist_config(&mut current, false);
+        let expected_msg = current.server.grpc_compression_type as i64;
+        let expected_raft = current.server.raft_client_grpc_compression_type as i64;
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), expected_msg);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), expected_raft);
+
+        // Neither compatibility-check path may overwrite the active metrics.
+        check_critical_config(&current).unwrap();
+        tikv::config::check_critical_config_for_reload(&current).unwrap();
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_MSG.get(), expected_msg);
+        assert_eq!(GRPC_COMPRESSION_TYPE_FOR_RAFT.get(), expected_raft);
+    }
 
     lazy_static! {
         static ref MEMORY_USAGE_THROTTLING_LEVEL_GUARD: Mutex<()> = Mutex::new(());

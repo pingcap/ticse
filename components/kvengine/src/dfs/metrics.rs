@@ -151,12 +151,6 @@ lazy_static! {
             &["error_class"]
         )
         .unwrap();
-    pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_cachefs_req_count",
-        "Count of kvengine cachefs requests hit/miss",
-        &["type"]
-    )
-    .unwrap();
     pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
         "kv_engine_strict_file_memory_quota_wait_timeout",
         "Strict file memory quota reservations that exhausted the wait budget and failed",

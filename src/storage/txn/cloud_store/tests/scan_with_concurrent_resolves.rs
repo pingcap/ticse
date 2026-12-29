@@ -277,7 +277,7 @@ fn cursor(key: Option<Vec<u8>>, version: u64) -> Option<SourceCursor> {
 }
 
 fn assert_sources(iter: &read::Iterator, mut expected: Vec<Option<SourceCursor>>, case: Case) {
-    // MergeIterator swaps its children, so compare by key/version, not child order.
+    // The merge heap reorders its children as they advance. Compare by key/version.
     let mut actual = iter.source_cursors_for_test();
     actual.sort();
     expected.sort();
@@ -350,12 +350,16 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
     if case.positioned_before_scan {
         let (old_lower, old_upper) = if case.desc { (909, 911) } else { (900, 902) };
         let bounds = lock_range(engine, old_lower, old_upper);
-        scanner.iter.set_range(bounds.0.clone(), bounds.1.clone());
+        scanner
+            .iter
+            .set_range(bounds.0.clone(), bounds.1.clone())
+            .unwrap();
         scanner
             .lock_scanner
             .read_through_iter
             .iter
-            .set_range(bounds.0, bounds.1);
+            .set_range(bounds.0, bounds.1)
+            .unwrap();
     }
     let before_range = [case.immutable_write, case.writable_write]
         .iter()
@@ -455,14 +459,16 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
                 // Fresh reads of the same SnapAccess observe the applied commit,
                 // while these already-positioned sources must not move by themselves.
                 for (&rank, key) in case.resolve_keys.ranks().iter().zip(&resolved_keys) {
-                    let value = read_snap.get(WRITE_CF, key, 20);
+                    let value = read_snap.get(WRITE_CF, key, 20).unwrap();
                     assert_eq!(value.version, 15, "{case:?}");
                     assert_eq!(value.get_value(), case.new_value(rank), "{case:?}");
-                    let lock = read_snap.get(
-                        LOCK_CF,
-                        key,
-                        read_snap.get_mem_table_snap_version().into_inner(),
-                    );
+                    let lock = read_snap
+                        .get(
+                            LOCK_CF,
+                            key,
+                            read_snap.get_mem_table_snap_version().into_inner(),
+                        )
+                        .unwrap();
                     let retained_old_lock = case.locks.ranks().0.contains(&rank);
                     assert_eq!(
                         lock.value_len() > 0,
@@ -542,20 +548,13 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
         case.resolve_at,
         ResolveAt::PositionedWrite | ResolveAt::AdvancingWrite
     );
-    let writable_has_old_rows = matches!(
-        case.writable_write,
-        WriteSource::AtRangeStart | WriteSource::AtTarget | WriteSource::AtLastRangeKey
-    );
     // Forward cursors below the inclusive start must seek. Reverse cursors
     // exactly at the exclusive upper bound can instead advance past that key.
     let boundary_needs_seek = case.immutable_write == WriteSource::BeforeRange
         || case.writable_write == WriteSource::BeforeRange
         || (!case.desc && before_range);
     let expected_seeks = usize::from(
-        !case.positioned_before_scan
-            || commits_before_write_position
-            || writable_has_old_rows
-            || boundary_needs_seek,
+        !case.positioned_before_scan || commits_before_write_position || boundary_needs_seek,
     );
     assert_eq!(
         scanner.stats.write.seek, expected_seeks,

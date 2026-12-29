@@ -596,6 +596,8 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
+    // Restart-only: each peer captures it in its `Lease` when created.
+    #[online_config(skip)]
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
@@ -717,8 +719,15 @@ pub struct Config {
 
     /// The maximum batch size for raft worker in bytes.
     /// Controls how much data is processed in each raft worker batch for
-    /// efficiency.
+    /// efficiency, and is also the byte target of IO persistence batching.
+    /// The validated keyspace-fairness configuration sets this explicitly to
+    /// 512 KiB; the default stays at the historical 1 MiB value.
     pub raft_worker_max_batch_size: ReadableSize,
+
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
 
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
@@ -769,6 +778,19 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    /// Compression algorithm for committed Raft log data files.
+    #[online_config(skip)]
+    pub raft_log_export_compression_type: rfengine::CompressionType,
+
+    /// Estimated unexported Raft log bytes above which the store publishes.
+    #[online_config(skip)]
+    pub raft_log_export_pending_size_limit: ReadableSize,
+
+    /// Soft limit on uncompressed Raft entry bytes per Region per publication.
+    /// The last entry may cross the limit.
+    #[online_config(skip)]
+    pub raft_log_export_region_size_limit: ReadableSize,
+
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
@@ -784,8 +806,19 @@ pub struct Config {
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    /// Apply `skip-storage-size-metrics-threshold` to GC safe point metrics
+    /// only when the known GC keyspace count, excluding NULL, is
+    /// greater than this threshold. SYSTEM is always exempt from size
+    /// filtering. Zero filters any nonempty keyspace population. This
+    /// switches reporting modes; it is not a metric-series cap. Changing it
+    /// requires a restart.
+    #[online_config(skip)]
+    pub gc_safe_point_metrics_keyspace_count_threshold: usize,
 
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
@@ -928,6 +961,7 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_keyspace_fairness: false,
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -940,6 +974,13 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
+            raft_log_export_compression_type: rfengine::CompressionType::Lz4Compression,
+            raft_log_export_pending_size_limit: ReadableSize(
+                ReadableSize::gb(1)
+                    .0
+                    .min(SysQuota::sysinfo_memory_limit_in_bytes() / 16),
+            ),
+            raft_log_export_region_size_limit: ReadableSize::mb(256),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -950,6 +991,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            gc_safe_point_metrics_keyspace_count_threshold: 256,
         }
     }
 }
@@ -981,6 +1023,13 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    /// Returns the heartbeat interval, or `None` if the tick count does not fit
+    /// in `u32` or multiplying it by the base tick interval overflows.
+    pub fn checked_raft_heartbeat_interval(&self) -> Option<Duration> {
+        let ticks = u32::try_from(self.raft_heartbeat_ticks).ok()?;
+        self.raft_base_tick_interval.0.checked_mul(ticks)
     }
 
     pub fn raft_election_timeout(&self) -> Duration {
@@ -1097,6 +1146,67 @@ impl Config {
         }
     }
 
+    /// Positive durations must survive conversion to whole milliseconds.
+    pub(super) fn validate_durations(&self) -> Result<()> {
+        for (name, interval) in [
+            (
+                "split_region_check_tick_interval",
+                self.split_region_check_tick_interval,
+            ),
+            (
+                "pd_heartbeat_tick_interval",
+                self.pd_heartbeat_tick_interval,
+            ),
+            ("maintenance_tick_interval", self.maintenance_tick_interval),
+            ("raft_log_gc_tick_interval", self.raft_log_gc_tick_interval),
+            ("peer_long_check_interval", self.peer_long_check_interval),
+            (
+                "reactive_memory_lock_tick_interval",
+                self.reactive_memory_lock_tick_interval,
+            ),
+            (
+                "pd_store_heartbeat_tick_interval",
+                self.pd_store_heartbeat_tick_interval,
+            ),
+            (
+                "update_gc_safe_point_interval",
+                self.update_gc_safe_point_interval,
+            ),
+            (
+                "local_file_gc_tick_interval",
+                self.local_file_gc_tick_interval,
+            ),
+            (
+                "file_gc_compaction_check_tick_interval",
+                self.file_gc_compaction_check_tick_interval,
+            ),
+            // A threshold truncated to zero milliseconds disables active resolution.
+            (
+                "txn-file-lock-active-resolve.threshold",
+                self.txn_file_lock_active_resolve.threshold,
+            ),
+        ] {
+            if interval != ReadableDuration::ZERO && interval.as_millis() == 0 {
+                return Err(box_err!(
+                    "raftstore.{} must be at least 1ms when enabled",
+                    name.replace('_', "-")
+                ));
+            }
+        }
+        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
+        // `raft_base_tick_interval` floor so the tick can run.
+        if self.file_gc_compaction_check_tick_interval != ReadableDuration::ZERO
+            && self.file_gc_compaction_check_tick_interval < self.raft_base_tick_interval
+        {
+            return Err(box_err!(
+                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
+                 raft_base_tick_interval"
+            ));
+        }
+
+        Ok(())
+    }
+
     pub fn validate(
         &mut self,
         region_split_size: ReadableSize,
@@ -1104,12 +1214,21 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        self.validate_durations()?;
         if self.raft_base_tick_interval.as_millis() == 0 {
             return Err(box_err!("raft base tick interval must greater than 0"));
         }
 
         if self.raft_heartbeat_ticks == 0 {
             return Err(box_err!("heartbeat tick must greater than 0"));
+        }
+
+        // Zero stops periodic store heartbeats, and store flow control divides
+        // by this interval in milliseconds at startup.
+        if self.pd_store_heartbeat_tick_interval.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.pd-store-heartbeat-tick-interval must be at least 1ms"
+            ));
         }
 
         if self.raft_election_timeout_ticks != 10 {
@@ -1159,7 +1278,13 @@ impl Config {
         ) {
             return Err(box_err!(error));
         }
-
+        // Leave room below the LZ4 input limit for the final Raft entry and
+        // the extra per-entry fields in an archive block.
+        if !(1..=ReadableSize::mb(512).0).contains(&self.raft_log_export_region_size_limit.0) {
+            return Err(box_err!(
+                "raft-log-export-region-size-limit must be positive and at most 512MiB"
+            ));
+        }
         if self.txn_file_lock_active_resolve.concurrency == 0 {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
@@ -1299,19 +1424,6 @@ impl Config {
         if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
             return Err(box_err!(
                 "local_file_gc_tick_interval should be at least than raft_base_tick_interval"
-            ));
-        }
-
-        // `0` is the ticker's "disabled" sentinel; otherwise enforce the
-        // `raft_base_tick_interval` floor so the tick can run.
-        let file_gc_compaction_check_tick_interval_ms =
-            self.file_gc_compaction_check_tick_interval.as_millis();
-        if file_gc_compaction_check_tick_interval_ms > 0
-            && file_gc_compaction_check_tick_interval_ms < self.raft_base_tick_interval.as_millis()
-        {
-            return Err(box_err!(
-                "file_gc_compaction_check_tick_interval should be 0 (disabled) or at least \
-                 raft_base_tick_interval"
             ));
         }
 
@@ -1475,6 +1587,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_io_worker_keyspace_fairness_is_startup_only_and_defaults_to_disabled() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.io_worker_keyspace_fairness);
+
+        let cfg: Config = toml::from_str("io-worker-keyspace-fairness = true").unwrap();
+        assert!(cfg.io_worker_keyspace_fairness);
+        let serialized = toml::to_string(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert!(decoded.io_worker_keyspace_fairness);
+        assert_eq!(
+            cfg.typed().get("io_worker_keyspace_fairness"),
+            Some(&online_config::ConfigValue::Skip)
+        );
+        assert!(
+            !default_cfg
+                .diff(&cfg)
+                .contains_key("io_worker_keyspace_fairness")
+        );
+    }
+
+    #[test]
     fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
@@ -1500,6 +1633,29 @@ mod tests {
     }
 
     #[test]
+    fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
+        let default_cfg = Config::default();
+        let omitted: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            omitted.gc_safe_point_metrics_keyspace_count_threshold,
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold
+        );
+
+        let [zero_cfg, nonzero_cfg] = [0, 7].map(|threshold| {
+            let cfg: Config = toml::from_str(&format!(
+                "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            cfg
+        });
+        assert!(zero_cfg.diff(&nonzero_cfg).is_empty());
+    }
+
+    #[test]
     fn test_cold_region_policy_semantics() {
         assert!(!ColdRegionPolicy::Disabled.is_enabled());
         assert!(!ColdRegionPolicy::Disabled.allows_cold(false));
@@ -1519,12 +1675,21 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            default_cfg.raft_log_export_pending_size_limit
+        );
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::Lz4Compression
+        );
     }
 
     #[test]
     fn test_raft_batch_size_limits() {
         let mut cfg = Config::new();
         assert_eq!(cfg.raft_entry_max_size, ReadableSize::mb(16));
+        assert_eq!(cfg.raft_worker_max_batch_size, ReadableSize::mb(1));
         cfg.raft_entry_max_size = MAX_RAFT_ENTRY_SIZE;
         cfg.validate(
             ReadableSize::mb(96),
@@ -1629,6 +1794,9 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        raft-log-export-compression-type = "none"
+        raft-log-export-pending-size-limit = "128MB"
+        raft-log-export-region-size-limit = "64MB"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1663,6 +1831,15 @@ mod tests {
             ReadableDuration::secs(7)
         );
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(
+            cfg.raft_log_export_pending_size_limit,
+            ReadableSize::mb(128)
+        );
+        assert_eq!(cfg.raft_log_export_region_size_limit, ReadableSize::mb(64));
+        assert_eq!(
+            cfg.raft_log_export_compression_type,
+            rfengine::CompressionType::NoCompression
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
@@ -1834,6 +2011,23 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_requires_store_heartbeat_interval_of_at_least_one_millisecond() {
+        let validate = |interval| {
+            let mut cfg = Config::new();
+            cfg.pd_store_heartbeat_tick_interval = interval;
+            cfg.validate(ReadableSize::mb(96), None, false, ReadableSize::mb(96))
+        };
+        for interval in [ReadableDuration::ZERO, ReadableDuration::micros(999)] {
+            let err = validate(interval).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("pd-store-heartbeat-tick-interval must be at least 1ms")
+            );
+        }
+        validate(ReadableDuration::millis(1)).unwrap();
+    }
+
+    #[test]
     fn test_validate_rejects_zero_txn_file_lock_active_resolve_concurrency() {
         let mut cfg = Config::new();
         cfg.txn_file_lock_active_resolve.concurrency = 0;
@@ -1926,7 +2120,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_file_gc_compaction_check_tick_interval_below_raft_base() {
         let mut cfg = Config::new();
-        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        cfg.raft_base_tick_interval = ReadableDuration::micros(1_000_001);
         cfg.file_gc_compaction_check_tick_interval = ReadableDuration::secs(1);
 
         let err = cfg

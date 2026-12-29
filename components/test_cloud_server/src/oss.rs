@@ -31,7 +31,7 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use engine_traits::ListObjectContent;
 use file_system::{IoOp, IoRateLimitMode, IoRateLimiter, IoType};
 use filetime::FileTime;
@@ -47,12 +47,22 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
-use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use url::form_urlencoded;
 
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
+type ReadPathStats = Arc<DashMap<String /* object path */, usize /* bytes */>>;
+
+struct PutResponseGate {
+    suffix: String,
+    arrivals: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
 
 #[derive(Debug, Clone)]
 struct MultipartUpload {
@@ -102,8 +112,11 @@ struct ServiceContext {
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    put_failure_keywords: Arc<DashSet<String>>,
+    put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
+    read_path_stats: ReadPathStats,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns HTTP 429 (Too Many Requests).
@@ -230,6 +243,22 @@ impl ServiceContext {
         }
     }
 
+    async fn wait_for_put_response_release(&self, path: &str) {
+        let arrivals = self
+            .put_response_gate
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|gate| path.ends_with(&gate.suffix))
+            .map(|gate| gate.arrivals.clone());
+        if let Some(arrivals) = arrivals {
+            let (release, wait) = oneshot::channel();
+            if arrivals.send(release).is_ok() {
+                let _ = wait.await;
+            }
+        }
+    }
+
     fn maybe_override_mtime(&self, file_path: &Path) -> Result<()> {
         if let Some(as_if_date) = *self.as_if_date.lock().unwrap() {
             let file_time = FileTime::from_system_time(as_if_date.into());
@@ -272,8 +301,11 @@ pub struct ObjectStorageService {
     runtime: Runtime,
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    put_failure_keywords: Arc<DashSet<String>>,
+    put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
+    read_path_stats: ReadPathStats,
     write_limiter: Arc<IoRateLimiter>,
     fail_all: Arc<AtomicBool>,
     // Throttle injection: returns 429.
@@ -299,8 +331,11 @@ impl ObjectStorageService {
             runtime,
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
+            put_failure_keywords: Default::default(),
+            put_response_gate: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
+            read_path_stats: Default::default(),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
             throttle_count: Default::default(),
@@ -320,6 +355,28 @@ impl ObjectStorageService {
     pub fn set_put_delay(&self, keyword: &str, delay: Duration) {
         self.put_delay_rules
             .insert(keyword.to_string(), delay.as_millis() as u64);
+    }
+
+    /// Hold successful PUT responses for paths ending in `suffix`. Each
+    /// arrival gives the test a sender it can send or drop to release the
+    /// response. Dropping the receiver lets unclaimed and future PUTs proceed.
+    pub fn gate_put_responses(&self, suffix: &str) -> mpsc::UnboundedReceiver<oneshot::Sender<()>> {
+        let (arrivals, arrived) = mpsc::unbounded_channel();
+        *self.put_response_gate.lock().unwrap() = Some(PutResponseGate {
+            suffix: suffix.to_owned(),
+            arrivals,
+        });
+        arrived
+    }
+
+    /// Return HTTP 500 for PUT requests whose object path contains `keyword`.
+    /// Other objects remain available, independently of request timing.
+    pub fn set_put_failure(&self, keyword: &str, fail: bool) {
+        if fail {
+            self.put_failure_keywords.insert(keyword.to_owned());
+        } else {
+            self.put_failure_keywords.remove(keyword);
+        }
     }
 
     pub fn set_as_if_date(&self, as_if_date: Option<DateTime<Utc>>) {
@@ -428,6 +485,15 @@ impl ObjectStorageService {
             .fetch(READ_IO_TYPE, IoOp::Read)
     }
 
+    /// Returns bytes read from object paths containing `keyword`.
+    pub fn read_bytes_stats_for_path(&self, keyword: &str) -> usize {
+        self.read_path_stats
+            .iter()
+            .filter(|entry| entry.key().contains(keyword))
+            .map(|entry| *entry.value())
+            .sum()
+    }
+
     pub fn written_bytes_stats(&self) -> usize {
         self.write_limiter
             .statistics()
@@ -498,6 +564,7 @@ impl ObjectStorageService {
         drop(file);
         fs::rename(&tmp_file_path, &file_path).context("rename")?;
         ctx.maybe_override_mtime(&file_path)?;
+        ctx.wait_for_put_response_release(parts.uri.path()).await;
 
         info!(
             "handle_put_object: object save succeed, local file: {}, len: {}, takes: {:?}",
@@ -592,13 +659,15 @@ impl ObjectStorageService {
     ) -> Result<Response<Body>> {
         let start_time = Instant::now_coarse();
         let (parts, _) = req.into_parts();
-        let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
+        let object_path = parts.uri.path().to_owned();
+        let file_path = Self::make_file_path(&ctx.store_path, &object_path);
         let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
             return Ok(Self::bad_request("bad range".to_string()));
         };
         let res = if let Ok(mut file) = File::open(&file_path) {
             // Allow cancellation tests to hold a real DFS response in flight.
             fail::fail_point!("mock_s3_before_get_object");
+            fail::fail_point!("mock_s3_get_object_not_found", |_| Ok(Self::not_found()));
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();
@@ -643,6 +712,10 @@ impl ObjectStorageService {
                 pos += allowed;
                 remains -= allowed;
             }
+            ctx.read_path_stats
+                .entry(object_path)
+                .and_modify(|bytes| *bytes += buf.len())
+                .or_insert(buf.len());
 
             info!(
                 "handle_get_object: file_path {}, len {}, range [{:?}, {:?}), takes {:?}",
@@ -799,7 +872,7 @@ impl ObjectStorageService {
             ok(())
         })
         .await?;
-        let tagging: Tagging = quick_xml::de::from_slice(&body_content).unwrap();
+        let tagging: Tagging = quick_xml::de::from_reader(body_content.as_slice()).unwrap();
         info!("Put object {} tag {:?}", file, tagging);
         // Only support replace tagging for now. TODO: Support append tags.
         ctx.insert_tagging(file, tagging);
@@ -1060,8 +1133,9 @@ impl ObjectStorageService {
         .await?;
 
         // Parse the XML body to get the parts list
-        let complete_request: CompleteMultipartUpload = quick_xml::de::from_slice(&body_content)
-            .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
+        let complete_request: CompleteMultipartUpload =
+            quick_xml::de::from_reader(body_content.as_slice())
+                .map_err(|e| anyhow!("Failed to parse XML: {}", e))?;
 
         // Get the completed parts from the upload
         let parts = ctx.complete_multipart_upload(&upload_id)?;
@@ -1135,6 +1209,14 @@ impl ObjectStorageService {
         }
         if ctx.should_fail() {
             return Ok(Self::internal_error("fail_all enabled".to_string()));
+        }
+        if req.method() == Method::PUT
+            && ctx
+                .put_failure_keywords
+                .iter()
+                .any(|keyword| req.uri().path().contains(keyword.as_str()))
+        {
+            return Ok(Self::internal_error("injected PUT failure".to_string()));
         }
         // Debug logging
         info!(
@@ -1222,8 +1304,11 @@ impl ObjectStorageService {
             tagging: Default::default(),
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
+            put_failure_keywords: self.put_failure_keywords.clone(),
+            put_response_gate: self.put_response_gate.clone(),
             as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
+            read_path_stats: self.read_path_stats.clone(),
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
             throttle_count: self.throttle_count.clone(),
@@ -1372,8 +1457,8 @@ mod tests {
     #[test]
     fn test_oss_basic() {
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
+        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
+        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let runtime = s3fs.get_runtime();
@@ -1749,8 +1834,8 @@ mod tests {
         const OBJECT_SIZE: usize = 64 * 1024;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
+        oss.set_max_read_bytes_per_sec(512 * 1024);
+        oss.set_max_write_bytes_per_sec(256 * 1024);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let mut data = vec![0u8; OBJECT_SIZE];

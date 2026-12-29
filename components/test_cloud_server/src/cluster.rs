@@ -13,7 +13,10 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use cloud_server::{RaftKv, TikvServer};
+use cloud_server::{
+    RaftKv, TikvServer,
+    setup::{CommandLineOverrides, is_kubernetes_environment},
+};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
 use engine_traits::ObjectCache;
@@ -45,7 +48,11 @@ use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
-    store::{Callback, CustomBuilder, StoreMsg, cmd_resp::message_error},
+    store::{
+        Callback, CustomBuilder, StoreMsg,
+        cmd_resp::message_error,
+        raft_log_backup::{exporting, policy::BackupPolicy},
+    },
 };
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
@@ -98,6 +105,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
+    backup_policies: Arc<DashMap<u16, BackupPolicy>>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
@@ -155,6 +163,7 @@ impl ServerCluster {
         let nodes_count = nodes.len();
         let mut cluster = Self {
             servers: HashMap::new(),
+            backup_policies: Arc::new(DashMap::new()),
             tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client,
@@ -201,9 +210,7 @@ impl ServerCluster {
                 kvengine::dfs::new_dfs_from_config(dfs_conf.clone())
             }
             _ => {
-                if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-                    || dfs_conf.s3_endpoint == "local"
-                {
+                if config.uses_builtin_dfs() || dfs_conf.s3_endpoint == "local" {
                     info!("prepare_dfs: use builtin dfs");
                     let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
                     Arc::new(builtin_dfs)
@@ -223,9 +230,9 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-        let mut config = if let Some(config) = self.confs.remove(&node_id) {
-            config
-        } else {
+        let previous = self.confs.remove(&node_id);
+        let is_new = previous.is_none();
+        let mut config = previous.unwrap_or_else(|| {
             let mut config = new_test_config(
                 self.tmp_dir.path(),
                 node_id,
@@ -236,8 +243,11 @@ impl ServerCluster {
                 config.pd.endpoints = pd_endpoints.to_vec();
             }
             config
-        };
+        });
         update_conf(node_id, &mut config);
+        if is_new {
+            config.add_test_extra_dir();
+        }
         info!("run node using config"; "id" => node_id, "cfg" => ?&config);
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
@@ -267,10 +277,19 @@ impl ServerCluster {
                 .build(),
         );
 
-        let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
+        let mut server = TikvServer::setup(
+            config,
+            self.security_mgr.clone(),
+            env,
+            pd_client,
+            dfs,
+            CommandLineOverrides::default(),
+        );
         if let Some(ref mut hook) = self.before_run_server {
             hook(node_id, &mut server)
         }
+        self.backup_policies
+            .insert(node_id, BackupPolicy::new(server.keyspace_config().clone()));
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -304,6 +323,29 @@ impl ServerCluster {
         self.pd.test_client().unwrap_or_else(|| {
             panic!("cluster is not created with TestPdClient");
         })
+    }
+
+    /// Returns a test barrier that tracks live stores across restarts.
+    pub fn backup_policy_waiter(&self) -> Arc<dyn Fn(u32, bool) + Send + Sync> {
+        let policies = self.backup_policies.clone();
+        Arc::new(move |keyspace, enabled| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !policies
+                .iter()
+                .all(|policy| policy.value().export_enabled(keyspace) == enabled)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "backup policy was not applied to every store"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    /// Waits for all live stores to apply a backup policy change.
+    pub fn wait_backup_policy(&self, keyspace: u32, enabled: bool) {
+        self.backup_policy_waiter()(keyspace, enabled);
     }
 
     pub fn get_pure_pd_client(&self) -> Arc<dyn PdClient> {
@@ -375,6 +417,7 @@ impl ServerCluster {
     // Stop node without flush rfengine dfs worker if force is true. Used to cover
     // the case wal chunk recovery.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
+        self.backup_policies.remove(&node_id);
         if let Some(node) = self.servers.remove(&node_id) {
             let store_id = node.get_store_id();
             info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
@@ -783,7 +826,8 @@ impl ServerCluster {
         skip_shards: Option<&HashSet<kvengine::IdVer>>,
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
-        for server in self.servers.values() {
+        for (&node_id, server) in &self.servers {
+            let backup_policy = self.backup_policies.get(&node_id).unwrap();
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
@@ -801,6 +845,25 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
+                if kv_engine.get_shard(shard_id).is_some_and(|shard| {
+                    exporting::is_export_enabled(&shard.range, backup_policy.value())
+                }) {
+                    let export_fence = rfstore::store::load_engine_meta(&raft, store_id, peer_id)
+                        .and_then(|meta| {
+                            let version = meta.ver;
+                            meta.raft_log_backup_region_state
+                                .filter(|state| state.epoch_version == version)
+                        })
+                        .map_or(truncated_idx, |state| {
+                            state.exported_index.max(truncated_idx)
+                        });
+                    stats
+                        .regions
+                        .get_mut(&shard_id)
+                        .unwrap()
+                        .export_fence
+                        .insert(store_id, export_fence);
+                }
                 truncated_indexes.push((shard_id, truncated_idx));
             }
             stats.add_truncated_index(store_id, truncated_indexes);
@@ -1076,6 +1139,8 @@ impl ServerCluster {
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
+                    packed_backup_schedule_enabled: idx == first_worker_idx
+                        && opts.packed_backup_schedule_enabled,
                     backup_interval: ReadableDuration(backup_interval),
                     backup_delay: ReadableDuration(opts.backup_delay),
                     backup_batch_interval: ReadableDuration::secs(1),
@@ -1739,7 +1804,6 @@ pub fn new_test_config(
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
     config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
-    config.kvengine.extra_dirs = vec![format!("{}/{}_extra", base_dir.to_str().unwrap(), node_id)];
     config.kvengine.value_cache_double_check = rng.gen_bool(0.5);
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
@@ -1782,11 +1846,28 @@ fn update_config_by_total_mem(
 }
 
 pub trait TikvConfigExt {
+    /// Exercise multi-disk placement once the test has selected its DFS
+    /// backend.
+    fn add_test_extra_dir(&mut self);
     fn disable_ia(&mut self);
     fn enable_ia(&mut self);
 }
 
 impl TikvConfigExt for TikvConfig {
+    fn add_test_extra_dir(&mut self) {
+        // The synthetic sibling shares the data volume, which Kubernetes rejects.
+        if self.kvengine.extra_dirs.is_empty()
+            && !is_kubernetes_environment()
+            && !self.uses_builtin_dfs()
+            && self.dfs.s3_endpoint != "local"
+            && self.raft_store.capacity.0 == 0
+        {
+            self.kvengine
+                .extra_dirs
+                .push(format!("{}_extra", self.storage.data_dir));
+        }
+    }
+
     fn disable_ia(&mut self) {
         self.kvengine.ia.mem_cap = 0.into();
         self.kvengine.ia.disk_cap = 0.into();
@@ -1842,6 +1923,8 @@ pub struct TikvWorkerOptions {
     pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
+    /// Enables the packed backup scheduler on the first worker.
+    pub packed_backup_schedule_enabled: bool,
     pub backup_delay: Duration,
     pub backup_skip_keyspace_meta: bool,
 
@@ -1871,6 +1954,7 @@ impl Default for TikvWorkerOptions {
             streaming_enabled: false,
             streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
+            packed_backup_schedule_enabled: false,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
@@ -2341,6 +2425,8 @@ pub struct RegionShardStats {
     shard_stats: HashMap<u64, ShardStats>,
     // store_id -> truncated index
     truncated_index: HashMap<u64, u64>,
+    // store_id -> effective export fence, only when export is enabled
+    export_fence: HashMap<u64, u64>,
 }
 
 impl RegionShardStats {
@@ -2349,6 +2435,7 @@ impl RegionShardStats {
             region_id,
             shard_stats: Default::default(),
             truncated_index: Default::default(),
+            export_fence: Default::default(),
         }
     }
 
@@ -2423,12 +2510,18 @@ impl RegionShardStats {
             let Some(&truncated_index) = self.truncated_index.get(store_id) else {
                 continue;
             };
-            if truncated_index < shard_stat.write_sequence {
+            let expected_index = self
+                .export_fence
+                .get(store_id)
+                .map_or(shard_stat.write_sequence, |&fence| {
+                    shard_stat.write_sequence.min(fence)
+                });
+            if truncated_index < expected_index {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,
                     self.region_id,
-                    shard_stat.write_sequence,
+                    expected_index,
                     truncated_index
                 );
             }

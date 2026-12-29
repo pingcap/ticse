@@ -320,8 +320,9 @@ impl PeerPessimisticLocks {
             .map(|_| PeerPessimisticLocks::default())
             .collect();
 
-        // Locks that are marked deleted still need to be moved to the new regions,
-        // and the deleted mark should also be cleared.
+        // Locks that are marked deleted still need to be distributed to the split
+        // regions, and the deleted mark should also be cleared, including for locks
+        // retained by the derived region.
         // Refer to the comment in `PeerPessimisticLocks` for details.
         // There is no drain_filter for BTreeMap, so extra clone is needed.
         let mut removed_locks = Vec::new();
@@ -332,6 +333,7 @@ impl PeerPessimisticLocks {
                 removed_locks.push((key.clone(), value.clone()));
                 false
             } else {
+                value.1 = false;
                 true
             }
         });
@@ -581,7 +583,9 @@ mod tests {
             lock(b"c", false),
             lock(b"e", true),
             lock(b"g", false),
-            lock(b"i", false),
+            // A lock retained by the derived region must also have its stale
+            // deleted mark cleared after the split.
+            lock(b"i", true),
         ]);
         let regions = vec![
             region(b"", b"b"),  // test leftmost region

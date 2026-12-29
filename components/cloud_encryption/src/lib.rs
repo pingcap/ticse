@@ -899,7 +899,8 @@ impl MasterKeyConfig {
     }
 
     /// Generates a new master key and its encrypted form using the configured
-    /// KMS vendor.
+    /// KMS vendor. The plaintext test vendor is only available in unit tests or
+    /// with the `testexport` feature.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
         let start = Instant::now_coarse();
         defer! {
@@ -949,6 +950,7 @@ impl MasterKeyConfig {
                 | Some(KmsVendor::Gcp) => {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
+                #[cfg(any(test, feature = "testexport"))]
                 Some(KmsVendor::Test) => {
                     let mut master_key = self.key_id.as_bytes().to_vec();
                     master_key.resize(32, 11);
@@ -958,7 +960,7 @@ impl MasterKeyConfig {
                         master_key_ciphertext,
                     ))
                 }
-                None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+                _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
             }
         }
         .await;
@@ -968,23 +970,34 @@ impl MasterKeyConfig {
         result
     }
 
-    /// Rewraps an existing master key plaintext using the configured KMS
-    /// vendor.
-    pub async fn rewrap_master_key(&self, plain_text: &[u8]) -> Result<cloud::EncryptedKey> {
+    /// Rewraps an existing master key using the configured KMS
+    /// vendor. Keys protected by a real KMS cannot be downgraded to the test
+    /// vendor, which stores the key in plaintext and is only available in unit
+    /// tests or with the `testexport` feature.
+    pub async fn rewrap_master_key(&self, master_key: &MasterKey) -> Result<cloud::EncryptedKey> {
         let start = Instant::now_coarse();
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
         };
         let vendor = self.parsed_vendor();
+        if vendor == Some(KmsVendor::Test) && master_key.uses_real_kms_vendor() {
+            return Err(EncryptionKeyError::InvalidEncryptionState(
+                "cannot rewrap a KMS-protected master key with the test vendor".to_owned(),
+            ));
+        }
+        let plain_text = master_key.export();
         match vendor {
             Some(KmsVendor::Aws) => {
                 let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
+                kms.encrypt_data_key(plain_text.as_ref())
+                    .await
+                    .map_err(Into::into)
             }
             Some(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key encryption.
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
+            #[cfg(any(test, feature = "testexport"))]
             Some(KmsVendor::Test) => {
                 cloud::EncryptedKey::new(plain_text.to_vec()).map_err(Into::into)
             }
@@ -2917,43 +2930,30 @@ mod tests {
     }
 
     #[test]
-    fn test_aes_256_ctr_none_iv_is_compatible_with_zero_iv() {
-        let key = rand::thread_rng().gen::<[u8; 32]>();
+    fn test_aes_256_ctr_zero_iv_matches_legacy_none_iv_ciphertext() {
+        let key = [0x11; 32];
         let data = b"compatibility-check-for-none-vs-zero-iv";
-        let zero_iv = [0u8; 16];
+        // Generated with openssl 0.10.72 using AES-256-CTR and a None IV.
+        // Keep this fixture to verify compatibility without calling the now-invalid
+        // API.
+        let legacy_cipher_text = [
+            0x43, 0x83, 0x62, 0xb8, 0x78, 0x70, 0x46, 0x22, 0xcf, 0x09, 0x95, 0x1c, 0xf1, 0x49,
+            0x6a, 0x5d, 0x20, 0x93, 0xcc, 0x25, 0x60, 0x97, 0x02, 0x4b, 0x46, 0x78, 0x86, 0x76,
+            0xbb, 0xf6, 0x68, 0x78, 0xbe, 0xaf, 0x6c, 0x08, 0xcc, 0xc6, 0xeb,
+        ];
 
-        let cipher_text_zero = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&zero_iv), data)
+        let cipher_text = symm::encrypt(Cipher::aes_256_ctr(), &key, Some(&KEY_WRAP_ZERO_IV), data)
             .expect("encrypt with zero iv");
+        assert_eq!(cipher_text, legacy_cipher_text);
 
-        // If the current openssl version supports None IV, verify it is compatible with
-        // zero IV.
-        if let Ok(cipher_text_none) = symm::encrypt(Cipher::aes_256_ctr(), &key, None, data) {
-            assert_eq!(cipher_text_none, cipher_text_zero);
-
-            if let Ok(plain_text_none) =
-                symm::decrypt(Cipher::aes_256_ctr(), &key, None, &cipher_text_none)
-            {
-                assert_eq!(plain_text_none, data);
-            }
-            let plain_text_zero_from_none = symm::decrypt(
-                Cipher::aes_256_ctr(),
-                &key,
-                Some(&zero_iv),
-                &cipher_text_none,
-            )
-            .expect("decrypt none iv data with zero iv");
-            assert_eq!(plain_text_zero_from_none, data);
-        }
-
-        let plain_text_zero = symm::decrypt(
+        let plain_text = symm::decrypt(
             Cipher::aes_256_ctr(),
             &key,
-            Some(&zero_iv),
-            &cipher_text_zero,
+            Some(&KEY_WRAP_ZERO_IV),
+            &legacy_cipher_text,
         )
-        .expect("decrypt with zero iv");
-
-        assert_eq!(plain_text_zero, data);
+        .expect("decrypt legacy ciphertext with zero iv");
+        assert_eq!(plain_text, data);
     }
 
     #[test]
@@ -3031,7 +3031,10 @@ mod tests {
         let runtime = new_test_runtime();
         let master_key_plaintext = vec![7u8; 32];
         let encrypted_key = runtime
-            .block_on(config.rewrap_master_key(&master_key_plaintext))
+            .block_on(config.rewrap_master_key(&MasterKey::new_with_kms_vendor(
+                &master_key_plaintext,
+                KmsVendor::Test,
+            )))
             .unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
 
@@ -3039,6 +3042,24 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(decoded_master_key.export().as_ref(), master_key_plaintext);
+    }
+
+    #[test]
+    fn test_rewrap_master_key_rejects_kms_to_test_downgrade() {
+        let runtime = new_test_runtime();
+        for vendor in [KmsVendor::Aws, KmsVendor::Aliyun, KmsVendor::Gcp] {
+            let master_key = MasterKey::new_with_kms_vendor(&[7; 32], vendor);
+            for target_vendor in ["test", "Test", "TEST"] {
+                let config = MasterKeyConfig {
+                    vendor: target_vendor.to_owned(),
+                    ..Default::default()
+                };
+                let err = runtime
+                    .block_on(config.rewrap_master_key(&master_key))
+                    .unwrap_err();
+                assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+            }
+        }
     }
 
     #[test]
@@ -3909,7 +3930,7 @@ mod tests {
         let rewrapped_cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &rewrap_master_key.export(),
-            None,
+            Some(&KEY_WRAP_ZERO_IV),
             &data_key.plain_text,
         )
         .unwrap();

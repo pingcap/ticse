@@ -301,7 +301,7 @@ Many bugs come from moving work earlier or later in the lifecycle.
 ### 5.1 cloud_server lifecycle
 
 High-level sequence (simplified):
-1) Parse config and create server context.
+1) Parse config and retain its CLI overrides and early-consumer settings with the server context.
 2) Initialize engines (kvengine and rfengine) and supporting IO.
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
@@ -342,9 +342,13 @@ High-level sequence (simplified):
 9) Start schema manager and remote compaction registration.
 
 Shutdown principles:
-- Use a central controller to stop background loops.
+- Irreversibly close shared worker admission and stop registration/background
+  loops before draining accepted execution, including detached work and batch
+  finalization. Readiness and all enabled transports observe the same closure.
+- Keep transport, fair-executor, IO and metering owners alive until drain
+  completes; finish HTTP responses before stopping services and runtimes.
+  Elapsed time alone is not evidence that detached work stopped.
 - Stop replication_worker and join its threads cleanly.
-- Close runtimes after pending tasks finish or time out.
 
 ## 6. Data model and metadata contracts
 
@@ -448,6 +452,30 @@ Why this design exists:
   for queue-only comparisons; it does not change read-pool slice semantics.
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 
+### 7.6 Tenant-aware Store flow control
+
+- Per-keyspace metrics automatically track at most 128 active tenants. Request
+  lifetimes pin entries through Region waits, handoffs and engine completion.
+  Idle entries are removed from both the registry and Prometheus; overflow uses
+  `other`. Metric reclamation must never change policy ledgers or admission.
+
+- The opt-in tenant policy runs after MVCC preparation and before `async_write`.
+  Its prepared-byte budget follows Store memory feedback and growth protection.
+  Region eligibility precedes tenant byte grants;
+  Apply/flush work does not wait on this queue. It is neither CPU-cost admission
+  nor a hard memory reservation. An over-budget prepared request may own one
+  direct-grant receipt only when pending/handoff waiters are absent and ordinary
+  grant rules allow it. Record demand before granting; retain full
+  in-flight and limited-byte charges without adding pending bytes. Otherwise
+  return Busy. Receipt settlement releases the single oversized slot; unknown
+  stream closure retains it. Queue bounds and cleanup reserves stay unchanged.
+- Request receipts retain their accounting owner across online mode and burst
+  changes. Handoffs drain old requests and debt. Burst changes settle
+  elapsed refill before clamping positive credit, preserving debt. A terminal
+  `Undetermined` retires the receipt and keeps the charge. A submitted stream
+  that closes without a terminal event keeps its receipt and latch until restart.
+- See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.
@@ -475,7 +503,9 @@ Why this matters:
 - The read pool improves tail latency under load.
 
 Transactional point gets normally execute API checks, snapshot acquisition, and
-synchronous value reads in the gRPC request future. Setting
+synchronous value reads in the gRPC request future when the snapshot is ready
+on its first poll. If snapshot acquisition waits, value reading and storage
+statistics continue on the unified read pool. Setting
 `storage.enable-get-in-read-pool` to true online moves the entire storage-side
 task to the unified read pool. Each request loads the setting once before
 choosing its executor. Keyspace fairness takes precedence: when the keyspace
@@ -539,6 +569,11 @@ Keyspace fairness and admission:
   interval since the later of the previous pop and current enqueue, task-slice
   CPU duration after every poll, plus a periodically refreshed gauge for the
   current number of keyspace groups.
+- Read and foreground scheduler pools publish `tikv_yatp_pool_keyspace_last_active_ts`
+  during metrics maintenance, converting each keyspace's last recorded activity
+  to Unix seconds. The gauge expires with the other keyspace series. Shared
+  Resource Diagnosis uses it to map keyspace names to IDs. The pool-level
+  `tikv_yatp_pool_keyspace_last_maintain_ts` records the last completed pass.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -623,6 +658,9 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
+For HTTP DAG and DB9 offload, TiKV decodes large worker responses with the
+RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
+
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
 serialization observed data absent from that snapshot. The origin
@@ -631,10 +669,39 @@ serialization observed data absent from that snapshot. The origin
 `Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
 sequence by overloading either persisted snapshot metadata field.
 
+A unary coprocessor can request a page break when a row-scan batch over ordered,
+disjoint ranges takes the response past `cop_max_resp_size`. The scan reports
+`PagingDrain` at that checkpoint so a partial aggregation can flush before the
+runner returns the continuation. Exclude table scans that can select columnar
+storage on a subsequent page with fewer ranges. Store-batched DAGs finish
+locally because child responses cannot carry a range and a child retry can
+interrupt a top-task continuation. The origin endpoint keeps responses carrying
+a continuation out of the result cache when the client supplied neither paging
+budget. This also covers row budgets introduced by remote dispatch.
+
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
+
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
+Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
+route, and only the worker merges. For a full-sampling request that asks for
+merged results while a remote worker is active, each batch task keeps one store
+read-pool task from snapshot to statistics: it prepares its remote request,
+waits for its result while the route sends one V2 envelope, and records the same
+metrics as V1, with the batch's duration. The wait does not block a read-pool
+thread, but it keeps the task's admission and memory. One deadline from the
+request bounds preparation, the batch call, the wait, and any fallback. A 404 or
+422, or a request quota that cannot hold the first envelope, sends each prepared
+request alone over V1 without preparing it again; a task that cannot be prepared
+returns its own error. The store keeps no per-worker V2 state, so each batch
+tries V2 again. A network or worker-service failure returns an error and never
+runs locally.
 
 ## 9. Background IO, ChangeSets, and determinism
 
@@ -697,6 +764,11 @@ rfengine snapshots provide Raft log state for recovery and backup.
 Why this matters:
 - Snapshot data must align with the Raft state and shard metadata.
 - Applying snapshots out of order can corrupt shard layout.
+- Permanent whole-keyspace cleanup checkpoints the empty shard at its Raft
+  index and term, so recovery does not need the retired encryption key for
+  older logs. Cleanup requires a marked DestroyRange with full coverage.
+  Pause whole-keyspace destroy calls and drain pending asynchronous deletions
+  during rolling upgrades or downgrades of replicas and metadata replay readers.
 
 ### 10.2 Split and merge safety
 
@@ -857,6 +929,15 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
+  See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block CSE node resources.
@@ -929,7 +1010,7 @@ Why this matters:
 
 ### 13.4 Offline packed-backup invariants
 
-Packed backup is an offline derivation of an existing backup. Eligibility must
+Offline packed backup is a derivation of an existing backup. Eligibility must
 therefore be decided from the control-plane snapshot captured at the same backup
 boundary. Consulting live PD would mix states from different times. Pack
 eligibility and backup-detail visibility share the same rule: only keyspaces
@@ -945,6 +1026,20 @@ Raw keyspace metadata retained in a packed manifest is immutable source
 provenance. It remains source-owned through copy and unpack, and must never be
 interpreted or written as destination PD state. Compatibility identity fields
 are views of the same source identity and must remain consistent with it.
+
+Online packed backup instead captures live leader snapshots for multiple
+keyspaces at the minimum timestamp across PD TSO groups. A commit barrier covers
+all potential leader Stores before capture. A membership change detected after
+capture invalidates the attempt. Capture runs concurrently across leader Stores,
+with serial batches within each Store. It resolves locks and flushes new files
+using online PD IDs into canonical cluster DFS paths. Each independently
+published manifest retains all typed file refs. The scheduling worker excludes
+local online packs while scheduled DFS GC collects these refs and sweeps.
+Callers coordinate GC and packing across processes.
+Restore skips unpack only when physical cluster, bucket, canonical paths, and
+complete snapshot references match local DFS. See the
+[native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)
+for the source fencing and publication invariants.
 
 ### 13.5 Keyspace restore
 
@@ -1055,6 +1150,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

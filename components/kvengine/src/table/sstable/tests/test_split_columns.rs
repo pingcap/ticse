@@ -228,12 +228,12 @@ fn rewrite_tables<ConcreteBlockBuilder: BlockBuilder>(file_id: u64, inputs: &[Ss
         ChecksumType::Crc32c,
         None,
     );
-    iter.rewind();
+    iter.rewind().unwrap();
     while iter.valid() {
         let key = iter.key();
         let value = iter.value();
         builder.add(key, &value, None).unwrap();
-        iter.next_all_version();
+        iter.next_all_version().unwrap();
     }
     let mut bytes = Vec::with_capacity(builder.estimated_size());
     builder.finish(0, &mut bytes).unwrap();
@@ -248,12 +248,12 @@ fn rewrite_tables<ConcreteBlockBuilder: BlockBuilder>(file_id: u64, inputs: &[Ss
 fn collect_sst_rows(table: &SsTable) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
     let mut rows = Vec::new();
     let mut iter = table.new_iterator(false, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     while iter.valid() {
         let key = iter.key().to_vec();
         let value = iter.value();
         rows.push((key, value.version, value.get_value().to_vec()));
-        iter.next_all_version();
+        iter.next_all_version().unwrap();
     }
     rows
 }
@@ -828,7 +828,7 @@ fn split_sst_rotation_uses_64k_canonical_body_target() {
         EncryptionState::Disabled,
     )
     .unwrap();
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
 
     assert!(index.num_blocks() >= 2);
     let mut block_buf = Vec::new();
@@ -884,7 +884,7 @@ fn split_sst_cuts_dense_blocks_at_table_boundaries() {
         124,
         build_split_sst_bytes(124, 1024, ChecksumType::Crc32c, &rows),
     );
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
     assert_eq!(index.num_blocks(), 2);
 
     let mut block_buf = Vec::new();
@@ -942,13 +942,15 @@ fn assert_round_trip(block: &[u8], rows: &[(Vec<u8>, Vec<u8>)]) {
 
 fn assert_split_point_get(table: &SsTable, key: &[u8], read_version: u64, expected: &[u8]) {
     let mut owner = vec![u8::MAX; expected.len().saturating_add(37)];
-    let actual = table.get(
-        InnerKey::from_inner_buf(key),
-        read_version,
-        farmhash::fingerprint64(key),
-        &mut owner,
-        1,
-    );
+    let actual = table
+        .get(
+            InnerKey::from_inner_buf(key),
+            read_version,
+            farmhash::fingerprint64(key),
+            &mut owner,
+            1,
+        )
+        .unwrap();
     let expected_value = Value::decode(expected);
     assert_eq!(owner.as_slice(), expected);
     assert_eq!(actual.meta, expected_value.meta);
@@ -1773,7 +1775,7 @@ fn split_retained_rows_keep_the_shared_directory_after_cache_eviction() {
     )
     .unwrap();
     let mut first_iter = table.new_iterator(false, true);
-    first_iter.rewind();
+    first_iter.rewind().unwrap();
     let cache_weight = cache.weighted_size();
     assert!(cache_weight > 0);
     let first = first_iter.row_value(0).unwrap().value;
@@ -1781,7 +1783,7 @@ fn split_retained_rows_keep_the_shared_directory_after_cache_eviction() {
     assert_eq!(cache.weighted_size(), cache_weight);
 
     let mut second_iter = table.new_iterator(false, true);
-    second_iter.rewind();
+    second_iter.rewind().unwrap();
     let second = second_iter.row_value(0).unwrap().value;
     assert_eq!(cache.weighted_size(), cache_weight);
 
@@ -1923,7 +1925,7 @@ fn split_sst_selects_implicit_mixed_rows_with_compression() {
             &rows,
         );
         let table = open_in_memory_sst(FILE_ID, bytes);
-        let index = table.load_index(false);
+        let index = table.try_load_index(false).unwrap();
         let mut block_buf = Vec::new();
         let mut decryption_buf = Vec::new();
         let mut saw_implicit_mixed = false;
@@ -2146,13 +2148,15 @@ fn split_sstable_point_get_encodes_selected_records_exactly() {
 
     let missing_key = encode_row_key(202, 5);
     let mut owner = b"point-get-miss-must-not-be-decoded".to_vec();
-    let missing = table.get(
-        InnerKey::from_inner_buf(&missing_key),
-        u64::MAX,
-        farmhash::fingerprint64(&missing_key),
-        &mut owner,
-        1,
-    );
+    let missing = table
+        .get(
+            InnerKey::from_inner_buf(&missing_key),
+            u64::MAX,
+            farmhash::fingerprint64(&missing_key),
+            &mut owner,
+            1,
+        )
+        .unwrap();
     assert!(missing.is_empty());
 }
 
@@ -2177,7 +2181,7 @@ fn split_sstable_point_get_handles_block_boundaries_and_misses() {
         108,
         build_split_sst_bytes(108, 512, ChecksumType::Crc32c, &rows),
     );
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
     assert!(index.num_blocks() >= 3, "fixture must span several blocks");
 
     for (key, expected) in &rows {
@@ -2185,7 +2189,7 @@ fn split_sstable_point_get_handles_block_boundaries_and_misses() {
     }
 
     let mut reverse = table.new_iterator(true, false);
-    reverse.rewind();
+    reverse.rewind().unwrap();
     for (key, encoded) in rows.iter().rev() {
         assert!(reverse.valid());
         assert_eq!(&*reverse.key(), key.as_slice());
@@ -2194,7 +2198,7 @@ fn split_sstable_point_get_handles_block_boundaries_and_misses() {
         assert_eq!(actual.version, expected.version);
         assert_eq!(actual.user_meta(), expected.user_meta());
         assert_eq!(actual.get_value(), expected.get_value());
-        reverse.next_all_version();
+        reverse.next_all_version().unwrap();
     }
     assert!(!reverse.valid());
 
@@ -2202,13 +2206,15 @@ fn split_sstable_point_get_handles_block_boundaries_and_misses() {
     missing_keys.extend((0..95).map(|index| encode_row_key(205, index * 2 + 3)));
     for key in missing_keys {
         let mut owner = b"unchanged-on-exact-get-miss".to_vec();
-        let missing = table.get(
-            InnerKey::from_inner_buf(&key),
-            u64::MAX,
-            farmhash::fingerprint64(&key),
-            &mut owner,
-            1,
-        );
+        let missing = table
+            .get(
+                InnerKey::from_inner_buf(&key),
+                u64::MAX,
+                farmhash::fingerprint64(&key),
+                &mut owner,
+                1,
+            )
+            .unwrap();
         assert!(missing.is_empty());
         assert_eq!(owner, b"unchanged-on-exact-get-miss");
     }
@@ -2254,7 +2260,7 @@ fn split_sstable_round_trips_compressed_blocks() {
             ),
         );
         assert!(
-            table.load_index(false).num_blocks() >= 3,
+            table.try_load_index(false).unwrap().num_blocks() >= 3,
             "fixture must span several blocks"
         );
         for (key, expected) in &rows {
@@ -2289,7 +2295,7 @@ fn split_sstable_point_get_selects_old_versions_across_blocks() {
         build_split_sst_bytes(109, 512, ChecksumType::Crc32c, &rows),
     );
     assert!(
-        table.load_old_index(false).num_blocks() >= 3,
+        table.try_load_old_index(false).unwrap().num_blocks() >= 3,
         "fixture must span several old-version blocks"
     );
 
@@ -2302,13 +2308,15 @@ fn split_sstable_point_get_selects_old_versions_across_blocks() {
             assert_split_point_get(&table, &key, read_version, &values[expected_index]);
         }
         let mut owner = b"unchanged-before-oldest-version".to_vec();
-        let missing = table.get(
-            InnerKey::from_inner_buf(&key),
-            2,
-            farmhash::fingerprint64(&key),
-            &mut owner,
-            1,
-        );
+        let missing = table
+            .get(
+                InnerKey::from_inner_buf(&key),
+                2,
+                farmhash::fingerprint64(&key),
+                &mut owner,
+                1,
+            )
+            .unwrap();
         assert!(missing.is_empty());
         assert_eq!(owner, b"unchanged-before-oldest-version");
     }
@@ -2341,7 +2349,7 @@ fn split_sstable_point_get_selects_old_versions_across_key_strides() {
         build_split_sst_bytes(119, 512, ChecksumType::Crc32c, &rows),
     );
     assert_eq!(
-        table.load_old_index(false).num_blocks(),
+        table.try_load_old_index(false).unwrap().num_blocks(),
         1,
         "one key's versions must stay in one old-version block"
     );
@@ -2376,7 +2384,7 @@ fn split_hybrid_old_version_block_returns_exact_row_v2_values() {
         .collect::<Vec<_>>();
     let table = build_split_sst(127, &rows);
 
-    let old_index = table.load_old_index(false);
+    let old_index = table.try_load_old_index(false).unwrap();
     assert_eq!(old_index.num_blocks(), 1);
     let mut block_buf = Vec::new();
     let mut decryption_buf = Vec::new();
@@ -2467,12 +2475,9 @@ fn split_sstable_point_get_fails_stop_on_corrupt_column_directory() {
             farmhash::fingerprint64(&key),
             &mut owner,
             1,
-        );
+        )
     }));
-    assert!(
-        result.is_err(),
-        "corrupt column directory was treated as a miss"
-    );
+    result.expect_err("corrupt column directory was treated as a miss");
 }
 
 #[test]
@@ -2491,13 +2496,15 @@ fn split_sstable_point_get_columnized_rows_have_no_raw_length_slot() {
 
     let table = open_in_memory_sst(108, bytes);
     let mut owner = Vec::new();
-    let value = table.get(
-        InnerKey::from_inner_buf(&key),
-        u64::MAX,
-        farmhash::fingerprint64(&key),
-        &mut owner,
-        1,
-    );
+    let value = table
+        .get(
+            InnerKey::from_inner_buf(&key),
+            u64::MAX,
+            farmhash::fingerprint64(&key),
+            &mut owner,
+            1,
+        )
+        .unwrap();
     assert_eq!(value.get_value(), Value::decode(&rows[0].1).get_value());
 }
 
@@ -2547,9 +2554,9 @@ fn split_sstable_outer_checksum_covers_rank_checkpoint() {
             farmhash::fingerprint64(key),
             &mut owner,
             1,
-        );
+        )
     }));
-    assert!(result.is_err(), "corrupt rank bypassed the block checksum");
+    result.expect_err("corrupt rank bypassed the block checksum");
 }
 
 #[test]
@@ -2628,12 +2635,9 @@ fn assert_out_of_range_row_rank_checkpoint_fails(
             farmhash::fingerprint64(key),
             &mut owner,
             1,
-        );
+        )
     }));
-    assert!(
-        result.is_err(),
-        "out-of-range row rank checkpoint was accepted"
-    );
+    result.expect_err("out-of-range row rank checkpoint was accepted");
 }
 
 #[test]
@@ -2686,12 +2690,9 @@ fn assert_invalid_column_rank_checkpoint_fails(
             farmhash::fingerprint64(key),
             &mut owner,
             1,
-        );
+        )
     }));
-    assert!(
-        result.is_err(),
-        "invalid column rank checkpoint was accepted"
-    );
+    result.expect_err("invalid column rank checkpoint was accepted");
 }
 
 #[test]
@@ -3783,7 +3784,7 @@ fn split_keeps_row_v2_with_invalid_column_layout_as_raw_value() {
 
     let table = build_split_sst(113, &rows);
     let mut iter = table.new_iterator(false, false);
-    iter.seek(InnerKey::from_inner_buf(&key));
+    iter.seek(InnerKey::from_inner_buf(&key)).unwrap();
     assert!(iter.valid());
     assert_eq!(iter.key().to_vec(), key);
     assert_eq!(iter.value().get_value(), malformed);
@@ -4739,7 +4740,7 @@ fn legacy_padded_blob_ref_migrates_v1_to_split_to_v1_canonically() {
 
     for (table, expected_payload_len) in [(&source, 24), (&split, 20), (&canonical_v1, 20)] {
         let mut iter = table.new_iterator(false, false);
-        iter.seek(InnerKey::from_inner_buf(&key));
+        iter.seek(InnerKey::from_inner_buf(&key)).unwrap();
         assert!(iter.valid());
         assert_eq!(iter.key().to_vec(), key);
         let value = iter.value();
@@ -4750,13 +4751,15 @@ fn legacy_padded_blob_ref_migrates_v1_to_split_to_v1_canonically() {
         assert_eq!(value.get_blob_ref(), blob_ref);
 
         let mut owner = Vec::new();
-        let value = table.get(
-            InnerKey::from_inner_buf(&key),
-            u64::MAX,
-            farmhash::fingerprint64(&key),
-            &mut owner,
-            1,
-        );
+        let value = table
+            .get(
+                InnerKey::from_inner_buf(&key),
+                u64::MAX,
+                farmhash::fingerprint64(&key),
+                &mut owner,
+                1,
+            )
+            .unwrap();
         assert!(value.is_blob_ref());
         assert_eq!(value.version, 42);
         assert_eq!(value.user_meta(), b"legacy-meta");
@@ -5217,24 +5220,26 @@ fn benchmark_split_sst_formats() {
             for &(index, key_hash) in probes {
                 let key = &rows[index].0;
                 owner.clear();
-                let value = table.get(
-                    InnerKey::from_inner_buf(key),
-                    u64::MAX,
-                    key_hash,
-                    &mut owner,
-                    1,
-                );
+                let value = table
+                    .get(
+                        InnerKey::from_inner_buf(key),
+                        u64::MAX,
+                        key_hash,
+                        &mut owner,
+                        1,
+                    )
+                    .unwrap();
                 assert_eq!(value.get_value(), expected_values[index].as_slice());
             }
         });
         let full_scan = median_read(|| {
             let mut iter = table.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind().unwrap();
             for (index, (key, _)) in rows.iter().enumerate() {
                 assert!(iter.valid());
                 assert_eq!(iter.key(), InnerKey::from_inner_buf(key));
                 assert_eq!(iter.value().get_value(), expected_values[index].as_slice());
-                iter.next();
+                iter.next().unwrap();
             }
             assert!(!iter.valid());
         });
@@ -5244,7 +5249,7 @@ fn benchmark_split_sst_formats() {
     fn count_split_block_layouts(table: &SsTable) -> [usize; 4] {
         // Raw, column-only Hybrid, row-only Hybrid, mixed Hybrid.
         let mut counts = [0; 4];
-        let index = table.load_index(false);
+        let index = table.try_load_index(false).unwrap();
         let mut block_buf = Vec::new();
         let mut decryption_buf = Vec::new();
         for block_index in 0..index.num_blocks() {
@@ -5276,7 +5281,7 @@ fn benchmark_split_sst_formats() {
     }
 
     fn split_block_frames(table: &SsTable) -> Vec<(usize, usize, BlockMode)> {
-        let index = table.load_index(false);
+        let index = table.try_load_index(false).unwrap();
         let data_end = table.footer().data_len();
         let mut block_buf = Vec::new();
         let mut decryption_buf = Vec::new();
@@ -5422,7 +5427,7 @@ fn benchmark_split_sst_formats() {
             let v1_size = v1_bytes.len();
             let v1_table = open_in_memory_sst(FILE_ID, v1_bytes);
             let (v1_point, v1_scan) = measure_reads(&v1_table, &rows, &expected_values, &probes);
-            let v1_blocks = v1_table.load_index(false).num_blocks();
+            let v1_blocks = v1_table.try_load_index(false).unwrap().num_blocks();
 
             let (default_bytes, default_add, default_finish) = measure(&rows, |rows| {
                 build_split(rows, compression_type, compression_level, false)
@@ -5435,7 +5440,7 @@ fn benchmark_split_sst_formats() {
             let default_blocks: usize = default_modes.iter().sum();
             if name == "random-repeat-16-single-column" {
                 assert_eq!(default_modes, [0, 1, 0, 0]);
-                let index = default_table.load_index(false);
+                let index = default_table.try_load_index(false).unwrap();
                 let mut block_buf = Vec::new();
                 let mut decryption_buf = Vec::new();
                 let body = default_table
@@ -5492,7 +5497,7 @@ fn benchmark_scattered_sparse_forced_columns() {
     fn split_layouts(table: &SsTable) -> [usize; 4] {
         // Raw, column-only Hybrid, row-only Hybrid, mixed Hybrid.
         let mut layouts = [0; 4];
-        let index = table.load_index(false);
+        let index = table.try_load_index(false).unwrap();
         let mut block_buf = Vec::new();
         let mut decryption_buf = Vec::new();
         for block_index in 0..index.num_blocks() {
@@ -5544,7 +5549,7 @@ fn benchmark_scattered_sparse_forced_columns() {
         let v1_size = v1_bytes.len();
         let v1_table = open_in_memory_sst(FILE_ID, v1_bytes);
         assert_eq!(collect_sst_rows(&v1_table), expected);
-        let v1_blocks = v1_table.load_index(false).num_blocks();
+        let v1_blocks = v1_table.try_load_index(false).unwrap().num_blocks();
 
         let auto_bytes = build_split_sst_bytes_with_compression(
             FILE_ID,
@@ -5737,36 +5742,39 @@ fn check_sst_preserves_keyspace_like_user_prefix(format: BlockFormat) {
     let table = open_in_memory_sst(991, bytes);
     assert_eq!(table.smallest(), keys[0]);
     assert_eq!(table.biggest(), *keys.last().unwrap());
-    for index in [table.load_index(false), table.load_old_index(false)] {
+    for index in [
+        table.try_load_index(false).unwrap(),
+        table.try_load_old_index(false).unwrap(),
+    ] {
         assert!(index.num_blocks() > 1);
         assert_eq!(index.clone_block_key(0).as_ref(), keys[0]);
     }
 
     let mut scan = table.new_iterator(false, false);
     let mut seek = table.new_iterator(true, false);
-    scan.rewind();
+    scan.rewind().unwrap();
     for &key in &keys {
         let hash = farmhash::fingerprint64(&key);
         let mut owner = Vec::new();
         for (read_ts, version) in [(9, 9), (8, 3)] {
-            let value = table.get(key, read_ts, hash, &mut owner, 1);
+            let value = table.get(key, read_ts, hash, &mut owner, 1).unwrap();
             assert_eq!(value.version, version);
             assert_eq!(value.get_value(), &*key);
         }
-        assert!(table.get(key, 2, hash, &mut owner, 1).is_empty());
+        assert!(table.get(key, 2, hash, &mut owner, 1).unwrap().is_empty());
 
-        seek.seek(key);
+        seek.seek(key).unwrap();
         assert!(seek.valid());
         assert_eq!(seek.key(), key);
         assert!(scan.valid());
         assert_eq!(scan.key(), key);
         assert_eq!(scan.version(), 9);
-        assert!(scan.next_version());
+        assert!(scan.next_version().unwrap());
         assert_eq!(scan.key(), key);
         assert_eq!(scan.version(), 3);
         assert_eq!(scan.value().get_value(), &*key);
-        assert!(!scan.next_version());
-        scan.next();
+        assert!(!scan.next_version().unwrap());
+        scan.next().unwrap();
     }
     assert!(!scan.valid());
 }

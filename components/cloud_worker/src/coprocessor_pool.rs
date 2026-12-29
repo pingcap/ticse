@@ -744,14 +744,12 @@ mod tests {
         dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_tasks(&pool.handle(), 0);
         limiter.acquire(1024).unwrap();
-        assert!(
-            runtime
-                .block_on(async {
-                    tokio::time::timeout(Duration::from_secs(1), permits.acquire_permit(1)).await
-                })
-                .unwrap()
-                .is_some()
-        );
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), permits.acquire_permit(1)).await
+            })
+            .expect("timed out waiting to reacquire the permit")
+            .expect("failed to reacquire the permit");
         drop(pool);
     }
 

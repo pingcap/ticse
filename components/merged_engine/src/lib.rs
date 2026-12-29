@@ -716,8 +716,14 @@ impl MergedEngine {
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
             let path = ctx.local_dir.join("metas.pack");
-            let meta_packer = MetaPacker::new(path, ctx.config.meta_pack.clone())?;
-            Some(meta_packer)
+            match MetaPacker::new(path.clone(), ctx.config.meta_pack.clone()) {
+                Ok(meta_packer) => Some(meta_packer),
+                Err(err) => {
+                    warn!("failed to open MetaPacker, disable MetaPack";
+                        "path" => ?path, "err" => ?err);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -746,9 +752,7 @@ impl MergedEngine {
         ));
         kv.set_loaded();
 
-        if let Some(meta_pack) = meta_packer.as_mut() {
-            box_try!(meta_pack.start_worker(kv.clone()));
-        }
+        Self::start_meta_packer(&mut meta_packer, kv.clone());
 
         // Should be invoked after dependency setup (`load_shards_on_startup`).
         let delay_destroy_regions =
@@ -1083,6 +1087,17 @@ impl MergedEngine {
         }
     }
 
+    /// Starts the cache writer after recovery, discarding the cache owner on
+    /// failure.
+    fn start_meta_packer(meta_packer: &mut Option<MetaPacker>, kv: kvengine::Engine) {
+        if let Some(packer) = meta_packer.as_mut() {
+            if let Err(err) = packer.start_worker(kv) {
+                warn!("failed to start MetaPacker, disable MetaPack"; "err" => ?err);
+                meta_packer.take();
+            }
+        }
+    }
+
     pub fn close(&mut self) {
         if self.closed {
             return;
@@ -1090,7 +1105,7 @@ impl MergedEngine {
         self.closed = true;
 
         self.region_info_accessor.stop();
-        if let Some(meta_packer) = self.meta_packer.take() {
+        if let Some(mut meta_packer) = self.meta_packer.take() {
             meta_packer.stop();
         }
         self.raft.stop_worker(false);
@@ -1826,8 +1841,7 @@ impl MergedEngine {
         let pre_ctx = PreprocessContext {
             store_id: self.merged_store_id(),
             raft: &raft_engine,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
+            writes: rfstore::store::PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
             destroying: &mut destroying,
@@ -1859,11 +1873,13 @@ impl MergedEngine {
         self.sync_merged_for_regions(ctx, &updated_regions)?;
         self.handle_prepared_msgs(ctx);
         self.remove_dependents(ctx, &mut updated_regions);
-        self.update_progress_and_truncate(&updated_regions, ctx.raft_wb)?;
+        self.update_progress_and_truncate(&updated_regions, &mut ctx.writes)?;
         self.destroy_regions(ctx);
-        if !ctx.raft_wb.is_empty() {
+        if !ctx.writes.is_empty() {
             try_force_stop_err!(self);
-            self.raft.write(mem::take(ctx.raft_wb)).expect("raft write");
+            self.raft
+                .write(mem::take(&mut *ctx.writes))
+                .expect("raft write");
         }
         self.manifest
             .update_region_progresses(&self.region_progresses);
@@ -2055,7 +2071,7 @@ impl MergedEngine {
                 ApiV2::get_u32_keyspace_id_by_key(preprocessor_ref.region.get_start_key())
                     .unwrap_or_default();
             wb_encoded_len +=
-                ctx.raft_wb
+                ctx.writes
                     .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
             if preprocessed_ok {
                 if let Some(admin_req) = admin_req {
@@ -2079,7 +2095,6 @@ impl MergedEngine {
 
             progress.synced_index = log_index;
 
-            let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
             Self::update_persist_progress(
                 tag,
                 progress,
@@ -2087,7 +2102,7 @@ impl MergedEngine {
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
                 log_index,
-                base_version,
+                preprocessor_ref.shard_meta.as_ref(),
             );
 
             if log_index + 1 < high
@@ -2099,11 +2114,11 @@ impl MergedEngine {
                 break;
             }
         }
-        if ctx.raft_wb.is_empty() {
+        if ctx.writes.is_empty() {
             return Ok(res);
         }
         preprocessor_ref.write_raft_state(ctx);
-        let wb = mem::take(ctx.raft_wb);
+        let wb = mem::take(&mut *ctx.writes);
         ctx.raft.apply(&wb);
         *merged_wb_estimated_size += wb.estimated_size();
         merged_wb.merge_write_batch(wb);
@@ -2265,8 +2280,9 @@ impl MergedEngine {
         ctx: &mut SyncRegionsContext<'_>,
         updated_regions: &mut HashSet<u64>,
     ) {
-        for (parent_id, dependent_id) in mem::take(ctx.remove_dependents) {
-            let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
+        for edge in ctx.writes.take_offline_remove_dependents() {
+            let parent_id = edge.parent_id;
+            let (dependent_len, _) = self.raft.release_dependent(edge);
             if dependent_len == 0 {
                 // Dependents became empty; the parent may now be eligible for raft-log
                 // truncation even if it has no new WAL updates in this sync
@@ -2286,11 +2302,11 @@ impl MergedEngine {
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
         log_idx: u64,
-        base_version: Option<u64>,
+        shard_meta: Option<&ShardMeta>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
         let affect_memtable = if preprocessed_ok && !entry_is_empty {
-            get_affect_memtable(tag, cmd, base_version)
+            get_affect_memtable(tag, cmd, log_idx, shard_meta)
         } else {
             // Conf changes or failed commands.
             AffectMemtable::None
@@ -2384,7 +2400,7 @@ impl MergedEngine {
 
             info!("{} destroy", self.get_region_tag(region_id, 0));
             self.raft.iterate_peer_states(region_id, false, |k, _| {
-                ctx.pre_ctx.raft_wb.set_state_bytes(
+                ctx.pre_ctx.writes.set_state_bytes(
                     region_id,
                     region_id,
                     keyspace_id,
@@ -2393,7 +2409,7 @@ impl MergedEngine {
                 );
                 true
             });
-            ctx.pre_ctx.raft_wb.truncate_raft_log(
+            ctx.pre_ctx.writes.truncate_raft_log(
                 region_id,
                 region_id,
                 keyspace_id,
@@ -2587,10 +2603,10 @@ impl MergedEngine {
             return Ok(None);
         };
         let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
-        write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
+        write_engine_meta(&mut ctx.writes, region_id, &bootstrap.shard_meta);
         for (k, v) in &bootstrap.peer_states {
             update_peer_state_without_engine_meta(
-                ctx.raft_wb,
+                &mut ctx.writes,
                 k,
                 v,
                 self.merged_store_id(),
@@ -2598,7 +2614,7 @@ impl MergedEngine {
                 keyspace_id,
             );
         }
-        ctx.raft_wb
+        ctx.writes
             .truncate_raft_log(region_id, region_id, keyspace_id, bootstrap.truncated_index);
 
         let progress = self.region_progresses.get_mut(&region_id).unwrap();
@@ -2620,7 +2636,79 @@ impl MergedEngine {
 
 #[cfg(test)]
 mod large_memtable_tests {
+    use cloud_encryption::{EncryptionKeyManager, MasterKey};
+    use kvengine::{
+        dfs::{DFSConfig, new_dfs_from_config},
+        table::tiny_meta::TinyMeta,
+    };
+    use security::SecurityConfig;
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn new_meta_pack_test_context(prefix: &str) -> (TempDir, MergedEngineContext) {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let mut manifest = Manifest::open(&dir.path().join(MANIFEST_DIR_NAME)).unwrap();
+        manifest.update_store_progress(1, 1, 0);
+        manifest.update_synced_target_ts(TimeStamp::new(1));
+        manifest.persist().unwrap();
+
+        let ctx = MergedEngineContext {
+            pd: Arc::new(crate::test_util::DummyPdClient),
+            fs: new_dfs_from_config(DFSConfig::default()),
+            local_dir: dir.path().to_path_buf(),
+            master_key: MasterKey::new(&[1u8; 32]),
+            config: MergedEngineConfig {
+                force_ia: false,
+                ..Default::default()
+            },
+            security_config: Arc::new(SecurityConfig::default()),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            force_stop: Default::default(),
+        };
+        (dir, ctx)
+    }
+
+    #[test]
+    fn test_meta_pack_open_failure_does_not_fail_merged_engine_initialization() {
+        let (_dir, ctx) = new_meta_pack_test_context("meta-pack-open-failure");
+        std::fs::create_dir(ctx.local_dir.join("metas.pack")).unwrap();
+        let result = MergedEngine::new(ctx, None, MergedEngineInitOpts::default());
+
+        let mut engine = result.expect("MetaPack open failure must not fail engine startup");
+        assert!(engine.meta_packer.is_none());
+        assert!(engine.get_meta_pack_compact_keeper().is_none());
+        engine.close();
+    }
+
+    #[test]
+    fn test_meta_pack_start_failure_disables_cache_and_rejects_updates() {
+        let (_dir, mut ctx) = new_meta_pack_test_context("meta-pack-start-failure");
+        let pack_path = ctx.local_dir.join("metas.pack");
+        ctx.config.meta_pack.enabled = false;
+        let mut engine = MergedEngine::new(ctx, None, MergedEngineInitOpts::default()).unwrap();
+
+        // Cache records can be queued during recovery before the writer starts.
+        engine.meta_packer =
+            Some(MetaPacker::new(pack_path.clone(), MetaPackConfig::default()).unwrap());
+        let scheduler = engine.meta_packer.as_ref().unwrap().get_scheduler();
+        let meta = TinyMeta {
+            file_id: 1,
+            footer_and_properties: Bytes::new(),
+            segment_offsets: None,
+        };
+        assert!(scheduler.try_pack(meta.clone()));
+
+        // Make the append open fail after the pack has been read successfully.
+        std::fs::remove_file(&pack_path).unwrap();
+        std::fs::create_dir(&pack_path).unwrap();
+        MergedEngine::start_meta_packer(&mut engine.meta_packer, engine.kv.clone());
+
+        assert!(engine.meta_packer.is_none());
+        assert!(engine.get_meta_pack_compact_keeper().is_none());
+        assert!(!scheduler.try_pack(meta));
+        engine.close();
+    }
 
     #[test]
     fn test_replay_engine_enables_crossbeam_memtable() {
@@ -2641,10 +2729,10 @@ impl MergedEngine {
         merged_wb: &mut rfengine::WriteBatch,
         merged_wb_estimated_size: &mut usize,
     ) {
-        if ctx.raft_wb.is_empty() {
+        if ctx.writes.is_empty() {
             return;
         }
-        let wb = mem::take(ctx.raft_wb);
+        let wb = mem::take(&mut *ctx.writes);
         ctx.raft.apply(&wb);
         *merged_wb_estimated_size += wb.estimated_size();
         merged_wb.merge_write_batch(wb);
@@ -2702,7 +2790,7 @@ impl Drop for SyncRegionsContext<'_> {
         debug_assert!(self.apply_msgs.is_empty());
         debug_assert!(self.prepared_msgs.is_empty());
         debug_assert!(self.destroyed_regions.is_empty());
-        debug_assert!(self.raft_wb.is_empty());
+        debug_assert!(self.writes.is_empty());
     }
 }
 
@@ -2715,7 +2803,7 @@ impl SyncRegionsContext<'_> {
         self.apply_msgs.clear();
         self.prepared_msgs.clear();
         self.destroyed_regions.clear();
-        self.raft_wb.reset();
+        self.writes.reset();
     }
 }
 
@@ -2725,7 +2813,7 @@ impl fmt::Debug for SyncRegionsContext<'_> {
             .field("apply_msgs", &self.apply_msgs.len())
             .field("prepared_msgs", &self.prepared_msgs.len())
             .field("destroyed_regions", &self.destroyed_regions.len())
-            .field("raft_wb", &self.raft_wb.len())
+            .field("raft_wb", &self.writes.len())
             .finish()
     }
 }
@@ -2805,7 +2893,8 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
 fn get_affect_memtable(
     tag: PeerTag,
     cmd: Option<&RaftCmdRequest>,
-    base_version: Option<u64>,
+    log_idx: u64,
+    shard_meta: Option<&ShardMeta>,
 ) -> AffectMemtable {
     let Some(cmd) = cmd else {
         // Normal writes (no preprocess).
@@ -2815,7 +2904,7 @@ fn get_affect_memtable(
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable(tag, base_version, None)
+    custom.is_affect_memtable(tag, log_idx, shard_meta, None)
 }
 
 // merged region meta has a single peer with id same as region id.
@@ -3225,6 +3314,176 @@ mod regions_raft_progress_tests {
 
     fn new_target_stores(store_ids: &[u64]) -> HashSet<u64> {
         store_ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn test_whole_keyspace_cleanup_advances_truncation_without_flush() {
+        use crate::test_util::{
+            RegionSeed, RegionSpec, build_preprocess_entry, new_raft_state_with_progress,
+            open_test_engine_with_seed,
+        };
+
+        struct Case<'a> {
+            done_prefix: &'a [u8],
+            clear_keyspace: bool,
+            parent_id: Option<u64>,
+            expected_after_cleanup: u64,
+            expected_after_switch: u64,
+        }
+
+        let store_id = 1024;
+        let region_id = 42;
+        let keyspace_id = 1;
+        let checkpoint_before = 100;
+        let delete_index = checkpoint_before + 1;
+        let cleanup_index = delete_index + 1;
+        let switch_index = cleanup_index + 1;
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+
+        let build_custom_entry = |custom_req, index| {
+            let mut cmd = RaftCmdRequest::default();
+            cmd.set_custom_request(custom_req);
+            let mut entry = build_preprocess_entry(&cmd);
+            entry.set_index(index);
+            entry.set_term(7);
+            entry
+        };
+        let build_cs_entry = |change_set: &ChangeSet, index| {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_change_set(change_set);
+            build_custom_entry(builder.build(), index)
+        };
+        let switch_entry = {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_switch_mem_table(0);
+            build_custom_entry(builder.build(), switch_index)
+        };
+        let assert_watermark =
+            |engine: &MergedEngine, expected_synced, expected_persisted, has_parent| {
+                let meta =
+                    rfstore::store::load_engine_meta(&engine.raft, store_id, region_id).unwrap();
+                assert_eq!(meta.data_persisted_log_index(), expected_persisted);
+                let progress = &engine.region_progresses[&region_id];
+                assert_eq!(progress.synced_index, expected_synced);
+                assert_eq!(progress.data_persisted_log_index(), expected_persisted);
+                // An unflushed parent registers a self-dependent edge, blocking truncation.
+                let expected_truncated = if has_parent { 0 } else { expected_persisted };
+                assert_eq!(engine.raft.has_dependents(region_id), has_parent);
+                assert_eq!(
+                    engine.raft.get_truncated_index(region_id),
+                    Some(expected_truncated)
+                );
+            };
+
+        let mut partial_prefix = prefix.clone();
+        partial_prefix.push(b't');
+        let cases = [
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: cleanup_index,
+                expected_after_switch: switch_index,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: false,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &partial_prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: Some(region_id),
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+        ];
+
+        for case in cases {
+            // `open_test_engine_with_seed` seeds parent shard metadata at version 1.
+            let region_ver = if case.parent_id.is_some() { 1 } else { 7 };
+            let mut delete = kvengine::new_change_set(region_id, region_ver);
+            delete.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            delete.set_property_value(prefix.clone());
+            delete.set_property_merge(true);
+
+            let mut cleanup = kvengine::new_change_set(region_id, region_ver);
+            cleanup.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            cleanup.set_property_value(
+                kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+                    .merge_prefix(case.done_prefix)
+                    .marshal(),
+            );
+            cleanup
+                .mut_destroy_range()
+                .set_clear_keyspace(case.clear_keyspace);
+
+            let mut env = open_test_engine_with_seed(
+                store_id,
+                "cleanup_watermark",
+                &[RegionSpec {
+                    region_id,
+                    region_ver,
+                    keyspace_id,
+                    state: PeerState::Normal,
+                    parent_id: case.parent_id,
+                }],
+                &[],
+                &[],
+                &[RegionSeed {
+                    region_id,
+                    shard_meta_sequence: Some(checkpoint_before),
+                    parent_shard_meta_sequence: case.parent_id.map(|_| checkpoint_before),
+                    raft_state: Some(new_raft_state_with_progress(
+                        region_id,
+                        cleanup_index,
+                        cleanup_index,
+                        checkpoint_before,
+                    )),
+                    raft_entries: vec![
+                        build_cs_entry(&delete, delete_index),
+                        build_cs_entry(&cleanup, cleanup_index),
+                    ],
+                }],
+            );
+            let engine = &mut env.engine;
+            engine.updated_regions.insert(region_id);
+            let mut apply_ctx =
+                ApplyContext::new(engine.get_kv(), Some(engine.get_router()), None, None);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                cleanup_index,
+                case.expected_after_cleanup,
+                case.parent_id.is_some(),
+            );
+
+            // A subsequent data-free entry should keep advancing truncation only
+            // when cleanup established a new checkpoint.
+            let progress = engine.region_progresses.get_mut(&region_id).unwrap();
+            progress.entries.insert(
+                switch_index,
+                RaftLogOpWithCounter::from(RaftLogOp::new(&switch_entry)),
+            );
+            progress.update_commit_index(switch_index);
+            engine.updated_regions.insert(region_id);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                switch_index,
+                case.expected_after_switch,
+                case.parent_id.is_some(),
+            );
+        }
     }
 
     #[test]

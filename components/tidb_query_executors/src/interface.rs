@@ -269,10 +269,8 @@ pub struct BatchExecuteResult {
 ///   returned in the given range.However there could be some (last) data in
 ///   `data` field this time. The caller should NOT call `next_batch()` any
 ///   more.
-/// - `PagingDrain`: The executor output enough rows of the paging request,
-///   there may be following data in the next paging request, the paging request
-///   should be returned with scanned range in this case. Only used in paging
-///   mode, Also check the last data in `data` field.
+/// - `PagingDrain`: The current page is complete. Consume this batch and return
+///   its scanned range so the caller can resume with a new request.
 /// - `Remain`: The normal case, means that there could be more data. The caller
 ///   should continue calling `next_batch()` although for each call the returned
 ///   data may be empty.

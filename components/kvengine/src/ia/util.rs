@@ -337,7 +337,9 @@ const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10;
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
-const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
+// With three replicas and balanced leaders, leader replicas account for
+// roughly a third of each store's IA data.
+const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.33;
 const IA_CACHE_CAPACITY_SHRINK_STEP_DEF: ReadableSize = ReadableSize::gb(4);
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
@@ -407,6 +409,7 @@ pub struct IaManagerOptionsBuilder {
     dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
     cache_capacity_shrink_step: Option<ReadableSize>,
+    keyspace_isolation: bool,
 
     disable_sync_read: bool,
     sync_read_concurrency: Option<usize>,
@@ -458,6 +461,12 @@ impl IaManagerOptionsBuilder {
 
     pub fn cache_cap_to_total_data_size_ratio(mut self, ratio: f64) -> Self {
         self.cache_cap_to_total_data_size_ratio = Some(ratio);
+        self
+    }
+
+    /// Give each keyspace its own main queue with a hard capacity.
+    pub fn keyspace_isolation(mut self, enable: bool) -> Self {
+        self.keyspace_isolation = enable;
         self
     }
 
@@ -593,6 +602,7 @@ impl IaManagerOptionsBuilder {
             dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio: cache_cap_to_total_data_size_ratio.into(),
             cache_capacity_shrink_step: cache_capacity_shrink_step.into(),
+            keyspace_isolation: self.keyspace_isolation,
             disable_sync_read: self.disable_sync_read,
             sync_read_concurrency: self
                 .sync_read_concurrency
@@ -656,8 +666,19 @@ pub struct IaConfig {
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
     /// Maximum main-queue capacity decrease applied by one periodic
-    /// reconciliation. The small queue uses a proportional step.
+    /// reconciliation. With keyspace isolation, each shrinking keyspace queue
+    /// adds up to this much to a node-wide allowance split by excess, so one
+    /// queue may drop more. The small queue uses a proportional step.
     pub cache_capacity_shrink_step: ReadableSize,
+    /// Give each keyspace its own main queue with a capacity derived from the
+    /// keyspace `ia_cache_ratio` in PD keyspace meta, which TiKV then watches
+    /// through PD `WatchKeyspaces` and panics if PD does not support it.
+    /// Keyspaces without the key use `cache-cap-to-total-data-size-ratio`.
+    /// Takes effect only with `dynamic-capacity`; ignored otherwise.
+    ///
+    /// Default is false.
+    #[online_config(skip)]
+    pub keyspace_isolation: bool,
 
     #[online_config(skip)]
     pub disable_sync_read: bool,
@@ -691,6 +712,7 @@ impl Default for IaConfig {
             dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
             cache_capacity_shrink_step: IA_CACHE_CAPACITY_SHRINK_STEP_DEF,
+            keyspace_isolation: false,
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
@@ -731,6 +753,7 @@ impl IaConfig {
             .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
             .cache_capacity_shrink_step(self.cache_capacity_shrink_step)
+            .keyspace_isolation(self.keyspace_isolation)
             .sync_read(
                 self.disable_sync_read,
                 sync_read_concurrency,
@@ -776,8 +799,6 @@ pub mod test_util {
         "(disabled)"
     }
 
-    const SEGMENT_POS_MISMATCH_THRESHOLD: usize = 3;
-
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentData, Option<QueueItem>)],
         small_cap: i64,
@@ -787,7 +808,7 @@ pub mod test_util {
         let mut total_size = 0;
         let mut small_cached_size = 0;
         let mut main_cached_size = 0;
-        let mut mismatch_segments = vec![];
+        let mut disk_backed_small_size = 0;
         for (ident, segment, queue_item) in segments {
             let history = dump_segment_action_history(*ident);
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
@@ -820,7 +841,7 @@ pub mod test_util {
                         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1993#issuecomment-2567583092.
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
                                 "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
-                        mismatch_segments.push(ident);
+                        disk_backed_small_size += ident.size();
                     }
                     (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
                         panic!(
@@ -831,14 +852,6 @@ pub mod test_util {
                 },
             }
         }
-
-        assert!(
-            mismatch_segments.len() <= SEGMENT_POS_MISMATCH_THRESHOLD,
-            "pos mismatch: {:?}, segments: {:?}, threshold: {}",
-            mismatch_segments,
-            segments,
-            SEGMENT_POS_MISMATCH_THRESHOLD
-        );
 
         if let Some(expected_total_size) = expected_total_size {
             assert!(total_size <= expected_total_size);
@@ -851,20 +864,20 @@ pub mod test_util {
             "main_cap" => main_cap,
             "total_size" => total_size,
         );
+        // A delayed save can leave a re-admitted small-queue entry on disk.
+        // It still consumes small-queue capacity; bound bytes rather than an
+        // arbitrary number of entries, which depends on segment sizes.
+        let small_queue_size = small_cached_size + disk_backed_small_size;
         assert!(
-            small_cached_size as i64 <= small_cap,
-            "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
+            small_queue_size as i64 <= small_cap,
+            "total_size: {}, small_queue_size: {}, small_cap: {}, segments: {:?}",
             total_size,
-            small_cached_size,
+            small_queue_size,
             small_cap,
             segments
         );
-        let mismatch_size = mismatch_segments
-            .iter()
-            .map(|ident| ident.size())
-            .sum::<u64>();
         assert!(
-            main_cached_size as i64 <= main_cap + mismatch_size as i64,
+            main_cached_size as i64 <= main_cap + disk_backed_small_size as i64,
             "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
             total_size,
             main_cached_size,
@@ -879,6 +892,43 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::ia::{
+        queue::{QueueItem, QueueItemPos},
+        types::{FileSegmentData, FileSegmentIdent},
+        util::test_util::verify_local_segments,
+    };
+
+    // Model saves completing after the same segments were re-admitted to small.
+    fn disk_backed_small_segments(
+        count: u64,
+        size: u64,
+    ) -> Vec<(FileSegmentIdent, FileSegmentData, Option<QueueItem>)> {
+        (0..count)
+            .map(|i| {
+                (
+                    FileSegmentIdent::new(42, i * size, (i + 1) * size),
+                    FileSegmentData::InStore,
+                    Some(QueueItem {
+                        meta: Default::default(),
+                        pos: QueueItemPos::Small,
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_disk_backed_small_queue_within_capacity() {
+        // Four 66-byte entries fit; the old three-entry limit rejected this state.
+        verify_local_segments(&disk_backed_small_segments(4, 66), 300, 0, Some(264));
+    }
+
+    #[test]
+    #[should_panic(expected = "small_queue_size")]
+    fn test_disk_backed_small_queue_exceeding_capacity() {
+        // Even three entries must fail when their total exceeds small capacity.
+        verify_local_segments(&disk_backed_small_segments(3, 110), 300, 0, Some(330));
+    }
 
     #[test]
     fn test_capacity_builder_resolves_memory_and_preserves_disk_percentage_without_io() {

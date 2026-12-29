@@ -21,9 +21,6 @@ mod comment_sparse_benchmark;
 #[path = "tests/test_split_columns.rs"]
 mod test_split_columns;
 #[cfg(test)]
-#[path = "tests/test_util.rs"]
-pub(crate) mod test_util;
-#[cfg(test)]
 #[path = "tests/tpce_benchmark.rs"]
 mod tpce_benchmark;
 

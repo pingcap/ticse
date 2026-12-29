@@ -1,5 +1,18 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Block-local iterator contract and concrete implementations.
 
@@ -32,9 +45,8 @@ use crate::table::{
 /// After a positioning or navigation operation, `None` from [`Self::error`]
 /// means that the cursor identifies a valid entry. [`table::Error::Eof`] is the
 /// normal navigation boundary. Any other error is a decoder or corruption
-/// failure. Because the public table-iterator contract has no fallible
-/// navigation channel, the enclosing table iterator fails stop instead of
-/// allowing that error to look like EOF or a missing key.
+/// failure. The enclosing table iterator must distinguish decoder errors
+/// from a normal boundary or a retryable cold-block miss.
 pub(super) trait BlockIterator: Send {
     /// Returns the cursor state after the most recent positioning operation.
     fn error(&self) -> &Option<table::Error>;
@@ -61,10 +73,6 @@ pub(super) trait BlockIterator: Send {
     /// a valid entry in this block.
     fn has_next(&self) -> bool;
 
-    /// Returns whether one immediate [`Self::prev`] call leaves the cursor on
-    /// a valid entry in this block.
-    fn has_prev(&self) -> bool;
-
     /// Replaces `dst` with the key at the valid current entry.
     fn copy_key_into(&self, dst: &mut BytesMut);
 
@@ -84,10 +92,6 @@ pub(super) trait BlockIterator: Send {
     /// non-zero and identifies the first corresponding entry in the
     /// old-version section.
     fn first_old_version(&self) -> Option<u64>;
-
-    /// Returns whether the current entry links to an old-version entry without
-    /// resolving that link.
-    fn has_old_version(&self) -> bool;
 
     /// Returns the version of the valid current entry without reading or
     /// materializing its value payload.
@@ -152,7 +156,7 @@ fn advance_index(index: i32) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+mod cursor_tests {
     use super::{advance_index, has_next_index};
 
     #[test]
@@ -213,6 +217,30 @@ impl fmt::Debug for BlockV1Iterator {
 }
 
 impl BlockV1Iterator {
+    /// Check the block envelope before caching. Navigation uses the writer's
+    /// entry layout.
+    pub(super) fn validate_header(body: Bytes) -> table::Result<Bytes> {
+        use crate::table::Error::InvalidFileSize;
+
+        let mut data = body.as_ref();
+        if data.try_get_u32_le().ok() != Some(BLOCK_V1_FORMAT_ID) {
+            return Err(table::Error::Other(
+                "invalid SST data block format".to_owned(),
+            ));
+        }
+        let count = data.try_get_u32_le().map_err(|_| InvalidFileSize)? as usize;
+        if count == 0 || count > data.len() / size_of::<u32>() {
+            return Err(InvalidFileSize);
+        }
+        let (offsets, mut payload) = data.split_at(count * size_of::<u32>());
+        let prefix_len = payload.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
+        let entries = payload.get(prefix_len..).ok_or(InvalidFileSize)?;
+        if LittleEndian::read_u32(offsets) != 0 || entries.is_empty() {
+            return Err(InvalidFileSize);
+        }
+        Ok(body)
+    }
+
     fn open(body: Bytes) -> table::Result<Self> {
         let mut iter = Self::default();
         iter.set_block(body);
@@ -511,10 +539,6 @@ impl BlockIterator for BlockV1Iterator {
         !self.is_empty() && has_next_index(self.idx, self.num_entries())
     }
 
-    fn has_prev(&self) -> bool {
-        !self.is_empty() && self.idx > 0
-    }
-
     fn copy_key_into(&self, dst: &mut BytesMut) {
         dst.clear();
         dst.extend_from_slice(self.get_common_prefix().deref());
@@ -538,10 +562,6 @@ impl BlockIterator for BlockV1Iterator {
 
     fn first_old_version(&self) -> Option<u64> {
         (self.old_ver != 0).then_some(self.old_ver)
-    }
-
-    fn has_old_version(&self) -> bool {
-        self.old_ver != 0
     }
 
     fn value_version(&self) -> u64 {
@@ -834,10 +854,6 @@ impl BlockIterator for SplitColumnsBlockIterator {
         has_next_index(self.idx, self.num_entries())
     }
 
-    fn has_prev(&self) -> bool {
-        self.idx > 0
-    }
-
     fn copy_key_into(&self, dst: &mut BytesMut) {
         dst.clear();
         dst.extend_from_slice(self.common_prefix().deref());
@@ -867,10 +883,6 @@ impl BlockIterator for SplitColumnsBlockIterator {
             .unwrap_or_else(|error| {
                 panic!("failed to read SplitColumnsBlock old version: {:?}", error)
             })
-    }
-
-    fn has_old_version(&self) -> bool {
-        is_old_version(self.current().meta)
     }
 
     fn value_version(&self) -> u64 {
@@ -988,5 +1000,127 @@ impl BlockIterator for SplitColumnsBlockIterator {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::table::sstable::{blockv1_builder::BlockV1Builder, builder::BlockBuilder};
+
+    // Helper function to create BlockV1 data through the common writer.
+    // The generated block data does not include the checksum field.
+    fn create_test_block_data(num_entries: usize) -> Bytes {
+        let mut builder = BlockV1Builder::default();
+        for i in 0..num_entries {
+            let key = format!("key{}", i);
+            let value = format!("value{}", i);
+            builder.add_entry(
+                key.as_bytes(),
+                Value::new_with_version(value.as_bytes(), 0),
+                None,
+            );
+        }
+        let mut body = Vec::new();
+        builder.finish_into(&mut body).unwrap();
+        Bytes::from(body)
+    }
+
+    #[test]
+    fn test_sst_block_rejects_invalid_header() {
+        let valid = create_test_block_data(2);
+        BlockV1Iterator::validate_header(valid.clone()).unwrap();
+        for end in 0..12 {
+            BlockV1Iterator::validate_header(valid.slice(..end)).unwrap_err();
+        }
+        let mut data = valid.to_vec();
+        LittleEndian::write_u32(&mut data[8..], u32::MAX);
+        assert!(matches!(
+            BlockV1Iterator::validate_header(data.into()),
+            Err(table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
+    fn test_block_iterator_set_block() {
+        let block_data = create_test_block_data(2);
+        let block = DataBlockHandle::prepare(BlockFormat::BlockV1, block_data.clone()).unwrap();
+        let iterator = BlockV1Iterator::attach(block, None).unwrap();
+        assert_eq!(iterator.b, block_data);
+        assert_eq!(iterator.idx, 0);
+        assert_eq!(iterator.num_entries, 2);
+    }
+
+    #[test]
+    fn test_block_iterator_load_entries() {
+        let iterator = BlockV1Iterator::open(create_test_block_data(2)).unwrap();
+
+        assert_eq!(iterator.num_entries, 2);
+        assert!(!iterator.entry_offs.is_empty());
+        assert_eq!(iterator.entry_offs.len(), 2 * mem::size_of::<u32>()); // Each entry offset is a u32
+    }
+
+    #[test]
+    fn test_block_iterator_seek() {
+        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+
+        // Seek to a key that exists
+        iterator.seek(InnerKey::from_inner_buf(b"key1"));
+        assert_eq!(iterator.idx, 1); // Assuming key1 is at index 1
+
+        // Seek to a key that does not exist
+        iterator.seek(InnerKey::from_inner_buf(b"key3"));
+        assert_eq!(iterator.idx, 3);
+        iterator.seek(InnerKey::from_inner_buf(b"key4"));
+        assert_eq!(iterator.idx, 3);
+    }
+
+    #[test]
+    fn test_block_iterator_next() {
+        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+
+        iterator.next();
+        assert_eq!(iterator.idx, 1); // Should move to the next entry
+
+        iterator.next();
+        assert_eq!(iterator.idx, 2); // Should move to the last entry
+
+        iterator.next();
+        assert_eq!(iterator.idx, 3); // Should be out of bounds
+        assert!(matches!(iterator.error(), Some(table::Error::Eof)));
+    }
+
+    #[test]
+    fn test_block_iterator_prev() {
+        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+
+        iterator.idx = 2; // Set to last entry
+        iterator.prev();
+        assert_eq!(iterator.idx, 1); // Should move to the previous entry
+
+        iterator.prev();
+        assert_eq!(iterator.idx, 0); // Should move to the first entry
+
+        iterator.prev();
+        assert_eq!(iterator.idx, -1); // Should be out of bounds
+        assert!(matches!(iterator.error(), Some(table::Error::Eof)));
+    }
+
+    #[test]
+    fn test_block_iterator_seek_to_first() {
+        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+
+        iterator.seek_to_first();
+        assert_eq!(iterator.idx, 0); // Should point to the first entry
+    }
+
+    #[test]
+    fn test_block_iterator_seek_to_last() {
+        let mut iterator = BlockV1Iterator::open(create_test_block_data(3)).unwrap();
+
+        iterator.seek_to_last();
+        assert_eq!(iterator.idx, 2); // Should point to the last entry
     }
 }

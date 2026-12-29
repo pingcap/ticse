@@ -58,12 +58,11 @@ pub struct RangesScanner<T, F> {
     is_key_only: bool,
     load_commit_ts: bool,
     row_value_column_count: Option<usize>,
+    skip_scan: Option<SkipScan>,
 
     scanned_rows_per_range: Vec<usize>,
 
-    // The following fields are only used for calculating scanned range. Scanned range is only
-    // useful in streaming mode, where the client need to know the underlying physical data range
-    // of each response slice, so that partial retry can be non-overlapping.
+    // Track the physical range covered by a page so the client can resume the scan.
     current_range: IntervalRange,
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,
@@ -72,6 +71,37 @@ pub struct RangesScanner<T, F> {
     reschedule: ScanRescheduleOptions,
     keys_since_reschedule_check: usize,
     rescheduler: RescheduleChecker,
+}
+
+struct SkipScan {
+    task_end: Vec<u8>,
+    interval_end: Vec<u8>,
+    boundary: Vec<u8>,
+    pending: bool,
+}
+
+impl SkipScan {
+    fn skips(&self, backward: bool, key: &[u8]) -> bool {
+        !self.boundary.is_empty()
+            && if backward {
+                key >= self.boundary.as_slice()
+            } else {
+                key < self.boundary.as_slice()
+            }
+    }
+
+    fn clamp_interval(&mut self, backward: bool, range: &mut IntervalRange) {
+        let (start, end) = if backward {
+            (&mut range.upper_exclusive, &range.lower_inclusive)
+        } else {
+            (&mut range.lower_inclusive, &range.upper_exclusive)
+        };
+        if self.skips(backward, start) {
+            start.clone_from(&self.boundary);
+        }
+        self.interval_end.clone_from(end);
+        self.pending = false;
+    }
 }
 
 // TODO: maybe it's better to make it generic to avoid directly depending
@@ -292,6 +322,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             is_key_only,
             load_commit_ts,
             row_value_column_count: None,
+            skip_scan: None,
             scanned_rows_per_range: Vec::with_capacity(ranges_len),
             current_range: IntervalRange {
                 lower_inclusive: Vec::with_capacity(KEY_BUFFER_CAPACITY),
@@ -336,6 +367,42 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         }
     }
 
+    /// Enables prefix skipping on sorted, disjoint ranges. The endpoint is
+    /// the far edge of the original request ranges in scan order.
+    pub fn with_skip_scan(mut self, task_end: Vec<u8>) -> Self {
+        self.skip_scan = Some(SkipScan {
+            task_end,
+            interval_end: Vec::new(),
+            boundary: Vec::new(),
+            pending: false,
+        });
+        self
+    }
+
+    /// Marks the remainder of a prefix as consumed. The prefix length is
+    /// relative to `row.key()`. The next read applies the skip in storage.
+    pub fn skip_prefix(&mut self, row: &IndexedKvPair, prefix_len: usize) {
+        let skip = self.skip_scan.as_mut().unwrap();
+        let boundary = &mut skip.boundary;
+        boundary.clear();
+        boundary.extend_from_slice(&row.key[..row.offset + prefix_len]);
+        if self.scan_backward_in_range {
+            if *boundary < skip.task_end {
+                boundary.clone_from(&skip.task_end);
+            }
+        } else {
+            // TiDB keys contain a table prefix, so a byte to increment exists.
+            let i = boundary.iter().rposition(|&b| b != u8::MAX).unwrap();
+            boundary[i] += 1;
+            boundary.truncate(i + 1);
+            if *boundary > skip.task_end {
+                boundary.clone_from(&skip.task_end);
+            }
+        }
+        self.working_range_end_key.clone_from(boundary);
+        skip.pending = true;
+    }
+
     async fn check_read_budget_after_storage_op(&mut self) {
         if self.reschedule.check_keys == 0 {
             return;
@@ -371,33 +438,74 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     self.update_scanned_range_from_new_point(&r);
                     self.ranges_iter.notify_drained();
                     self.scanned_rows_per_range.push(0);
-                    get_entry!(self.storage, (self.is_key_only, self.load_commit_ts, r))?
-                        .map(Into::into)
+                    if self
+                        .skip_scan
+                        .as_ref()
+                        .is_some_and(|skip| skip.skips(self.scan_backward_in_range, &r.0))
+                    {
+                        None
+                    } else {
+                        get_entry!(self.storage, (self.is_key_only, self.load_commit_ts, r))?
+                            .map(Into::into)
+                    }
                 }
-                IterStatus::NewRange(Range::Interval(r)) => {
+                IterStatus::NewRange(Range::Interval(mut r)) => {
                     self.update_scanned_range_from_new_range(&r);
                     self.scanned_rows_per_range.push(0);
-                    begin_scan!(
-                        self.storage,
-                        (
-                            self.scan_backward_in_range,
-                            self.is_key_only,
-                            self.load_commit_ts,
-                            r
-                        )
-                    )?;
-                    self.scan_next_row().await?
+                    if let Some(skip) = &mut self.skip_scan {
+                        skip.clamp_interval(self.scan_backward_in_range, &mut r);
+                    }
+                    if self.skip_scan.is_some() && r.lower_inclusive >= r.upper_exclusive {
+                        None
+                    } else {
+                        begin_scan!(
+                            self.storage,
+                            (
+                                self.scan_backward_in_range,
+                                self.is_key_only,
+                                self.load_commit_ts,
+                                r
+                            )
+                        )?;
+                        self.scan_next_row().await?
+                    }
                 }
                 IterStatus::Continue => {
                     force_check = false;
-                    self.scan_next_row().await?
+                    let mut exhausted = false;
+                    if let Some(skip) = self.skip_scan.as_mut().filter(|skip| skip.pending) {
+                        skip.pending = false;
+                        exhausted = if self.scan_backward_in_range {
+                            skip.boundary <= skip.interval_end
+                        } else {
+                            skip.boundary >= skip.interval_end
+                        };
+                        if !exhausted {
+                            if self.storage.is_snapshot_sync() && !cooperative_safe_points_active()
+                            {
+                                self.storage.advance_scan(&skip.boundary)?;
+                            } else {
+                                self.storage.advance_scan_async(&skip.boundary).await?;
+                            }
+                        }
+                    }
+                    if exhausted {
+                        None
+                    } else {
+                        self.scan_next_row().await?
+                    }
                 }
                 IterStatus::Drained => {
                     self.update_working_range_end_key();
                     return Ok(None); // drained
                 }
             };
-            if update_scanned_range {
+            let skipped = some_row.as_ref().is_some_and(|row| {
+                self.skip_scan
+                    .as_ref()
+                    .is_some_and(|skip| skip.skips(self.scan_backward_in_range, &row.key))
+            });
+            if update_scanned_range && !skipped {
                 self.update_scanned_range_from_scanned_row(&some_row);
             }
 
@@ -417,6 +525,9 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                 self.rescheduler.check_reschedule(force_check).await;
             }
 
+            if skipped {
+                continue;
+            }
             if let Some(row) = some_row {
                 // Retrieved one row from point range or interval range.
                 if let Some(r) = self.scanned_rows_per_range.last_mut() {

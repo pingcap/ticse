@@ -16,6 +16,7 @@ use std::{
     collections::{HashMap, HashSet},
     convert::TryFrom,
     error::Error,
+    num::NonZeroUsize,
 };
 
 use online_config::{ConfigValue, OnlineConfig};
@@ -34,6 +35,7 @@ use crate::{
         columnar::ColumnarTableBuildOptions,
         fts::FtsBuildOptions,
         sstable::{BlockCacheType, BlockFormat},
+        tiny_meta::MetaPackConfig,
         vector_index::VectorIndexBuildOptions,
     },
 };
@@ -54,10 +56,11 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
 /// old_entries)` that triggers a file-level GC compaction.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
-// already pays. We cap file-GC compaction at 15x, slightly above that
+// already pays. We cap file-GC byte overlap at 15x, slightly above that
 // baseline, to keep reclaim work conservative and avoid high write
 // amplification from thin-spread reclaimable data.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
@@ -161,6 +164,9 @@ pub struct Config {
     /// fallback use the same protocol and block-format policy.
     #[online_config(skip)]
     pub compaction_request_version: u32,
+    /// Startup-only limit for assigning background compactions to the store.
+    #[online_config(skip)]
+    pub num_local_compactors: Option<NonZeroUsize>,
     /// The ratio threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
@@ -173,10 +179,16 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
+    /// Above its byte-overlap budget, an L1 merge qualifies when mature L1
+    /// deletions and eligible history strictly exceed this fraction of all
+    /// L1+L2 input records.
+    pub file_gc_l1_input_reclaim_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
+    /// L1 inputs above this limit can qualify via
+    /// `file_gc_l1_input_reclaim_ratio`.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -205,6 +217,10 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
+    /// Enable range-count-based offload. Otherwise, multi-range requests stay
+    /// local.
+    pub remote_coprocessor_num_ranges_enable: bool,
+
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
@@ -219,31 +235,21 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
-    ///
-    /// TODO: Support online config for these load-aware knobs after #4964 is
-    /// merged. That follow-up needs to wire the remote-decision path to read
-    /// them dynamically from live kvengine config and preserve the coupled
-    /// threshold validations during updates.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
-    /// Requests whose estimated blocks size exceeds this threshold still
-    /// offload even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
-    /// Requests whose range count exceeds this higher threshold still offload
-    /// even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
@@ -258,6 +264,11 @@ pub struct Config {
     /// read the resulting SST supports it.
     pub block_format: BlockFormat,
 
+    /// Compress L0 data blocks with LZ4 during memtable flush. Requires
+    /// restart.
+    #[online_config(skip)]
+    pub enable_l0_lz4_compression: bool,
+
     /// Use Crossbeam-backed memtables for serving shards. Set to false to use
     /// Arena for those memtables. This is a startup-only rollout switch.
     #[online_config(skip)]
@@ -269,6 +280,14 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
+    /// Rewrite the entire columnar L2 when its reclaimable row fraction (old
+    /// MVCC versions plus latest-version tombstones) reaches
+    /// `compaction-tombs-ratio` and the GC safe point covers all L2 files.
+    pub enable_columnar_gc: bool,
+    /// Export per-keyspace row-to-columnar sync byte counters. Enable only
+    /// when the number of keyspaces is small enough. Requires restart.
+    #[online_config(skip)]
+    pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
@@ -335,13 +354,16 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
-    /// Support multiple disks. files will be distributed to different dirs by
-    /// hash.
+    /// Additional data directories in file hash order, after the primary dir.
     #[online_config(skip)]
     pub extra_dirs: Vec<String>,
 
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+
+    /// Local SST metadata cache for TiKV startup. Changes require a restart.
+    #[online_config(skip)]
+    pub meta_pack: MetaPackConfig,
 
     /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
     /// the small queue while keeping the disk cache enabled.
@@ -369,9 +391,11 @@ impl Default for Config {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            num_local_compactors: None,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
+            file_gc_l1_input_reclaim_ratio: DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
             file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
@@ -384,17 +408,19 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
-            remote_coprocessor_num_ranges: 2048,
-            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_num_ranges: 8192,
+            remote_coprocessor_num_ranges_enable: true,
+            remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
-            remote_coprocessor_load_aware: false,
+            remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
             remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
             block_format: DEFAULT_WRITE_CF_BLOCK_FORMAT,
+            enable_l0_lz4_compression: false,
             enable_crossbeam_memtable: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
@@ -410,6 +436,7 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
+            meta_pack: MetaPackConfig::default(),
             ia: IaConfig::default(),
             extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
@@ -417,6 +444,8 @@ impl Default for Config {
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
+            enable_columnar_gc: false,
+            enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: false,
             read_columnar: false,
             gc_lock_extra_cf: true,
@@ -426,6 +455,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the SST compression type for newly flushed L0 files.
+    pub(crate) fn l0_flush_compression(&self) -> u8 {
+        if self.enable_l0_lz4_compression {
+            LZ4_COMPRESSION
+        } else {
+            NO_COMPRESSION
+        }
+    }
+
     fn validate_blob_table_build_options(&self) -> Result<(), Box<dyn Error>> {
         let opts = &self.blob_table_build_options;
         if ![NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION].contains(&opts.compression_type) {
@@ -462,6 +500,9 @@ impl Config {
             )
             .into());
         }
+        if self.extra_dirs.iter().any(|dir| dir.trim().is_empty()) {
+            return Err("kvengine.extra-dirs cannot contain an empty path".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -483,23 +524,6 @@ impl Config {
             return Err(
                 "remote-coprocessor-load-aware-idle-threshold must be smaller than \
                  remote-coprocessor-load-aware-busy-threshold"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_blocks_size
-            < self.remote_coprocessor_min_blocks_size
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-blocks-size must be greater than or equal to \
-                 remote-coprocessor-min-blocks-size"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_num_ranges < self.remote_coprocessor_num_ranges
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-num-ranges must be greater than or equal to \
-                 remote-coprocessor-num-ranges"
                     .into(),
             );
         }
@@ -533,6 +557,14 @@ impl Config {
         if let Err(err) = validate_cache_capacity_shrink_step(self.ia.cache_capacity_shrink_step) {
             return Err(err.to_string().into());
         }
+        // `force-ia` is meant for offline tools such as native BR restore and
+        // merged engine, and keyspace isolation does not count its SSTs.
+        if self.ia.force_ia && self.ia.keyspace_isolation {
+            return Err(
+                "kvengine.ia.force-ia and kvengine.ia.keyspace-isolation cannot both be enabled"
+                    .into(),
+            );
+        }
         if !self.compaction_old_data_ratio.is_finite()
             || self.compaction_old_data_ratio <= 0.0
             || self.compaction_old_data_ratio > 1.0
@@ -541,11 +573,12 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        if !self.file_gc_compaction_ratio.is_finite()
-            || self.file_gc_compaction_ratio <= 0.0
-            || self.file_gc_compaction_ratio > 1.0
-        {
+        let valid_ratio = |ratio: f64| ratio > 0.0 && ratio <= 1.0;
+        if !valid_ratio(self.file_gc_compaction_ratio) {
             return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if !valid_ratio(self.file_gc_l1_input_reclaim_ratio) {
+            return Err("file-gc-l1-input-reclaim-ratio must be finite and in (0.0, 1.0]".into());
         }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large
@@ -584,6 +617,17 @@ mod tests {
     }
 
     #[test]
+    fn test_l0_lz4_compression_is_disabled_by_default_and_startup_only() {
+        let cfg = Config::default();
+        assert_eq!(cfg.l0_flush_compression(), NO_COMPRESSION);
+
+        let enabled: Config =
+            serde_json::from_str(r#"{"enable-l0-lz4-compression":true}"#).unwrap();
+        assert_eq!(enabled.l0_flush_compression(), LZ4_COMPRESSION);
+        assert!(cfg.diff(&enabled).is_empty());
+    }
+
+    #[test]
     fn test_validate_remote_coprocessor_load_aware_thresholds() {
         let mut config = Config::default();
         config.remote_coprocessor_load_aware_idle_threshold = 0.8;
@@ -596,22 +640,6 @@ mod tests {
 
         config.remote_coprocessor_load_aware_idle_threshold = 0.5;
         config.remote_coprocessor_load_aware_busy_threshold = 1.1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_remote_coprocessor_force_offload_threshold() {
-        let mut config = Config::default();
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size - 1;
-        assert!(config.validate().is_err());
-
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size;
-        config.validate().unwrap();
-
-        config.remote_coprocessor_load_aware_force_num_ranges =
-            config.remote_coprocessor_num_ranges - 1;
         assert!(config.validate().is_err());
     }
 
@@ -631,18 +659,24 @@ mod tests {
     fn test_online_configurable_field_set_is_locked() {
         let cfg = Config::default();
         let mut new_cfg = cfg.clone();
+        new_cfg.num_local_compactors = NonZeroUsize::new(1);
         new_cfg.remote_worker_addr = "x".to_string();
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
+        new_cfg.remote_coprocessor_num_ranges_enable = !cfg.remote_coprocessor_num_ranges_enable;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
         new_cfg.block_format = BlockFormat::SplitColumnsBlock;
+        new_cfg.remote_coprocessor_load_aware = !cfg.remote_coprocessor_load_aware;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_l1_input_reclaim_ratio = 0.4;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
@@ -650,18 +684,36 @@ mod tests {
             "remote_coprocessor_addr",
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
+            "remote_coprocessor_num_ranges_enable",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
             "block_format",
+            "remote_coprocessor_load_aware",
+            "remote_coprocessor_load_aware_idle_threshold",
+            "remote_coprocessor_load_aware_busy_threshold",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
+            "file_gc_l1_input_reclaim_ratio",
             "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn test_local_compactor_limit_requires_a_positive_value() {
+        assert!(Config::default().num_local_compactors.is_none());
+        serde_json::from_str::<Config>(r#"{"num-local-compactors":0}"#)
+            .expect_err("zero local compactors must be rejected");
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"num-local-compactors":5}"#)
+                .unwrap()
+                .num_local_compactors,
+            NonZeroUsize::new(5)
+        );
     }
 
     #[test]
@@ -706,6 +758,18 @@ mod tests {
         assert!(err.contains("cache-capacity-shrink-step"));
 
         cfg.ia.cache_capacity_shrink_step = ReadableSize(1);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_force_ia_with_keyspace_isolation() {
+        let mut cfg = Config::default();
+        cfg.ia.force_ia = true;
+        cfg.ia.keyspace_isolation = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("force-ia"));
+
+        cfg.ia.keyspace_isolation = false;
         cfg.validate().unwrap();
     }
 
@@ -771,11 +835,16 @@ mod tests {
                 invalid_ratio,
                 err
             );
+            cfg.file_gc_compaction_ratio = DEFAULT_FILE_GC_COMPACTION_RATIO;
+            cfg.file_gc_l1_input_reclaim_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("file-gc-l1-input-reclaim-ratio"));
         }
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.file_gc_compaction_ratio = valid_ratio;
+            cfg.file_gc_l1_input_reclaim_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

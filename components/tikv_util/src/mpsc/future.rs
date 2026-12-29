@@ -3,8 +3,13 @@
 //! A module provides the implementation of receiver that supports async/await.
 
 use std::{
+    cell::Cell,
+    marker::PhantomData,
     pin::Pin,
-    sync::atomic::{self, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -84,25 +89,26 @@ impl<T> Queue<T> {
     }
 }
 
+// Endpoint liveness only drives channel semantics. Allocation lifetime is
+// owned separately by the endpoints' `Arc<Queue<T>>`.
 const SENDER_COUNT_BASE: usize = 1 << 1;
 const RECEIVER_COUNT_BASE: usize = 1;
 
 pub struct Sender<T> {
-    queue: *mut Queue<T>,
+    queue: Arc<Queue<T>>,
 }
 
 impl<T: Send> Sender<T> {
     /// Sends the message with predefined wake policy.
     #[inline]
     pub fn send(&self, t: T) -> Result<(), SendError<T>> {
-        let policy = unsafe { (*self.queue).policy };
-        self.send_with(t, policy)
+        self.send_with(t, self.queue.policy)
     }
 
     /// Sends the message with the specified wake policy.
     #[inline]
     pub fn send_with(&self, t: T, policy: WakePolicy) -> Result<(), SendError<T>> {
-        let queue = unsafe { &*self.queue };
+        let queue = &self.queue;
         if queue.liveness.load(Ordering::Acquire) & RECEIVER_COUNT_BASE != 0 {
             let res = queue.queue.push_back(t);
             queue.wake(policy);
@@ -114,36 +120,34 @@ impl<T: Send> Sender<T> {
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
-        let queue = unsafe { &*self.queue };
+        let queue = &self.queue;
         queue
             .liveness
             .fetch_add(SENDER_COUNT_BASE, Ordering::Relaxed);
-        Self { queue: self.queue }
+        Self {
+            queue: Arc::clone(&self.queue),
+        }
     }
 }
 
 impl<T> Drop for Sender<T> {
     #[inline]
     fn drop(&mut self) {
-        let queue = unsafe { &*self.queue };
+        let queue = &self.queue;
         let previous = queue
             .liveness
             .fetch_sub(SENDER_COUNT_BASE, Ordering::Release);
         if previous == SENDER_COUNT_BASE | RECEIVER_COUNT_BASE {
             // The last sender is dropped, we need to wake up the receiver.
             queue.waker.wake();
-        } else if previous == SENDER_COUNT_BASE {
-            atomic::fence(Ordering::Acquire);
-            drop(unsafe { Box::from_raw(self.queue) });
         }
     }
 }
 
-unsafe impl<T: Send> Send for Sender<T> {}
-unsafe impl<T: Send> Sync for Sender<T> {}
-
 pub struct Receiver<T> {
-    queue: *mut Queue<T>,
+    queue: Arc<Queue<T>>,
+    // Preserve the previous `Send` but not `Sync` behavior.
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl<T: Send> Stream for Receiver<T> {
@@ -151,7 +155,7 @@ impl<T: Send> Stream for Receiver<T> {
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let queue = unsafe { &*self.queue };
+        let queue = &self.queue;
         if let Some(t) = queue.queue.pop_front() {
             return Poll::Ready(Some(t));
         }
@@ -170,7 +174,7 @@ impl<T: Send> Stream for Receiver<T> {
 impl<T: Send> Receiver<T> {
     #[inline]
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let queue = unsafe { &*self.queue };
+        let queue = &self.queue;
         if let Some(t) = queue.queue.pop_front() {
             return Ok(t);
         }
@@ -193,19 +197,12 @@ impl<T: Send> Receiver<T> {
 impl<T> Drop for Receiver<T> {
     #[inline]
     fn drop(&mut self) {
-        let queue = unsafe { &*self.queue };
-        if RECEIVER_COUNT_BASE
-            == queue
-                .liveness
-                .fetch_sub(RECEIVER_COUNT_BASE, Ordering::Release)
-        {
-            atomic::fence(Ordering::Acquire);
-            drop(unsafe { Box::from_raw(self.queue) });
-        }
+        let queue = &self.queue;
+        queue
+            .liveness
+            .fetch_sub(RECEIVER_COUNT_BASE, Ordering::Release);
     }
 }
-
-unsafe impl<T: Send> Send for Receiver<T> {}
 
 #[inline]
 pub fn unbounded<T>(policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
@@ -218,62 +215,85 @@ pub fn bounded<T>(cap: usize, policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
 }
 
 fn with_queue<T>(queue: QueueType<T>, policy: WakePolicy) -> (Sender<T>, Receiver<T>) {
-    let queue = Box::into_raw(Box::new(Queue {
+    let queue = Arc::new(Queue {
         queue,
         waker: AtomicWaker::new(),
         liveness: AtomicUsize::new(SENDER_COUNT_BASE | RECEIVER_COUNT_BASE),
         policy,
-    }));
-    (Sender { queue }, Receiver { queue })
+    });
+    (
+        Sender {
+            queue: Arc::clone(&queue),
+        },
+        Receiver {
+            queue,
+            _not_sync: PhantomData,
+        },
+    )
 }
 
 /// `BatchReceiver` is a `futures::Stream`, which returns a batched type.
-pub struct BatchReceiver<T, I, C> {
+pub struct BatchReceiver<T, E, I, C> {
     rx: Receiver<T>,
     max_batch_size: usize,
     initializer: I,
     collector: C,
+    // An item rejected by the collector is immediately made into the next
+    // batch. Drain it before polling the receiver for another first item.
+    pending: Option<E>,
 }
 
-impl<T, I, C> BatchReceiver<T, I, C> {
+impl<T, E, I, C> BatchReceiver<T, E, I, C> {
     /// Creates a new `BatchReceiver` with given `initializer` and `collector`.
-    /// `initializer` is used to generate a initial value, and `collector`
-    /// will collect every (at most `max_batch_size`) raw items into the
-    /// batched value.
-    pub fn new(rx: Receiver<T>, max_batch_size: usize, initializer: I, collector: C) -> Self {
+    /// `initializer` creates a batch containing its first item. `collector`
+    /// returns `None` after adding an item, or returns the unhandled item
+    /// without changing the batch. That item initializes the next batch.
+    /// Initialization happens immediately when the item is rejected; the batch
+    /// is retained until the next poll, including if the channel then closes.
+    /// Each batch contains at most `max_batch_size` items. A value of zero
+    /// still produces singleton batches, as does a value of one.
+    pub fn new(rx: Receiver<T>, max_batch_size: usize, initializer: I, collector: C) -> Self
+    where
+        I: Fn(T) -> E,
+        C: FnMut(&mut E, T) -> Option<T>,
+    {
         BatchReceiver {
             rx,
             max_batch_size,
             initializer,
             collector,
+            pending: None,
         }
     }
 }
 
-impl<T, E, I, C> Stream for BatchReceiver<T, I, C>
+impl<T, E, I, C> Stream for BatchReceiver<T, E, I, C>
 where
     T: Send + Unpin,
     E: Unpin,
-    I: Fn() -> E + Unpin,
-    C: FnMut(&mut E, T) + Unpin,
+    I: Fn(T) -> E + Unpin,
+    C: FnMut(&mut E, T) -> Option<T> + Unpin,
 {
     type Item = E;
 
     #[inline]
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let ctx = self.get_mut();
-        let mut collector = match ctx.rx.poll_next_unpin(cx) {
-            Poll::Ready(Some(m)) => {
-                let mut c = (ctx.initializer)();
-                (ctx.collector)(&mut c, m);
-                c
-            }
-            Poll::Ready(None) => return Poll::Ready(None),
-            Poll::Pending => return Poll::Pending,
+        let mut collector = match ctx.pending.take() {
+            Some(c) => c,
+            None => match ctx.rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(m)) => (ctx.initializer)(m),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            },
         };
+
         for _ in 1..ctx.max_batch_size {
             if let Poll::Ready(Some(m)) = ctx.rx.poll_next_unpin(cx) {
-                (ctx.collector)(&mut collector, m);
+                if let Some(unhandled) = (ctx.collector)(&mut collector, m) {
+                    ctx.pending.replace((ctx.initializer)(unhandled));
+                    break;
+                }
             } else {
                 break;
             }
@@ -387,7 +407,19 @@ mod tests {
 
         let len = Arc::new(AtomicUsize::new(0));
         let l = len.clone();
-        let rx = BatchReceiver::new(rx, 8, || Vec::with_capacity(4), Vec::push);
+        let rx = BatchReceiver::new(
+            rx,
+            8,
+            |v| {
+                let mut vec = Vec::with_capacity(4);
+                vec.push(v);
+                vec
+            },
+            |vec, v| {
+                vec.push(v);
+                None
+            },
+        );
         let (_pool, msg_counter) = spawn_and_wait(move || {
             stream::unfold((rx, l), |(mut rx, l)| async move {
                 rx.next().await.map(|i| {
@@ -409,6 +441,247 @@ mod tests {
         let batch_count = msg_counter.load(Ordering::SeqCst);
         assert!(batch_count < 17, "{}", batch_count);
         assert_eq!(len.load(Ordering::SeqCst), 17);
+    }
+
+    fn poll_stream_once<S: Stream + Unpin>(stream: &mut S) -> Poll<Option<S::Item>> {
+        let waker = task::noop_waker();
+        stream.poll_next_unpin(&mut Context::from_waker(&waker))
+    }
+
+    #[test]
+    fn test_batch_receiver_count_limit_preserves_order() {
+        let values: Vec<u64> = (0..7).collect();
+        for max_batch_size in [0, 1, 2, 3, 8] {
+            let (tx, rx) = unbounded(WakePolicy::Immediately);
+            for &value in &values {
+                tx.send(value).unwrap();
+            }
+            drop(tx);
+            let mut batches = BatchReceiver::new(
+                rx,
+                max_batch_size,
+                |value| vec![value],
+                |batch: &mut Vec<u64>, value| {
+                    batch.push(value);
+                    None
+                },
+            );
+
+            for expected in values.chunks(max_batch_size.max(1)) {
+                assert_eq!(
+                    poll_stream_once(&mut batches),
+                    Poll::Ready(Some(expected.to_vec()))
+                );
+            }
+            assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+            assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+        }
+    }
+
+    #[test]
+    fn test_batch_receiver_rejected_item_starts_next_batch() {
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for value in [4, 5, 100, 3, 6] {
+            tx.send(value).unwrap();
+        }
+        drop(tx);
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            |value| vec![value],
+            |batch: &mut Vec<u64>, value| {
+                if batch.iter().sum::<u64>() + value > 10 {
+                    Some(value)
+                } else {
+                    batch.push(value);
+                    None
+                }
+            },
+        );
+
+        for expected in [vec![4, 5], vec![100], vec![3, 6]] {
+            assert_eq!(poll_stream_once(&mut batches), Poll::Ready(Some(expected)));
+        }
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+    }
+
+    #[test]
+    fn test_batch_receiver_pending_item_counts_toward_batch_limit() {
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for value in 0..8 {
+            tx.send(value).unwrap();
+        }
+        drop(tx);
+        let mut batches = BatchReceiver::new(
+            rx,
+            3,
+            |value| vec![value],
+            |batch: &mut Vec<u64>, value| {
+                if batch[0] == 0 {
+                    Some(value)
+                } else {
+                    batch.push(value);
+                    None
+                }
+            },
+        );
+
+        for expected in [vec![0], vec![1, 2, 3], vec![4, 5, 6], vec![7]] {
+            assert_eq!(poll_stream_once(&mut batches), Poll::Ready(Some(expected)));
+        }
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+    }
+
+    #[test]
+    fn test_batch_receiver_always_rejecting_collector_makes_progress() {
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for value in 0..5 {
+            tx.send(value).unwrap();
+        }
+        drop(tx);
+        let initialized = Arc::new(AtomicUsize::new(0));
+        let init_count = initialized.clone();
+        let mut collector_calls = 0;
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            move |value| {
+                init_count.fetch_add(1, Ordering::Relaxed);
+                vec![value]
+            },
+            |_: &mut Vec<u64>, value| {
+                collector_calls += 1;
+                Some(value)
+            },
+        );
+
+        for value in 0..5 {
+            assert_eq!(
+                poll_stream_once(&mut batches),
+                Poll::Ready(Some(vec![value]))
+            );
+        }
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+        assert_eq!(initialized.load(Ordering::Relaxed), 5);
+        drop(batches);
+        assert_eq!(collector_calls, 4);
+    }
+
+    #[test]
+    fn test_batch_receiver_flushes_pending_batch_without_new_input() {
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        tx.send(1u64).unwrap();
+        tx.send(2).unwrap();
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            |value| vec![value],
+            |_: &mut Vec<u64>, value| Some(value),
+        );
+
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(Some(vec![1])));
+        // The sender remains alive and its queue is empty. The retained batch
+        // must still be emitted instead of waiting for another channel item.
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(Some(vec![2])));
+        assert_eq!(poll_stream_once(&mut batches), Poll::Pending);
+        drop(tx);
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+    }
+
+    #[test]
+    fn test_batch_receiver_wakes_on_input_and_sender_close() {
+        struct WakeFlag(AtomicBool);
+
+        impl ArcWake for WakeFlag {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            |value| vec![value],
+            |batch: &mut Vec<u64>, value| {
+                batch.push(value);
+                None
+            },
+        );
+        let wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = task::waker_ref(&wake);
+        let mut cx = Context::from_waker(&waker);
+
+        assert_eq!(batches.poll_next_unpin(&mut cx), Poll::Pending);
+        tx.send(7).unwrap();
+        assert!(wake.0.swap(false, Ordering::Relaxed));
+        assert_eq!(batches.poll_next_unpin(&mut cx), Poll::Ready(Some(vec![7])));
+        assert_eq!(batches.poll_next_unpin(&mut cx), Poll::Pending);
+        drop(tx);
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert_eq!(batches.poll_next_unpin(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn test_batch_receiver_drop_releases_pending_and_queued_items_once() {
+        #[derive(Debug)]
+        struct Item {
+            id: usize,
+            dropped: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl Drop for Item {
+            fn drop(&mut self) {
+                self.dropped.lock().unwrap().push(self.id);
+            }
+        }
+
+        let dropped = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for id in 0..4 {
+            tx.send(Item {
+                id,
+                dropped: dropped.clone(),
+            })
+            .unwrap();
+        }
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            |item| vec![item],
+            |_: &mut Vec<Item>, item| Some(item),
+        );
+        let first = match poll_stream_once(&mut batches) {
+            Poll::Ready(Some(first)) => first,
+            _ => panic!("expected the first batch"),
+        };
+        assert_eq!(first[0].id, 0);
+        drop(first);
+        assert_eq!(*dropped.lock().unwrap(), vec![0]);
+
+        drop(batches);
+        assert_eq!(*dropped.lock().unwrap(), vec![0, 1]);
+        // The underlying channel keeps queued items until both endpoints drop.
+        drop(tx);
+        let mut items = dropped.lock().unwrap().clone();
+        items.sort_unstable();
+        assert_eq!(items, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_batch_receiver_empty_closed_channel_does_not_initialize() {
+        let (tx, rx) = unbounded::<u64>(WakePolicy::Immediately);
+        drop(tx);
+        let mut batches = BatchReceiver::new(
+            rx,
+            8,
+            |_| -> Vec<u64> { panic!("empty channel must not initialize a batch") },
+            |_: &mut Vec<u64>, _| -> Option<u64> {
+                panic!("empty channel must not collect an item")
+            },
+        );
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
+        assert_eq!(poll_stream_once(&mut batches), Poll::Ready(None));
     }
 
     #[test]
@@ -491,6 +764,77 @@ mod tests {
         tx1.send(SetOnDrop::default()).unwrap_err();
         drop(tx1);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_concurrent_endpoint_drop() {
+        for _ in 0..100 {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = super::unbounded(WakePolicy::Immediately);
+            tx.send(SetOnDrop(dropped.clone())).unwrap();
+
+            thread::scope(|scope| {
+                scope.spawn(move || drop(tx));
+                scope.spawn(move || drop(rx));
+            });
+
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    struct ReentrantReceiverWaker {
+        receiver: Mutex<Option<Receiver<SetOnDrop>>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl ArcWake for ReentrantReceiverWaker {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            let receiver = arc_self
+                .receiver
+                .lock()
+                .unwrap()
+                .take()
+                .expect("receiver already dropped");
+            drop(receiver);
+            assert!(
+                !arc_self.dropped.load(Ordering::SeqCst),
+                "payload must stay alive while the last Sender is still in drop"
+            );
+        }
+    }
+
+    // Poll once to register a synchronous waker, queue one item under a wake
+    // threshold that does not fire, then drop the last sender. The wake
+    // callback drops the receiver; the queued payload must survive until
+    // drop(tx) returns.
+    fn assert_reentrant_drop_keeps_payload_alive(tx: Sender<SetOnDrop>, rx: Receiver<SetOnDrop>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let receiver_waker = Arc::new(ReentrantReceiverWaker {
+            receiver: Mutex::new(Some(rx)),
+            dropped: Arc::clone(&dropped),
+        });
+        {
+            let waker = task::waker_ref(&receiver_waker);
+            let mut cx = Context::from_waker(&waker);
+            let mut receiver = receiver_waker.receiver.lock().unwrap();
+            let receiver = receiver.as_mut().unwrap();
+            assert!(receiver.poll_next_unpin(&mut cx).is_pending());
+        }
+
+        tx.send(SetOnDrop(Arc::clone(&dropped))).unwrap();
+        assert!(receiver_waker.receiver.lock().unwrap().is_some());
+        drop(tx);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(receiver_waker.receiver.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_sender_wake_keeps_payload_alive_until_drop_returns() {
+        let (tx, rx) = super::unbounded::<SetOnDrop>(WakePolicy::TillReach(2));
+        assert_reentrant_drop_keeps_payload_alive(tx, rx);
+
+        let (tx, rx) = super::bounded::<SetOnDrop>(4, WakePolicy::TillReach(2));
+        assert_reentrant_drop_keeps_payload_alive(tx, rx);
     }
 
     #[test]

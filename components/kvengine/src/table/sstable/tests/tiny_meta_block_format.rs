@@ -65,13 +65,15 @@ fn test_split_columns_format_survives_tiny_meta_round_trip() {
     assert_eq!(reopened.data_block_format(), BlockFormat::SplitColumnsBlock);
 
     let mut value_owner = Vec::new();
-    let restored_value = reopened.get(
-        key,
-        u64::MAX,
-        farmhash::fingerprint64(key.as_ref()),
-        &mut value_owner,
-        1,
-    );
+    let restored_value = reopened
+        .get(
+            key,
+            u64::MAX,
+            farmhash::fingerprint64(key.as_ref()),
+            &mut value_owner,
+            1,
+        )
+        .unwrap();
     assert_eq!(restored_value.version, 42);
     assert_eq!(restored_value.get_value(), b"value");
 }

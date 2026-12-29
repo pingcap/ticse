@@ -652,6 +652,7 @@ impl Default for PdScheduleConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct PdConfigFromApi {
     pub schedule: PdScheduleConfig,
+    pub cluster_version: String,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -817,6 +818,7 @@ impl std::fmt::Debug for Operator {
 }
 
 impl Operator {
+    /// Decodes the operator kind using the legacy PD bit assignments.
     pub fn kind(&self) -> Vec<OpKind> {
         let mut v = vec![];
         if self.kind_mask & OpKind::OpAdmin as u32 != 0 {
@@ -856,7 +858,9 @@ impl Operator {
     }
 }
 
-// Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go
+/// Operator kinds from legacy PD, before the introduction of `OpAffinity`.
+/// The bit assignments shifted in newer PD versions.
+/// See <https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go>.
 #[derive(Debug, PartialEq)]
 #[repr(u32)]
 pub enum OpKind {

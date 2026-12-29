@@ -46,6 +46,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+mod metadata_tests;
+
 enum Slot {
     Empty,
     InFlight(JoinHandle<Result<ResidentSegment>>),
@@ -219,10 +222,8 @@ impl PrefetchBuffer {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
             None => {
-                // Start from the first read, not the head of the level, so a
-                // merge that begins mid-level skips the tables before it.
-                // `ConcatIterator::seek` rewinds its target table first, so
-                // that read is the table's block 0.
+                // Start from the first requested segment. A seek may skip
+                // earlier tables and blocks in the level.
                 self.cursor = Some(target_index);
                 for i in 0..self.window.len() {
                     self.spawn_fetch(target_index + i);
@@ -537,7 +538,7 @@ async fn open_sst_level(
 ) -> Result<bool> {
     let mut files = files.to_vec();
     files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.as_ref()).await?;
+    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.clone()).await?;
 
     let mut new_region = RegionSegments::default();
     let mut old_region = RegionSegments::default();
@@ -657,7 +658,7 @@ async fn open_blob_tables(
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
 ) -> Result<u32> {
-    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
+    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.clone()).await?;
     let mut min_input_blob_size = u32::MAX;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
@@ -803,23 +804,35 @@ fn uncompressed_block_size(
     uncompressed.max(guessed)
 }
 
-/// Downloads every file's meta tail concurrently. This is the fixed cost paid
-/// before any merge work starts.
+/// Downloads every file's meta tail concurrently on the DFS runtime. Shared
+/// HTTP connection drivers must not be spawned on the CPU-heavy compaction
+/// runtime. Parsing the downloaded tails stays on the caller.
 async fn download_metas(
     files: &[(u64, FileMeta)],
     ftype: FileType,
     opts: dfs::Options,
-    dfs: &dyn Dfs,
+    dfs: Arc<dyn Dfs>,
 ) -> Result<Vec<Bytes>> {
     let start = Instant::now_coarse();
-    let reads = files.iter().map(|(file_id, file_meta)| {
-        let opts = opts
-            .with_type(ftype)
-            .with_start_off(file_meta.table_meta_off as u64);
-        dfs.read_file(*file_id, opts)
+    let files: Vec<_> = files
+        .iter()
+        .map(|(file_id, meta)| (*file_id, meta.table_meta_off as u64))
+        .collect();
+    let runtime = dfs.get_runtime().handle().clone();
+    let task = runtime.spawn(async move {
+        let reads = files.into_iter().map(|(file_id, meta_off)| {
+            let opts = opts.with_type(ftype).with_start_off(meta_off);
+            dfs.read_file(file_id, opts)
+        });
+        // One task owns the batch so an error drops sibling read futures,
+        // rather than detaching separately spawned downloads.
+        try_join_all(reads).await
     });
-    let result = try_join_all(reads).await;
+    let result = task.await;
     ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
+    let result = result.map_err(|err| {
+        Error::CompactionStreaming(format!("metadata download task failed: {err}"))
+    })?;
     Ok(result?)
 }
 
@@ -879,8 +892,8 @@ impl File for PrefetchedFile {
         self.size
     }
 
-    /// Routes `TableIterator` onto `next_async` and `SsTableCore` onto
-    /// `read_async`, which is what makes segment reads happen at all.
+    /// A cache-only table cursor requests missing ranges from the compaction
+    /// driver, which fills them through `read_async` in stream order.
     fn is_sync(&self) -> bool {
         false
     }
@@ -895,12 +908,27 @@ impl File for PrefetchedFile {
         )))
     }
 
+    async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
+        if off >= self.meta_off {
+            return self.read_table_meta(off, length);
+        }
+        let buffer = self.buffer_for_offset(off);
+        let mut buffer = buffer.lock().await;
+        buffer.read(self.file_id, off, length).await
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         Err(Error::CompactionStreaming(format!(
             "sync read_at on streamed input {}: offset {offset}, length {}",
             self.file_id,
             buf.len()
         )))
+    }
+
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let data = self.read_async(offset, buf.len()).await?;
+        buf.copy_from_slice(&data);
+        Ok(())
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -912,21 +940,6 @@ impl File for PrefetchedFile {
         }
         let begin = (off - self.meta_off) as usize;
         Ok(self.meta.slice(begin..begin + length))
-    }
-
-    async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
-        if off >= self.meta_off {
-            return self.read_table_meta(off, length);
-        }
-        let buffer = self.buffer_for_offset(off);
-        let mut buffer = buffer.lock().await;
-        buffer.read(self.file_id, off, length).await
-    }
-
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let data = self.read_async(offset, buf.len()).await?;
-        buf.copy_from_slice(&data);
-        Ok(())
     }
 
     fn mmap(&self) -> Result<MmapData> {
@@ -977,9 +990,8 @@ mod tests {
     use crate::{
         WRITE_CF,
         dfs::InMemFs,
-        next_all_version_async,
         table::{
-            InnerKey, Value,
+            self, InnerKey, Value,
             sstable::{BlockCache, test_util::new_table_builder_for_test},
         },
     };
@@ -1360,25 +1372,31 @@ mod tests {
 
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             let mut iter = table.new_iterator(false, false);
-            iter.rewind_async().await;
-            assert!(!iter.is_next_version_sync(), "history is not loaded yet");
-            assert!(iter.next_version_async().await);
-            assert!(!iter.next_version());
+            // A bare cursor never calls the streamed file's sync read on a miss.
+            assert!(matches!(iter.rewind(), Err(Error::NotReady(_))));
+            table::with_not_ready_retry(|| iter.rewind()).await.unwrap();
+
+            assert!(
+                table::with_not_ready_retry(|| iter.next_version())
+                    .await
+                    .unwrap()
+            );
+            assert!(!iter.next_version().unwrap());
             assert_eq!(iter.version(), 1);
             assert_eq!(iter.value().get_value(), b"00000000");
 
             // Adjacent keys reuse the loaded history block through the sync path.
-            iter.next_async().await;
-            assert!(iter.is_next_version_sync());
-            assert!(iter.next_version());
+            table::with_not_ready_retry(|| iter.next()).await.unwrap();
+
+            assert!(iter.next_version().unwrap());
             assert_eq!(iter.version(), 1);
             assert_eq!(iter.value().get_value(), b"00000001");
 
-            iter.rewind_async().await;
+            table::with_not_ready_retry(|| iter.rewind()).await.unwrap();
             let mut entries = 0;
             while iter.valid() {
                 entries += 1;
-                next_all_version_async!(iter);
+                table::next_all_version_async(iter.as_mut()).await.unwrap();
             }
             assert_eq!(
                 entries, 2000,
@@ -1429,15 +1447,19 @@ mod tests {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        runtime
-            .block_on(fs.create(
-                FILE_ID,
-                Bytes::from(vec![0u8; 256]),
-                dfs::Options::default(),
-            ))
-            .unwrap();
         let fetcher = new_segment_fetcher_for_test(fs.clone());
         runtime.block_on(async {
+            let data = Bytes::from(vec![0u8; 256]);
+            for file_type in [FileType::Sst, FileType::Blob] {
+                fs.create(
+                    FILE_ID,
+                    data.clone(),
+                    dfs::Options::default().with_type(file_type),
+                )
+                .await
+                .unwrap();
+            }
+
             let file_meta = FileMeta {
                 cf: 0,
                 level: 2,

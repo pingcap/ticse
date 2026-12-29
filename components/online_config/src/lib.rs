@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     fmt::{self, Debug, Display, Formatter},
+    time::Duration,
 };
 
 pub use online_config_derive::*;
@@ -12,7 +13,7 @@ pub type ConfigChange = HashMap<String, ConfigValue>;
 
 #[derive(Clone, PartialEq)]
 pub enum ConfigValue {
-    Duration(u64),
+    Duration(Duration),
     Size(u64),
     U64(u64),
     F64(f64),
@@ -29,7 +30,16 @@ pub enum ConfigValue {
 impl Display for ConfigValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigValue::Duration(v) => write!(f, "{}ms", v),
+            ConfigValue::Duration(v) => {
+                let nanos = v.as_nanos();
+                if nanos % 1_000_000 == 0 {
+                    write!(f, "{}ms", v.as_millis())
+                } else if nanos % 1_000 == 0 {
+                    write!(f, "{}us", v.as_micros())
+                } else {
+                    write!(f, "{}ns", nanos)
+                }
+            }
             ConfigValue::Size(v) => write!(f, "{}b", v),
             ConfigValue::U64(v) => write!(f, "{}", v),
             ConfigValue::F64(v) => write!(f, "{}", v),
@@ -61,6 +71,7 @@ macro_rules! impl_from {
     };
 }
 impl_from!(u64, U64);
+impl_from!(Duration, Duration);
 impl_from!(f64, F64);
 impl_from!(i32, I32);
 impl_from!(u32, U32);
@@ -93,6 +104,7 @@ macro_rules! impl_into {
     };
 }
 impl_into!(u64, U64);
+impl_into!(Duration, Duration);
 impl_into!(f64, F64);
 impl_into!(i32, I32);
 impl_into!(u32, U32);
@@ -130,6 +142,24 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub trait ConfigManager: Send + Sync {
     fn dispatch(&mut self, _: ConfigChange) -> Result<()>;
+
+    /// Dry run of `dispatch`: returns the part of `change` that this manager
+    /// would apply if `change` were dispatched now, without side effects.
+    ///
+    /// Reuse the checks of `dispatch` rather than guessing the state of other
+    /// components, so the dry run accepts what `dispatch` accepts. In turn,
+    /// `dispatch` must reject a change that a restart would apply but it
+    /// cannot, rather than accept it without effect. A change counts as
+    /// applied when `dispatch` applies it before returning, or enqueues it in
+    /// order to a worker that applies every queued change. The one exception:
+    /// leave out a field whose change takes effect after `dispatch` returns and
+    /// can be lost without notice.
+    ///
+    /// Defaults to nothing, so any change to a module whose manager does not
+    /// override this requires a restart.
+    fn dry_run(&self, _change: &ConfigChange) -> ConfigChange {
+        ConfigChange::new()
+    }
 }
 
 #[cfg(test)]

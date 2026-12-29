@@ -15,7 +15,6 @@ use txn_types::{
 };
 
 use crate::storage::{
-    Snapshot,
     mvcc::{
         Error, ErrorInner, Lock, LockType, MvccTxn, Result, SnapshotReader,
         metrics::{
@@ -41,9 +40,9 @@ enum LastWrite {
 
 /// Prewrite a single mutation by creating and storing a lock and value.
 #[maybe_async::both]
-pub async fn prewrite<S: Snapshot>(
+pub async fn prewrite(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     txn_props: &TransactionProperties<'_>,
     mutation: Mutation,
     secondary_keys: &Option<Vec<Vec<u8>>>,
@@ -473,9 +472,9 @@ impl<'a> PrewriteMutation<'a> {
     /// Returns an error if there is any conflict.
     /// Returns the last version of write(PUT or DELETE) if it was loaded
     #[maybe_async::both]
-    async fn check_write_conflicts<S: Snapshot>(
+    async fn check_write_conflicts(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         need_load_data: bool,
     ) -> Result<LastWrite> {
         // Check EXTRA_CF first
@@ -555,10 +554,7 @@ impl<'a> PrewriteMutation<'a> {
     // because the it conflict it finds may not be the latest one.
     // NOTE: the returned conflict may not be the latest one
     #[maybe_async::both]
-    async fn fast_check_write_cf_conflict<S: Snapshot>(
-        &mut self,
-        reader: &mut SnapshotReader<S>,
-    ) -> Result<()> {
+    async fn fast_check_write_cf_conflict(&mut self, reader: &mut SnapshotReader) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
         if let Some((commit_ts, write)) = reader
@@ -575,10 +571,7 @@ impl<'a> PrewriteMutation<'a> {
     // Check for write conflicts and load the last write record from WRITE CF.
     // Also checks for the should_not_exist flag).
     #[maybe_async::both]
-    async fn check_write_cf_conflict<S: Snapshot>(
-        &mut self,
-        reader: &mut SnapshotReader<S>,
-    ) -> Result<LastWrite> {
+    async fn check_write_cf_conflict(&mut self, reader: &mut SnapshotReader) -> Result<LastWrite> {
         let mut seek_ts = TimeStamp::max();
         while let Some((commit_ts, write)) = reader.seek_write(&self.key, seek_ts).await? {
             if commit_ts == self.txn_props.start_ts
@@ -755,9 +748,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn check_assertion<S: Snapshot>(
+    async fn check_assertion(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         last_write: &LastWrite,
     ) -> Result<LastWrite> {
         if self.should_skip_assertion(last_write) {
@@ -795,9 +788,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn ensure_write_loaded<S: Snapshot>(
+    async fn ensure_write_loaded(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         last_write: &LastWrite,
     ) -> Result<LastWrite> {
         // Determine if reload is needed based on write state
@@ -832,9 +825,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn validate_assertion<S: Snapshot>(
+    async fn validate_assertion(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         write: Option<&(Write, TimeStamp)>,
     ) -> Result<()> {
         let assertion_err = match (self.assertion, write) {
@@ -1026,9 +1019,9 @@ fn async_commit_timestamps(
 // If the data is not changed after acquiring the lock, we can still prewrite
 // the key.
 #[maybe_async::both]
-async fn amend_pessimistic_lock<S: Snapshot>(
+async fn amend_pessimistic_lock(
     mutation: &mut PrewriteMutation<'_>,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
 ) -> Result<()> {
     // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
     // lost. Check both self-rollback and newer LOCK records in a single scan.
@@ -1267,8 +1260,7 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -1823,187 +1815,6 @@ pub mod tests {
 
     #[test]
     #[ignore = "CSE incompatibility; see #6158"]
-    fn test_prewrite_check_gc_fence() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
-        let cm = ConcurrencyManager::new(1.into());
-
-        // PUT,           Read
-        //  `------^
-        must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 10);
-        must_commit(&mut engine, b"k1", 10, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k1", 30, 0, 40, true);
-
-        // PUT,           Read
-        //  * (GC fence ts = 0)
-        must_prewrite_put(&mut engine, b"k2", b"v2", b"k2", 11);
-        must_commit(&mut engine, b"k2", 11, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k2", 30, 0, 0, true);
-
-        // PUT, LOCK,   LOCK, Read
-        //  `---------^
-        must_prewrite_put(&mut engine, b"k3", b"v3", b"k3", 12);
-        must_commit(&mut engine, b"k3", 12, 30);
-        must_prewrite_lock(&mut engine, b"k3", b"k3", 37);
-        must_commit(&mut engine, b"k3", 37, 38);
-        must_cleanup_with_gc_fence(&mut engine, b"k3", 30, 0, 40, true);
-        must_prewrite_lock(&mut engine, b"k3", b"k3", 42);
-        must_commit(&mut engine, b"k3", 42, 43);
-
-        // PUT, LOCK,   LOCK, Read
-        //  *
-        must_prewrite_put(&mut engine, b"k4", b"v4", b"k4", 13);
-        must_commit(&mut engine, b"k4", 13, 30);
-        must_prewrite_lock(&mut engine, b"k4", b"k4", 37);
-        must_commit(&mut engine, b"k4", 37, 38);
-        must_prewrite_lock(&mut engine, b"k4", b"k4", 42);
-        must_commit(&mut engine, b"k4", 42, 43);
-        must_cleanup_with_gc_fence(&mut engine, b"k4", 30, 0, 0, true);
-
-        // PUT,   PUT,    READ
-        //  `-----^ `------^
-        must_prewrite_put(&mut engine, b"k5", b"v5", b"k5", 14);
-        must_commit(&mut engine, b"k5", 14, 20);
-        must_prewrite_put(&mut engine, b"k5", b"v5x", b"k5", 21);
-        must_commit(&mut engine, b"k5", 21, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 20, 0, 30, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 30, 0, 40, true);
-
-        // PUT,   PUT,    READ
-        //  `-----^ *
-        must_prewrite_put(&mut engine, b"k6", b"v6", b"k6", 15);
-        must_commit(&mut engine, b"k6", 15, 20);
-        must_prewrite_put(&mut engine, b"k6", b"v6x", b"k6", 22);
-        must_commit(&mut engine, b"k6", 22, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k6", 20, 0, 30, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k6", 30, 0, 0, true);
-
-        // PUT,  LOCK,    READ
-        //  `----------^
-        // Note that this case is special because usually the `LOCK` is the first write
-        // already got during prewrite/acquire_pessimistic_lock and will continue
-        // searching an older version from the `LOCK` record.
-        must_prewrite_put(&mut engine, b"k7", b"v7", b"k7", 16);
-        must_commit(&mut engine, b"k7", 16, 30);
-        must_prewrite_lock(&mut engine, b"k7", b"k7", 37);
-        must_commit(&mut engine, b"k7", 37, 38);
-        must_cleanup_with_gc_fence(&mut engine, b"k7", 30, 0, 40, true);
-
-        // 1. Check GC fence when doing constraint check with the older version.
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-
-        let mut txn = MvccTxn::new(50.into(), cm.clone());
-        let mut reader = SnapshotReader::new(50.into(), snapshot.clone(), false);
-        let txn_props = TransactionProperties {
-            start_ts: 50.into(),
-            kind: TransactionKind::Optimistic(false),
-            commit_kind: CommitKind::TwoPc,
-            primary: b"k1",
-            txn_size: 6,
-            lock_ttl: 2000,
-            min_commit_ts: 51.into(),
-            need_old_value: true,
-            is_retry_request: false,
-            assertion_level: AssertionLevel::Off,
-            txn_source: 0,
-        };
-
-        let cases = vec![
-            (b"k1", true),
-            (b"k2", false),
-            (b"k3", true),
-            (b"k4", false),
-            (b"k5", true),
-            (b"k6", false),
-            (b"k7", true),
-        ];
-
-        for (key, success) in cases {
-            let res = prewrite(
-                &mut txn,
-                &mut reader,
-                &txn_props,
-                Mutation::make_check_not_exists(Key::from_raw(key)),
-                &None,
-                SkipPessimisticCheck,
-            );
-            if success {
-                let res = res.unwrap();
-                assert_eq!(res.1, OldValue::Unspecified);
-            } else {
-                res.unwrap_err();
-            }
-
-            let res = prewrite(
-                &mut txn,
-                &mut reader,
-                &txn_props,
-                Mutation::make_insert(Key::from_raw(key), b"value".to_vec()),
-                &None,
-                SkipPessimisticCheck,
-            );
-            if success {
-                let res = res.unwrap();
-                assert_eq!(res.1, OldValue::None);
-            } else {
-                res.unwrap_err();
-            }
-        }
-        // Don't actually write the txn so that the test data is not changed.
-        drop(txn);
-
-        // 2. Check GC fence when reading the old value.
-        let mut txn = MvccTxn::new(50.into(), cm);
-        let mut reader = SnapshotReader::new(50.into(), snapshot, false);
-        let txn_props = TransactionProperties {
-            start_ts: 50.into(),
-            kind: TransactionKind::Optimistic(false),
-            commit_kind: CommitKind::TwoPc,
-            primary: b"k1",
-            txn_size: 6,
-            lock_ttl: 2000,
-            min_commit_ts: 51.into(),
-            need_old_value: true,
-            is_retry_request: false,
-            assertion_level: AssertionLevel::Off,
-            txn_source: 0,
-        };
-
-        let cases: Vec<_> = vec![
-            (b"k1" as &[u8], None),
-            (b"k2", Some(b"v2" as &[u8])),
-            (b"k3", None),
-            (b"k4", Some(b"v4")),
-            (b"k5", None),
-            (b"k6", Some(b"v6x")),
-            (b"k7", None),
-        ]
-        .into_iter()
-        .map(|(k, v)| {
-            let old_value = v
-                .map(|value| OldValue::Value {
-                    value: value.to_vec(),
-                })
-                .unwrap_or(OldValue::None);
-            (Key::from_raw(k), old_value)
-        })
-        .collect();
-
-        for (key, expected_value) in &cases {
-            let (_, old_value) = prewrite(
-                &mut txn,
-                &mut reader,
-                &txn_props,
-                Mutation::make_put(key.clone(), b"value".to_vec()),
-                &None,
-                SkipPessimisticCheck,
-            )
-            .unwrap();
-            assert_eq!(&old_value, expected_value, "key: {}", key);
-        }
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
     fn test_resend_prewrite_non_pessimistic_lock() {
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
 
@@ -2382,12 +2193,7 @@ pub mod tests {
                 let mut reader = SnapshotReader::new(start_ts, snapshot.clone(), true);
                 if let Some(write) = reader.get_write(&Key::from_raw(key), start_ts).unwrap() {
                     assert_eq!(write.write_type, WriteType::Put);
-                    match write.short_value {
-                        Some(value) => OldValue::Value { value },
-                        None => OldValue::ValueTimeStamp {
-                            start_ts: write.start_ts,
-                        },
-                    }
+                    OldValue::value(write.short_value.unwrap())
                 } else {
                     OldValue::None
                 }
@@ -2727,11 +2533,6 @@ pub mod tests {
             must_prewrite_delete(engine, k, k, 7);
             must_commit(engine, k, 7, 9);
         };
-        let mut prepare_gc_fence = |engine: &mut BTreeEngine, k: &'_ _| {
-            must_prewrite_put(engine, k, b"deleted-value", k, 3);
-            must_commit(engine, k, 3, 5);
-            must_cleanup_with_gc_fence(engine, k, 5, 0, 7, true);
-        };
 
         // Test multiple cases without recreating the engine. So use a increasing key
         // prefix to avoid each case interfering each other.
@@ -2750,7 +2551,6 @@ pub mod tests {
         test_all_levels(&mut prepare_rollback);
         test_all_levels(&mut prepare_lock_record);
         test_all_levels(&mut prepare_delete);
-        test_all_levels(&mut prepare_gc_fence);
     }
 
     #[test]
@@ -2801,212 +2601,8 @@ pub mod tests {
         must_pessimistic_prewrite_insert(&mut engine, key, value, key, 23, 23, DoConstraintCheck);
     }
 
-    #[cfg(test)]
-    fn test_calculate_last_change_ts_from_latest_write_impl(
-        prewrite_func: impl Fn(&mut BTreeEngine, LockType, /* start_ts */ u64),
-    ) {
-        use engine_traits::CF_WRITE;
-        use pd_client::FeatureGate;
-
-        use crate::storage::txn::sched_pool::set_tls_feature_gate;
-
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
-        let key = b"k";
-
-        // Latest version does not exist
-        prewrite_func(&mut engine, LockType::Lock, 2);
-        let lock = must_locked(&mut engine, key, 2);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 1);
-        must_rollback(&mut engine, key, 2, false);
-
-        // Latest change ts should not be enabled on TiKV 6.4
-        let feature_gate = FeatureGate::default();
-        feature_gate.set_version("6.4.0").unwrap();
-        set_tls_feature_gate(feature_gate);
-        let write = Write::new(WriteType::Put, 5.into(), Some(b"value".to_vec()));
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(8.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 10);
-        let lock = must_locked(&mut engine, key, 10);
-        assert_eq!(lock.last_change_ts, TimeStamp::zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        must_rollback(&mut engine, key, 10, false);
-
-        let feature_gate = FeatureGate::default();
-        feature_gate.set_version("6.5.0").unwrap();
-        set_tls_feature_gate(feature_gate);
-
-        // Latest version is a PUT. But as we are prewriting a PUT, no need to record
-        // `last_change_ts`.
-        let write = Write::new(WriteType::Put, 15.into(), Some(b"value".to_vec()));
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(20.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Put, 25);
-        let lock = must_locked(&mut engine, key, 25);
-        assert_eq!(lock.last_change_ts, TimeStamp::zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        must_rollback(&mut engine, key, 25, false);
-
-        // Latest version is a PUT
-        let write = Write::new(WriteType::Put, 30.into(), Some(b"value".to_vec()));
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(35.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 40);
-        let lock = must_locked(&mut engine, key, 40);
-        assert_eq!(lock.last_change_ts, 35.into());
-        assert_eq!(lock.versions_to_last_change, 1);
-        must_rollback(&mut engine, key, 40, false);
-
-        // Latest version is a DELETE
-        let write = Write::new(WriteType::Delete, 45.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(50.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 55);
-        let lock = must_locked(&mut engine, key, 55);
-        assert_eq!(lock.last_change_ts, 50.into());
-        assert_eq!(lock.versions_to_last_change, 1);
-        must_rollback(&mut engine, key, 55, false);
-
-        // Latest version is a LOCK without last_change_ts. Set the last_change_ts of
-        // the new record to zero.
-        let write = Write::new(WriteType::Lock, 60.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(65.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 70);
-        let lock = must_locked(&mut engine, key, 70);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        must_rollback(&mut engine, key, 70, false);
-
-        // Latest version is a ROLLBACK without last_change_ts. Set the last_change_ts
-        // of the new record to zero.
-        let write = Write::new(WriteType::Rollback, 75.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(80.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 85);
-        let lock = must_locked(&mut engine, key, 85);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        must_rollback(&mut engine, key, 85, false);
-
-        // Latest version is a LOCK with last_change_ts
-        let write = Write::new(WriteType::Lock, 90.into(), None).set_last_change(20.into(), 6);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(95.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 100);
-        let lock = must_locked(&mut engine, key, 100);
-        assert_eq!(lock.last_change_ts, 20.into());
-        assert_eq!(lock.versions_to_last_change, 7);
-        must_rollback(&mut engine, key, 100, false);
-
-        // Latest version is a LOCK with last_change_ts
-        let write = Write::new(WriteType::Lock, 105.into(), None).set_last_change(20.into(), 8);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(110.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        prewrite_func(&mut engine, LockType::Lock, 120);
-        let lock = must_locked(&mut engine, key, 120);
-        assert_eq!(lock.last_change_ts, 20.into());
-        assert_eq!(lock.versions_to_last_change, 9);
-        must_rollback(&mut engine, key, 120, false);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_optimistic_txn_calculate_last_change_ts() {
-        test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
-            LockType::Put => must_prewrite_put(engine, b"k", b"value", b"k", start_ts),
-            LockType::Delete => must_prewrite_delete(engine, b"k", b"k", start_ts),
-            LockType::Lock => must_prewrite_lock(engine, b"k", b"k", start_ts),
-            _ => unreachable!(),
-        });
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_pessimistic_amend_txn_calculate_last_change_ts() {
-        test_calculate_last_change_ts_from_latest_write_impl(|engine, tp, start_ts| match tp {
-            LockType::Put => must_pessimistic_prewrite_put(
-                engine,
-                b"k",
-                b"value",
-                b"k",
-                start_ts,
-                start_ts,
-                DoPessimisticCheck,
-            ),
-            LockType::Delete => must_pessimistic_prewrite_delete(
-                engine,
-                b"k",
-                b"k",
-                start_ts,
-                start_ts,
-                DoPessimisticCheck,
-            ),
-            LockType::Lock => must_pessimistic_prewrite_lock(
-                engine,
-                b"k",
-                b"k",
-                start_ts,
-                start_ts,
-                DoPessimisticCheck,
-            ),
-            _ => unreachable!(),
-        });
-    }
-
     #[test]
     fn test_inherit_last_change_ts_from_pessimistic_lock() {
-        use engine_traits::CF_LOCK;
-
         let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
         let key = b"k";
         let put_lock =
@@ -3023,11 +2619,12 @@ pub mod tests {
                 )
                 .set_last_change(last_change_ts.into(), versions_to_last_change);
                 engine
-                    .put_cf(
+                    .write(
                         Default::default(),
-                        CF_LOCK,
-                        Key::from_raw(key),
-                        lock.to_bytes(),
+                        tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
+                            Key::from_raw(key),
+                            lock.to_bytes(),
+                        )]),
                     )
                     .unwrap();
             };

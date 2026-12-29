@@ -9,9 +9,12 @@ use std::{
 
 use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
+use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
-use pd_client::{Error as PdError, FeatureGate, INVALID_ID, PdClient};
+use pd_client::{
+    Error as PdError, FeatureGate, INVALID_ID, PdClient, keyspace_config::KeyspaceConfigProvider,
+};
 use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
@@ -35,11 +38,27 @@ use tikv::{
     },
 };
 use tikv_util::worker::{LazyWorker, Worker};
+use txn_types::TimeStamp;
 
 use super::{RaftKv, server::Result};
 
 const MAX_CHECK_CLUSTER_BOOTSTRAPPED_RETRY_COUNT: u64 = 60;
 const CHECK_CLUSTER_BOOTSTRAPPED_RETRY_SECONDS: u64 = 3;
+
+/// Fetches a default-group TSO for Store startup, retrying transient PD errors.
+pub(super) fn get_startup_tso(pd: &dyn PdClient) -> pd_client::Result<TimeStamp> {
+    const MAX_ATTEMPTS: usize = 10;
+    for attempt in 1..MAX_ATTEMPTS {
+        match block_on(pd.get_tso()) {
+            Ok(ts) => return Ok(ts),
+            Err(err) => {
+                warn!("failed to get startup timestamp from PD"; "attempt" => attempt, "err" => ?err)
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    block_on(pd.get_tso())
+}
 
 /// Creates a new storage engine which is backed by the Raft consensus
 /// protocol.
@@ -176,6 +195,8 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
+        region_info: RegionInfoAccessor,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -196,6 +217,11 @@ impl Node {
         // Put store only if the cluster is bootstrapped.
         info!("put store to PD"; "store" => ?&self.store);
         let status = self.pd_client.put_store(self.store.clone())?;
+        if concurrency_manager.get_latest_backup_ts().is_some() {
+            // Snapshots that missed this Store selected their default-group TSO
+            // before registration. Fence those timestamps before starting Raft.
+            concurrency_manager.replace_backup_ts(get_startup_tso(self.pd_client.as_ref())?);
+        }
         self.load_all_stores(status);
 
         self.start_store(
@@ -211,6 +237,8 @@ impl Node {
             health_controller,
             auto_split_controller,
             collector_reg_handle,
+            keyspace_config,
+            region_info,
         )?;
 
         Ok(())
@@ -388,6 +416,8 @@ impl Node {
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
+        keyspace_config: Arc<KeyspaceConfigProvider>,
+        region_info: RegionInfoAccessor,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -415,6 +445,8 @@ impl Node {
             resource_controller,
             auto_split_controller,
             collector_reg_handle,
+            keyspace_config,
+            region_info,
         )?;
         Ok(())
     }

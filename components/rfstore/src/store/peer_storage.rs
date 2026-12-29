@@ -36,8 +36,10 @@ use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 use crate::{
     errors::*,
     store::{
-        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        BarrierReason, Engines, PeerTag, RaftApplyState, RaftContext, RaftState,
+        RaftTruncatedState, RegionIdVer, SLOW_LOG_DURATION, TERM_KEY,
+        recovery_dependency::{DependencyRelease, RecoveryDependency},
+        worker::ReadTask,
     },
 };
 
@@ -546,8 +548,10 @@ impl PeerStorage {
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
             let mut meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
-            if let Some(parent) = &meta.parent {
-                engines.raft.add_dependent(parent.id, meta.id);
+            if let Some(edge) = RecoveryDependency::from_meta(&meta, meta.id) {
+                if engines.raft.add_dependent(edge.split_dependency()) {
+                    edge.log(store_id, "recovered", "peer_open");
+                }
             }
             meta.recover_txn_file_locks_from_kv(&engines.kv);
             meta.fix_table_meta_offset(&engines.kv);
@@ -736,6 +740,12 @@ impl PeerStorage {
         let start = tikv_util::time::Instant::now_coarse();
         let mut res = None;
         let prev_raft_state = self.raft_state;
+        // Check newly received entries before appending, including uncommitted
+        // follower logs. A snapshot is a barrier even without a recovery parent.
+        // Permission can never relax an earlier producer's ordering constraint.
+        if ctx.cfg.io_worker_keyspace_fairness && !ready.snapshot().is_empty() {
+            ctx.persist.require_barrier(BarrierReason::Snapshot);
+        }
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
             self.restore_snapshot(ready, ctx).unwrap();
@@ -748,7 +758,7 @@ impl PeerStorage {
             })
         }
         if !ready.entries().is_empty() {
-            self.append(ready.take_entries(), &mut ctx.raft_wb);
+            self.append(ready.take_entries(), ctx);
         }
 
         // Not initialized means the peer is created from raft message
@@ -779,8 +789,7 @@ impl PeerStorage {
 
     pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
-        write_raft_state(
-            &mut ctx.raft_wb,
+        ctx.persist.write_raft_state(
             self.peer_id,
             self.shard_meta.as_ref().unwrap(),
             &self.raft_state,
@@ -802,19 +811,16 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
-        // If the region is created by raft message, parent_id is always None, but it's
-        // possible a split request is applied lately and added it to the
-        // dependent, so we avoid adding dependent when splitting regions by
-        // checking peer existence to handle such a case.
-        if let Some(parent_id) = self.parent_id() {
-            ctx.remove_dependent(parent_id, self.get_region_id());
-        }
+        // Split preprocessing may have recorded a parent for an uninitialized
+        // peer created by a Raft message. Capture that dependency before
+        // replacing its metadata, and release it only after persistence.
+        let recovery_dependency = self.recovery_dependency(&ctx.persist);
         if self.is_initialized() {
             // we can only delete the old data when the peer is initialized.
-            self.clear_meta(&mut ctx.raft_wb, false);
+            self.clear_meta(ctx.persist.unclassified_writes(), false);
         }
         write_peer_state(
-            &mut ctx.raft_wb,
+            ctx.persist.unclassified_writes(),
             self.peer_id,
             &region,
             PeerState::Normal,
@@ -830,8 +836,11 @@ impl PeerStorage {
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
-        write_engine_meta(&mut ctx.raft_wb, self.peer_id, &shard_meta);
-        self.truncate_raft_log(&mut ctx.raft_wb, last_index, last_term);
+        write_engine_meta(ctx.persist.unclassified_writes(), self.peer_id, &shard_meta);
+        self.truncate_raft_log(ctx.persist.unclassified_writes(), last_index, last_term);
+        if let Some(edge) = recovery_dependency {
+            ctx.defer_remove_dependent(DependencyRelease::new(edge, "raft_snapshot"));
+        }
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
@@ -839,23 +848,72 @@ impl PeerStorage {
         Ok(())
     }
 
-    fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
+    fn append(&mut self, entries: Vec<eraftpb::Entry>, ctx: &mut RaftContext) {
         if entries.is_empty() {
             return;
         }
         for e in &entries {
-            raft_wb.append_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, e);
+            if super::peer::independent_maintenance_entry(
+                e,
+                &ctx.cfg,
+                &self.engines.raft,
+                self.shard_meta.as_ref(),
+                self.region(),
+                || {
+                    e.index > self.raft_state.last_index
+                        && self.region_match_preprocessed()
+                        && !self.is_applying_snapshot()
+                        && !ctx.global.destroying.contains(&self.get_region_id())
+                },
+            ) {
+                ctx.persist.append_reorder_eligible_maintenance(
+                    self.peer_id,
+                    self.get_region_id(),
+                    self.keyspace_id,
+                    e,
+                );
+            } else {
+                ctx.persist.append_raft_log(
+                    self.peer_id,
+                    self.get_region_id(),
+                    self.keyspace_id,
+                    e,
+                );
+            }
         }
         let last_entry = entries.last().unwrap();
         self.raft_state.last_index = last_entry.get_index();
         self.last_term = last_entry.get_term();
     }
 
-    pub(crate) fn parent_id(&self) -> Option<u64> {
-        self.shard_meta
-            .as_ref()
-            .and_then(|m| m.parent.as_ref())
-            .map(|p| p.id)
+    /// Returns the parent referenced by this peer's current recovery metadata.
+    pub fn recovery_parent_id(&self, raft_wb: &rfengine::WriteBatch) -> Option<u64> {
+        self.recovery_dependency(raft_wb).map(|edge| edge.parent.id)
+    }
+
+    /// Captures the dependency before snapshot or destroy replaces its
+    /// metadata.
+    ///
+    /// A peer created by a Raft message can acquire split metadata before it
+    /// initializes its own shard meta. Consult the current write batch or
+    /// rfengine in that case so snapshot and destroy do not miss its
+    /// dependency.
+    pub(super) fn recovery_dependency(
+        &self,
+        raft_wb: &rfengine::WriteBatch,
+    ) -> Option<RecoveryDependency> {
+        if let Some(meta) = &self.shard_meta {
+            return RecoveryDependency::from_meta(meta, self.get_region_id());
+        }
+        let meta = if raft_wb
+            .get_state(self.peer_id, KV_ENGINE_META_KEY)
+            .is_some()
+        {
+            load_engine_meta_from_wb(raft_wb, self.store_id, self.peer_id)
+        } else {
+            load_engine_meta(&self.engines.raft, self.store_id, self.peer_id)
+        };
+        RecoveryDependency::from_meta(meta.as_ref()?, self.get_region_id())
     }
 
     /// The last index of raft logs that have been applied and persisted to the
@@ -1124,11 +1182,13 @@ pub fn write_engine_meta_diff(
         return;
     };
 
-    let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id);
+    let diffs = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY);
+    let snap_diff =
+        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_SNAP_DIFF_KEY);
+    let mut merged_diffs = decode_engine_meta_diffs(diffs.as_deref(), snap_diff.as_deref());
     merged_diffs.change_sets.push(cs.clone());
-    let shard_meta_bin =
-        get_states_from_wb_or_engine(raft, Some(raft_wb), peer_id, KV_ENGINE_META_KEY)
-            .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
+    let shard_meta_bin = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_KEY)
+        .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
     let need_rewrite =
         merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
@@ -1153,87 +1213,35 @@ pub fn write_engine_meta_diff(
 
 fn get_states_from_wb_or_engine(
     raft: &rfengine::RfEngine,
-    raft_wb: Option<&rfengine::WriteBatch>,
+    raft_wb: &rfengine::WriteBatch,
     peer_id: u64,
     key: &[u8],
 ) -> Option<Bytes> {
-    if let Some(raft_wb) = raft_wb {
-        match raft_wb.get_state(peer_id, key) {
-            Some(v) if !v.is_empty() => Some(Bytes::copy_from_slice(v)),
-            Some([]) => None,
-            None => raft.get_state(peer_id, key),
-            _ => unreachable!(),
-        }
-    } else {
-        match raft.get_state(peer_id, key) {
-            Some(v) if !v.is_empty() => Some(v),
-            Some(v) if v.is_empty() => None,
-            _ => None,
-        }
+    match raft_wb.get_state(peer_id, key) {
+        Some([]) => None,
+        Some(value) => Some(Bytes::copy_from_slice(value)),
+        None => raft.get_state(peer_id, key),
     }
 }
 
-fn get_engine_meta_diffs(
-    raft: &rfengine::RfEngine,
-    raft_wb: Option<&rfengine::WriteBatch>,
-    peer_id: u64,
+fn decode_engine_meta_diffs(
+    diffs: Option<&[u8]>,
+    snap_diff: Option<&[u8]>,
 ) -> kvenginepb::ChangeSets {
-    let mut last_seq = 0;
+    let mut merged_diffs = kvenginepb::ChangeSets::default();
+    if let Some(diffs) = diffs {
+        merged_diffs.merge_from_bytes(diffs).unwrap();
+    }
 
-    let mut merged_diffs = if let Some(diffs) =
-        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY)
-    {
-        let mut change_sets = kvenginepb::ChangeSets::default();
-        change_sets.merge_from_bytes(&diffs).unwrap();
-        if !change_sets.change_sets.is_empty() {
-            last_seq = change_sets.change_sets.last().unwrap().get_sequence();
-        }
-        change_sets
-    } else {
-        kvenginepb::ChangeSets::default()
-    };
-
-    if let Some(snap_diff) =
-        get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_SNAP_DIFF_KEY)
-    {
+    if let Some(snap_diff) = snap_diff.filter(|bytes| !bytes.is_empty()) {
         let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&snap_diff).unwrap();
+        cs.merge_from_bytes(snap_diff).unwrap();
+        let last_seq = merged_diffs
+            .change_sets
+            .last()
+            .map_or(0, kvenginepb::ChangeSet::get_sequence);
         if cs.get_sequence() >= last_seq {
             merged_diffs.change_sets.push(cs);
-        }
-    }
-
-    merged_diffs
-}
-
-fn get_engine_meta_diffs_from_wb(
-    wb: &rfengine::WriteBatch,
-    peer_id: u64,
-) -> kvenginepb::ChangeSets {
-    let mut last_seq = 0;
-
-    let mut merged_diffs = if let Some(diffs) = wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
-        if diffs.is_empty() {
-            kvenginepb::ChangeSets::default()
-        } else {
-            let mut change_sets = kvenginepb::ChangeSets::default();
-            change_sets.merge_from_bytes(diffs).unwrap();
-            if !change_sets.change_sets.is_empty() {
-                last_seq = change_sets.change_sets.last().unwrap().get_sequence();
-            }
-            change_sets
-        }
-    } else {
-        kvenginepb::ChangeSets::default()
-    };
-
-    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY) {
-        if !snap_diff.is_empty() {
-            let mut cs = kvenginepb::ChangeSet::default();
-            cs.merge_from_bytes(snap_diff).unwrap();
-            if cs.get_sequence() >= last_seq {
-                merged_diffs.change_sets.push(cs);
-            }
         }
     }
 
@@ -1258,24 +1266,28 @@ pub(crate) fn write_raft_state(
     );
 }
 
-// load_engine_meta will get the meta and merge meta diffs.
+/// Loads shard metadata and its diffs from the same applied batch view.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
     store_id: u64,
     peer_id: u64,
 ) -> Option<ShardMeta> {
-    let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-    let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let meta_diffs = get_engine_meta_diffs(raft, None, peer_id);
-    if !meta_diffs.change_sets.is_empty() {
-        for cs in meta_diffs.change_sets.iter() {
-            shard_meta.apply_change_set(cs);
+    let (mut base, mut diffs, mut snap_diff) = (None, None, None);
+    raft.iterate_peer_states(peer_id, false, |key, value| {
+        match key.as_ref() {
+            KV_ENGINE_META_KEY => base = Some(value.clone()),
+            KV_ENGINE_META_DIFF_KEY => diffs = Some(value.clone()),
+            KV_ENGINE_META_SNAP_DIFF_KEY => snap_diff = Some(value.clone()),
+            _ => {}
         }
-        shard_meta.rebuild_txn_file_locks_from_properties();
-    }
-    Some(shard_meta)
+        true
+    });
+    Some(decode_engine_meta(
+        store_id,
+        &base.filter(|value| !value.is_empty())?,
+        diffs.as_deref(),
+        snap_diff.as_deref(),
+    ))
 }
 
 /// Decodes shard meta from a WAL write batch and applies persisted meta diffs.
@@ -1284,22 +1296,36 @@ pub fn load_engine_meta_from_wb(
     store_id: u64,
     peer_id: u64,
 ) -> Option<ShardMeta> {
-    let shard_meta_bin = wb.get_state(peer_id, KV_ENGINE_META_KEY)?;
-    if shard_meta_bin.is_empty() {
+    let base = wb.get_state(peer_id, KV_ENGINE_META_KEY)?;
+    if base.is_empty() {
         return None;
     }
+    Some(decode_engine_meta(
+        store_id,
+        base,
+        wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY),
+        wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY),
+    ))
+}
 
+/// Reconstructs shard metadata from its base and persisted diffs.
+pub(crate) fn decode_engine_meta(
+    store_id: u64,
+    base: &[u8],
+    diffs: Option<&[u8]>,
+    snap_diff: Option<&[u8]>,
+) -> ShardMeta {
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(shard_meta_bin).unwrap();
+    change_set.merge_from_bytes(base).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let meta_diffs = get_engine_meta_diffs_from_wb(wb, peer_id);
+    let meta_diffs = decode_engine_meta_diffs(diffs, snap_diff);
     if !meta_diffs.change_sets.is_empty() {
         for cs in meta_diffs.change_sets.iter() {
             shard_meta.apply_change_set(cs);
         }
         shard_meta.rebuild_txn_file_locks_from_properties();
     }
-    Some(shard_meta)
+    shard_meta
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
@@ -1313,13 +1339,17 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
     buf.freeze()
 }
 
-pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
-    offset += 4;
+/// Decodes the Region identity without loading the snapshot's file metadata.
+pub fn decode_snap_region(data: &[u8]) -> Result<metapb::Region> {
+    let size = LittleEndian::read_u32(data) as usize;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[4..4 + size])?;
+    Ok(region)
+}
+
+pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let region = decode_snap_region(data)?;
+    let mut offset = 4 + LittleEndian::read_u32(data) as usize;
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
     let mut change_set = kvenginepb::ChangeSet::default();
@@ -1449,4 +1479,91 @@ fn validate_states(
             "commit" => commit_index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use tikv_util::worker::LazyWorker;
+
+    use super::*;
+
+    fn new_uninitialized_storage_with_split_meta() -> (PeerStorage, ShardMeta, TempDir) {
+        let (engines, tmp_dir) = crate::store::tests::new_test_engines();
+        let parent = load_engine_meta(&engines.raft, 1, 1).unwrap();
+        let meta = ShardMeta::new_split(
+            2,
+            parent.ver + 1,
+            &[],
+            &[],
+            &kvenginepb::Properties::default(),
+            Box::new(parent),
+        );
+        let mut region = metapb::Region::default();
+        region.set_id(meta.id);
+        let read_worker = LazyWorker::new("test-parent-meta-read");
+        let storage = PeerStorage::new(engines, region, 20, 1, read_worker.scheduler()).unwrap();
+        assert!(!storage.is_initialized());
+        (storage, meta, tmp_dir)
+    }
+
+    #[test]
+    fn test_uninitialized_peer_uses_pending_parent_before_engine_parent() {
+        let (storage, mut meta, _tmp_dir) = new_uninitialized_storage_with_split_meta();
+        let mut persisted = rfengine::WriteBatch::new();
+        write_engine_meta(&mut persisted, storage.peer_id, &meta);
+        storage.engines.raft.write(persisted).unwrap();
+        assert_eq!(
+            storage.recovery_parent_id(&rfengine::WriteBatch::new()),
+            Some(1)
+        );
+
+        // A later split transition in the current batch supersedes the engine's
+        // older dependency even though the peer is still uninitialized.
+        meta.parent.as_mut().unwrap().id = 3;
+        let mut pending = rfengine::WriteBatch::new();
+        write_engine_meta(&mut pending, storage.peer_id, &meta);
+        assert_eq!(storage.recovery_parent_id(&pending), Some(3));
+        assert!(!storage.is_initialized());
+    }
+
+    #[test]
+    fn test_pending_meta_tombstone_does_not_restore_engine_parent() {
+        let (storage, meta, _tmp_dir) = new_uninitialized_storage_with_split_meta();
+        let mut persisted = rfengine::WriteBatch::new();
+        write_engine_meta(&mut persisted, storage.peer_id, &meta);
+        storage.engines.raft.write(persisted).unwrap();
+
+        // The pending tombstone is an explicit removal, not missing metadata
+        // that should fall back to the old parent stored in rfengine.
+        let mut pending = rfengine::WriteBatch::new();
+        pending.set_state(
+            storage.peer_id,
+            meta.id,
+            meta.range.keyspace_id,
+            KV_ENGINE_META_KEY,
+            &[],
+        );
+        assert_eq!(storage.recovery_parent_id(&pending), None);
+        assert_eq!(
+            storage.recovery_parent_id(&rfengine::WriteBatch::new()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_initialized_peer_keeps_current_parent_over_pending_metadata() {
+        let (mut storage, mut meta, _tmp_dir) = new_uninitialized_storage_with_split_meta();
+        let mut pending = rfengine::WriteBatch::new();
+        write_engine_meta(&mut pending, storage.peer_id, &meta);
+
+        meta.parent.as_mut().unwrap().id = 3;
+        storage.shard_meta = Some(meta);
+        assert_eq!(storage.recovery_parent_id(&pending), Some(3));
+
+        // An initialized replacement snapshot has no parent, regardless of
+        // older metadata still visible in the write batch.
+        storage.shard_meta.as_mut().unwrap().parent = None;
+        assert_eq!(storage.recovery_parent_id(&pending), None);
+    }
 }

@@ -61,7 +61,7 @@ lazy_static! {
     ).unwrap();
     pub static ref IMPORTER_APPLY_BYTES: Histogram = register_histogram!(
         "tikv_import_apply_bytes",
-        "Bucketed histogram of importer apply bytes",
+        "Key and value bytes accepted from each applied KV file",
         exponential_buckets(1024.0, 2.0, 20).unwrap()
     )
     .unwrap();
@@ -75,13 +75,13 @@ lazy_static! {
     .unwrap();
     pub static ref IMPORTER_INGEST_BYTES: Histogram = register_histogram!(
         "tikv_import_ingest_bytes",
-        "Bucketed histogram of importer ingest bytes",
+        "Total SST bytes in each successfully applied ingest batch",
         exponential_buckets(1024.0, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref INPORTER_INGEST_COUNT: Histogram = register_histogram!(
         "tikv_import_ingest_count",
-        "Bucketed histogram of importer ingest count",
+        "Number of SSTs in each successfully applied ingest batch",
         exponential_buckets(1.0, 2.0, 20).unwrap()
     ).unwrap();
     pub static ref IMPORTER_ERROR_VEC: IntCounterVec = register_int_counter_vec!(

@@ -7,7 +7,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering, fence},
     },
 };
 
@@ -92,6 +92,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_state: self.core.write_state.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -112,6 +113,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
+                write_state: self.core.write_state.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -124,10 +126,27 @@ impl CfTable {
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     implementation: MemTableImplementation,
+    // Derived wrappers share skiplists, so they must also share write progress.
+    write_state: Arc<MemTableWriteState>,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
     unpersisted_props_size: AtomicUsize,
+}
+
+#[derive(Default)]
+struct MemTableWriteState {
+    started: AtomicSnapVersion,
+    completed: AtomicSnapVersion,
+}
+
+impl MemTableWriteState {
+    fn has_started_after(&self, version: SnapVersion) -> bool {
+        // Crossbeam can observe a lock removal through relaxed/consume loads.
+        // Acquire that publication before checking its preceding start marker.
+        fence(Ordering::Acquire);
+        self.started.load() > version
+    }
 }
 
 impl Default for CfTableCore {
@@ -151,6 +170,7 @@ impl CfTableCore {
                 SkipListExt::new(SkipList::with_implementation(implementation, arena)),
             ],
             implementation,
+            write_state: Arc::new(MemTableWriteState::default()),
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -160,6 +180,30 @@ impl CfTableCore {
 
     pub fn get_cf(&self, cf: usize) -> &SkipListExt {
         &self.tbls[cf]
+    }
+
+    /// Reports writes newer than `version`, acquiring prior skiplist
+    /// observations. Call after checking locks to account for writes that
+    /// removed those locks.
+    pub fn has_write_started_after(&self, version: SnapVersion) -> bool {
+        self.write_state.has_started_after(version)
+    }
+
+    /// Returns the latest fully applied write version of this generation.
+    /// Iterator checkpoints must sample this before seeking, never afterward.
+    pub fn get_write_completed_version(&self) -> SnapVersion {
+        self.write_state.completed.load()
+    }
+
+    /// Publishes a write before any shared skiplist is changed.
+    pub(crate) fn begin_write(&self, version: SnapVersion) {
+        self.write_state.started.store(version);
+    }
+
+    /// Publishes completion after all CF and property changes have been
+    /// applied.
+    pub(crate) fn finish_write(&self, version: SnapVersion) {
+        self.write_state.completed.store(version);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -222,19 +266,20 @@ impl CfTableCore {
         self.force_switch.load(Ordering::Acquire)
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+    /// Checks the range, including entries backed by transaction files.
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> crate::table::Result<bool> {
         if self.is_empty() {
-            return false;
+            return Ok(false);
         }
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            iter.seek(bound.lower_bound);
+            iter.seek(bound.lower_bound).expect("seek memtable range");
             if iter.valid() && !bound.less_than_key(iter.key()) {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     pub fn data_max_ts(&self) -> u64 {
@@ -269,6 +314,38 @@ mod tests {
 
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
+
+    #[rstest]
+    #[case(MemTableImplementation::Arena)]
+    #[case(MemTableImplementation::Crossbeam)]
+    fn test_derived_memtables_share_write_progress(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
+        // Both operations create a new wrapper around the same skiplists.
+        let split = table.new_split();
+        let derived = split.add_write_cf_txn_files(&[]);
+        let version = SnapVersion::new(100, 7);
+        derived.begin_write(version);
+        assert!(table.has_write_started_after(SnapVersion::zero()));
+        assert!(!table.has_write_started_after(version));
+        assert_eq!(table.get_write_completed_version(), SnapVersion::zero());
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 10, b"value");
+        derived
+            .get_cf(WRITE_CF)
+            .put_batch(&mut batch, None, WRITE_CF);
+        derived.finish_write(version);
+        assert_eq!(table.get_write_completed_version(), version);
+        let mut owner = Vec::new();
+        let value = table
+            .get_cf(WRITE_CF)
+            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner)
+            .unwrap();
+        assert_eq!(value.get_value(), b"value");
+        // Switching generations starts fresh progress, independent of old aliases.
+        let next = table.new_empty_like();
+        assert!(!next.has_write_started_after(SnapVersion::zero()));
+        assert_eq!(next.get_write_completed_version(), SnapVersion::zero());
+    }
 
     #[test]
     fn test_memtable_implementation_selection_and_split() {
@@ -345,8 +422,8 @@ mod tests {
 
         let mut regular = table.get_cf(WRITE_CF).new_iterator(false);
         let mut flush = table.get_cf(WRITE_CF).new_flush_iterator();
-        regular.rewind();
-        flush.rewind();
+        regular.rewind().unwrap();
+        flush.rewind().unwrap();
         assert_eq!(regular.key(), flush.key());
         assert_eq!(regular.value().get_value(), flush.value().get_value());
 
@@ -354,7 +431,7 @@ mod tests {
         wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value-2");
         table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         let mut iterator = table.get_cf(WRITE_CF).new_flush_iterator();
-        iterator.rewind();
+        iterator.rewind().unwrap();
         assert_eq!(iterator.value().get_value(), b"value-2");
     }
 
@@ -433,7 +510,7 @@ mod tests {
         for cf in 0..NUM_CFS {
             let tbl = table.get_cf(cf);
             let mut it = tbl.new_iterator(false);
-            it.rewind();
+            it.rewind().unwrap();
             assert!(it.valid());
             assert_eq!(it.key().deref(), format!("key_{}", cf).as_bytes());
         }
@@ -459,14 +536,14 @@ mod tests {
             upper_bound: InnerKey::from_inner_buf(b"key_99"),
             upper_inclusive: true,
         };
-        assert!(table.has_data_in_bound(bound));
+        assert!(table.has_data_in_bound(bound).unwrap());
 
         let bound = DataBound {
             lower_bound: InnerKey::from_inner_buf(b"key_60"),
             upper_bound: InnerKey::from_inner_buf(b"key_99"),
             upper_inclusive: true,
         };
-        assert!(!table.has_data_in_bound(bound));
+        assert!(!table.has_data_in_bound(bound).unwrap());
     }
 
     /// Test properties management

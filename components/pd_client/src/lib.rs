@@ -19,6 +19,7 @@ pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 mod config;
 pub mod errors;
 pub mod keyspace;
+pub mod keyspace_config;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -29,6 +30,7 @@ use dashmap::DashMap;
 use futures::{compat::Future01CompatExt, future::BoxFuture};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
+    keyspacepb::KeyspaceMeta,
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
@@ -59,6 +61,11 @@ pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 pub type GcStatesStream =
     futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
 
+/// Keyspace metadata from `WatchKeyspaces`. The first item lists every
+/// keyspace; later items list keyspaces whose metadata changed. Dropping the
+/// stream cancels the subscription.
+pub type KeyspacesStream = futures::stream::BoxStream<'static, Result<Vec<KeyspaceMeta>>>;
+
 #[derive(Default, Clone)]
 pub struct RegionStat {
     pub down_peers: Vec<pdpb::PeerStats>,
@@ -71,6 +78,9 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    /// Whether PD should recognize this region as IA-capable even when its IA
+    /// size is zero.
+    pub can_be_ia: bool,
     pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
@@ -185,12 +195,18 @@ impl BucketMeta {
         self.sizes.remove(idx);
     }
 
+    /// Counts internal bucket boundaries strictly inside the requested range.
     pub fn span_count(&self, encoded_lower_bound: &[u8], encoded_upper_bound: &[u8]) -> usize {
+        if self.keys.len() <= 2 {
+            return 0;
+        }
         let mut overlap_count = 0;
         let start = 1;
         let end = self.keys.len() - 1;
         for key in &self.keys[start..end] {
-            if encoded_lower_bound <= key.as_slice() && key.as_slice() < encoded_upper_bound {
+            if encoded_lower_bound < key.as_slice()
+                && (encoded_upper_bound.is_empty() || key.as_slice() < encoded_upper_bound)
+            {
                 overlap_count += 1;
             }
         }
@@ -351,6 +367,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Watching change of GlobalConfig
     fn watch_global_config(&self) -> Result<ClientSStreamReceiver<WatchGlobalConfigResponse>> {
         unimplemented!();
+    }
+
+    /// Watch keyspace metadata. See [`KeyspacesStream`].
+    fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
     }
 
     async fn watch_gc_safepoint_v2(&self) {
@@ -600,11 +621,9 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    /// Subscribes with initial loading. Errors may arrive on the first receive;
-    /// creating a stream does not establish remote capability support.
-    ///
-    /// Initial state may span multiple responses; a received batch must not be
-    /// treated as a complete snapshot.
+    /// Subscribes to live changes without loading an initial snapshot. Errors
+    /// may arrive on the first receive. The stream can remain silent until a
+    /// GC state changes.
     ///
     /// Keyspace and global GC barrier details are omitted. Empty barrier lists
     /// do not mean protection is absent. Use the effective safe points returned
@@ -646,6 +665,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
 
     fn get_min_tso(&self) -> PdFuture<TimeStamp> {
         unimplemented!()
+    }
+
+    /// Set or update a global GC barrier and return the timestamp stored by PD.
+    ///
+    /// Passing `TimeStamp::zero()` asks PD to select the protection timestamp.
+    /// Fractional TTLs are rounded up to whole seconds.
+    /// Returns `Error::Incompatible` when PD reports an incompatible version
+    /// or returns gRPC `UNIMPLEMENTED` for this RPC.
+    fn set_global_gc_barrier(
+        &self,
+        _barrier_id: String,
+        _barrier_ts: TimeStamp,
+        _ttl: Duration,
+    ) -> PdFuture<TimeStamp> {
+        Box::pin(async {
+            Err(tikv_util::box_err!(
+                "set_global_gc_barrier is not implemented for this PdClient"
+            ))
+        })
     }
 
     /// Set a service safe point.
@@ -959,5 +997,24 @@ mod tests {
         let bm2 = BucketMeta::from(&meta);
         assert_eq!(bm1.version, bm2.version);
         assert_eq!(bm1.keys, bm2.keys);
+    }
+
+    #[test]
+    fn test_bucket_meta_span_count_handles_unbounded_and_empty_bounds() {
+        let mut bm = BucketMeta::default();
+        assert_eq!(bm.span_count(b"", b""), 0);
+
+        bm.keys = vec![b"a".to_vec(), vec![]];
+        assert_eq!(bm.span_count(b"", b""), 0);
+
+        bm.keys = vec![b"a".to_vec(), b"g".to_vec(), b"p".to_vec(), vec![]];
+        assert_eq!(bm.span_count(b"b", b"k"), 1);
+        assert_eq!(bm.span_count(b"b", b""), 2);
+        assert_eq!(bm.span_count(b"g", b""), 1);
+        assert_eq!(bm.span_count(b"g", b"p"), 0);
+        assert_eq!(bm.span_count(b"", b"p"), 1);
+        assert_eq!(bm.span_count(b"", b""), 2);
+        assert_eq!(bm.span_count(b"g", b"g"), 0);
+        assert_eq!(bm.span_count(b"u", b"b"), 0);
     }
 }

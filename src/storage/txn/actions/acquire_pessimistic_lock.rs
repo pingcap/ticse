@@ -9,7 +9,6 @@ use txn_types::{
 };
 
 use crate::storage::{
-    Snapshot,
     mvcc::{
         ErrorInner, MvccTxn, Result as MvccResult, SharedLockMutation, SharedLocksShrinkReason,
         SnapshotReader,
@@ -43,9 +42,9 @@ use crate::storage::{
 /// The second return value will also contains the previous value of the key if
 /// `need_old_value` is set, or `OldValue::Unspecified` otherwise.
 #[maybe_async::both]
-pub async fn acquire_pessimistic_lock<S: Snapshot>(
+pub async fn acquire_pessimistic_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,
@@ -400,11 +399,11 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn load_old_value<S: Snapshot>(
+async fn load_old_value(
     need_old_value: bool,
     value_loaded: bool,
     val: Option<&Value>,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: &Key,
     for_update_ts: TimeStamp,
     prev_write_loaded: bool,
@@ -426,9 +425,9 @@ async fn load_old_value<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn handle_existing_exclusive_lock<S: Snapshot>(
+async fn handle_existing_exclusive_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,
@@ -520,9 +519,9 @@ async fn handle_existing_exclusive_lock<S: Snapshot>(
 }
 
 #[maybe_async::both]
-async fn handle_existing_shared_lock<S: Snapshot>(
+async fn handle_existing_shared_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     key: Key,
     primary: &[u8],
     should_not_exist: bool,
@@ -623,11 +622,7 @@ pub mod tests {
     use txn_types::{Lock, TimeStamp};
 
     use super::*;
-    use crate::storage::{
-        Engine,
-        kv::WriteData,
-        mvcc::{Error as MvccError, MvccReader},
-    };
+    use crate::storage::{Engine, kv::WriteData, mvcc::Error as MvccError};
     #[cfg(test)]
     use crate::storage::{
         TestEngineBuilder,
@@ -976,7 +971,7 @@ pub mod tests {
         for_update_ts: impl Into<TimeStamp>,
     ) -> Lock {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(key))
             .unwrap()
@@ -1015,8 +1010,7 @@ pub mod tests {
         if shrink_only {
             shared_locks.set_shrink_only();
         }
-        let mut data = WriteData::from_modifies(vec![Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = WriteData::from_modifies(vec![Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -1231,7 +1225,7 @@ pub mod tests {
         must_pessimistic_prewrite_put(&mut engine, k, v, k, 49, 60, DoPessimisticCheck);
         must_locked(&mut engine, k, 49);
         must_cleanup(&mut engine, k, 49, 0);
-        must_get_rollback_protected(&mut engine, k, 49, true);
+        must_get_rollback_ts(&mut engine, k, 49);
         must_prewrite_put(&mut engine, k, v, k, 51);
         must_rollback(&mut engine, k, 51, false);
         must_err(&mut engine, k, k, 49, 60);
@@ -1243,7 +1237,8 @@ pub mod tests {
         must_pessimistic_prewrite_put(&mut engine, k, v, k, 50, 61, DoPessimisticCheck);
         must_locked(&mut engine, k, 50);
         must_cleanup(&mut engine, k, 50, 0);
-        must_get_overlapped_rollback(&mut engine, k, 50, 46, WriteType::Put, Some(0));
+        must_get_rollback_ts(&mut engine, k, 50);
+        must_get_commit_ts(&mut engine, k, 46, 50);
 
         // start_ts and commit_ts interlacing
         for start_ts in &[140, 150, 160] {
@@ -1445,146 +1440,6 @@ pub mod tests {
         must_pessimistic_locked(&mut engine, k, 1, 2);
         must_succeed(&mut engine, k, k, 1, 3);
         must_pessimistic_locked(&mut engine, k, 1, 3);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_pessimistic_lock_check_gc_fence() {
-        use pessimistic_rollback::tests::must_success as must_pessimistic_rollback;
-
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-
-        // PUT,           Read
-        //  `------^
-        must_prewrite_put(&mut engine, b"k1", b"v1", b"k1", 10);
-        must_commit(&mut engine, b"k1", 10, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k1", 30, 0, 40, true);
-
-        // PUT,           Read
-        //  * (GC fence ts = 0)
-        must_prewrite_put(&mut engine, b"k2", b"v2", b"k2", 11);
-        must_commit(&mut engine, b"k2", 11, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k2", 30, 0, 0, true);
-
-        // PUT, LOCK,   LOCK, Read
-        //  `---------^
-        must_prewrite_put(&mut engine, b"k3", b"v3", b"k3", 12);
-        must_commit(&mut engine, b"k3", 12, 30);
-        must_prewrite_lock(&mut engine, b"k3", b"k3", 37);
-        must_commit(&mut engine, b"k3", 37, 38);
-        must_cleanup_with_gc_fence(&mut engine, b"k3", 30, 0, 40, true);
-        must_prewrite_lock(&mut engine, b"k3", b"k3", 42);
-        must_commit(&mut engine, b"k3", 42, 43);
-
-        // PUT, LOCK,   LOCK, Read
-        //  *
-        must_prewrite_put(&mut engine, b"k4", b"v4", b"k4", 13);
-        must_commit(&mut engine, b"k4", 13, 30);
-        must_prewrite_lock(&mut engine, b"k4", b"k4", 37);
-        must_commit(&mut engine, b"k4", 37, 38);
-        must_prewrite_lock(&mut engine, b"k4", b"k4", 42);
-        must_commit(&mut engine, b"k4", 42, 43);
-        must_cleanup_with_gc_fence(&mut engine, b"k4", 30, 0, 0, true);
-
-        // PUT,   PUT,    READ
-        //  `-----^ `------^
-        must_prewrite_put(&mut engine, b"k5", b"v5", b"k5", 14);
-        must_commit(&mut engine, b"k5", 14, 20);
-        must_prewrite_put(&mut engine, b"k5", b"v5x", b"k5", 21);
-        must_commit(&mut engine, b"k5", 21, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 20, 0, 30, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 30, 0, 40, true);
-
-        // PUT,   PUT,    READ
-        //  `-----^ *
-        must_prewrite_put(&mut engine, b"k6", b"v6", b"k6", 15);
-        must_commit(&mut engine, b"k6", 15, 20);
-        must_prewrite_put(&mut engine, b"k6", b"v6x", b"k6", 22);
-        must_commit(&mut engine, b"k6", 22, 30);
-        must_cleanup_with_gc_fence(&mut engine, b"k6", 20, 0, 30, false);
-        must_cleanup_with_gc_fence(&mut engine, b"k6", 30, 0, 0, true);
-
-        // PUT,  LOCK,    READ
-        //  `----------^
-        // Note that this case is special because usually the `LOCK` is the first write
-        // already got during prewrite/acquire_pessimistic_lock and will continue
-        // searching an older version from the `LOCK` record.
-        must_prewrite_put(&mut engine, b"k7", b"v7", b"k7", 16);
-        must_commit(&mut engine, b"k7", 16, 30);
-        must_prewrite_lock(&mut engine, b"k7", b"k7", 37);
-        must_commit(&mut engine, b"k7", 37, 38);
-        must_cleanup_with_gc_fence(&mut engine, b"k7", 30, 0, 40, true);
-
-        let cases = vec![
-            (b"k1" as &[u8], None),
-            (b"k2", Some(b"v2" as &[u8])),
-            (b"k3", None),
-            (b"k4", Some(b"v4")),
-            (b"k5", None),
-            (b"k6", Some(b"v6x")),
-            (b"k7", None),
-        ];
-
-        for (key, expected_value) in cases {
-            // Test constraint check with `should_not_exist`.
-            if expected_value.is_none() {
-                assert!(
-                    must_succeed_impl(
-                        &mut engine,
-                        key,
-                        key,
-                        50,
-                        true,
-                        0,
-                        50,
-                        false,
-                        false,
-                        51,
-                        false
-                    )
-                    .is_none()
-                );
-                must_pessimistic_rollback(&mut engine, key, 50, 51);
-            } else {
-                must_err_impl(&mut engine, key, key, 50, true, 50, false, false, 51, false);
-            }
-            must_unlocked(&mut engine, key);
-
-            // Test getting value.
-            let res = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                50,
-                false,
-                0,
-                50,
-                true,
-                false,
-                51,
-                false,
-            );
-            assert_eq!(res, expected_value.map(|v| v.to_vec()));
-            must_pessimistic_rollback(&mut engine, key, 50, 51);
-
-            // Test getting value when already locked.
-            must_succeed(&mut engine, key, key, 50, 51);
-            let res2 = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                50,
-                false,
-                0,
-                50,
-                true,
-                false,
-                51,
-                false,
-            );
-            assert_eq!(res2, expected_value.map(|v| v.to_vec()));
-            must_pessimistic_rollback(&mut engine, key, 50, 51);
-        }
     }
 
     #[test]
@@ -1873,15 +1728,6 @@ pub mod tests {
         must_commit(&mut engine, b"k4", 16, 17);
         must_rollback(&mut engine, b"k4", 20, true);
 
-        // k5: GC fence invalid
-        must_prewrite_put(&mut engine, b"k5", b"v5", b"k5", 5);
-        must_commit(&mut engine, b"k5", 5, 6);
-        // A invalid gc fence is assumed never pointing to a ts greater than GC
-        // safepoint, and a read operation's ts is assumed never less than the
-        // GC safepoint. Therefore since we will read at ts=10 later, we can't
-        // put a version greater than 10 in this case.
-        must_cleanup_with_gc_fence(&mut engine, b"k5", 6, 0, 8, true);
-
         for &need_value in &[false, true] {
             for &need_check_existence in &[false, true] {
                 for &start_ts in &[30u64, 10u64] {
@@ -1891,7 +1737,7 @@ pub mod tests {
                             need_value, need_check_existence, start_ts, repeated_request
                         );
                         if repeated_request {
-                            for &k in &[b"k1", b"k2", b"k3", b"k4", b"k5"] {
+                            for &k in &[b"k1", b"k2", b"k3", b"k4"] {
                                 must_succeed(&mut engine, k, k, start_ts, 30);
                             }
                         }
@@ -1969,22 +1815,6 @@ pub mod tests {
                         );
                         assert_eq!(value4, expected_value(Some(b"v4")));
                         must_pessimistic_rollback(&mut engine, b"k4", start_ts, 30);
-
-                        let value5 = must_succeed_impl(
-                            &mut engine,
-                            b"k5",
-                            b"k5",
-                            start_ts,
-                            false,
-                            1000,
-                            30,
-                            need_value,
-                            need_check_existence,
-                            0,
-                            false,
-                        );
-                        assert_eq!(value5, None);
-                        must_pessimistic_rollback(&mut engine, b"k5", start_ts, 30);
                     }
                 }
             }
@@ -2141,132 +1971,6 @@ pub mod tests {
             }
             err => panic!("unexpected error: {:?}", err),
         }
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
-    fn test_calculate_last_change_ts() {
-        use engine_traits::CF_WRITE;
-        use pd_client::FeatureGate;
-
-        use crate::storage::txn::sched_pool::set_tls_feature_gate;
-
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let key = b"k";
-
-        let feature_gate = FeatureGate::default();
-        feature_gate.set_version("6.4.0").unwrap();
-        set_tls_feature_gate(feature_gate.clone());
-
-        // Latest version is a PUT, but last_change_ts is enabled with cluster version
-        // higher than 6.5.0.
-        let write = Write::new(WriteType::Put, 15.into(), Some(b"value".to_vec()));
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(20.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 10, 30);
-        let lock = must_pessimistic_locked(&mut engine, key, 10, 30);
-        assert_eq!(lock.last_change_ts, TimeStamp::zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 30);
-        // Set cluster version to 6.5.0, last_change_ts should work now.
-        feature_gate.set_version("6.5.0").unwrap();
-        must_succeed(&mut engine, key, key, 10, 30);
-        let lock = must_pessimistic_locked(&mut engine, key, 10, 30);
-        assert_eq!(lock.last_change_ts, 20.into());
-        assert_eq!(lock.versions_to_last_change, 1);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 10, 30);
-
-        // Latest version is a DELETE
-        let write = Write::new(WriteType::Delete, 40.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(50.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 60, 70);
-        let lock = must_pessimistic_locked(&mut engine, key, 60, 70);
-        assert_eq!(lock.last_change_ts, 50.into());
-        assert_eq!(lock.versions_to_last_change, 1);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 60, 70);
-
-        // Latest version is a LOCK without last_change_ts
-        let write = Write::new(WriteType::Lock, 70.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(75.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 80, 80);
-        let lock = must_pessimistic_locked(&mut engine, key, 80, 80);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 80, 80);
-
-        // Latest version is a ROLLBACK without last_change_ts
-        let write = Write::new(WriteType::Lock, 90.into(), None);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(90.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 95, 95);
-        let lock = must_pessimistic_locked(&mut engine, key, 95, 95);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 0);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 95, 95);
-
-        // Latest version is a LOCK with last_change_ts
-        let write = Write::new(WriteType::Lock, 100.into(), None).set_last_change(40.into(), 4);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(110.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 120, 130);
-        let lock = must_pessimistic_locked(&mut engine, key, 120, 130);
-        assert_eq!(lock.last_change_ts, 40.into());
-        assert_eq!(lock.versions_to_last_change, 5);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 120, 130);
-
-        // Latest version is a ROLLBACK with last_change_ts
-        let write = Write::new(WriteType::Rollback, 120.into(), None).set_last_change(40.into(), 5);
-        engine
-            .put_cf(
-                Default::default(),
-                CF_WRITE,
-                Key::from_raw(key).append_ts(120.into()),
-                write.as_ref().to_bytes(),
-            )
-            .unwrap();
-        must_succeed(&mut engine, key, key, 140, 140);
-        let lock = must_pessimistic_locked(&mut engine, key, 140, 140);
-        assert_eq!(lock.last_change_ts, 40.into());
-        assert_eq!(lock.versions_to_last_change, 6);
-        pessimistic_rollback::tests::must_success(&mut engine, key, 140, 140);
-
-        // Lock on a key with no write record
-        must_succeed(&mut engine, b"k2", b"k2", 150, 150);
-        let lock = must_pessimistic_locked(&mut engine, b"k2", 150, 150);
-        assert!(lock.last_change_ts.is_zero());
-        assert_eq!(lock.versions_to_last_change, 1);
     }
 
     #[test]

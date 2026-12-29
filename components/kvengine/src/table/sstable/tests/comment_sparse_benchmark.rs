@@ -320,7 +320,7 @@ fn extract_bodies(bytes: Vec<u8>, rows: &[(Vec<u8>, Vec<u8>)]) -> (Vec<Vec<u8>>,
     )
     .unwrap();
     let mut iterator = table.new_iterator(false, false);
-    iterator.rewind();
+    iterator.rewind().unwrap();
     for (key, value) in rows {
         assert!(iterator.valid());
         assert_eq!(iterator.key(), InnerKey::from_inner_buf(key));
@@ -328,11 +328,11 @@ fn extract_bodies(bytes: Vec<u8>, rows: &[(Vec<u8>, Vec<u8>)]) -> (Vec<Vec<u8>>,
         let actual = iterator.value();
         assert_eq!(actual.version, expected.version);
         assert_eq!(actual.get_value(), expected.get_value());
-        iterator.next();
+        iterator.next().unwrap();
     }
     assert!(!iterator.valid());
 
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
     let data_end = table.footer().data_len();
     let first_block_rows = if index.num_blocks() > 1 {
         let next_first_key = index.clone_block_key(1);
@@ -493,7 +493,7 @@ fn benchmark_fixed_90_of_100_columns() {
 }
 
 fn count_split_layouts(table: &SsTable) -> [usize; 4] {
-    let index = table.load_index(false);
+    let index = table.try_load_index(false).unwrap();
     let mut modes = [0; 4]; // Raw, column-only, row-only, mixed.
     let mut block_buf = Vec::new();
     let mut decryption_buf = Vec::new();
@@ -531,7 +531,7 @@ fn count_split_layouts(table: &SsTable) -> [usize; 4] {
 
 fn assert_rows_readable(table: &SsTable, rows: &[(Vec<u8>, Vec<u8>)]) {
     let mut iterator = table.new_iterator(false, false);
-    iterator.rewind();
+    iterator.rewind().unwrap();
     for (key, value) in rows {
         assert!(iterator.valid());
         assert_eq!(iterator.key(), InnerKey::from_inner_buf(key));
@@ -539,7 +539,7 @@ fn assert_rows_readable(table: &SsTable, rows: &[(Vec<u8>, Vec<u8>)]) {
             iterator.value().get_value(),
             Value::decode(value).get_value()
         );
-        iterator.next();
+        iterator.next().unwrap();
     }
     assert!(!iterator.valid());
 }
@@ -558,7 +558,7 @@ fn measure_all_present_sst(
     .unwrap();
     assert_rows_readable(&table, rows);
     let data_bytes = table.footer().data_len();
-    let blocks = table.load_index(false).num_blocks();
+    let blocks = table.try_load_index(false).unwrap().num_blocks();
     let layouts = if split {
         count_split_layouts(&table)
     } else {
@@ -598,7 +598,7 @@ fn benchmark_all_present_wide_rows() {
                     )
                     .unwrap();
                     assert_rows_readable(&table, &rows);
-                    let index = table.load_index(false);
+                    let index = table.try_load_index(false).unwrap();
                     let modes = if matches!(format, BenchFormat::Split) {
                         count_split_layouts(&table)
                     } else {
@@ -640,7 +640,7 @@ fn benchmark_all_present_wide_rows_forced_columns() {
                 EncryptionState::Disabled,
             )
             .unwrap();
-            let blocks = table.load_index(false).num_blocks();
+            let blocks = table.try_load_index(false).unwrap().num_blocks();
             let modes = count_split_layouts(&table);
             assert_eq!(modes, [0, blocks, 0, 0]);
             assert_rows_readable(&table, &rows);
@@ -684,7 +684,7 @@ fn benchmark_all_present_one_byte_forced_columns() {
                 EncryptionState::Disabled,
             )
             .unwrap();
-            let blocks = table.load_index(false).num_blocks();
+            let blocks = table.try_load_index(false).unwrap().num_blocks();
             let modes = count_split_layouts(&table);
             assert_eq!(modes, [0, blocks, 0, 0]);
             assert_rows_readable(&table, &rows);

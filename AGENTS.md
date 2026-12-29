@@ -22,10 +22,13 @@
 
 ## Workflow Principles
 
-- When working on a component (for example, `components/kvengine`), first locate and fully read its `MAINTAINER_GUIDE.md` if one exists. Use it to understand the component's architecture, design decisions, and invariants before planning or making changes.
+- Start with the relevant source and tests. For straightforward edits with no logic changes, you can skip the component's `MAINTAINER_GUIDE.md`.
+- Before changing behavior, read the relevant sections of the component's `MAINTAINER_GUIDE.md` if available. For changes involving consistency, persistence, recovery, or cross-component behavior, trace the affected invariants across components. Read further as needed and verify assumptions against the code.
 - Keep `MAINTAINER_GUIDE.md` concise and limited to durable, non-obvious architecture, design rationale, invariants, and critical flows. Exclude change history, temporary or debugging details, exhaustive inventories, and information clear from the code.
 - Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
+- A PR may be opened as ready for review only if the `deep-review` skill reviewed the proposed changes before PR creation and its report concluded `approved`. Paste the full report into the PR description under `### Deep Review`. Without an approved report, open the PR as a draft.
+- Once the `deep-review` skill returns an `approved` verdict for a draft PR, you may mark the PR as ready for review after pasting the full report under `### Deep Review` in the PR description.
 - When creating git commits, always use `--signoff` (or `-s`).
 - For newly written CSE source files, use the full PingCAP and Apache-2.0 header below. Replace `2026` with the file's creation year.
   ```rust

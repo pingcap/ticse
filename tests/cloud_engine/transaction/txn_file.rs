@@ -55,10 +55,11 @@ use test_cloud_server::{
     oss::prepare_dfs,
     try_wait,
     txn::txn_file::TxnFileHelper,
-    util::Mutation,
+    util::{Mutation, scan_locks_from_storage},
 };
 use test_pd_client::PdWrapper;
 use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     TestEncryptionMode, alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val,
@@ -347,6 +348,152 @@ fn test_txn_file_commands() {
     cluster.stop();
 }
 
+#[rstest]
+#[case::in_memory(true)]
+#[case::persisted(false)]
+fn test_optimistic_txn_file_conflicts_with_pessimistic_lock(#[case] in_memory: bool) {
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("txn-file-memory-lock");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.pessimistic_txn.pipelined = true;
+        conf.pessimistic_txn.in_memory = Some(in_memory);
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let left = Bytes::from(gen_key(0));
+    let locked = Bytes::from(gen_key(1));
+    let right = Bytes::from(gen_key(2));
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+
+    // Establish a live pessimistic lock and verify where it is stored.
+    let (_, errors) = client
+        .kv_pessimistic_lock(
+            locked.clone(),
+            vec![locked.clone()],
+            start_ts,
+            60_000,
+            for_update_ts,
+            None,
+        )
+        .unwrap();
+    assert!(errors.is_empty(), "{:?}", errors);
+    let region = client.get_region_by_key(&locked);
+    let txn_ext = cluster.get_txn_ext(region.id).unwrap();
+    {
+        let locks = txn_ext.pessimistic_locks.read();
+        assert_eq!(locks.len(), usize::from(in_memory));
+        if in_memory {
+            let (lock, deleted) = locks.get(&Key::from_raw(&locked)).unwrap();
+            assert_eq!(lock.start_ts, start_ts);
+            assert_eq!(lock.for_update_ts, for_update_ts);
+            assert!(!deleted);
+        }
+    }
+    assert!(try_wait(
+        || {
+            let (locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+            !has_remain && locks.len() == usize::from(!in_memory)
+        },
+        5,
+    ));
+
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &left);
+    let file_prewrite = |client: &mut ClusterClient, keys: &[Bytes], ts: TimeStamp| {
+        let mutations = block_on(TxnMutations::build(
+            keys.iter()
+                .map(|key| Mutation {
+                    op: kvrpcpb::Op::Put,
+                    key: key.clone(),
+                    value: Bytes::from_static(b"file-value"),
+                    ..Default::default()
+                })
+                .collect(),
+            vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck; keys.len()],
+            TxnWriteMethod::FileBased,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
+        let mut req =
+            build_txn_file_prewrite_req(ctx.clone(), keys[0].to_vec(), ts.into_inner(), vec![]);
+        mutations.set_prewrite_req(&mut req);
+        assert!(req.get_mutations().is_empty());
+        assert!(!req.get_txn_file_chunks().is_empty());
+        kv_client.kv_prewrite(&req).unwrap()
+    };
+    let commit_file = |client: &mut ClusterClient, ts: TimeStamp| {
+        let mut req = CommitRequest::new();
+        req.set_context(ctx.clone());
+        req.set_keys(vec![left.to_vec()].into());
+        req.set_start_version(ts.into_inner());
+        req.set_commit_version(client.get_ts().into_inner());
+        req.set_is_txn_file(true);
+        let resp = kv_client.kv_commit(&req).unwrap();
+        assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
+    };
+
+    // A single RPC must detect the conflict before any file lock is installed.
+    let conflict_ts = client.get_ts();
+    let resp = file_prewrite(&mut client, &[left.clone(), locked.clone()], conflict_ts);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert_eq!(resp.get_errors().len(), 1, "{:?}", resp);
+    let err = &resp.get_errors()[0];
+    assert!(err.has_locked(), "{:?}", err);
+    let lock = err.get_locked();
+    assert_eq!(lock.get_key(), locked.as_ref());
+    assert_eq!(lock.get_primary_lock(), locked.as_ref());
+    assert_eq!(lock.get_lock_version(), start_ts.into_inner());
+    assert_eq!(lock.get_lock_type(), kvrpcpb::Op::PessimisticLock);
+    assert_eq!(lock.get_lock_for_update_ts(), for_update_ts.into_inner());
+    assert!(
+        cluster
+            .get_snap(node_ids[0], &locked)
+            .get_lock_txn_file(conflict_ts.into_inner())
+            .is_none()
+    );
+
+    // A lock within the file's key range but absent from its mutations is harmless.
+    let disjoint_ts = client.get_ts();
+    let resp = file_prewrite(&mut client, &[left.clone(), right], disjoint_ts);
+    assert!(
+        !resp.has_region_error() && resp.get_errors().is_empty(),
+        "{:?}",
+        resp
+    );
+    commit_file(&mut client, disjoint_ts);
+
+    // Release the original lock and retry with a fresh file transaction.
+    let errors = client
+        .kv_pessimistic_rollback(vec![locked.to_vec()], start_ts, for_update_ts)
+        .unwrap();
+    assert!(errors.is_empty(), "{:?}", errors);
+    let retry_ts = client.get_ts();
+    let resp = file_prewrite(&mut client, &[left.clone(), locked.clone()], retry_ts);
+    assert!(
+        !resp.has_region_error() && resp.get_errors().is_empty(),
+        "{:?}",
+        resp
+    );
+    commit_file(&mut client, retry_ts);
+    let read_ts = client.get_ts().into_inner();
+    assert_eq!(
+        client.get_key_version(&locked, read_ts).unwrap(),
+        Some(b"file-value".to_vec())
+    );
+    cluster.stop();
+    oss.shutdown();
+}
+
 #[test]
 fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
@@ -354,7 +501,7 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.pessimistic_txn.pipelined = true;
-        conf.pessimistic_txn.in_memory = true;
+        conf.pessimistic_txn.in_memory = Some(true);
     })
     .pd(pd_wrapper)
     .build();
@@ -579,19 +726,22 @@ fn test_txn_file_basic(
 
     {
         // Verify rollback & resolve locks.
-        // Pessimistic prewrite has slightly different TTL bookkeeping, so keep
-        // enough margin for the scan to observe and resolve its expired lock.
+        // TTL starts at the transaction timestamp, so prewrite and file upload
+        // time can consume it before verification starts. Check lock state
+        // directly instead of imposing a minimum scan duration.
         let lock_ttl = if is_pessimistic {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(300)
         };
+        let start_ts = client.get_ts();
         client
             .try_put_kv_with_txn(
                 2 * size_factor..12 * size_factor,
                 &gen_key,
                 i_to_val_opt("value2_", 3),
                 MutateOptions {
+                    start_ts: Some(start_ts),
                     commit_action: CommitAction::NoCommit,
                     write_method,
                     lock_ttl,
@@ -600,23 +750,50 @@ fn test_txn_file_basic(
                 is_pessimistic,
             )
             .unwrap();
-        let start = Instant::now_coarse();
+        let primary = gen_key(2 * size_factor);
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert!(status.get_lock_ttl() > 0, "{:?}", status);
         // Verify on non-primary txn file when there are more than one.
         verify_data(
             Some((&gen_key(7 * size_factor), &gen_key(12 * size_factor))),
             4 * size_factor,
         )
         .unwrap();
-        // Wait until locks expired.
-        // Note that txn client will not wait lock timeout during scan because of min
-        // commit ts pushed.
-        let elapsed = start.saturating_elapsed();
-        let minimum_wait = if is_pessimistic {
-            Duration::from_millis(500)
-        } else {
-            Duration::from_millis(200)
-        };
-        assert!(elapsed > minimum_wait, "elapsed {:?}", elapsed);
+        // The read must have rolled back the primary, not just bypassed its lock.
+        // A zero current_ts makes this status probe incapable of expiring a lock.
+        let status = client
+            .kv_check_txn_status(
+                &primary,
+                start_ts,
+                0.into(),
+                0.into(),
+                false,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!status.has_error(), "{:?}", status);
+        assert_eq!(status.get_lock_ttl(), 0, "{:?}", status);
+        assert_eq!(status.get_commit_version(), 0, "{:?}", status);
+        assert_eq!(
+            status.get_action(),
+            kvrpcpb::Action::NoAction,
+            "{:?}",
+            status
+        );
     }
 
     verify_data(None, 11 * size_factor).unwrap();
@@ -3690,15 +3867,17 @@ where
         let key = key_fn(i);
         let val = i_to_val(i);
         let pessimistic_action = pessimistic_actions_fn(i);
-        txn_chunk_builder.add_entry(
-            InnerKey::from_outer_key(&key),
-            OP_PUT,
-            pessimistic_action,
-            &val,
-        );
+        txn_chunk_builder
+            .add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                pessimistic_action,
+                &val,
+            )
+            .unwrap();
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
-            txn_chunk_builder.finish(&mut data_buf);
+            txn_chunk_builder.finish(&mut data_buf).unwrap();
             txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()

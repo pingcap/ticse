@@ -8,31 +8,43 @@ fn test_terminal_result_schedules_pending_compaction() {
     let (engine, _) =
         crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
             opts.num_compactors = 1;
+            opts.for_restore = true;
         });
     let (_tx, rx) = tikv_util::mpsc::unbounded();
     let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-    let pending = IdVer::new(1, 1);
+    let shard = engine.get_shard(1).unwrap();
+    shard.set_active(true);
+    let id_ver = shard.id_ver();
     // Consume the pending entry without spawning a background compaction, so
     // the test observes only whether the completion path schedules the queue.
-    runner.paused_seq.insert(pending, u64::MAX);
+    runner.paused_seq.insert(id_ver, u64::MAX);
 
     for (task_id, error) in [
         (1, FallbackLocalCompactorDisabled),
         (2, CompactionNotRetryable("test failure".to_owned())),
     ] {
-        let running = IdVer::new(40 + task_id, 7);
+        shard.set_compacting(true);
         runner.running.insert(
-            running,
+            id_ver,
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                destination: CompactionDestination::Local,
             },
         );
-        runner.pending.insert(pending);
+        runner.enqueue(id_ver);
 
-        runner.compaction_finished(running, task_id, Some(Err(error)));
+        runner.compaction_finished(
+            id_ver,
+            task_id,
+            CompactionOutcome::Completed {
+                result: Some(Err(error)),
+                columnar_gc_schema: None,
+            },
+        );
 
-        assert!(!runner.running.contains_key(&running));
-        assert!(!runner.pending.contains(&pending));
+        assert!(!runner.running.contains_key(&id_ver));
+        assert!(!runner.pending.contains_key(&id_ver));
+        assert!(!shard.is_compacting());
     }
 }

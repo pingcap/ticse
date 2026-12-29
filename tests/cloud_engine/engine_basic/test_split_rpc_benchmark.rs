@@ -839,7 +839,7 @@ fn build_fixture(
                 assert_eq!(table.data_block_format_for_test(), format);
                 assert_eq!(table.compression_type(), storage.compression());
                 sst_bytes += table.size();
-                blocks += table.load_index(false).num_blocks();
+                blocks += table.try_load_index(false).unwrap().num_blocks();
                 tables += 1;
             }
         }
@@ -848,7 +848,7 @@ fn build_fixture(
             assert_eq!(table.data_block_format_for_test(), format);
             assert_eq!(table.compression_type(), storage.compression());
             sst_bytes += table.size();
-            blocks += table.load_index(false).num_blocks();
+            blocks += table.try_load_index(false).unwrap().num_blocks();
             tables += 1;
         }
     });

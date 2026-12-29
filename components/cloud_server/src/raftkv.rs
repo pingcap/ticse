@@ -21,7 +21,7 @@ use std::{
 
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
+use engine_traits::{CF_DEFAULT, CF_WRITE};
 use futures::{Future, Stream, StreamExt, task::AtomicWaker};
 use kvproto::{
     errorpb,
@@ -43,7 +43,7 @@ use raftstore::{
     },
 };
 use rfstore::{
-    Error as RaftServerError, RaftStoreRouter, store,
+    Error as RaftServerError, store,
     store::{
         Callback as StoreCallback, CustomBuilder, LocalReader, ReadIndexContext, ReadResponse,
         RegionSnapshot, WriteResponse, rlog,
@@ -440,7 +440,10 @@ impl Engine for RaftKv {
             })();
         }
 
-        let req = modifies_to_requests(ctx, &mut batch);
+        let (req, inline_mvcc) = match encode_write(&mut batch) {
+            EncodedWrite::InlineMvcc(req) => (req, true),
+            EncodedWrite::Ordered(req) => (req, false),
+        };
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {
@@ -554,7 +557,12 @@ impl Engine for RaftKv {
                 TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
             // TODO: do we need to support deadline?
-            self.router.send_command(cmd, trace_ctx, cb);
+            let cmd = if inline_mvcc {
+                store::RaftCommand::new_inline_mvcc(cmd, trace_ctx, cb)
+            } else {
+                store::RaftCommand::new(cmd, trace_ctx, cb)
+            };
+            store::ProposalRouter::send(&self.router, cmd);
         } else {
             // Note that `on_applied` is not called in this case. We send a message to the
             // channel here to notify the caller that the writing ended, like
@@ -821,13 +829,29 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 /// Heartbeat
 /// modify::put cf_lock(optimistc or pessimistic)
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
+    match encode_write(data) {
+        EncodedWrite::InlineMvcc(req) | EncodedWrite::Ordered(req) => req,
+    }
+}
+
+enum EncodedWrite {
+    InlineMvcc(CustomRequest),
+    Ordered(CustomRequest),
+}
+
+fn encode_write(data: &mut WriteData) -> EncodedWrite {
+    for modify in &data.modifies {
+        modify.assert_valid();
+    }
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
     let shared_lock_lifecycle = data.extra.shared_lock_lifecycle;
     if let Some(txn_file) = data.txn_file.take() {
         builder.set_txn_file(&txn_file.txn_file_ref);
-        return builder.build();
+        return EncodedWrite::Ordered(builder.build());
     }
+    // Only encoders for inline MVCC changes on the addressed Region belong
+    // here. Route operations with file or metadata effects as Ordered.
     if data.extra.one_pc {
         build_one_pc(builder, modifies);
     } else {
@@ -849,25 +873,30 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
             ReqType::Noop => unreachable!("modifies: {:?}", modifies),
         }
     }
-    builder.build()
+    let req = builder.build();
+    if data.extra.for_flashback {
+        EncodedWrite::Ordered(req)
+    } else {
+        EncodedWrite::InlineMvcc(req)
+    }
 }
 
 fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
     match modify {
-        Modify::Put(CF_WRITE, key, value) => {
-            let commit_ts = key.decode_ts().unwrap().into_inner();
+        Modify::PutVersion(CF_WRITE, key, commit_ts, value) => {
+            let commit_ts = commit_ts.into_inner();
             let raw_key = key.into_raw().unwrap();
             builder.append_shared_lock_modify_write_put(&raw_key, commit_ts, &value);
         }
-        Modify::Put(CF_LOCK, key, value) => {
+        Modify::PutLock(key, value) => {
             let raw_key = key.into_raw().unwrap();
             builder.append_shared_lock_modify_lock_put(&raw_key, &value);
         }
-        Modify::Delete(CF_LOCK, key) => {
+        Modify::DeleteLock(key) => {
             let raw_key = key.into_raw().unwrap();
             builder.append_shared_lock_modify_lock_delete(&raw_key);
         }
-        Modify::Delete(CF_WRITE, key) => {
+        Modify::DeleteVersion(CF_WRITE, key, _) => {
             debug_assert!(
                 false,
                 "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
@@ -898,13 +927,13 @@ fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>
     // shared-lock wrapper update for the same raw key.
     for modify in modifies {
         match &modify {
-            Modify::Put(CF_WRITE, ..) => {
+            Modify::PutVersion(CF_WRITE, ..) => {
                 append_shared_lock_modify(builder, modify);
             }
-            Modify::Put(CF_LOCK, ..) | Modify::Delete(CF_LOCK, ..) => {
+            Modify::PutLock(..) | Modify::DeleteLock(..) => {
                 lock_cf_modifies.push(modify);
             }
-            Modify::Delete(CF_WRITE, _) => {
+            Modify::DeleteVersion(CF_WRITE, ..) => {
                 debug_assert!(
                     false,
                     "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
@@ -924,10 +953,7 @@ fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>
     }
     for modify in lock_cf_modifies {
         debug_assert!(
-            matches!(
-                &modify,
-                Modify::Put(CF_LOCK, ..) | Modify::Delete(CF_LOCK, ..)
-            ),
+            matches!(&modify, Modify::PutLock(..) | Modify::DeleteLock(..)),
             "shared-lock deferred modifies should only contain Lock CF updates: {:?}",
             modify
         );
@@ -944,7 +970,7 @@ fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
                 let val = lock.into_lock().to_bytes();
                 builder.append_lock(&raw_key, &val);
             }
-            Modify::Put(CF_LOCK, key, val) => {
+            Modify::PutLock(key, val) => {
                 let raw_key = key.into_raw().unwrap();
                 builder.append_lock(&raw_key, &val);
             }
@@ -959,7 +985,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
+            if let Modify::PutVersion(CF_DEFAULT, k, _, v) = m {
                 Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
@@ -969,7 +995,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_LOCK, key, mut val) => {
+            Modify::PutLock(key, mut val) => {
                 let raw_key = key.into_raw().unwrap();
                 if let Some(default_val) = default_vals.remove(&raw_key) {
                     let mut lock = match txn_types::parse_lock(&val).unwrap() {
@@ -986,7 +1012,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 }
                 builder.append_lock(&raw_key, &val);
             }
-            Modify::Put(CF_DEFAULT, ..) => {}
+            Modify::PutVersion(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify {:?}", m),
         }
     }
@@ -999,13 +1025,12 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify]) {
     for modify in modifies {
         match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let commit_ts = key.decode_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, commit_ts, _) => {
                 let raw_key = key.to_raw().unwrap();
                 builder.append_commit(&raw_key, commit_ts.into_inner());
                 // value will be fetched during applying.
             }
-            Modify::Delete(CF_LOCK, _) => {
+            Modify::DeleteLock(_) => {
                 // lock will be deleted during applying.
             }
             _ => unreachable!("unexpected modify: {:?}", modify),
@@ -1020,7 +1045,7 @@ fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_
     }
 
     // In the legacy compact `Commit` format, only `Put(CF_WRITE)` is persisted.
-    // The matching `Delete(CF_LOCK)` is implicit because apply replays the entry
+    // The matching `DeleteLock` is implicit because apply replays the entry
     // through `commit_lock()`, which writes CF_WRITE and deletes CF_LOCK as one
     // operation.
     //
@@ -1034,7 +1059,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let deleted_lock = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Delete(CF_LOCK, k) = m {
+            if let Modify::DeleteLock(k) = m {
                 Some(mem::replace(k, Key::from_encoded(vec![])))
             } else {
                 None
@@ -1044,7 +1069,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
+            if let Modify::PutVersion(CF_DEFAULT, k, _, v) = m {
                 Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
@@ -1054,9 +1079,8 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_WRITE, key, val) => {
-                let commit_ts = key.decode_ts().unwrap().into_inner();
-                let key = key.truncate_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, commit_ts, val) => {
+                let commit_ts = commit_ts.into_inner();
                 let del_lock = deleted_lock.contains(&key);
                 let raw_key = key.into_raw().unwrap();
                 let write = WriteRef::parse(&val).unwrap();
@@ -1070,7 +1094,7 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 let start_ts = write.start_ts.into_inner();
                 builder.append_one_pc(&raw_key, &value, is_extra, del_lock, start_ts, commit_ts);
             }
-            Modify::Delete(CF_LOCK, _) | Modify::Put(CF_DEFAULT, ..) => {}
+            Modify::DeleteLock(_) | Modify::PutVersion(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
@@ -1089,7 +1113,7 @@ fn build_pessimistic_rollback(
     builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
     for modify in modifies {
         match modify {
-            Modify::Delete(CF_LOCK, key) => {
+            Modify::DeleteLock(key) => {
                 let raw_key = key.into_raw().unwrap();
                 builder.append_del_lock(&raw_key);
             }
@@ -1109,7 +1133,7 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
     let mut deleted_locks = modifies
         .iter_mut()
         .filter_map(|modify| {
-            if let Modify::Delete(CF_LOCK, key) = modify {
+            if let Modify::DeleteLock(key) = modify {
                 Some(mem::replace(key, Key::from_encoded(vec![])))
             } else {
                 None
@@ -1119,21 +1143,20 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_loc
 
     for modify in modifies {
         match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let start_ts = key.decode_ts().unwrap().into_inner();
-                let key = key.truncate_ts().unwrap();
+            Modify::PutVersion(CF_WRITE, key, start_ts, _) => {
+                let start_ts = start_ts.into_inner();
                 let del_lock = deleted_locks.remove(&key);
                 let raw_key = key.into_raw().unwrap();
                 builder.append_rollback(&raw_key, start_ts, del_lock);
             }
-            Modify::Delete(CF_LOCK, _) => {
+            Modify::DeleteLock(_) => {
                 // Lock deletion is carried on putting write.
             }
-            Modify::Put(CF_LOCK, ..) => {
+            Modify::PutLock(..) => {
                 // The EXTRA_CF ensures no overlapped rollback and commit
                 // record, so we ignore them.
             }
-            Modify::Delete(CF_WRITE, _) => {
+            Modify::DeleteVersion(CF_WRITE, ..) => {
                 // No need to collapse rollback write due to the EXTRA_CF.
             }
             _ => unreachable!("unexpected modify: {:?}", modify),
@@ -1156,18 +1179,18 @@ fn build_check_txn_status(
     }
 
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "CheckTxnStatus") {
+        Modify::PutLock(_, v) => match non_shared_lock_type(v, "CheckTxnStatus") {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
-        Modify::Delete(CF_LOCK, _) => {
+        Modify::DeleteLock(_) => {
             if modifies.len() == 1 {
                 rlog::CustomRaftLogType::PessimisticRollback
             } else {
                 rlog::CustomRaftLogType::Rollback
             }
         }
-        Modify::Put(CF_WRITE, ..) | Modify::Delete(CF_WRITE, ..) => {
+        Modify::PutVersion(CF_WRITE, ..) | Modify::DeleteVersion(CF_WRITE, ..) => {
             rlog::CustomRaftLogType::Rollback
         }
         _ => unreachable!("unexpected modifies: {:?}", modifies),
@@ -1210,10 +1233,10 @@ fn build_resolve_lock(
             key_modifies
         );
         if key_modifies.len() == 2 {
-            if let Modify::Put(CF_WRITE, _, value) = &key_modifies[0] {
+            if let Modify::PutVersion(CF_WRITE, _, _, value) = &key_modifies[0] {
                 let write = WriteRef::parse(value).unwrap();
                 if write.write_type != WriteType::Rollback {
-                    assert!(matches!(&key_modifies[1], Modify::Delete(CF_LOCK, _)));
+                    assert!(matches!(&key_modifies[1], Modify::DeleteLock(_)));
                     builder.append_type(rlog::CustomRaftLogType::Commit);
                     // Reuse the compact Commit sub-entry inside ResolveLock so mixed
                     // commit and stale-lock cleanup batches do not need a new persisted
@@ -1230,11 +1253,11 @@ fn build_resolve_lock(
 }
 
 fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
-    if modifies.len() != 2 || !matches!(&modifies[0], Modify::Delete(CF_LOCK, _)) {
+    if modifies.len() != 2 || !matches!(&modifies[0], Modify::DeleteLock(_)) {
         return false;
     }
     match &modifies[1] {
-        Modify::Put(CF_WRITE, _, v) => {
+        Modify::PutVersion(CF_WRITE, _, _, v) => {
             WriteRef::parse(v).unwrap().write_type != WriteType::Rollback
         }
         _ => false,
@@ -1252,7 +1275,7 @@ fn build_heartbeat(
     }
 
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match non_shared_lock_type(v, "Heartbeat") {
+        Modify::PutLock(_, v) => match non_shared_lock_type(v, "Heartbeat") {
             LockType::Pessimistic => rlog::CustomRaftLogType::PessimisticLock,
             _ => rlog::CustomRaftLogType::Prewrite,
         },
@@ -1292,13 +1315,23 @@ mod tests {
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::BTreeEngine;
     use tracker::TrackerToken;
-    use txn_types::{SHORT_VALUE_MAX_LEN, Write};
+    use txn_types::{SHORT_VALUE_MAX_LEN, TimeStamp, Write};
     use uuid::Uuid;
 
     use super::*;
 
     // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
     // index.
+    #[test]
+    #[should_panic(expected = "Modify keys must not contain timestamp suffixes")]
+    fn test_custom_log_rejects_timestamped_lock_key() {
+        let mut data = WriteData::from_modifies(vec![Modify::DeleteLock(
+            Key::from_raw(b"key").append_ts(42.into()),
+        )]);
+        data.set_req_type(ReqType::PessimisticRollback);
+        modifies_to_requests(&Context::default(), &mut data);
+    }
+
     #[test]
     fn test_replica_read_lock_checker_for_single_uuid() {
         let cm = ConcurrencyManager::new(1.into());
@@ -1390,7 +1423,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = mpsc::channel();
         let get_modify_value = |modify: &_| match modify {
-            Modify::Put(_, _, v) => v.clone(),
+            Modify::PutLock(_, v) | Modify::PutVersion(_, _, _, v) => v.clone(),
             Modify::PessimisticLock(_, lock) => lock.to_lock().to_bytes(),
             _ => unreachable!("unexpected modify: {:?}", modify),
         };
@@ -1997,16 +2030,84 @@ mod tests {
     }
 
     #[test]
+    fn test_versioned_transactions_preserve_one_pc_and_rollback_logs() {
+        use tikv::storage::mvcc::MvccTxn;
+
+        for raw_key in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+            for delete_lock in [false, true] {
+                // 1PC must still match the unversioned lock key and preserve the
+                // data/extra-CF distinction for Put, Delete, and Lock records.
+                for write_type in [WriteType::Put, WriteType::Delete, WriteType::Lock] {
+                    let key = Key::from_raw(raw_key);
+                    let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                    let value = if write_type == WriteType::Put {
+                        b"value".as_slice()
+                    } else {
+                        b""
+                    };
+                    txn.put_write(
+                        key.clone(),
+                        TimeStamp::max(),
+                        Write::new(write_type, 10.into(), Some(value.to_vec()))
+                            .as_ref()
+                            .to_bytes(),
+                    );
+                    if delete_lock {
+                        txn.unlock_key(key, true, TimeStamp::max());
+                    }
+                    let mut data = WriteData::from_modifies(txn.into_modifies());
+                    data.extra.one_pc = true;
+                    let actual = modifies_to_requests(&Context::default(), &mut data);
+                    let mut expected = CustomBuilder::new();
+                    expected.set_type(rlog::CustomRaftLogType::OnePc);
+                    expected.append_one_pc(
+                        raw_key,
+                        value,
+                        write_type == WriteType::Lock,
+                        delete_lock,
+                        10,
+                        u64::MAX,
+                    );
+                    assert_eq!(actual.get_data(), expected.build().get_data());
+                }
+
+                // Rollback writes carry start_ts as their version. The suffix
+                // must not affect whether the lock deletion matches this key.
+                let key = Key::from_raw(raw_key);
+                let mut txn = MvccTxn::new(10.into(), ConcurrencyManager::new(10.into()));
+                txn.put_write(
+                    key.clone(),
+                    10.into(),
+                    Write::new(WriteType::Rollback, 10.into(), None)
+                        .as_ref()
+                        .to_bytes(),
+                );
+                if delete_lock {
+                    txn.unlock_key(key, false, TimeStamp::zero());
+                }
+                let mut data = WriteData::from_modifies(txn.into_modifies());
+                data.set_req_type(ReqType::Rollback);
+                let actual = modifies_to_requests(&Context::default(), &mut data);
+                let mut expected = CustomBuilder::new();
+                expected.set_type(rlog::CustomRaftLogType::Rollback);
+                expected.append_rollback(raw_key, 10, delete_lock);
+                assert_eq!(actual.get_data(), expected.build().get_data());
+            }
+        }
+    }
+
+    #[test]
     fn test_normal_commit_uses_legacy_commit_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 txn_types::Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::DeleteLock(Key::from_raw(b"pk")),
         ]);
         data.set_req_type(ReqType::Commit);
 
@@ -2022,8 +2123,7 @@ mod tests {
 
     #[test]
     fn test_delete_lock_only_resolve_lock_log_uses_existing_encoding() {
-        let mut data =
-            WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
+        let mut data = WriteData::from_modifies(vec![Modify::DeleteLock(Key::from_raw(b"stale"))]);
         data.set_req_type(ReqType::ResolveLock);
 
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
@@ -2047,19 +2147,22 @@ mod tests {
     #[test]
     fn test_mixed_commit_resolve_lock_log_uses_existing_encoding() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"stale")),
+            Modify::DeleteLock(Key::from_raw(b"pk")),
+            Modify::DeleteLock(Key::from_raw(b"stale")),
         ]);
         data.set_req_type(ReqType::ResolveLock);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let EncodedWrite::InlineMvcc(custom_req) = encode_write(&mut data) else {
+            panic!("commit with stale lock cleanup is an inline MVCC write");
+        };
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
         let mut entries = vec![];
@@ -2086,10 +2189,11 @@ mod tests {
     #[should_panic(expected = "unexpected reversed ResolveLock commit group")]
     fn test_resolve_lock_debug_asserts_reversed_commit_group() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::DeleteLock(Key::from_raw(b"pk")),
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2105,17 +2209,19 @@ mod tests {
     #[should_panic(expected = "unexpected ResolveLock modifies for one key")]
     fn test_resolve_lock_debug_asserts_unexpected_three_entry_group() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::DeleteLock(Key::from_raw(b"pk")),
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(31.into()),
+                Key::from_raw(b"pk"),
+                31.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
@@ -2129,19 +2235,22 @@ mod tests {
     #[test]
     fn test_shared_lock_commit_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+            Modify::DeleteLock(Key::from_raw(b"k1")),
         ]);
         data.set_req_type(ReqType::Commit);
         data.set_shared_lock_lifecycle(true);
 
-        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let EncodedWrite::InlineMvcc(custom_req) = encode_write(&mut data) else {
+            panic!("shared-lock commit is an inline MVCC write");
+        };
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(
             custom_log.get_type(),
@@ -2176,24 +2285,46 @@ mod tests {
     }
 
     #[test]
+    fn test_txn_file_write_remains_ordered_with_inline_modifications() {
+        let mut data = WriteData::from_modifies(vec![Modify::DeleteLock(Key::from_raw(b"stale"))]);
+        data.set_req_type(ReqType::ResolveLock);
+        let mut txn_file_ref = kvenginepb::TxnFileRef::default();
+        txn_file_ref.shard_ver = 5;
+        data.txn_file = Some(tikv_kv::TxnFileWriteData {
+            txn_file_ref: txn_file_ref.clone(),
+            write_bytes: 128,
+        });
+
+        let EncodedWrite::Ordered(req) = encode_write(&mut data) else {
+            panic!("txn file references require ordered persistence");
+        };
+        let log = rlog::CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(log.get_type(), rlog::CustomRaftLogType::TxnFileRef);
+        assert_eq!(log.get_txn_file_ref().unwrap(), txn_file_ref);
+        assert!(data.txn_file.is_none());
+    }
+
+    #[test]
     fn test_mixed_commit_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::DeleteLock(Key::from_raw(b"pk")),
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"sk").append_ts(30.into()),
+                Key::from_raw(b"sk"),
+                30.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"sk")),
+            Modify::DeleteLock(Key::from_raw(b"sk")),
         ]);
         data.set_req_type(ReqType::Commit);
         data.set_shared_lock_lifecycle(true);
@@ -2248,14 +2379,15 @@ mod tests {
     #[test]
     fn test_shared_lock_resolve_lock_uses_shared_lock_entries() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+            Modify::DeleteLock(Key::from_raw(b"k1")),
         ]);
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);
@@ -2297,22 +2429,24 @@ mod tests {
     #[test]
     fn test_shared_lock_modifies_orders_same_key_write_puts_before_lock_updates() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(20.into()),
+                Key::from_raw(b"k1"),
+                20.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Put(CF_LOCK, Key::from_raw(b"k1"), b"remaining".to_vec()),
-            Modify::Put(
+            Modify::PutLock(Key::from_raw(b"k1"), b"remaining".to_vec()),
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"k1").append_ts(11.into()),
+                Key::from_raw(b"k1"),
+                11.into(),
                 Write::new(WriteType::Rollback, 11.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+            Modify::DeleteLock(Key::from_raw(b"k1")),
         ]);
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);
@@ -2383,22 +2517,24 @@ mod tests {
     #[test]
     fn test_mixed_resolve_lock_uses_shared_lock_replay_log() {
         let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
+                Key::from_raw(b"pk"),
+                30.into(),
                 Write::new(WriteType::Put, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-            Modify::Put(
+            Modify::DeleteLock(Key::from_raw(b"pk")),
+            Modify::PutVersion(
                 CF_WRITE,
-                Key::from_raw(b"sk").append_ts(30.into()),
+                Key::from_raw(b"sk"),
+                30.into(),
                 Write::new(WriteType::Lock, 10.into(), None)
                     .as_ref()
                     .to_bytes(),
             ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"sk")),
+            Modify::DeleteLock(Key::from_raw(b"sk")),
         ]);
         data.set_req_type(ReqType::ResolveLock);
         data.set_shared_lock_lifecycle(true);

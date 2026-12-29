@@ -1,6 +1,11 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
@@ -12,7 +17,10 @@ use tidb_query_common::{
         scanner::{IndexedKvPair, RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
     },
 };
-use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
+use tidb_query_datatype::{
+    codec::{batch::LazyBatchColumnVec, datum},
+    expr::EvalContext,
+};
 use tipb::{ColumnInfo, FieldType};
 
 use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
@@ -77,11 +85,14 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
 
     /// The scanner that scans over ranges.
     scanner: RangesScanner<S, F>,
+    skip_scan: Option<SkipScan>,
 
     /// A flag indicating whether this executor is ended. When table is drained
     /// or there was an error scanning the table, this flag will be set to
     /// `true` and `next_batch` should be never called again.
     is_ended: bool,
+
+    paging_drain: Option<Arc<AtomicBool>>,
 
     /// The columnar scanner that scans over column storage.
     columnar_scanner: Option<ColumnarScanner>,
@@ -100,6 +111,49 @@ struct RowSampler {
     rng: StdRng,
 }
 
+/// Describes which part of a physical index key or common handle to skip.
+#[derive(Clone, Copy)]
+pub struct SkipScan {
+    key_offset: usize,
+    prefix_columns: usize,
+    split_null: bool,
+}
+
+impl SkipScan {
+    /// Validates the protocol prefix count against the physical key columns.
+    pub fn new(
+        descriptor: &tipb::SkipScan,
+        key_offset: usize,
+        key_columns: usize,
+        split_null: bool,
+    ) -> Result<Self> {
+        let prefix_columns = descriptor.get_prefix_column_count() as usize;
+        if prefix_columns == 0 || prefix_columns > key_columns {
+            return Err(other_err!(
+                "Skip scan prefix column count {} must be in 1..={}",
+                prefix_columns,
+                key_columns
+            ));
+        }
+        Ok(Self {
+            key_offset,
+            prefix_columns,
+            split_null: split_null && prefix_columns < key_columns,
+        })
+    }
+
+    fn prefix_len(&self, key: &[u8]) -> Result<usize> {
+        let mut rest = key
+            .get(self.key_offset..)
+            .ok_or_else(|| other_err!("Skip scan key is shorter than its header"))?;
+        for _ in 0..self.prefix_columns {
+            (_, rest) = datum::split_datum(rest, false)?;
+        }
+        let null_suffix = self.split_null && rest.first() == Some(&datum::NIL_FLAG);
+        Ok(key.len() - rest.len() + usize::from(null_suffix))
+    }
+}
+
 pub struct ScanExecutorOptions<S, I> {
     pub imp: I,
     pub storage: S,
@@ -109,6 +163,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub accept_prefix_next_point: bool,
     pub load_commit_ts: bool,
     pub reschedule: ScanRescheduleOptions,
+    pub skip_scan: Option<SkipScan>,
 }
 
 impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
@@ -122,18 +177,35 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             accept_prefix_next_point,
             load_commit_ts,
             reschedule,
+            skip_scan,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
         tidb_query_datatype::codec::table::check_table_ranges::<F>(&key_ranges)?;
+        if skip_scan.is_some()
+            && key_ranges
+                .windows(2)
+                .any(|pair| pair[0].get_end() > pair[1].get_start())
+        {
+            return Err(other_err!("Skip scan requires sorted, disjoint ranges"));
+        }
         if is_backward {
             key_ranges.reverse();
         }
+        let task_end = skip_scan.map(|_| {
+            key_ranges.last().map_or_else(Vec::new, |range| {
+                if is_backward {
+                    range.get_start().to_vec()
+                } else {
+                    range.get_end().to_vec()
+                }
+            })
+        });
         let mut scanner = RangesScanner::new(RangesScannerOptions {
             storage,
             ranges: key_ranges
                 .into_iter()
-                .map(|r| Range::from_pb_range(r, accept_prefix_next_point))
+                .map(|r| Range::from_pb_range(r, accept_prefix_next_point && skip_scan.is_none()))
                 .collect(),
             scan_backward_in_range: is_backward,
             is_key_only,
@@ -141,20 +213,34 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             reschedule,
         });
         scanner.set_row_value_column_count(imp.row_value_column_count());
+        if let Some(task_end) = task_end {
+            scanner = scanner.with_skip_scan(task_end);
+        }
         Ok(Self {
             imp,
             scanner,
+            skip_scan,
             columnar_scanner,
             is_ended: false,
+            paging_drain: None,
             row_sampler: None,
         })
     }
 
-    pub fn sample_rows(&mut self, keep_rate: f64) {
+    pub fn attach_paging_drain(&mut self, paging_drain: Option<Arc<AtomicBool>>) {
+        debug_assert!(paging_drain.is_none() || self.columnar_scanner.is_none());
+        self.paging_drain = paging_drain;
+    }
+
+    pub fn sample_rows(&mut self, keep_rate: f64) -> Result<()> {
+        if self.skip_scan.is_some() {
+            return Err(other_err!("Skip scan is incompatible with row sampling"));
+        }
         self.row_sampler = Some(RowSampler {
             keep_rate,
             rng: StdRng::from_entropy(),
         });
+        Ok(())
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
@@ -188,6 +274,15 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 }
             };
             if let Some(row) = some_row {
+                if let Some(skip) = &self.skip_scan {
+                    match skip.prefix_len(row.key()) {
+                        Ok(prefix_len) => self.scanner.skip_prefix(&row, prefix_len),
+                        Err(err) => {
+                            outcome = Err(err);
+                            break;
+                        }
+                    }
+                }
                 // Retrieved one row from point range or non-point range.
                 if let Some(sampler) = &mut self.row_sampler {
                     if sampler.rng.gen_range(0.0..1.0) >= sampler.keep_rate {
@@ -235,8 +330,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         }
 
         if !rows.is_empty() {
-            // Preserve rows obtained before a storage error. A decode failure
-            // in that prefix takes precedence over the later storage error.
+            // Preserve rows obtained before a scan error. A decode failure
+            // in that prefix takes precedence over the later scan error.
             if let Err(err) = self.process_row_batch(&mut rows, columns).await {
                 outcome = Err(err);
             }
@@ -316,6 +411,22 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
 
+        if self
+            .paging_drain
+            .as_ref()
+            .is_some_and(|drain| drain.load(Ordering::Relaxed))
+        {
+            // The runner requested a page break after consuming a batch. Let
+            // the parent flush its state without moving the scan checkpoint.
+            self.is_ended = true;
+            return BatchExecuteResult {
+                physical_columns: self.imp.build_column_vec(0),
+                logical_rows: Vec::new(),
+                is_drained: Ok(BatchExecIsDrain::PagingDrain),
+                warnings: self.imp.mut_context().take_warnings(),
+            };
+        }
+
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
                 columnar_scanner.scan(scan_rows).await
@@ -383,6 +494,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     fn can_be_cached(&self) -> bool {
         // Columnar scans do not track uncacheable locks or newer MVCC versions.
         // The unused row scanner cannot provide that evidence for them.
-        self.columnar_scanner.is_none() && self.scanner.can_be_cached()
+        // The cache key omits the read timestamp. Skip scans can miss newer
+        // writes that would otherwise prevent reuse at a later timestamp.
+        self.columnar_scanner.is_none() && self.skip_scan.is_none() && self.scanner.can_be_cached()
     }
 }

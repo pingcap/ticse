@@ -27,8 +27,8 @@ use crate::{
     },
     table::sstable::{BlockCache, SsTable},
     tests::{
-        new_table, new_test_engine_opt,
-        test_ia_file::{open_ia_file_from_sst, verify_table_by_scan, verify_table_by_scan_async},
+        ReadMode, new_table, new_test_engine_opt,
+        test_ia_file::{open_ia_file_from_sst, verify_table_by_scan},
     },
 };
 
@@ -68,7 +68,14 @@ fn test_ia_auto_file() {
     let ts10 = TimeStamp::compose(10 * 1000, 0);
     let sst_auto = convert_local_sst_to_auto(&t, sc_spec, Some(ts10.into_inner()), mgr.clone());
     assert_eq!(sst_auto.is_storage_class_ia(), false);
-    verify_table_by_scan(&engine.key_builder, &sst_auto, 0, 100, 1000);
+    block_on(verify_table_by_scan(
+        &engine.key_builder,
+        &sst_auto,
+        0,
+        100,
+        1000,
+        ReadMode::Sync,
+    ));
 
     // Downcast.
     let ia_auto_f = sst_auto.try_get_auto_ia_file().unwrap();
@@ -83,13 +90,18 @@ fn test_ia_auto_file() {
     let res = ia_auto_f.try_transit(ts13.into_inner());
     assert_eq!(res, TransitResult::TransitedToIa);
     assert_eq!(sst_auto.is_storage_class_ia(), true);
-    // verify_table_by_scan() will panic for "IaMgr(sync read disabled)".
-    block_on(verify_table_by_scan_async(
+    let mut iter = sst_auto.new_iterator(false, false);
+    assert!(matches!(
+        iter.rewind(),
+        Err(crate::table::Error::NotReady(_))
+    ));
+    block_on(verify_table_by_scan(
         &engine.key_builder,
         &sst_auto,
         0,
         100,
         1000,
+        ReadMode::Async,
     ));
 
     // Transit from IA to unspecified will be ignored.
@@ -97,12 +109,13 @@ fn test_ia_auto_file() {
     let res = ia_auto_f.try_transit(ts16.into_inner());
     assert_eq!(res, TransitResult::NoChange);
     assert_eq!(sst_auto.is_storage_class_ia(), true);
-    block_on(verify_table_by_scan_async(
+    block_on(verify_table_by_scan(
         &engine.key_builder,
         &sst_auto,
         0,
         100,
         1000,
+        ReadMode::Async,
     ));
 }
 

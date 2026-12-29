@@ -6,7 +6,7 @@ use tikv_util::box_err;
 use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
 
 use crate::storage::{
-    Snapshot, TxnStatus,
+    TxnStatus,
     mvcc::{
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result, SnapshotReader, TxnCommitRecord,
         metrics::MVCC_CHECK_TXN_STATUS_COUNTER_VEC, reader::OverlappedWrite,
@@ -38,7 +38,7 @@ pub(crate) fn reject_duplicated_keyspace_prefix_for_missing_lock_rollback(key: &
 #[maybe_async::both]
 pub async fn check_txn_status_lock_exists(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<impl Snapshot>,
+    reader: &mut SnapshotReader,
     primary_key: Key,
     mut lock: Lock,
     current_ts: TimeStamp,
@@ -112,7 +112,7 @@ pub async fn check_txn_status_lock_exists(
 #[maybe_async::both]
 pub async fn check_txn_status_missing_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<impl Snapshot>,
+    reader: &mut SnapshotReader,
     primary_key: Key,
     mismatch_lock: Option<Lock>,
     action: MissingLockAction,
@@ -173,7 +173,7 @@ pub async fn check_txn_status_missing_lock(
 #[maybe_async::both]
 pub async fn rollback_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<impl Snapshot>,
+    reader: &mut SnapshotReader,
     key: Key,
     lock: &Lock,
     is_pessimistic_txn: bool,
@@ -217,7 +217,7 @@ pub async fn rollback_lock(
 #[maybe_async::both]
 pub async fn rollback_shared_lock(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<impl Snapshot>,
+    reader: &mut SnapshotReader,
     key: Key,
     mut shared_locks: SharedLocks,
     lock_ts: TimeStamp,
@@ -290,7 +290,7 @@ pub async fn rollback_shared_lock(
 
 pub fn collapse_prev_rollback(
     _txn: &mut MvccTxn,
-    _reader: &mut SnapshotReader<impl Snapshot>,
+    _reader: &mut SnapshotReader,
     _key: &Key,
 ) -> Result<()> {
     // No need to collapse rollback because of the extra-cf.

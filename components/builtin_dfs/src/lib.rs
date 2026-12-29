@@ -485,9 +485,10 @@ impl BuiltinDfs {
                 }
             }
         }
-        // No need for errors when there is only 1 replica
-        if remaining_success_cnt > 0 && stores.len() > 1 {
-            return Err(errors.pop().unwrap());
+        if remaining_success_cnt > 0 {
+            return Err(errors.pop().unwrap_or_else(|| {
+                dfs::Error::Other("no writable stores for DFS file".to_owned())
+            }));
         }
         Ok(())
     }
@@ -609,6 +610,16 @@ impl Dfs for BuiltinDfs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
+        // Builtin DFS writes to the KVEngine local file store, which has no
+        // path for Raft-log archive files.
+        if matches!(
+            opts.file_type,
+            FileType::RaftLogSegmentMeta | FileType::RaftLogSegment
+        ) {
+            return Err(dfs::Error::Other(
+                "Raft-log archives are unsupported by Builtin DFS".to_owned(),
+            ));
+        }
         self.create_file_inner(file_id, data, opts).await
     }
 

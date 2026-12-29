@@ -353,7 +353,13 @@ fn build_columnar_scanner_internal(
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
+    // Only the start key's API V2 prefix was validated above. Reject a short
+    // end key instead of panicking or treating it as an unbounded handle range.
+    let end_table_key = key_range.end.get(KEYSPACE_PREFIX_LEN..).ok_or_else(|| {
+        StorageError(anyhow!(
+            "columnar scan range end is shorter than the keyspace prefix"
+        ))
+    })?;
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;
@@ -375,10 +381,12 @@ fn build_columnar_scanner_internal(
     // Check locks before create columnar reader. Or the locks may be committed
     // after the reader created. It will result to data loss.
     let mut lock_iter = snap.new_iterator(LOCK_CF, false, false, None, true);
-    lock_iter.set_range(
-        Bytes::copy_from_slice(key_range.get_start()),
-        Bytes::copy_from_slice(key_range.get_end()),
-    );
+    lock_iter
+        .set_range(
+            Bytes::copy_from_slice(key_range.get_start()),
+            Bytes::copy_from_slice(key_range.get_end()),
+        )
+        .map_err(kvengine::Error::from)?;
     check_locks(&mut lock_iter, start_ts)?;
 
     if let Some(fts_query) = fts_query {
@@ -547,7 +555,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
-        let val = lock_iter.val();
+        let val = lock_iter.val().map_err(kvengine::Error::from)?;
         let lock = txn_types::LockWithValueRef::parse(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         txn_types::check_lock_for_read(
@@ -565,7 +573,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
             }
             _ => ErrorInner::Evaluate(EvaluateError::Other(e.to_string())),
         })?;
-        lock_iter.next();
+        lock_iter.next().map_err(kvengine::Error::from)?;
     }
     Ok(())
 }

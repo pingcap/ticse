@@ -37,7 +37,7 @@ use std::{
 
 use collections::HashMap;
 use concurrency_manager::TrackedBackupTs;
-use engine_traits::{CF_DEFAULT, CF_LOCK, CfName, IterOptions, ReadOptions};
+use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName};
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, prelude::*};
 use into_other::IntoOther;
@@ -52,14 +52,18 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
-use tikv_util::{deadline::Deadline, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{
+    codec::{bytes::encoded_bytes_len, number::U64_SIZE},
+    deadline::Deadline,
+    time::ThreadReadId,
+    timer::GLOBAL_TIMER_HANDLE,
+};
 pub use tracker::TrackerToken;
 use tracker::with_tls_tracker;
 use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
 
 pub use self::{
-    btree_engine::{BTreeEngine, BTreeEngineIterator, BTreeEngineSnapshot},
-    cursor::{Cursor, CursorBuilder},
+    btree_engine::{BTreeEngine, BTreeEngineSnapshot},
     mock_engine::{ExpectedWrite, MockEngine, MockEngineBuilder},
     raft_extension::{FakeExtension, RaftExtension},
     stats::{
@@ -116,8 +120,15 @@ pub type Result<T> = result::Result<T, Error>;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Modify {
-    Delete(CfName, Key),
-    Put(CfName, Key, Value),
+    /// Deletes a Lock CF record. The key has no timestamp suffix.
+    DeleteLock(Key),
+    /// Writes a serialized Lock CF record, including shared-lock wrappers.
+    /// The key has no timestamp suffix.
+    PutLock(Key, Value),
+    /// Deletes exactly one MVCC version. The key has no timestamp suffix.
+    DeleteVersion(CfName, Key, TimeStamp),
+    /// Writes one MVCC version. The key has no timestamp suffix.
+    PutVersion(CfName, Key, TimeStamp, Value),
     PessimisticLock(Key, PessimisticLock),
     // cf_name, start_key, end_key, notify_only
     DeleteRange(CfName, Key, Key, bool),
@@ -126,48 +137,97 @@ pub enum Modify {
 impl Modify {
     pub fn size(&self) -> usize {
         let cf = match self {
-            Modify::Delete(cf, _) => cf,
-            Modify::Put(cf, ..) => cf,
-            Modify::PessimisticLock(..) => &CF_LOCK,
+            Modify::DeleteVersion(cf, ..) | Modify::PutVersion(cf, ..) => cf,
+            Modify::DeleteLock(..) | Modify::PutLock(..) | Modify::PessimisticLock(..) => &CF_LOCK,
             Modify::DeleteRange(..) => unreachable!(),
         };
         let cf_size = if cf == &CF_DEFAULT { 0 } else { cf.len() };
 
         match self {
-            Modify::Delete(_, k) => cf_size + k.as_encoded().len(),
-            Modify::Put(_, k, v) => cf_size + k.as_encoded().len() + v.len(),
+            Modify::DeleteLock(k) => cf_size + k.as_encoded().len(),
+            Modify::PutLock(k, v) => cf_size + k.as_encoded().len() + v.len(),
+            Modify::DeleteVersion(_, k, _) => cf_size + k.as_encoded().len() + 8,
+            Modify::PutVersion(_, k, _, v) => cf_size + k.as_encoded().len() + 8 + v.len(),
             Modify::PessimisticLock(k, _) => cf_size + k.as_encoded().len(), // FIXME: inaccurate
             Modify::DeleteRange(..) => unreachable!(),
         }
     }
 
+    /// Returns the unversioned key supplied by the caller.
     pub fn key(&self) -> &Key {
         match self {
-            Modify::Delete(_, ref k) => k,
-            Modify::Put(_, ref k, _) => k,
+            Modify::DeleteLock(ref k) | Modify::DeleteVersion(_, ref k, _) => k,
+            Modify::PutLock(ref k, _) | Modify::PutVersion(_, ref k, ..) => k,
             Modify::PessimisticLock(ref k, _) => k,
             Modify::DeleteRange(..) => unreachable!(),
         }
     }
+
+    /// Checks the key representation before encoding or applying a
+    /// modification.
+    ///
+    /// Panics if a point operation carries an encoded timestamp suffix.
+    /// Versions must use the explicit timestamp field; range bounds retain
+    /// wire ordering.
+    pub fn assert_valid(&self) {
+        if matches!(self, Modify::DeleteRange(..)) {
+            return;
+        }
+        assert_unversioned_key(self.key());
+    }
+}
+
+/// Rejects timestamp suffixes before a logical key reaches storage or encoding.
+fn assert_unversioned_key(key: &Key) {
+    let encoded = key.as_encoded();
+    assert!(
+        encoded.len() != U64_SIZE && encoded_bytes_len(encoded, false) == encoded.len(),
+        "Modify keys must not contain timestamp suffixes; use an explicit version timestamp"
+    );
+}
+
+/// Recognizes timestamp suffixes at the legacy request decoding boundary.
+fn legacy_version(cf: CfName, key: &Key) -> Option<(&[u8], TimeStamp)> {
+    if cf != CF_DEFAULT && cf != CF_WRITE {
+        return None;
+    }
+    let encoded = key.as_encoded();
+    // An empty encoded prefix is also a valid Key, so its versioned wire
+    // representation consists solely of the timestamp.
+    if encoded.len() != U64_SIZE && encoded.len() != encoded_bytes_len(encoded, false) + U64_SIZE {
+        return None;
+    }
+    Key::split_on_ts_for(encoded).ok()
 }
 
 impl From<Modify> for raft_cmdpb::Request {
     fn from(m: Modify) -> raft_cmdpb::Request {
+        m.assert_valid();
         let mut req = raft_cmdpb::Request::default();
         match m {
-            Modify::Delete(cf, k) => {
+            Modify::DeleteLock(..) | Modify::DeleteVersion(..) => {
+                let (cf, key) = match m {
+                    Modify::DeleteLock(key) => (CF_LOCK, key),
+                    Modify::DeleteVersion(cf, key, ts) => (cf, key.append_ts(ts)),
+                    _ => unreachable!(),
+                };
                 let mut delete = raft_cmdpb::DeleteRequest::default();
-                delete.set_key(k.into_encoded());
+                delete.set_key(key.into_encoded());
                 if cf != CF_DEFAULT {
                     delete.set_cf(cf.to_string());
                 }
                 req.set_cmd_type(raft_cmdpb::CmdType::Delete);
                 req.set_delete(delete);
             }
-            Modify::Put(cf, k, v) => {
+            Modify::PutLock(..) | Modify::PutVersion(..) => {
+                let (cf, key, value) = match m {
+                    Modify::PutLock(key, value) => (CF_LOCK, key, value),
+                    Modify::PutVersion(cf, key, ts, value) => (cf, key.append_ts(ts), value),
+                    _ => unreachable!(),
+                };
                 let mut put = raft_cmdpb::PutRequest::default();
-                put.set_key(k.into_encoded());
-                put.set_value(v);
+                put.set_key(key.into_encoded());
+                put.set_value(value);
                 if cf != CF_DEFAULT {
                     put.set_cf(cf.to_string());
                 }
@@ -197,8 +257,8 @@ impl From<Modify> for raft_cmdpb::Request {
     }
 }
 
-// For test purpose only. It converts raft requests back into the generic
-// in-memory engine's modifications.
+// For test purpose only. Decode legacy timestamp suffixes here so the
+// in-memory engine receives only explicit version or Lock CF operations.
 impl From<raft_cmdpb::Request> for Modify {
     fn from(mut req: raft_cmdpb::Request) -> Modify {
         let name_to_cf = |name: &str| -> Option<CfName> {
@@ -206,21 +266,31 @@ impl From<raft_cmdpb::Request> for Modify {
                 .or_else(|| TEST_ENGINE_CFS.iter().copied().find(|c| name == *c))
         };
 
-        match req.get_cmd_type() {
+        let modify = match req.get_cmd_type() {
             raft_cmdpb::CmdType::Delete => {
                 let delete = req.mut_delete();
-                Modify::Delete(
-                    name_to_cf(delete.get_cf()).unwrap(),
-                    Key::from_encoded(delete.take_key()),
-                )
+                let cf = name_to_cf(delete.get_cf()).unwrap();
+                let key = Key::from_encoded(delete.take_key());
+                if cf == CF_LOCK {
+                    Modify::DeleteLock(key)
+                } else {
+                    let (_, ts) = legacy_version(cf, &key)
+                        .expect("non-lock point requests must carry an MVCC timestamp");
+                    Modify::DeleteVersion(cf, key.truncate_ts().unwrap(), ts)
+                }
             }
             raft_cmdpb::CmdType::Put => {
                 let put = req.mut_put();
-                Modify::Put(
-                    name_to_cf(put.get_cf()).unwrap(),
-                    Key::from_encoded(put.take_key()),
-                    put.take_value(),
-                )
+                let cf = name_to_cf(put.get_cf()).unwrap();
+                let key = Key::from_encoded(put.take_key());
+                let value = put.take_value();
+                if cf == CF_LOCK {
+                    Modify::PutLock(key, value)
+                } else {
+                    let (_, ts) = legacy_version(cf, &key)
+                        .expect("non-lock point requests must carry an MVCC timestamp");
+                    Modify::PutVersion(cf, key.truncate_ts().unwrap(), ts, value)
+                }
             }
             raft_cmdpb::CmdType::DeleteRange => {
                 let delete_range = req.mut_delete_range();
@@ -234,7 +304,9 @@ impl From<raft_cmdpb::Request> for Modify {
             _ => {
                 unimplemented!()
             }
-        }
+        };
+        modify.assert_valid();
+        modify
     }
 }
 
@@ -296,9 +368,17 @@ impl WriteData {
     }
 
     pub fn size(&self) -> usize {
+        self.size_with(|_| {})
+    }
+
+    /// Counts the full flow-control charge while visiting each point
+    /// modification. File-backed bytes retain the same discount as in
+    /// `size`.
+    pub fn size_with(&self, mut visit: impl FnMut(&Modify)) -> usize {
         let mut total = 0;
         for m in &self.modifies {
             total += m.size();
+            visit(m);
         }
         if let Some(txn_file) = &self.txn_file {
             // The size is used by flow controller. Writing txn file costs less than normal
@@ -470,25 +550,6 @@ pub trait Engine: Send + Clone + 'static {
         })
     }
 
-    fn put(&self, ctx: &Context, key: Key, value: Value) -> Result<()> {
-        self.put_cf(ctx, CF_DEFAULT, key, value)
-    }
-
-    fn put_cf(&self, ctx: &Context, cf: CfName, key: Key, value: Value) -> Result<()> {
-        self.write(
-            ctx,
-            WriteData::from_modifies(vec![Modify::Put(cf, key, value)]),
-        )
-    }
-
-    fn delete(&self, ctx: &Context, key: Key) -> Result<()> {
-        self.delete_cf(ctx, CF_DEFAULT, key)
-    }
-
-    fn delete_cf(&self, ctx: &Context, cf: CfName, key: Key) -> Result<()> {
-        self.write(ctx, WriteData::from_modifies(vec![Modify::Delete(cf, key)]))
-    }
-
     // Some engines have a `TxnExtraScheduler`. This method is to send the extra
     // to the scheduler.
     fn schedule_txn_extra(&self, _txn_extra: TxnExtra) {}
@@ -505,44 +566,14 @@ pub trait Engine: Send + Clone + 'static {
 /// of a view of TiKV at a specific timestamp. This snapshot is lower-level, a
 /// view of the underlying storage.
 pub trait Snapshot: Sync + Send + Clone {
-    type Iter: Iterator;
     type Ext<'a>: SnapshotExt
     where
         Self: 'a;
-
-    /// Get the value associated with `key` in default column family
-    fn get(&self, key: &Key) -> Result<Option<Value>>;
-
-    /// Get the value associated with `key` in `cf` column family
-    fn get_cf(&self, cf: CfName, key: &Key) -> Result<Option<Value>>;
-
-    /// Get the value associated with `key` in `cf` column family, with Options
-    /// in `opts`
-    fn get_cf_opt(&self, opts: ReadOptions, cf: CfName, key: &Key) -> Result<Option<Value>>;
-
-    fn iter(&self, cf: CfName, iter_opt: IterOptions) -> Result<Self::Iter>;
-
-    // The minimum key this snapshot can retrieve.
-    #[inline]
-    fn lower_bound(&self) -> Option<&[u8]> {
-        None
-    }
-
-    // The maximum key can be fetched from the snapshot should less than the upper
-    // bound.
-    #[inline]
-    fn upper_bound(&self) -> Option<&[u8]> {
-        None
-    }
 
     fn ext(&self) -> Self::Ext<'_>;
 
     /// Specific for KVEngine.
     fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
-        None
-    }
-
-    fn get_value_cache(&self) -> Option<&kvengine::ValueCache> {
         None
     }
 
@@ -589,32 +620,6 @@ pub trait SnapshotExt {
 pub struct DummySnapshotExt;
 
 impl SnapshotExt for DummySnapshotExt {}
-
-pub trait Iterator: Send {
-    fn next(&mut self) -> Result<bool>;
-    fn prev(&mut self) -> Result<bool>;
-    fn seek(&mut self, key: &Key) -> Result<bool>;
-    fn seek_for_prev(&mut self, key: &Key) -> Result<bool>;
-    fn seek_to_first(&mut self) -> Result<bool>;
-    fn seek_to_last(&mut self) -> Result<bool>;
-    fn valid(&self) -> Result<bool>;
-
-    fn validate_key(&self, _: &Key) -> Result<()> {
-        Ok(())
-    }
-
-    /// Only be called when `self.valid() == Ok(true)`.
-    fn key(&self) -> &[u8];
-    /// Only be called when `self.valid() == Ok(true)`.
-    fn value(&self) -> &[u8];
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum ScanMode {
-    Forward,
-    Backward,
-    Mixed,
-}
 
 #[derive(Debug, Error)]
 pub enum ErrorInner {
@@ -789,43 +794,37 @@ pub fn write<E: Engine>(
     }
 }
 
-pub const TEST_ENGINE_CFS: &[CfName] = &[CF_DEFAULT, "cf"];
+pub const TEST_ENGINE_CFS: &[CfName] = &[CF_DEFAULT, CF_LOCK, "cf"];
 
 pub mod tests {
+    use engine_traits::IterOptions;
     use tikv_util::codec::bytes;
 
     use super::*;
+    use crate::cursor::{Cursor, ScanMode};
 
-    pub fn must_put<E: Engine>(engine: &E, key: &[u8], value: &[u8]) {
-        engine
-            .put(&Context::default(), Key::from_raw(key), value.to_vec())
-            .unwrap();
+    pub fn must_put(engine: &BTreeEngine, key: &[u8], value: &[u8]) {
+        engine.put_unversioned(CF_DEFAULT, Key::from_raw(key), value.to_vec());
     }
 
-    pub fn must_put_cf<E: Engine>(engine: &E, cf: CfName, key: &[u8], value: &[u8]) {
-        engine
-            .put_cf(&Context::default(), cf, Key::from_raw(key), value.to_vec())
-            .unwrap();
+    pub fn must_put_cf(engine: &BTreeEngine, cf: CfName, key: &[u8], value: &[u8]) {
+        engine.put_unversioned(cf, Key::from_raw(key), value.to_vec());
     }
 
-    pub fn must_delete<E: Engine>(engine: &E, key: &[u8]) {
-        engine
-            .delete(&Context::default(), Key::from_raw(key))
-            .unwrap();
+    pub fn must_delete(engine: &BTreeEngine, key: &[u8]) {
+        engine.delete_unversioned(CF_DEFAULT, &Key::from_raw(key));
     }
 
-    pub fn must_delete_cf<E: Engine>(engine: &E, cf: CfName, key: &[u8]) {
-        engine
-            .delete_cf(&Context::default(), cf, Key::from_raw(key))
-            .unwrap();
+    pub fn must_delete_cf(engine: &BTreeEngine, cf: CfName, key: &[u8]) {
+        engine.delete_unversioned(cf, &Key::from_raw(key));
     }
 
-    pub fn assert_has<E: Engine>(engine: &mut E, key: &[u8], value: &[u8]) {
+    pub fn assert_has(engine: &mut BTreeEngine, key: &[u8], value: &[u8]) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         assert_eq!(snapshot.get(&Key::from_raw(key)).unwrap().unwrap(), value);
     }
 
-    pub fn assert_has_cf<E: Engine>(engine: &mut E, cf: CfName, key: &[u8], value: &[u8]) {
+    pub fn assert_has_cf(engine: &mut BTreeEngine, cf: CfName, key: &[u8], value: &[u8]) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         assert_eq!(
             snapshot.get_cf(cf, &Key::from_raw(key)).unwrap().unwrap(),
@@ -833,17 +832,17 @@ pub mod tests {
         );
     }
 
-    pub fn assert_none<E: Engine>(engine: &mut E, key: &[u8]) {
+    pub fn assert_none(engine: &mut BTreeEngine, key: &[u8]) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         assert_eq!(snapshot.get(&Key::from_raw(key)).unwrap(), None);
     }
 
-    pub fn assert_none_cf<E: Engine>(engine: &mut E, cf: CfName, key: &[u8]) {
+    pub fn assert_none_cf(engine: &mut BTreeEngine, cf: CfName, key: &[u8]) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         assert_eq!(snapshot.get_cf(cf, &Key::from_raw(key)).unwrap(), None);
     }
 
-    fn assert_seek<E: Engine>(engine: &mut E, key: &[u8], pair: (&[u8], &[u8])) {
+    fn assert_seek(engine: &mut BTreeEngine, key: &[u8], pair: (&[u8], &[u8])) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut cursor = Cursor::new(
             snapshot.iter(CF_DEFAULT, IterOptions::default()).unwrap(),
@@ -856,7 +855,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    fn assert_reverse_seek<E: Engine>(engine: &mut E, key: &[u8], pair: (&[u8], &[u8])) {
+    fn assert_reverse_seek(engine: &mut BTreeEngine, key: &[u8], pair: (&[u8], &[u8])) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut cursor = Cursor::new(
             snapshot.iter(CF_DEFAULT, IterOptions::default()).unwrap(),
@@ -871,7 +870,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    fn assert_near_seek<I: Iterator>(cursor: &mut Cursor<I>, key: &[u8], pair: (&[u8], &[u8])) {
+    fn assert_near_seek(cursor: &mut Cursor, key: &[u8], pair: (&[u8], &[u8])) {
         let mut statistics = CfStatistics::default();
         assert!(
             cursor
@@ -884,11 +883,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    fn assert_near_reverse_seek<I: Iterator>(
-        cursor: &mut Cursor<I>,
-        key: &[u8],
-        pair: (&[u8], &[u8]),
-    ) {
+    fn assert_near_reverse_seek(cursor: &mut Cursor, key: &[u8], pair: (&[u8], &[u8])) {
         let mut statistics = CfStatistics::default();
         assert!(
             cursor
@@ -901,7 +896,7 @@ pub mod tests {
         assert_eq!(cursor.value(&mut statistics), pair.1);
     }
 
-    pub fn test_base_curd_options<E: Engine>(engine: &mut E) {
+    pub fn test_base_curd_options(engine: &mut BTreeEngine) {
         test_get_put(engine);
         test_batch(engine);
         test_empty_seek(engine);
@@ -911,41 +906,43 @@ pub mod tests {
         test_empty_write(engine);
     }
 
-    fn test_get_put<E: Engine>(engine: &mut E) {
+    fn test_get_put(engine: &mut BTreeEngine) {
         assert_none(engine, b"x");
         must_put(engine, b"x", b"1");
         assert_has(engine, b"x", b"1");
         must_put(engine, b"x", b"2");
         assert_has(engine, b"x", b"2");
+        must_delete(engine, b"x");
+        assert_none(engine, b"x");
     }
 
-    fn test_batch<E: Engine>(engine: &mut E) {
+    fn test_batch(engine: &mut BTreeEngine) {
         engine
             .write(
                 &Context::default(),
                 WriteData::from_modifies(vec![
-                    Modify::Put(CF_DEFAULT, Key::from_raw(b"x"), b"1".to_vec()),
-                    Modify::Put(CF_DEFAULT, Key::from_raw(b"y"), b"2".to_vec()),
+                    Modify::PutLock(Key::from_raw(b"x"), b"1".to_vec()),
+                    Modify::PutLock(Key::from_raw(b"y"), b"2".to_vec()),
                 ]),
             )
             .unwrap();
-        assert_has(engine, b"x", b"1");
-        assert_has(engine, b"y", b"2");
+        assert_has_cf(engine, CF_LOCK, b"x", b"1");
+        assert_has_cf(engine, CF_LOCK, b"y", b"2");
 
         engine
             .write(
                 &Context::default(),
                 WriteData::from_modifies(vec![
-                    Modify::Delete(CF_DEFAULT, Key::from_raw(b"x")),
-                    Modify::Delete(CF_DEFAULT, Key::from_raw(b"y")),
+                    Modify::DeleteLock(Key::from_raw(b"x")),
+                    Modify::DeleteLock(Key::from_raw(b"y")),
                 ]),
             )
             .unwrap();
-        assert_none(engine, b"y");
-        assert_none(engine, b"y");
+        assert_none_cf(engine, CF_LOCK, b"x");
+        assert_none_cf(engine, CF_LOCK, b"y");
     }
 
-    fn test_seek<E: Engine>(engine: &mut E) {
+    fn test_seek(engine: &mut BTreeEngine) {
         must_put(engine, b"x", b"1");
         assert_seek(engine, b"x", (b"x", b"1"));
         assert_seek(engine, b"a", (b"x", b"1"));
@@ -976,7 +973,7 @@ pub mod tests {
         must_delete(engine, b"z");
     }
 
-    fn test_near_seek<E: Engine>(engine: &mut E) {
+    fn test_near_seek(engine: &mut BTreeEngine) {
         must_put(engine, b"x", b"1");
         must_put(engine, b"z", b"2");
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1020,7 +1017,7 @@ pub mod tests {
         }
     }
 
-    fn test_empty_seek<E: Engine>(engine: &mut E) {
+    fn test_empty_seek(engine: &mut BTreeEngine) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut cursor = Cursor::new(
             snapshot.iter(CF_DEFAULT, IterOptions::default()).unwrap(),
@@ -1089,8 +1086,8 @@ pub mod tests {
 
     // use step to control the distance between target key and current key in
     // cursor.
-    fn test_linear_seek<S: Snapshot>(
-        snapshot: &S,
+    fn test_linear_seek(
+        snapshot: &BTreeEngineSnapshot,
         mode: ScanMode,
         seek_mode: SeekMode,
         start_idx: usize,
@@ -1165,7 +1162,7 @@ pub mod tests {
         }
     }
 
-    pub fn test_linear<E: Engine>(engine: &mut E) {
+    pub fn test_linear(engine: &mut BTreeEngine) {
         for i in 50..50 + SEEK_BOUND * 10 {
             let key = format!("key_{}", i * 2);
             let value = format!("value_{}", i);
@@ -1213,7 +1210,7 @@ pub mod tests {
         }
     }
 
-    fn test_cf<E: Engine>(engine: &mut E) {
+    fn test_cf(engine: &mut BTreeEngine) {
         assert_none_cf(engine, "cf", b"key");
         must_put_cf(engine, "cf", b"key", b"value");
         assert_has_cf(engine, "cf", b"key", b"value");
@@ -1221,13 +1218,13 @@ pub mod tests {
         assert_none_cf(engine, "cf", b"key");
     }
 
-    fn test_empty_write<E: Engine>(engine: &E) {
+    fn test_empty_write(engine: &BTreeEngine) {
         engine
             .write(&Context::default(), WriteData::default())
             .unwrap_err();
     }
 
-    pub fn test_cfs_statistics<E: Engine>(engine: &mut E) {
+    pub fn test_cfs_statistics(engine: &mut BTreeEngine) {
         must_put(engine, b"foo", b"bar1");
         must_put(engine, b"foo2", b"bar2");
         must_put(engine, b"foo3", b"bar3"); // deleted
@@ -1290,14 +1287,123 @@ mod unit_tests {
     use crate::raft_cmdpb;
 
     #[test]
+    fn test_versioned_modifies_preserve_request_encoding_and_size() {
+        for key in [
+            Key::from_encoded(vec![]),
+            Key::from_raw(b""),
+            Key::from_raw(b"k\0"),
+            Key::from_raw(b"12345678"),
+            Key::from_raw(b"x\0\0\x01key"),
+        ] {
+            for ts in [TimeStamp::zero(), 42.into(), TimeStamp::max()] {
+                for cf in [CF_DEFAULT, CF_WRITE] {
+                    // Build legacy wire bytes directly: internally, there must
+                    // be only one representation of a versioned modification.
+                    let encoded_key = key.clone().append_ts(ts).into_encoded();
+                    let value = b"value".to_vec();
+                    let wire_cf = if cf == CF_DEFAULT { "" } else { cf };
+                    let mut put = raft_cmdpb::PutRequest::default();
+                    put.set_cf(wire_cf.to_owned());
+                    put.set_key(encoded_key.clone());
+                    put.set_value(value.clone());
+                    let mut put_req = raft_cmdpb::Request::default();
+                    put_req.set_cmd_type(raft_cmdpb::CmdType::Put);
+                    put_req.set_put(put);
+                    let mut delete = raft_cmdpb::DeleteRequest::default();
+                    delete.set_cf(wire_cf.to_owned());
+                    delete.set_key(encoded_key.clone());
+                    let mut delete_req = raft_cmdpb::Request::default();
+                    delete_req.set_cmd_type(raft_cmdpb::CmdType::Delete);
+                    delete_req.set_delete(delete);
+
+                    for (modify, request, value_len) in [
+                        (
+                            Modify::PutVersion(cf, key.clone(), ts, value.clone()),
+                            put_req,
+                            value.len(),
+                        ),
+                        (Modify::DeleteVersion(cf, key.clone(), ts), delete_req, 0),
+                    ] {
+                        assert_eq!(modify.key(), &key);
+                        assert_eq!(modify.size(), wire_cf.len() + encoded_key.len() + value_len);
+                        assert_eq!(raft_cmdpb::Request::from(modify.clone()), request);
+                        assert_eq!(Modify::from(request), modify);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lock_requests_preserve_binary_keys_and_size() {
+        for raw in [b"".as_slice(), b"k\0", b"12345678", b"x\0\0\x01key"] {
+            let key = Key::from_raw(raw);
+            for (modify, value_len) in [
+                (Modify::PutLock(key.clone(), b"value".to_vec()), 5),
+                (Modify::DeleteLock(key.clone()), 0),
+            ] {
+                assert_eq!(modify.size(), CF_LOCK.len() + key.len() + value_len);
+                let request = raft_cmdpb::Request::from(modify.clone());
+                match request.get_cmd_type() {
+                    raft_cmdpb::CmdType::Put => {
+                        assert_eq!(request.get_put().get_cf(), CF_LOCK);
+                        assert_eq!(request.get_put().get_key(), key.as_encoded());
+                    }
+                    raft_cmdpb::CmdType::Delete => {
+                        assert_eq!(request.get_delete().get_cf(), CF_LOCK);
+                        assert_eq!(request.get_delete().get_key(), key.as_encoded());
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(Modify::from(request), modify);
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_lock_requests_require_version_suffixes() {
+        for cf in [CF_DEFAULT, CF_WRITE, "cf"] {
+            let key = Key::from_raw(b"key").into_encoded();
+            let mut put = raft_cmdpb::PutRequest::default();
+            put.set_cf(cf.to_owned());
+            put.set_key(key.clone());
+            let mut put_req = raft_cmdpb::Request::default();
+            put_req.set_cmd_type(raft_cmdpb::CmdType::Put);
+            put_req.set_put(put);
+            let mut delete = raft_cmdpb::DeleteRequest::default();
+            delete.set_cf(cf.to_owned());
+            delete.set_key(key);
+            let mut delete_req = raft_cmdpb::Request::default();
+            delete_req.set_cmd_type(raft_cmdpb::CmdType::Delete);
+            delete_req.set_delete(delete);
+            for request in [put_req, delete_req] {
+                std::panic::catch_unwind(|| Modify::from(request))
+                    .expect_err("non-lock requests must not become lock modifications");
+            }
+        }
+    }
+
+    #[test]
+    fn test_point_requests_reject_timestamp_suffixes() {
+        for key in [Key::from_raw(b"key"), Key::from_encoded(vec![])] {
+            let encoded = key.append_ts(42.into());
+            for modify in [
+                Modify::PutLock(encoded.clone(), vec![]),
+                Modify::DeleteLock(encoded.clone()),
+                Modify::PutVersion(CF_WRITE, encoded.clone(), 43.into(), vec![]),
+                Modify::DeleteVersion(CF_DEFAULT, encoded.clone(), 43.into()),
+            ] {
+                std::panic::catch_unwind(|| raft_cmdpb::Request::from(modify))
+                    .expect_err("timestamped Modify key must be rejected");
+            }
+        }
+    }
+
+    #[test]
     fn test_modifies_to_requests() {
         let modifies = vec![
-            Modify::Delete(CF_DEFAULT, Key::from_encoded_slice(b"k-del")),
-            Modify::Put(
-                CF_WRITE,
-                Key::from_encoded_slice(b"k-put"),
-                b"v-put".to_vec(),
-            ),
+            Modify::DeleteLock(Key::from_encoded_slice(b"k-del")),
+            Modify::PutLock(Key::from_encoded_slice(b"k-put"), b"v-put".to_vec()),
             Modify::PessimisticLock(
                 Key::from_encoded_slice(b"k-lock"),
                 PessimisticLock {
@@ -1321,6 +1427,7 @@ mod unit_tests {
         let requests = vec![
             {
                 let mut delete = raft_cmdpb::DeleteRequest::default();
+                delete.set_cf(CF_LOCK.to_owned());
                 delete.set_key(b"k-del".to_vec());
 
                 let mut req = raft_cmdpb::Request::default();
@@ -1330,7 +1437,7 @@ mod unit_tests {
             },
             {
                 let mut put = raft_cmdpb::PutRequest::default();
-                put.set_cf("write".to_string());
+                put.set_cf(CF_LOCK.to_owned());
                 put.set_key(b"k-put".to_vec());
                 put.set_value(b"v-put".to_vec());
 
@@ -1388,9 +1495,7 @@ mod unit_tests {
         let expect_requests: Vec<_> = modifies
             .into_iter()
             .map(|m| match m {
-                Modify::PessimisticLock(k, lock) => {
-                    Modify::Put(CF_LOCK, k, lock.into_lock().to_bytes())
-                }
+                Modify::PessimisticLock(k, lock) => Modify::PutLock(k, lock.into_lock().to_bytes()),
                 _ => m,
             })
             .collect();

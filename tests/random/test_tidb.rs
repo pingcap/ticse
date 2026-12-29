@@ -273,7 +273,8 @@ pub(crate) fn prepare_tidb_cluster(
     } else {
         PD_NEXTGEN_BIN_ENV_KEY
     };
-    let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
+    let pd_bin = std::env::var(pd_bin_env)
+        .unwrap_or_else(|err| panic!("env {} is not set: {}", pd_bin_env, err));
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -283,7 +284,8 @@ pub(crate) fn prepare_tidb_cluster(
     } else {
         TIDB_NEXTGEN_BIN_ENV_KEY
     };
-    let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
+    let tidb_bin = std::env::var(tidb_bin_env)
+        .unwrap_or_else(|err| panic!("env {} is not set: {}", tidb_bin_env, err));
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_PORT_DEFAULT);
@@ -519,6 +521,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
+            // Keep requests on the offload path regardless of local CPU.
+            conf.kvengine.remote_coprocessor_load_aware = false;
         }
     }
 }

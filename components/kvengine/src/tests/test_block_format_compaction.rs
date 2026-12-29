@@ -495,7 +495,7 @@ fn test_l1_plus_compaction_preserves_mixed_row_v1_and_row_v2() {
             let source_key = engine.key_builder.i_to_inner_key(index);
             let source_inner_key = source_key.as_ref();
             let source_value = encode_row(&source_inner_key);
-            iter.seek(source_inner_key);
+            iter.seek(source_inner_key).unwrap();
             assert!(iter.valid());
             assert_eq!(iter.key(), source_inner_key);
             assert_eq!(iter.value().version, expected_version);
@@ -507,7 +507,9 @@ fn test_l1_plus_compaction_preserves_mixed_row_v1_and_row_v2() {
         }
 
         let mut owner = Vec::new();
-        let value = input.get(inner_key, u64::MAX, key_hash, &mut owner, 1);
+        let value = input
+            .get(inner_key, u64::MAX, key_hash, &mut owner, 1)
+            .unwrap();
         assert_eq!(value.version, expected_version);
         assert_eq!(value.get_value(), encode_row(&inner_key));
     }
@@ -553,13 +555,15 @@ fn test_l1_plus_compaction_preserves_mixed_row_v1_and_row_v2() {
         assert_eq!(table.data_block_format(), BlockFormat::SplitColumnsBlock);
 
         let mut latest_owner = Vec::new();
-        let latest = table.get(
-            inner_key,
-            u64::MAX,
-            key_hash,
-            &mut latest_owner,
-            create.get_level() as usize,
-        );
+        let latest = table
+            .get(
+                inner_key,
+                u64::MAX,
+                key_hash,
+                &mut latest_owner,
+                create.get_level() as usize,
+            )
+            .unwrap();
         if !latest.is_empty() {
             latest_matches += 1;
             assert_eq!(latest.version, 50);
@@ -567,13 +571,15 @@ fn test_l1_plus_compaction_preserves_mixed_row_v1_and_row_v2() {
         }
 
         let mut old_owner = Vec::new();
-        let old = table.get(
-            inner_key,
-            45,
-            key_hash,
-            &mut old_owner,
-            create.get_level() as usize,
-        );
+        let old = table
+            .get(
+                inner_key,
+                45,
+                key_hash,
+                &mut old_owner,
+                create.get_level() as usize,
+            )
+            .unwrap();
         if !old.is_empty() {
             old_matches += 1;
             assert_eq!(old.version, 40);

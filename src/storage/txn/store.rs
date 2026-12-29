@@ -157,6 +157,13 @@ pub trait Scanner: Send {
             .map(|(key, entry)| (key, RowValue::Bytes(entry.value), entry.commit_ts)))
     }
 
+    /// Where supported, advance within the active interval to the outer raw
+    /// key boundary, inclusive forward and exclusive backward.
+    #[maybe_async]
+    async fn advance_to(&mut self, _boundary: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns whether the underlying snapshot can be read synchronously.
     fn is_snapshot_sync(&self) -> bool;
 

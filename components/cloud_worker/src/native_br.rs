@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod dfs_gc_worker;
+mod packed_backup_schedule;
+mod packed_backups;
+
 use std::{
     borrow::Cow,
     cmp,
@@ -29,6 +33,8 @@ use std::{
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use cloud_encryption::MasterKey;
+pub use dfs_gc_worker::DfsGcConfig;
+pub(crate) use dfs_gc_worker::start_dfs_gc_worker;
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
 use kvengine::dfs::Dfs;
@@ -45,6 +51,8 @@ use native_br::{
         restore_keyspace_with_cfg,
     },
 };
+pub(crate) use packed_backup_schedule::start_packed_backup_scheduler;
+use packed_backups::PackedBackupContext;
 use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
@@ -814,6 +822,10 @@ pub(crate) struct BrContext {
     /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
     global_limiter: Limiter,
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
+    packed_backup: PackedBackupContext,
+    // Packs share read guards; GC holds the exclusive write guard. Blocking
+    // work owns each guard until it drains, even if its async caller stops.
+    online_pack_gc_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl BrContext {
@@ -1087,7 +1099,7 @@ impl BrContext {
             restore_config,
             keyspace_name,
             target_keyspace_name,
-            backup_file.name(),
+            restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
             Some(working_path),
             self.dfs.clone(),
             self.pd_client.clone(),
@@ -1307,8 +1319,14 @@ pub struct NativeBrConfig {
     pub online_snapshot_max_unaligned_voter_peers: usize,
     pub online_snapshot_attempt_timeout: ReadableDuration,
     /// Maximum number of source Regions captured concurrently by an online
-    /// snapshot branch attempt.
+    /// snapshot branch, or leader Stores captured concurrently by an online
+    /// pack. Each Store sends its capture batches serially. Keyspace
+    /// preparation and metadata requests use a separate internal
+    /// concurrency limit.
     pub online_snapshot_capture_concurrency: usize,
+    /// Maximum retained online pack memtable payload bytes per request; excess
+    /// captures spill to local disk. Excludes receive/decode and engine memory.
+    pub online_pack_memtable_memory_limit: ReadableSize,
     /// Maximum number of target Regions aligned concurrently by an online
     /// snapshot branch attempt.
     pub online_snapshot_placement_concurrency: usize,
@@ -1317,6 +1335,10 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Enable online-pack schedules on the designated worker.
+    /// Takes effect at startup. Periodic lightweight backups use
+    /// `backup_interval`.
+    pub packed_backup_schedule_enabled: bool,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1373,10 +1395,12 @@ impl Default for NativeBrConfig {
             online_snapshot_attempt_timeout: restore::DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency:
                 restore::DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
+            online_pack_memtable_memory_limit: restore::DEFAULT_ONLINE_PACK_MEMTABLE_MEMORY_LIMIT,
             online_snapshot_placement_concurrency:
                 restore::DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            packed_backup_schedule_enabled: false,
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1477,6 +1501,8 @@ impl NativeBrManager {
             object_cache,
             global_limiter,
             v1x_tasks: Default::default(),
+            packed_backup: PackedBackupContext::default(),
+            online_pack_gc_lock: Default::default(),
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1487,8 +1513,13 @@ impl NativeBrManager {
         }
     }
 
-    pub(crate) fn update_native_br_config(&self, config: NativeBrConfig) {
+    pub(crate) fn update_native_br_config(&self, mut config: NativeBrConfig) {
         let mut ori_config = self.config.write().unwrap();
+        let schedule_enabled = ori_config.native_br.packed_backup_schedule_enabled;
+        if config.packed_backup_schedule_enabled != schedule_enabled {
+            warn!("changing packed-backup-schedule-enabled requires restarting the worker");
+            config.packed_backup_schedule_enabled = schedule_enabled;
+        }
         if ori_config.native_br != config {
             info!(
                 "Update native br config from {:?} to {:?}",
@@ -1620,6 +1651,12 @@ impl NativeBrManager {
         }
     }
 
+    /// Evict expired online backups on the BR maintenance thread, including on
+    /// workers that only serve manual packs and catalog queries.
+    pub(crate) fn prune_packed_backup_catalog(&self) {
+        self.context.packed_backup.prune_catalog(Utc::now());
+    }
+
     pub fn cleanup_expired_restores(&self) {
         let ttl = self.config.rl().native_br.restore_task_ttl.0;
         let restores = {
@@ -1697,6 +1734,7 @@ pub mod v1x {
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
+    pub use dfs_gc::VerifyGcResponse;
     use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
@@ -1710,12 +1748,14 @@ pub mod v1x {
             INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
         },
         error::Error as NativeBrError,
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
         packing::{
-            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
-            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
-            UnpackStep, offline_pd::OfflinePd,
+            CopyPackedRun, CopyStep, MigratePackEnv, NoopReporter, OnlinePackTrigger,
+            PackBackupStep, PackConfig, PackContext, PackedRestoreSource, ReportCopyStepTrait,
+            ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
+            offline_pd::OfflinePd,
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -1732,6 +1772,7 @@ pub mod v1x {
     use tikv_util::{HandyRwLock, box_err, box_try, config::ReadableSize, defer, info, warn};
     use tokio::task::spawn_blocking;
 
+    pub use super::packed_backups::{ListPackedBackupResponse, OnlinePackResolvedTsResponse};
     use crate::{
         common::make_json_response,
         error::Error,
@@ -1865,6 +1906,10 @@ pub mod v1x {
     }
 
     impl HttpError {
+        pub(super) fn into_response(self) -> Response<Body> {
+            self.0
+        }
+
         fn error_response(
             internal_code: impl ToString,
             status_code: StatusCode,
@@ -2158,6 +2203,9 @@ pub mod v1x {
             m.inc();
             defer! { m.dec() }
             match self {
+                TaskRequest::PackBackup(req) if req.pack_mode == PackMode::OnlineSnapshot => {
+                    Self::run_online_pack_backup(br_mgr, req).await
+                }
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
@@ -2235,10 +2283,20 @@ pub mod v1x {
                     req.max_throughput,
                     req.id,
                 );
-                let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
-                let target = run.execute().await?;
-                let mut restore_cfg = cfg.to_restore_config();
-                restore_cfg.restore_packed_backup = true;
+                let cluster_id = pd_cli.get_cluster_id()?;
+                let source = spawn_blocking(move || mig_env.prepare_restore(cluster_id))
+                    .await
+                    .unwrap();
+                let source = match source {
+                    PackedRestoreSource::Direct(packed) => {
+                        RestoreSource::DirectPacked(Box::new(packed))
+                    }
+                    PackedRestoreSource::Unpack(env) => {
+                        let mut run = UnpackRun::new(env, pd_cli.clone(), reporter.clone());
+                        RestoreSource::PackedBackupName(run.execute().await?)
+                    }
+                };
+                let restore_cfg = cfg.to_restore_config();
                 let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
                 let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
                 let working_path = br_cx.working_path(req.id);
@@ -2259,7 +2317,7 @@ pub mod v1x {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
                         target_keyspace.id,
-                        &target,
+                        source,
                         Some(working_path),
                         dfs,
                         restore_cfg,
@@ -2292,6 +2350,24 @@ pub mod v1x {
             br_cx.finish_task(req.id, exec.await);
         }
 
+        async fn run_online_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
+            let br_cx = &br.context;
+            let task_id = req.id;
+            br_cx.with_task(task_id, |task| task.with_mut_state(|s| s.init()));
+            let reporter = Arc::new(ApiV1xReporter {
+                cx: br_cx.clone(),
+                id: task_id,
+            });
+            let names = if req.keyspaces.is_empty() {
+                vec![req.keyspace]
+            } else {
+                req.keyspaces
+            };
+            let result =
+                run_online_pack(br.clone(), names, OnlinePackTrigger::Manual, reporter).await;
+            br_cx.finish_task(task_id, result);
+        }
+
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
@@ -2309,14 +2385,16 @@ pub mod v1x {
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
             let pcfg2 = pcfg.clone();
+            let master_key = br_cx.master_key.clone();
             let res = async {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = spawn_blocking(move || {
+                    PackContext::create_from_config(&pcfg2, Some(master_key))
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
@@ -2325,16 +2403,7 @@ pub mod v1x {
                             .unwrap_or(&pcfg.backup_name),
                     )
                     .await?;
-                let view = PackedBackupView {
-                    cluster_id: meta.cluster_id,
-                    backup_ts: meta.backup_ts,
-                    safe_ts: meta.safe_ts,
-                    keyspace_name: meta.get_keyspace_name().to_string(),
-                    resolved_ts: meta.resolved_ts,
-                    engine_size: meta.engine_size,
-                    keyspace_size: meta.keyspace_size,
-                    path,
-                };
+                let view = PackedBackupView::from_manifest(&meta, path);
                 tokio::task::spawn_blocking(move || drop(ctx));
                 Result::Ok(view)
             }
@@ -2374,14 +2443,112 @@ pub mod v1x {
         }
     }
 
+    #[derive(Default, Deserialize, Clone, Copy, Serialize, Debug, PartialEq, Eq)]
+    #[serde(rename_all = "snake_case", try_from = "String")]
+    enum PackMode {
+        #[default]
+        Backup,
+        OnlineSnapshot,
+    }
+
+    impl std::convert::TryFrom<String> for PackMode {
+        type Error = String;
+
+        fn try_from(mode: String) -> std::result::Result<Self, Self::Error> {
+            match mode.as_str() {
+                "backup" => Ok(Self::Backup),
+                "online_snapshot" => Ok(Self::OnlineSnapshot),
+                _ => Err(format!("unknown pack mode: {mode}")),
+            }
+        }
+    }
+
     #[derive(Deserialize, Clone, Serialize, Debug, PartialEq, Eq)]
     pub struct CreatePackBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
+        #[serde(default)]
         backup_name: String,
+        #[serde(default)]
+        pack_mode: PackMode,
+        #[serde(default)]
         keyspace: String,
+        /// An array in JSON bodies and saved tasks, or a JSON-encoded array in
+        /// HTTP queries.
+        #[serde(default, deserialize_with = "deserialize_pack_keyspaces")]
+        keyspaces: Vec<String>,
         #[serde(flatten)]
         s3_override: S3Override,
+    }
+
+    fn deserialize_pack_keyspaces<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<String>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Names {
+            Text(String),
+            List(Vec<String>),
+        }
+        match Names::deserialize(deserializer)? {
+            Names::Text(names) => serde_json::from_str(&names).map_err(|err| {
+                serde::de::Error::custom(format!("keyspaces must be a JSON array of names: {err}"))
+            }),
+            Names::List(names) => Ok(names),
+        }
+    }
+
+    impl CreatePackBackupRequest {
+        fn keyspace_names(&self) -> &[String] {
+            if self.keyspaces.is_empty() {
+                std::slice::from_ref(&self.keyspace)
+            } else {
+                &self.keyspaces
+            }
+        }
+
+        fn validate(&self) -> Result<()> {
+            match self.pack_mode {
+                PackMode::Backup if self.backup_name.is_empty() => {
+                    return Err(Error::CheckError(
+                        "backup_name is required for backup packing".to_owned(),
+                    ));
+                }
+                PackMode::Backup if !self.keyspaces.is_empty() => {
+                    return Err(Error::CheckError(
+                        "backup packing accepts only keyspace".to_owned(),
+                    ));
+                }
+                PackMode::OnlineSnapshot
+                    if !self.backup_name.is_empty() || self.s3_override.enabled() =>
+                {
+                    return Err(Error::CheckError(
+                        "online_snapshot packing rejects backup_name and storage overrides"
+                            .to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+            if self.keyspace.is_empty() == self.keyspaces.is_empty() {
+                return Err(Error::CheckError(
+                    "specify exactly one of keyspace or keyspaces".to_owned(),
+                ));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (index, name) in self.keyspace_names().iter().enumerate() {
+                if name.is_empty() {
+                    return Err(Error::CheckError(format!(
+                        "keyspaces[{index}] must be nonempty, got {name:?}"
+                    )));
+                }
+                if !seen.insert(name) {
+                    return Err(Error::CheckError(format!(
+                        "duplicate keyspace name {name:?} at keyspaces[{index}]"
+                    )));
+                }
+            }
+            Ok(())
+        }
     }
 
     #[derive(Deserialize)]
@@ -2460,9 +2627,11 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
-    #[derive(Serialize, Debug, Deserialize)]
+    #[derive(Clone, Serialize, Debug, Deserialize)]
     pub struct PackedBackupView {
         pub cluster_id: u64,
+        #[serde(default)]
+        pub keyspace_id: u32,
         pub backup_ts: u64,
         pub safe_ts: u64,
         pub keyspace_name: String,
@@ -2470,6 +2639,81 @@ pub mod v1x {
         pub engine_size: u64,
         pub keyspace_size: u64,
         pub path: String,
+    }
+
+    impl PackedBackupView {
+        /// Summarizes a published manifest for task results and catalog
+        /// queries.
+        pub(super) fn from_manifest(meta: &PackedBackup, path: String) -> Self {
+            Self {
+                cluster_id: meta.cluster_id,
+                keyspace_id: meta.keyspace_id,
+                backup_ts: meta.backup_ts,
+                safe_ts: meta.safe_ts,
+                keyspace_name: meta.keyspace_name.clone(),
+                resolved_ts: meta.resolved_ts,
+                engine_size: meta.engine_size,
+                keyspace_size: meta.keyspace_size,
+                path,
+            }
+        }
+    }
+
+    /// An online-pack batch reports one independent outcome for every source.
+    #[derive(Debug, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum PackKeyspaceResult {
+        Succeeded {
+            keyspace_name: String,
+            backup: PackedBackupView,
+        },
+        Failed {
+            keyspace_name: String,
+            error: String,
+        },
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ListPackedBackupRequest {
+        #[serde(
+            deserialize_with = "serde_with::rust::string_empty_as_none::deserialize",
+            default
+        )]
+        keyspace_id: Option<u32>,
+        #[serde(default, deserialize_with = "deserialize_keyspace_ids")]
+        keyspace_ids: Vec<u32>,
+        #[serde(
+            with = "serde_with::rust::display_fromstr",
+            default = "default_packed_backup_ts"
+        )]
+        ts: u64,
+    }
+
+    fn default_packed_backup_ts() -> u64 {
+        TimeStamp::compose(
+            (Utc::now() - chrono::Duration::hours(24)).timestamp_millis() as u64,
+            0,
+        )
+        .into_inner()
+    }
+
+    fn deserialize_keyspace_ids<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<u32>, D::Error> {
+        let ids = String::deserialize(deserializer)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        ids.split(',')
+            .map(|id| id.trim().parse().map_err(serde::de::Error::custom))
+            .collect()
+    }
+
+    #[derive(Deserialize)]
+    struct LatestPackedBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        keyspace_id: u32,
     }
 
     #[derive(Deserialize)]
@@ -2499,7 +2743,7 @@ pub mod v1x {
         pub tolerated_err: usize,
     }
 
-    #[derive(Serialize, Debug, Clone, Deserialize, PartialEq, Eq)]
+    #[derive(Default, Serialize, Debug, Clone, Deserialize, PartialEq, Eq)]
     pub struct S3Override {
         #[serde(
             default,
@@ -2642,7 +2886,22 @@ pub mod v1x {
         }
 
         fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
-            info!("API V1X: about to start a new task."; "request" => ?request);
+            let id = request.id();
+            self.register_task(&request)?;
+            self.context.runtime.spawn(request.run(self.clone()));
+            self.context.get_task_for_api(id)
+        }
+
+        fn register_task(&self, request: &TaskRequest) -> Result<()> {
+            // Batch keyspace lists can be very large; do not dump them to logs.
+            if let TaskRequest::PackBackup(req) = request {
+                info!("API V1X: about to start a pack task.";
+                    "task_id" => req.id,
+                    "keyspace_count" => req.keyspace_names().len(),
+                    "backup_name" => &req.backup_name);
+            } else {
+                info!("API V1X: about to start a new task."; "request" => ?request);
+            }
             let task_id = request.id();
             let mut tasks = self.context.v1x_tasks.wl();
             if let Some(task) = tasks.get(&task_id) {
@@ -2663,10 +2922,7 @@ pub mod v1x {
                 state_trans: vec![],
             };
             tasks.insert(task_id, task);
-            drop(tasks);
-
-            self.context.runtime.spawn(request.run(self.clone()));
-            self.context.get_task_for_api(task_id)
+            Ok(())
         }
     }
 
@@ -2797,16 +3053,7 @@ pub mod v1x {
         let meta = env.get_packed_backup();
         let backup_size = estimate_packed_backup_size(meta);
         Ok(ExoticBackupInfo {
-            base: PackedBackupView {
-                cluster_id: meta.cluster_id,
-                backup_ts: meta.backup_ts,
-                safe_ts: meta.safe_ts,
-                keyspace_name: meta.get_keyspace_name().to_string(),
-                resolved_ts: meta.resolved_ts,
-                engine_size: meta.engine_size,
-                keyspace_size: meta.keyspace_size,
-                path: req.exotic.exotic_backup,
-            },
+            base: PackedBackupView::from_manifest(meta, req.exotic.exotic_backup),
             backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
             backup_size,
         })
@@ -2865,6 +3112,46 @@ pub mod v1x {
         let ob_start_time = tikv_util::time::Instant::now();
         info!("API V1X: about to handle a request."; "ctx" => ?ctx);
         let (res, tag) = match borrowed_path.as_slice() {
+            ["", "api", "v1", "x", "packed_backup_schedule"] => (
+                super::packed_backup_schedule::serve(ctx.br, ctx.raw_req).await,
+                "x_packed_backup_schedule",
+            ),
+            ["", "api", "v1", "x", "packed_backups"] => match method {
+                Method::GET => (
+                    handle_list_packed_backups(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_list_packed_backups",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            ["", "api", "v1", "x", "dfs_gc", "verify"] => match method {
+                Method::GET => (
+                    handle_verify_dfs_gc(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_verify_dfs_gc",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            ["", "api", "v1", "x", "packed_backups", "resolved_ts"] => match method {
+                Method::GET => (
+                    handle_online_pack_resolved_ts(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_online_pack_resolved_ts",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            ["", "api", "v1", "x", "packed_backups", "latest"] => match method {
+                Method::GET => (
+                    handle_latest_packed_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_latest_packed_backup",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
             [.., "task", "copy_backup", id] => match method {
                 Method::PUT => {
                     ctx.request_params.insert("id".to_string(), id.to_string());
@@ -3047,10 +3334,32 @@ pub mod v1x {
             .map_err(HttpError::from)
     }
 
-    async fn handle_create_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let req: CreatePackBackupRequest = ctx.query_params()?;
+    async fn read_pack_backup_body(body: &mut Body) -> HttpResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct PackBackupBody {
+            keyspaces: Vec<String>,
+        }
+
+        // This internal API receives only a small list of keyspace names from trusted
+        // callers, which send the body promptly. Under that contract, buffering it
+        // without a size limit or shutdown cancellation is not expected to cause OOM
+        // or delay graceful shutdown.
+        let data = hyper::body::to_bytes(body)
+            .await
+            .map_err(|err| Error::CheckError(format!("failed to read pack backup body: {err}")))?;
+        let request: PackBackupBody = serde_json::from_slice(&data)
+            .map_err(|err| Error::CheckError(format!("invalid pack backup JSON body: {err}")))?;
+        Ok(request.keyspaces)
+    }
+
+    async fn handle_create_pack(mut ctx: HttpRequestContext) -> HttpResult<Task> {
+        let mut req: CreatePackBackupRequest = ctx.query_params()?;
+        if req.keyspace.is_empty() && req.keyspaces.is_empty() {
+            req.keyspaces = read_pack_backup_body(ctx.raw_req.body_mut()).await?;
+        }
+        req.validate()?;
         ctx.br
-            .spawn_task(TaskRequest::PackBackup(req.clone()))
+            .spawn_task(TaskRequest::PackBackup(req))
             .map_err(HttpError::from)
     }
 
@@ -3209,6 +3518,77 @@ pub mod v1x {
             first_auto_backup_time,
             last_auto_backup_time,
         })
+    }
+
+    async fn handle_list_packed_backups(
+        ctx: HttpRequestContext,
+    ) -> HttpResult<ListPackedBackupResponse> {
+        let mut params: ListPackedBackupRequest = ctx.query_params()?;
+        if let Some(id) = params.keyspace_id {
+            params.keyspace_ids.push(id);
+        }
+        let br = ctx.br;
+        br.context
+            .runtime
+            .clone()
+            .spawn(async move {
+                super::packed_backups::list(&br, &params.keyspace_ids, params.ts).await
+            })
+            .await
+            .map_err(|err| Error::Other(box_err!("packed backup listing task failed: {}", err)))?
+            .map_err(HttpError::from)
+    }
+
+    /// Checks referenced DFS objects without repairing tags or deleting files.
+    async fn handle_verify_dfs_gc(ctx: HttpRequestContext) -> HttpResult<VerifyGcResponse> {
+        let br = ctx.br;
+        let guard = br.context.online_pack_gc_lock.clone().write_owned().await;
+        br.context
+            .runtime
+            .clone()
+            .spawn_blocking(move || {
+                let _guard = guard;
+                dfs_gc::verify_gc(br.context.pd_client.clone(), br.context.dfs.clone())
+                    .map_err(Error::from)
+            })
+            .await
+            .map_err(|err| Error::Other(box_err!("DFS GC verification task failed: {}", err)))?
+            .map_err(HttpError::from)
+    }
+
+    /// Returns a PD-derived exclusive upper bound for incremental backup
+    /// listing.
+    async fn handle_online_pack_resolved_ts(
+        ctx: HttpRequestContext,
+    ) -> HttpResult<OnlinePackResolvedTsResponse> {
+        let br = ctx.br;
+        br.context
+            .runtime
+            .clone()
+            .spawn(async move {
+                let ts = br
+                    .context
+                    .packed_backup
+                    .progress
+                    .resolved_ts(br.context.pd_client.as_ref())
+                    .await?;
+                Result::Ok(OnlinePackResolvedTsResponse { resolved_ts: ts })
+            })
+            .await
+            .map_err(|err| Error::Other(box_err!("online pack frontier task failed: {}", err)))?
+            .map_err(HttpError::from)
+    }
+
+    async fn handle_latest_packed_backup(ctx: HttpRequestContext) -> HttpResult<PackedBackupView> {
+        let params: LatestPackedBackupRequest = ctx.query_params()?;
+        let br = ctx.br;
+        br.context
+            .runtime
+            .clone()
+            .spawn(async move { super::packed_backups::latest(&br, params.keyspace_id).await })
+            .await
+            .map_err(|err| Error::Other(box_err!("latest packed backup task failed: {}", err)))?
+            .map_err(HttpError::from)
     }
 
     async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
@@ -3390,6 +3770,82 @@ pub mod v1x {
         })
     }
 
+    /// Executes a scheduled online pack without registering a manual API task.
+    pub(super) async fn run_scheduled_pack(
+        br: Arc<NativeBrManager>,
+        keyspaces: Vec<String>,
+    ) -> Result<Vec<PackKeyspaceResult>> {
+        run_online_pack(
+            br,
+            keyspaces,
+            OnlinePackTrigger::Scheduled,
+            Arc::new(NoopReporter),
+        )
+        .await
+    }
+
+    async fn run_online_pack(
+        br: Arc<NativeBrManager>,
+        keyspaces: Vec<String>,
+        trigger: OnlinePackTrigger,
+        reporter: Arc<dyn ReportPackBackupStepTrait>,
+    ) -> Result<Vec<PackKeyspaceResult>> {
+        let cfg = br.config.rl().clone();
+        let br_cx = &br.context;
+        let guard = br_cx.online_pack_gc_lock.clone().read_owned().await;
+        let config = cfg.to_restore_config();
+        let pcfg = PackConfig {
+            dfs: cfg.dfs,
+            security: cfg.security,
+            data_dir: Some(br_cx.data_dir.clone()),
+            online_pack_trigger: trigger,
+            ..Default::default()
+        };
+        let pd_client = br_cx.pd_client.clone();
+        let master_key = br_cx.master_key.clone();
+        let progress = br_cx
+            .packed_backup
+            .progress
+            .begin(pd_client.as_ref())
+            .await?;
+        let context = br_cx.clone();
+        spawn_blocking(move || {
+            let _progress = progress;
+            let _guard = guard;
+            let results = pack_backups_from_online_snapshot_with_cfg(
+                reporter,
+                pcfg,
+                &keyspaces,
+                config,
+                pd_client,
+                Some(master_key),
+                |backup| {
+                    PackedBackupView::from_manifest(&backup.packed_content, backup.copyable_path)
+                },
+            )
+            .map_err(Error::from)?;
+            let results = results
+                .into_iter()
+                .map(|result| match result.result {
+                    Ok(backup) => PackKeyspaceResult::Succeeded {
+                        keyspace_name: result.keyspace_name,
+                        backup,
+                    },
+                    Err(error) => PackKeyspaceResult::Failed {
+                        keyspace_name: result.keyspace_name,
+                        error: error.to_string(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            // Publish before releasing the frontier, even if the async caller
+            // has been cancelled while this blocking operation was running.
+            context.packed_backup.record_results(&results);
+            Ok(results)
+        })
+        .await
+        .map_err(|err| Error::Other(box_err!("online pack task failed: {}", err)))?
+    }
+
     async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
         flush_all_wal(&cx.br.context.pd_client).await?;
         Ok(FlushResult::default())
@@ -3465,6 +3921,25 @@ pub mod v1x {
                 prefix: Some("target-prefix".to_owned()),
                 use_endpoint: Some("https://account2.blob.core.windows.net".to_owned()),
             }
+        }
+
+        #[test]
+        fn test_dfs_gc_verification_rejects_mutating_methods() {
+            let (br, _dir) = super::super::tests::new_test_br_manager("1h");
+            let br = Arc::new(br);
+            br.context.runtime.block_on(async {
+                for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+                    let request = Request::builder()
+                        .method(method)
+                        .uri("/api/v1/x/dfs_gc/verify")
+                        .body(Body::empty())
+                        .unwrap();
+                    assert_eq!(
+                        serve(br.clone(), request).await.unwrap().status(),
+                        StatusCode::METHOD_NOT_ALLOWED
+                    );
+                }
+            });
         }
 
         #[tokio::test]
@@ -3773,6 +4248,121 @@ pub mod v1x {
             assert_eq!(cfg.azure.exotic_endpoint, "");
         }
 
+        #[tokio::test]
+        async fn test_pack_body_reads_only_keyspaces() {
+            let keyspaces = (0..3000).map(|id| format!("ks{id}")).collect::<Vec<_>>();
+            let data = serde_json::to_vec(&json!({
+                "keyspaces": keyspaces,
+                "pack_mode": "backup",
+                "id": "43",
+            }))
+            .unwrap();
+            assert_eq!(
+                read_pack_backup_body(&mut Body::from(data)).await.unwrap(),
+                keyspaces
+            );
+        }
+
+        #[tokio::test]
+        async fn test_pack_body_rejects_invalid_keyspaces() {
+            for data in ["{", "{}", r#"{"keyspaces":"[\"ks1\"]"}"#] {
+                let err = read_pack_backup_body(&mut Body::from(data))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0.status(), StatusCode::BAD_REQUEST, "{data}");
+            }
+        }
+
+        #[test]
+        fn test_pack_request_validation_and_serialization() {
+            let online: CreatePackBackupRequest =
+                parse_query("id=1&pack_mode=online_snapshot&keyspaces=%5B%22ks1%22,%22ks2%22%5D")
+                    .unwrap();
+            online.validate().unwrap();
+            assert_eq!(online.keyspace_names(), ["ks1", "ks2"]);
+            assert_eq!(
+                serde_json::from_slice::<CreatePackBackupRequest>(
+                    &serde_json::to_vec(&online).unwrap()
+                )
+                .unwrap(),
+                online
+            );
+            for query in [
+                "id=1&keyspace=ks1",
+                "id=1&backup_name=b.meta&keyspaces=%5B%22ks1%22,%22ks2%22%5D",
+                "id=1&pack_mode=online_snapshot&keyspace=ks1&backup_name=b.meta",
+                "id=1&pack_mode=online_snapshot&keyspace=ks1&use_prefix=other",
+                "id=1&pack_mode=online_snapshot&keyspace=ks1&use_bucket=other",
+                "id=1&pack_mode=online_snapshot&keyspace=ks1&use_endpoint=http://other",
+                "id=1&pack_mode=online_snapshot&keyspace=ks1&keyspaces=%5B%22ks2%22%5D",
+                "id=1&pack_mode=online_snapshot&keyspaces=%5B%22ks1%22,%22ks1%22%5D",
+                "id=1&pack_mode=online_snapshot&keyspaces=%5B%22%22%5D",
+            ] {
+                parse_query::<CreatePackBackupRequest>(query)
+                    .unwrap()
+                    .validate()
+                    .expect_err(query);
+            }
+            parse_query::<CreatePackBackupRequest>("id=1&pack_mode=unknown&keyspace=ks1")
+                .expect_err("unknown pack mode");
+            let backup: CreatePackBackupRequest =
+                parse_query("id=1&backup_name=b.meta&keyspace=ks1").unwrap();
+            backup.validate().unwrap();
+            assert_eq!(backup.keyspace_names(), ["ks1"]);
+        }
+
+        #[tokio::test]
+        async fn test_online_pack_client_uses_query_mode_and_body_keyspaces() {
+            use std::convert::Infallible;
+
+            use hyper::{
+                Server,
+                service::{make_service_fn, service_fn},
+            };
+
+            use crate::native_br::test_utils::NativeBrSvcClient;
+
+            let service = make_service_fn(|_| async {
+                Ok::<_, Infallible>(service_fn(|mut request: Request<Body>| async move {
+                    assert_eq!(request.method(), Method::PUT);
+                    assert_eq!(request.uri().path(), "/api/v1/x/task/pack_backup/42");
+                    let mut parsed: CreatePackBackupRequest = parse_query(&format!(
+                        "id=42&{}",
+                        request.uri().query().unwrap_or_default()
+                    ))
+                    .unwrap();
+                    parsed.keyspaces = read_pack_backup_body(request.body_mut()).await.unwrap();
+                    parsed.validate().unwrap();
+                    assert_eq!(parsed.pack_mode, PackMode::OnlineSnapshot);
+                    assert_eq!(parsed.keyspaces, ["ks1", "ks2"]);
+                    let task = Task {
+                        id: 42,
+                        request: TaskRequest::PackBackup(parsed),
+                        create_time: Utc::now(),
+                        state: TaskState::Pending,
+                        state_trans: Vec::new(),
+                    };
+                    Ok::<_, Infallible>(Response::new(Body::from(
+                        serde_json::to_vec(&task).unwrap(),
+                    )))
+                }))
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(Server::from_tcp(listener).unwrap().serve(service));
+            let mut client = NativeBrSvcClient::new(
+                1,
+                vec![address.to_string()],
+                Arc::new(security::SecurityManager::default()),
+            )
+            .unwrap();
+            client.set_timeout(Duration::from_secs(1), Duration::from_secs(1));
+            let result = client.online_pack_backup(42, &["ks1", "ks2"]).await;
+            server.abort();
+            assert_eq!(result.unwrap().id, 42);
+        }
+
         #[test]
         fn test_apply_as_local_override_full_azure_pack_scenario() {
             let mut cfg = DFSConfig::default();
@@ -3962,6 +4552,55 @@ pub mod test_utils {
             ))
         }
 
+        /// Lists published online packs with backup_ts >= ts. Queries older
+        /// than 72 hours read DFS; an empty keyspace list selects all
+        /// keyspaces.
+        pub async fn list_packed_backups(
+            &self,
+            keyspace_ids: &[u32],
+            ts: u64,
+        ) -> HttpResult<super::v1x::ListPackedBackupResponse> {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("ts", &ts.to_string());
+            if !keyspace_ids.is_empty() {
+                let ids = keyspace_ids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                query.append_pair("keyspace_ids", &ids);
+            }
+            self.inner
+                .get(format!("api/v1/x/packed_backups?{}", query.finish()))
+                .await
+        }
+
+        /// Gets the newest published online packed backup for one keyspace.
+        pub async fn latest_packed_backup(
+            &self,
+            keyspace_id: u32,
+        ) -> HttpResult<super::v1x::PackedBackupView> {
+            self.inner
+                .get(format!(
+                    "api/v1/x/packed_backups/latest?keyspace_id={keyspace_id}"
+                ))
+                .await
+        }
+
+        /// Gets the exclusive upper bound for incrementally consuming this
+        /// worker's manual and scheduled online packs.
+        pub async fn online_pack_resolved_ts(
+            &self,
+        ) -> HttpResult<super::v1x::OnlinePackResolvedTsResponse> {
+            self.inner.get("api/v1/x/packed_backups/resolved_ts").await
+        }
+
+        /// Checks live-cluster and online packed-backup references for DFS
+        /// deletion markers.
+        pub async fn verify_dfs_gc(&self) -> HttpResult<super::v1x::VerifyGcResponse> {
+            self.inner.get("api/v1/x/dfs_gc/verify").await
+        }
+
         pub async fn restore_keyspace_to_backup(
             &self,
             restore_id: u64,
@@ -3991,6 +4630,25 @@ pub mod test_utils {
                 },
             )
             .await
+        }
+
+        /// Starts an online packed backup for live keyspaces at one timestamp.
+        pub async fn online_pack_backup(
+            &self,
+            id: u64,
+            keyspaces: &[&str],
+        ) -> HttpResult<super::v1x::Task> {
+            let body = serde_json::json!({
+                "keyspaces": keyspaces,
+            });
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/pack_backup/{id}?pack_mode=online_snapshot"),
+                        &body,
+                    )
+                    .await
+            ))
         }
 
         pub async fn pack_backup_with_override(
@@ -4526,6 +5184,23 @@ mod tests {
     }
 
     #[test]
+    fn test_reload_applies_restore_limit_while_preserving_scheduler_flag() {
+        let (manager, _dir) = new_test_br_manager("1h");
+        let mut config = manager.config.rl().native_br.clone();
+        let limit = ReadableSize::mb(8);
+        config.packed_backup_schedule_enabled = true;
+        config.restore_rate_limit.enable = true;
+        config.restore_rate_limit.max_throughput = limit;
+
+        manager.update_native_br_config(config);
+
+        let running = manager.config.rl();
+        assert!(!running.native_br.packed_backup_schedule_enabled);
+        assert_eq!(running.native_br.restore_rate_limit.max_throughput, limit);
+        assert_eq!(manager.context.global_limiter.speed_limit(), limit.0 as f64);
+    }
+
+    #[test]
     fn test_native_br_manager_stores_master_key_in_context() {
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -4552,7 +5227,9 @@ mod tests {
         assert_eq!(manager.context.master_key.export(), master_key.export());
     }
 
-    fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
+    pub(super) fn new_test_br_manager(
+        restore_task_ttl: &str,
+    ) -> (NativeBrManager, tempfile::TempDir) {
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -4587,7 +5264,11 @@ mod tests {
 
     struct MockPdClient {}
 
-    impl PdClient for MockPdClient {}
+    impl PdClient for MockPdClient {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(42)
+        }
+    }
 
     impl GetSecurityManager for MockPdClient {}
 }

@@ -10,10 +10,8 @@ pub(super) mod txn;
 use std::{error, io};
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
-use kvengine::WRITE_CF;
 use kvproto::kvrpcpb::{self, Assertion, IsolationLevel};
 use thiserror::Error;
-use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
 pub use txn_types::{
     Key, Lock, LockOrSharedLocks, LockType, Mutation, SHORT_VALUE_MAX_LEN, SharedLocks, TimeStamp,
     Value, Write, WriteRef, WriteType,
@@ -484,36 +482,16 @@ impl ErrorCodeExt for Error {
     }
 }
 
-/// Generates `DefaultNotFound` error or panic directly based on config.
-#[inline(never)]
-pub fn default_not_found_error(key: Vec<u8>, hint: &str) -> Error {
-    CRITICAL_ERROR
-        .with_label_values(&["default value not found"])
-        .inc();
-    if panic_when_unexpected_key_or_data() {
-        set_panic_mark();
-        panic!(
-            "default value not found for key {:?} when {}",
-            &log_wrappers::Value::key(&key),
-            hint,
-        );
-    } else {
-        error!(
-            "default value not found";
-            "key" => &log_wrappers::Value::key(&key),
-            "hint" => hint,
-        );
-        Error::from(ErrorInner::DefaultNotFound { key })
-    }
-}
-
 pub mod tests {
-    use engine_traits::CF_WRITE;
+    pub mod fixture;
+    #[cfg(test)]
+    mod snapshot_reader;
+
     use kvproto::kvrpcpb::Context;
     use txn_types::Key;
 
     use super::*;
-    use crate::storage::kv::{Engine, ScanMode, SnapContext, Snapshot, WriteData};
+    use crate::storage::kv::{Engine, SnapContext, WriteData};
 
     pub fn write<E: Engine>(engine: &E, ctx: &Context, data: impl Into<WriteData>) {
         let data = data.into();
@@ -583,11 +561,7 @@ pub mod tests {
 
     /// Checks if there is a lock which blocks reading the key at the given ts.
     /// Returns the blocking lock as the `Err` variant.
-    fn check_lock(
-        reader: &mut SnapshotReader<impl Snapshot>,
-        key: &Key,
-        ts: TimeStamp,
-    ) -> Result<()> {
+    fn check_lock(reader: &mut SnapshotReader, key: &Key, ts: TimeStamp) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
             if let Err(e) = txn_types::check_lock_for_read(
                 lock.into(),
@@ -657,7 +631,7 @@ pub mod tests {
         start_ts: impl Into<TimeStamp>,
     ) -> Lock {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(key))
             .unwrap()
@@ -676,7 +650,7 @@ pub mod tests {
         ttl: u64,
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(key))
             .unwrap()
@@ -697,7 +671,7 @@ pub mod tests {
         is_pessimistic: bool,
     ) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         let lock = reader
             .load_lock(&Key::from_raw(key))
             .unwrap()
@@ -716,10 +690,11 @@ pub mod tests {
 
     pub fn must_unlocked<E: Engine>(engine: &mut E, key: &[u8]) {
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
+        let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot, true);
         assert!(reader.load_lock(&Key::from_raw(key)).unwrap().is_none());
     }
 
+    /// Checks the exact transaction record through the production reader.
     pub fn must_written<E: Engine>(
         engine: &mut E,
         key: &[u8],
@@ -727,79 +702,49 @@ pub mod tests {
         commit_ts: impl Into<TimeStamp>,
         tp: WriteType,
     ) -> Write {
+        let start_ts = start_ts.into();
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let v = if let Some(snap) = snapshot.get_kvengine_snap() {
-            let item = snap.core.get(WRITE_CF, key, commit_ts.into().into_inner());
-            item.get_value().to_vec()
-        } else {
-            let k = Key::from_raw(key).append_ts(commit_ts.into());
-            snapshot.get_cf(CF_WRITE, &k).unwrap().unwrap()
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let record = reader.get_txn_commit_record(&Key::from_raw(key)).unwrap();
+        let TxnCommitRecord::SingleRecord {
+            commit_ts: actual_ts,
+            write,
+        } = record
+        else {
+            panic!("expected a transaction record, got {:?}", record);
         };
-
-        let write = WriteRef::parse(&v).unwrap();
-        assert_eq!(write.start_ts, start_ts.into());
+        assert_eq!(actual_ts, commit_ts.into());
+        assert_eq!(write.start_ts, start_ts);
         assert_eq!(write.write_type, tp);
-        write.to_owned()
+        write
     }
 
-    pub fn must_have_write<E: Engine>(
-        engine: &mut E,
-        key: &[u8],
-        commit_ts: impl Into<TimeStamp>,
-    ) -> Write {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        if let Some(snap) = snapshot.get_kvengine_snap() {
-            let item = snap.core.get(WRITE_CF, key, commit_ts.into().into_inner());
-            let meta = kvengine::UserMeta::from_slice(item.user_meta());
-            let (_ts, write) = parse_write(&meta, item.get_value());
-            write
-        } else {
-            let k = Key::from_raw(key).append_ts(commit_ts.into());
-            let v = snapshot.get_cf(CF_WRITE, &k).unwrap().unwrap();
-            let write = WriteRef::parse(&v).unwrap();
-            write.to_owned()
-        }
-    }
-
+    /// Checks that WRITE_CF has no data version at this exact commit timestamp.
     #[track_caller]
     pub fn must_not_have_write<E: Engine>(
         engine: &mut E,
         key: &[u8],
         commit_ts: impl Into<TimeStamp>,
     ) {
+        let ts = commit_ts.into();
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        if let Some(snap) = snapshot.get_kvengine_snap() {
-            let ts = commit_ts.into().into_inner();
-            let item: kvengine::read::Item<'_> = snap.core.get(WRITE_CF, key, ts);
-            // kvengine's get return the value whose commit_ts <= target ts.
-            if !item.get_value().is_empty() {
-                let meta = kvengine::UserMeta::from_slice(item.user_meta());
-                assert!(
-                    meta.commit_ts < ts,
-                    "commit ts: {}, item ts: {}, value: {:?}",
-                    ts,
-                    meta.commit_ts,
-                    item.get_value()
-                );
-            }
-        } else {
-            let k = Key::from_raw(key).append_ts(commit_ts.into());
-            let v = snapshot.get_cf(CF_WRITE, &k).unwrap();
-            assert!(v.is_none());
+        let mut reader = SnapshotReader::new(ts, snapshot, true);
+        let key = Key::from_raw(key);
+        if let Some((actual_ts, _)) = reader.seek_write(&key, ts).unwrap() {
+            assert!(actual_ts < ts);
         }
     }
 
+    /// Checks that WRITE_CF has no data version at or before the timestamp.
     pub fn must_seek_write_none<E: Engine>(engine: &mut E, key: &[u8], ts: impl Into<TimeStamp>) {
+        let ts = ts.into();
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
-        assert!(
-            reader
-                .seek_write(&Key::from_raw(key), ts.into())
-                .unwrap()
-                .is_none()
-        );
+        let mut reader = SnapshotReader::new(ts, snapshot, true);
+        let key = Key::from_raw(key);
+        assert!(reader.seek_write(&key, ts).unwrap().is_none());
     }
 
+    /// Checks the newest committed data version at or before the timestamp.
     pub fn must_seek_write<E: Engine>(
         engine: &mut E,
         key: &[u8],
@@ -808,12 +753,11 @@ pub mod tests {
         commit_ts: impl Into<TimeStamp>,
         write_type: WriteType,
     ) {
+        let ts = ts.into();
         let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
-        let (t, write) = reader
-            .seek_write(&Key::from_raw(key), ts.into())
-            .unwrap()
-            .unwrap();
+        let mut reader = SnapshotReader::new(ts, snapshot, true);
+        let key = Key::from_raw(key);
+        let (t, write) = reader.seek_write(&key, ts).unwrap().unwrap();
         assert_eq!(t, commit_ts.into());
         assert_eq!(write.start_ts, start_ts.into());
         assert_eq!(write.write_type, write_type);
@@ -834,16 +778,6 @@ pub mod tests {
             .unwrap();
         assert_ne!(write_type, WriteType::Rollback);
         assert_eq!(ts, commit_ts.into());
-    }
-
-    pub fn must_get_txn_source<E: Engine>(engine: &mut E, key: &[u8], ts: u64, txn_source: u64) {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = SnapshotReader::new(TimeStamp::from(ts), snapshot, true);
-        let write = reader
-            .get_write(&Key::from_raw(key), TimeStamp::from(ts))
-            .unwrap()
-            .unwrap();
-        assert_eq!(write.txn_source, txn_source);
     }
 
     pub fn must_get_commit_ts_none<E: Engine>(
@@ -894,67 +828,5 @@ pub mod tests {
             .unwrap()
             .info();
         assert_eq!(ret, None);
-    }
-
-    pub fn must_get_rollback_protected<E: Engine>(
-        engine: &mut E,
-        key: &[u8],
-        start_ts: impl Into<TimeStamp>,
-        protected: bool,
-    ) {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
-
-        let start_ts = start_ts.into();
-        let (ts, write) = reader
-            .seek_write(&Key::from_raw(key), start_ts)
-            .unwrap()
-            .unwrap();
-        assert_eq!(ts, start_ts);
-        assert_eq!(write.write_type, WriteType::Rollback);
-        assert_eq!(write.as_ref().is_protected(), protected);
-    }
-
-    pub fn must_get_overlapped_rollback<E: Engine, T: Into<TimeStamp>>(
-        engine: &mut E,
-        key: &[u8],
-        start_ts: T,
-        overlapped_start_ts: T,
-        overlapped_write_type: WriteType,
-        gc_fence: Option<T>,
-    ) {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, None, true);
-
-        let start_ts = start_ts.into();
-        let overlapped_start_ts = overlapped_start_ts.into();
-        let (ts, write) = reader
-            .seek_write(&Key::from_raw(key), start_ts)
-            .unwrap()
-            .unwrap();
-        assert_eq!(ts, start_ts);
-        assert!(write.has_overlapped_rollback);
-        assert_eq!(write.start_ts, overlapped_start_ts);
-        assert_eq!(write.write_type, overlapped_write_type);
-        assert_eq!(write.gc_fence, gc_fence.map(|x| x.into()));
-    }
-
-    pub fn must_scan_keys<E: Engine>(
-        engine: &mut E,
-        start: Option<&[u8]>,
-        limit: usize,
-        keys: Vec<&[u8]>,
-        next_start: Option<&[u8]>,
-    ) {
-        let expect = (
-            keys.into_iter().map(Key::from_raw).collect(),
-            next_start.map(|x| Key::from_raw(x).append_ts(TimeStamp::zero())),
-        );
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = MvccReader::new(snapshot, Some(ScanMode::Mixed), false);
-        assert_eq!(
-            reader.scan_keys(start.map(Key::from_raw), limit).unwrap(),
-            expect
-        );
     }
 }

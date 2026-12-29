@@ -64,10 +64,35 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         kvengine.set_block_cache_capacity(capacity.as_memory_size())?;
         Ok(())
     }
+
+    /// Returns an error if `dispatch` can not apply `change`. The values that
+    /// `dispatch` parses are checked by `TikvConfig::validate` beforehand.
+    fn check_change(&self, change: &ConfigChange) -> CfgResult<()> {
+        let resizes_block_cache = matches!(
+            change.get("block_cache"),
+            Some(ConfigValue::Module(block_cache)) if block_cache.contains_key("capacity")
+        );
+        let has_block_cache = || {
+            self.engine
+                .lock()
+                .unwrap()
+                .get_kvengine()
+                .and_then(|engine| engine.block_cache_capacity())
+                .is_some()
+        };
+        if resizes_block_cache && !has_block_cache() {
+            return Err(
+                "storage.block-cache.capacity can not be changed online without a block cache"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        self.check_change(&change)?;
         let committed = change
             .remove("committed_locks_allowed_origins")
             .map(String::from);
@@ -83,8 +108,18 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
             }
-        } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
-            // TODO: support OnlineConfig for kvengine's flow_control
+        }
+        if let Some(ConfigValue::Module(mut flow_control)) = change.remove("flow_control") {
+            let mode = flow_control.remove("tenant_aware_mode").map(String::from);
+            let burst = flow_control
+                .remove("tenant_aware_burst_window")
+                .map(ReadableDuration::from);
+            if mode.is_some() || burst.is_some() {
+                self.scheduler
+                    .lock()
+                    .unwrap()
+                    .update_tenant_store_limiter_config(mode.as_deref(), burst.map(|v| v.0))?;
+            }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {
@@ -170,6 +205,14 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
 
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +226,52 @@ mod tests {
             lock_manager::MockLockManager,
         },
     };
+
+    #[test]
+    fn test_online_async_resolve_lock_batch_interval() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime,
+                false,
+            )),
+        );
+
+        let scheduler = storage.get_scheduler();
+        let key = "storage.scheduler-async-resolve-lock-batch-interval";
+        for (value, micros) in [("1ms", 1000), ("0ms", 0), ("200us", 200)] {
+            controller.update_config(key, value).unwrap();
+            assert_eq!(
+                scheduler.get_async_resolve_lock_batch_interval(),
+                std::time::Duration::from_micros(micros)
+            );
+        }
+
+        // Reload the persisted interval after a runtime-only change.
+        controller
+            .update_without_persistence(std::collections::HashMap::from([(
+                key.to_owned(),
+                "0ms".to_owned(),
+            )]))
+            .unwrap();
+        controller.update_from_toml_file().unwrap();
+        assert_eq!(
+            scheduler.get_async_resolve_lock_batch_interval(),
+            std::time::Duration::from_micros(200)
+        );
+    }
 
     #[test]
     fn test_online_lock_hint_policies_validate_and_replace_together() {

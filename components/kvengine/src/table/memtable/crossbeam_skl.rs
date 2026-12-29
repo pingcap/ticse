@@ -371,13 +371,6 @@ impl SkipList {
         }
     }
 
-    /// Checks for a physical key, including tombstones, in `[start, end)`.
-    pub fn has_key_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
-        self.data
-            .lower_bound(Included(start.deref()))
-            .is_some_and(|entry| entry.key().as_ref() < end.deref())
-    }
-
     /// Creates a forward iterator for flushing this permanently sealed map.
     ///
     /// Unlike the concurrent iterator, this path borrows the immutable version
@@ -401,12 +394,12 @@ impl SkipList {
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
-        iter.rewind();
+        iter.rewind().expect("in-memory skiplist navigation");
         if iter.valid() && iter.key() < start {
             return true;
         }
         let mut reverse = self.new_iterator(true);
-        reverse.rewind();
+        reverse.rewind().expect("in-memory skiplist navigation");
         reverse.valid() && reverse.key() >= end
     }
 }
@@ -482,7 +475,9 @@ impl SkipListCore {
                     || snap
                         .map(|snap| {
                             !snap.is_cf_sync(cf)
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                || snap
+                                    .contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                    .expect("determine tombstone retention during committed apply")
                         })
                         .unwrap_or_default()
                 {
@@ -675,40 +670,43 @@ impl SkIterator {
 }
 
 impl Iterator for SkIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> crate::table::Result<()> {
         if self.reversed {
             self.next_backward()
         } else {
             self.next_forward()
         }
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> crate::table::Result<bool> {
         if let Some(older) = self
             .current_value_node()
             .and_then(|value| value.older.clone())
         {
             self.older_value_node = Some(older);
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         if self.reversed {
             self.seek_to_last()
         } else {
             self.seek_to_first()
         }
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         if self.reversed {
             self.seek_for_prev(key.deref())
         } else {
             self.seek_for_next(key.deref())
         }
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -795,24 +793,27 @@ impl<'a> FlushIterator<'a> {
 unsafe impl Send for FlushIterator<'_> {}
 
 impl Iterator for FlushIterator<'_> {
-    fn next(&mut self) {
+    fn next(&mut self) -> crate::table::Result<()> {
         self.next_entry();
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> crate::table::Result<bool> {
         let Some(older) = self.current_node().and_then(|node| node.older.as_deref()) else {
-            return false;
+            return Ok(false);
         };
         self.current = older;
-        true
+        Ok(true)
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         self.load_entry(self.list.data.front());
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         self.load_entry(self.list.data.lower_bound(Included(key.deref())));
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -884,25 +885,25 @@ mod tests {
         put(&list, b"d", 1, b"d1");
 
         let mut iter = list.new_iterator(false);
-        iter.rewind();
+        iter.rewind().unwrap();
         assert_eq!(iter.key().deref(), b"a");
-        iter.seek(InnerKey::from_inner_buf(b"b"));
+        iter.seek(InnerKey::from_inner_buf(b"b")).unwrap();
         assert_eq!(iter.key().deref(), b"b");
         assert_eq!(iter.value().get_value(), b"b2");
-        assert!(iter.next_version());
+        assert!(iter.next_version().unwrap());
         assert_eq!(iter.value().get_value(), b"b1");
-        assert!(!iter.next_version());
-        iter.seek(InnerKey::from_inner_buf(b"c"));
+        assert!(!iter.next_version().unwrap());
+        iter.seek(InnerKey::from_inner_buf(b"c")).unwrap();
         assert_eq!(iter.key().deref(), b"d");
-        iter.next();
+        iter.next().unwrap();
         assert!(!iter.valid());
 
         let mut reverse = list.new_iterator(true);
-        reverse.rewind();
+        reverse.rewind().unwrap();
         assert_eq!(reverse.key().deref(), b"d");
-        reverse.seek(InnerKey::from_inner_buf(b"c"));
+        reverse.seek(InnerKey::from_inner_buf(b"c")).unwrap();
         assert_eq!(reverse.key().deref(), b"b");
-        reverse.next();
+        reverse.next().unwrap();
         assert_eq!(reverse.key().deref(), b"a");
     }
 
@@ -915,13 +916,13 @@ mod tests {
         let owners = Arc::strong_count(&list.core);
 
         for iter in [&mut forward, &mut reverse] {
-            iter.rewind();
+            iter.rewind().unwrap();
             assert!(iter.valid());
             assert_eq!(Arc::strong_count(&list.core), owners);
             for key in [b"".as_slice(), b"a", b"b", b"c"] {
-                iter.seek(InnerKey::from_inner_buf(key));
+                iter.seek(InnerKey::from_inner_buf(key)).unwrap();
                 assert_eq!(Arc::strong_count(&list.core), owners);
-                iter.next();
+                iter.next().unwrap();
                 assert_eq!(Arc::strong_count(&list.core), owners);
             }
         }
@@ -935,17 +936,17 @@ mod tests {
                 put(&list, b"b", 1, b"value-1");
                 put(&list, b"b", 2, b"value-2");
                 let mut iter = list.new_iterator(reversed);
-                iter.seek(InnerKey::from_inner_buf(b"b"));
+                iter.seek(InnerKey::from_inner_buf(b"b")).unwrap();
                 iter
             };
 
             std::thread::spawn(move || {
                 assert_eq!(iter.value().get_value(), b"value-2");
-                assert!(iter.next_version());
+                assert!(iter.next_version().unwrap());
                 assert_eq!(iter.value().get_value(), b"value-1");
-                iter.next();
+                iter.next().unwrap();
                 assert!(!iter.valid());
-                iter.seek(InnerKey::from_inner_buf(b"b"));
+                iter.seek(InnerKey::from_inner_buf(b"b")).unwrap();
                 assert!(iter.valid());
                 assert_eq!(iter.key().deref(), b"b");
                 assert_eq!(iter.value().get_value(), b"value-2");
@@ -957,7 +958,7 @@ mod tests {
 
     fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, bool, Vec<u8>)> {
         let mut entries = Vec::new();
-        iterator.rewind();
+        iterator.rewind().unwrap();
         while iterator.valid() {
             let value = iterator.value();
             entries.push((
@@ -966,7 +967,7 @@ mod tests {
                 value.is_deleted(),
                 value.get_value().to_vec(),
             ));
-            iterator.next_all_version();
+            iterator.next_all_version().unwrap();
         }
         entries
     }
@@ -1003,17 +1004,17 @@ mod tests {
         let mut flush = list.new_flush_iterator();
         assert_eq!(collect_entries(&mut regular), collect_entries(&mut flush));
 
-        flush.seek(InnerKey::from_inner_buf(b"b"));
+        flush.seek(InnerKey::from_inner_buf(b"b")).unwrap();
         assert_eq!(flush.key().deref(), b"b");
         assert_eq!(flush.value().get_value(), b"b2");
-        assert!(flush.next_version());
+        assert!(flush.next_version().unwrap());
         let older_value = flush.value();
         assert_eq!(older_value.get_value(), b"b1");
-        flush.next();
+        flush.next().unwrap();
         assert_eq!(flush.key().deref(), b"d");
         assert_eq!(flush.value().get_value(), b"d1");
         assert_eq!(older_value.get_value(), b"b1");
-        flush.rewind();
+        flush.rewind().unwrap();
         assert_eq!(flush.key().deref(), b"a");
     }
 
@@ -1030,18 +1031,18 @@ mod tests {
         let older_refs = Arc::strong_count(&older);
 
         let mut regular = list.new_iterator(false);
-        regular.rewind();
+        regular.rewind().unwrap();
         assert_eq!(Arc::strong_count(&head), head_refs + 1);
-        assert!(regular.next_version());
+        assert!(regular.next_version().unwrap());
         assert_eq!(Arc::strong_count(&older), older_refs + 1);
         drop(regular);
         assert_eq!(Arc::strong_count(&head), head_refs);
         assert_eq!(Arc::strong_count(&older), older_refs);
 
         let mut flush = list.new_flush_iterator();
-        flush.rewind();
+        flush.rewind().unwrap();
         assert_eq!(Arc::strong_count(&head), head_refs);
-        assert!(flush.next_version());
+        assert!(flush.next_version().unwrap());
         assert_eq!(Arc::strong_count(&older), older_refs);
     }
 
@@ -1065,15 +1066,15 @@ mod tests {
         put(&list, b"b", 1, b"b1");
         list.seal();
         let mut iterator = list.new_flush_iterator();
-        iterator.rewind();
+        iterator.rewind().unwrap();
         assert_eq!(iterator.key().deref(), b"a");
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
                     assert_eq!(iterator.value().get_value(), b"a2");
-                    assert!(iterator.next_version());
+                    assert!(iterator.next_version().unwrap());
                     assert_eq!(iterator.value().get_value(), b"a1");
-                    iterator.next();
+                    iterator.next().unwrap();
                     assert_eq!(iterator.key().deref(), b"b");
                     assert_eq!(iterator.value().get_value(), b"b1");
                 })
@@ -1098,7 +1099,7 @@ mod tests {
         put(&list, b"c", 1, b"c1");
 
         let mut iterator = list.new_iterator(reversed);
-        iterator.seek(InnerKey::from_inner_buf(b"b"));
+        iterator.seek(InnerKey::from_inner_buf(b"b")).unwrap();
         let positioned = Arc::new(Barrier::new(2));
         let replaced = Arc::new(Barrier::new(2));
         let reader = std::thread::spawn({
@@ -1112,7 +1113,7 @@ mod tests {
 
                 assert_eq!(iterator.key().deref(), b"b");
                 assert_eq!(iterator.value().get_value(), b"b1");
-                iterator.next();
+                iterator.next().unwrap();
                 let expected = if reversed { b"a" } else { b"c" };
                 assert_eq!(iterator.key().deref(), expected);
             }
@@ -1144,7 +1145,7 @@ mod tests {
                 put(&list, key, 1, key);
             }
             let mut iterator = list.new_iterator(reversed);
-            iterator.seek(InnerKey::from_inner_buf(current));
+            iterator.seek(InnerKey::from_inner_buf(current)).unwrap();
 
             let mut delete = WriteBatch::new();
             for key in removed {
@@ -1153,7 +1154,7 @@ mod tests {
             list.put_batch(&mut delete, None, 0);
 
             assert_eq!(iterator.key().deref(), current);
-            iterator.next();
+            iterator.next().unwrap();
             assert_eq!(iterator.key().deref(), expected);
         }
     }
@@ -1165,7 +1166,7 @@ mod tests {
         put(&list, b"key", 1, b"value");
         let value = list.get(b"key", 1);
         let mut iter = list.new_iterator(false);
-        iter.seek(InnerKey::from_inner_buf(b"key"));
+        iter.seek(InnerKey::from_inner_buf(b"key")).unwrap();
         let memory_usage_before_delete = list.memory_usage();
 
         let mut batch = WriteBatch::new();
@@ -1181,7 +1182,7 @@ mod tests {
         assert_eq!(value.get_value(), b"value");
         assert_eq!(iter.key().deref(), b"key");
         assert_eq!(iter.value().get_value(), b"value");
-        iter.next();
+        iter.next().unwrap();
         assert_eq!(iter.key().deref(), b"next");
     }
 
@@ -1357,13 +1358,13 @@ mod tests {
                         }
                     } else {
                         let mut iterator = list.new_iterator(reader_index % 2 == 0);
-                        iterator.seek(InnerKey::from_inner_buf(&key));
+                        iterator.seek(InnerKey::from_inner_buf(&key)).unwrap();
                         for _ in 0..2 {
                             if !iterator.valid() {
                                 break;
                             }
                             assert_value_matches(iterator.key().deref(), &iterator.value());
-                            iterator.next();
+                            iterator.next().unwrap();
                         }
                     }
                     iteration += 1;

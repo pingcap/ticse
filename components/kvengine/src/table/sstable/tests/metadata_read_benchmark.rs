@@ -176,9 +176,9 @@ fn build_tables(rows: &[(Vec<u8>, Vec<u8>)], case: Case, format: BlockFormat, co
             EncryptionState::Disabled,
         )
         .unwrap();
-        result.blocks += table.load_index(true).num_blocks();
+        result.blocks += table.try_load_index(true).unwrap().num_blocks();
         if case.versions_per_sst > 1 {
-            result.blocks += table.load_old_index(true).num_blocks();
+            result.blocks += table.try_load_old_index(true).unwrap().num_blocks();
         }
         result.tables.push(table);
     }
@@ -225,14 +225,14 @@ fn scan_once(
     let mut digest = Digest::default();
     let mut stats = IterStats::default();
     let mut row_index = 0;
-    iter.rewind();
+    iter.rewind().unwrap();
     while iter.valid() {
         if validate {
             assert_eq!(iter.key(), InnerKey::from_inner_buf(&rows[row_index].0));
         }
         // Use the pre-existing API: its implementation owns visibility and
         // version-navigation accounting on both revisions under comparison.
-        if iter.seek_to_version(case.read_ts, &mut stats) {
+        if iter.seek_to_version(case.read_ts, &mut stats).unwrap() {
             let value = iter.value();
             if validate {
                 let expected_version = case.read_ts.min((case.ssts * case.versions_per_sst) as u64);
@@ -249,7 +249,7 @@ fn scan_once(
             }
         }
         row_index += 1;
-        iter.next_with_stats(&mut stats);
+        iter.next_with_stats(&mut stats).unwrap();
     }
     if validate {
         let expected_rows = if case.read_ts == 0 {
@@ -273,7 +273,9 @@ fn point_once(
     for &(index, key_hash) in probes {
         owner.clear();
         let key = &rows[index].0;
-        table.get(InnerKey::from_inner_buf(key), 1, key_hash, &mut owner, 1);
+        table
+            .get(InnerKey::from_inner_buf(key), 1, key_hash, &mut owner, 1)
+            .unwrap();
         if validate {
             assert_eq!(owner, rows[index].1);
         }
