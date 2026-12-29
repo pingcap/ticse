@@ -29,14 +29,9 @@ struct Condition {
 
 impl Condition {
     fn new(expr: RpnExpression, hint: ExpressionWorkloadHint) -> Self {
-        // Budget row-level function calls for the first chunk only. Subsequent
-        // chunks use measured time, even for long chains of cheap comparisons.
-        const INITIAL_CALL_BUDGET: usize = 32 * 1024;
-        let chunk_size = if hint.has_heavy_function {
-            1
-        } else {
-            (INITIAL_CALL_BUDGET / hint.function_count.max(1)).clamp(1, 32)
-        };
+        // A single LIKE or REGEXP can be expensive. For other predicates,
+        // amortize RPN evaluation overhead across the initial 32 rows.
+        let chunk_size = if hint.has_heavy_function { 1 } else { 32 };
         Self { expr, chunk_size }
     }
 
@@ -282,23 +277,19 @@ mod tests {
     use crate::util::mock_executor::MockExecutor;
 
     #[test]
-    fn test_initial_chunk_size_uses_function_count_and_heavy_functions() {
-        for (function_count, has_heavy_function, expected) in [
-            (0, false, 32),
-            (1, false, 32),
-            (1999, false, 16), // 1000 comparisons joined by 999 ORs.
-            (40_000, false, 1),
-            (1, true, 1),
-        ] {
-            let expr = RpnExpressionBuilder::new_for_test()
-                .push_constant_for_test(1i64)
-                .build_for_test();
-            let hint = ExpressionWorkloadHint {
-                function_count,
-                has_heavy_function,
-            };
-            assert_eq!(Condition::new(expr, hint).chunk_size, expected, "{hint:?}");
+    fn test_long_or_of_comparisons_starts_with_32_rows() {
+        // Build a balanced OR of 1,024 comparisons.
+        let mut predicate = compare_int(ScalarFuncSig::EqInt, 1);
+        for _ in 0..10 {
+            predicate = or(predicate.clone(), predicate);
         }
+        let exec = BatchSelectionExecutor::new(
+            Arc::default(),
+            make_src_executor_using_fixture_1(),
+            vec![predicate],
+        )
+        .unwrap();
+        assert_eq!(exec.conditions[0].chunk_size, 32);
     }
 
     #[test]
@@ -308,6 +299,7 @@ mod tests {
             .build_for_test();
         let mut condition = Condition::new(expr, ExpressionWorkloadHint::default());
         for (size, rows, micros, expected) in [
+            (1, 1, 200, 4),    // A one-row start can grow after the first sample.
             (32, 32, 400, 80), // Proportional growth.
             (32, 32, 0, 128),  // At most 4x, even below clock resolution.
             (512, 512, 100, BATCH_MAX_SIZE),
