@@ -2,6 +2,8 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(debug_closure_helpers)]
+// Combined backup and persistence metrics exceed the default macro recursion depth.
+#![recursion_limit = "256"]
 
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;

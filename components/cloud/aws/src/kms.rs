@@ -282,8 +282,9 @@ mod tests {
             encryption_context: BTreeMap::new(),
         };
 
+        // KMS can add fields to responses without updating the client model.
         let resp = format!(
-            "{{\"KeyId\": \"test_key_id\", \"Plaintext\": \"{}\", \"CiphertextBlob\": \"{}\" }}",
+            r#"{{"KeyId":"test_key_id","FutureField":{{"nested":[1,null]}},"Plaintext":"{}","CiphertextBlob":"{}"}}"#,
             base64::encode(key_contents.clone()),
             base64::encode(magic_contents)
         );
