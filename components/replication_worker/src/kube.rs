@@ -43,6 +43,19 @@ const ENV_REP_CDC_GC_TTL: &str = "REP_CDC_GC_TTL";
 pub(crate) const PD_PORT: i32 = 2379;
 pub(crate) const CDC_PORT: i32 = 8300;
 
+/// Build a direct Kubernetes client for the worker scaler and replication
+/// worker.
+pub fn new_kube_client(mut config: kube::Config) -> kube::Result<kube::Client> {
+    // Preserve kube 0.87's idle read limit. Let the workers handle failures
+    // instead of blocking a control loop on a server-supplied Retry-After.
+    config.read_timeout = Some(Duration::from_secs(295));
+    config.default_retry = false;
+    // Workers have always connected directly. Kubeconfig inference also picks
+    // up HTTPS_PROXY, which the client rejects without proxy support.
+    config.proxy_url = None;
+    kube::Client::try_from(config)
+}
+
 pub(crate) struct KeyspaceKubeService {
     keyspace_id: u32,
     kube_api: Arc<KubeApi>,
@@ -147,7 +160,10 @@ impl KubeApi {
         cdc_sts_template_name: String,
         namespace: String,
     ) -> Result<Self> {
-        let client = kube::Client::try_default().await?;
+        let config = kube::Config::infer()
+            .await
+            .map_err(kube::Error::InferConfig)?;
+        let client = new_kube_client(config)?;
         let sts_api = Api::namespaced(client.clone(), &namespace);
         let svc_api = Api::namespaced(client.clone(), &namespace);
         let pvc_api = Api::namespaced(client.clone(), &namespace);
@@ -173,7 +189,7 @@ impl KubeApi {
         pd_sts.metadata.resource_version = None;
         let spec = pd_sts.spec.as_mut().unwrap();
         spec.replicas = Some(1);
-        spec.service_name = pd_sts_name.clone();
+        spec.service_name = Some(pd_sts_name.clone());
         spec.selector.match_labels = Some(Self::create_label_name(&pd_sts_name));
         let metadata = spec.template.metadata.as_mut().unwrap();
         Self::patch_labels(metadata, &pd_sts_name);
@@ -224,7 +240,7 @@ impl KubeApi {
         cdc_sts.metadata.resource_version = None;
         let spec = cdc_sts.spec.as_mut().unwrap();
         spec.replicas = Some(1);
-        spec.service_name = cdc_sts_name.clone();
+        spec.service_name = Some(cdc_sts_name.clone());
         spec.selector.match_labels = Some(Self::create_label_name(&cdc_sts_name));
         let metadata = spec.template.metadata.as_mut().unwrap();
         Self::patch_labels(metadata, &cdc_sts_name);

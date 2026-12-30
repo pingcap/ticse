@@ -36,16 +36,14 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
 };
-use kube::{
-    Client as KubeClient,
-    api::{
-        Api, AttachParams, AttachedProcess, ListParams, Patch, PatchParams, PostParams, ResourceExt,
-    },
+use kube::api::{
+    Api, AttachParams, AttachedProcess, ListParams, Patch, PatchParams, PostParams, ResourceExt,
 };
 use load_data::{
     checkpoint::{CANCELLED_TASK_EXPIRE_SEC, FINISHED_TASK_EXPIRE_SEC, IDLE_TASK_EXPIRE_SEC},
     task::LoadTaskStates,
 };
+use replication_worker::new_kube_client;
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
@@ -311,8 +309,8 @@ impl WorkerPod {
                 if let Some(ready_condition) = conditions.iter().find(|c| c.type_ == "Ready") {
                     if ready_condition.status == "True" {
                         if let Some(t) = &ready_condition.last_transition_time {
-                            self.started_at = t.0.timestamp();
-                            self.updated_at = t.0.timestamp();
+                            self.started_at = t.0.as_second();
+                            self.updated_at = self.started_at;
                             self.svc_name = new_worker_svc_name(task_id);
                         }
                     }
@@ -469,7 +467,10 @@ impl WorkerScaler {
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
     ) -> kube::Result<Self> {
-        let kube_client = KubeClient::try_default().await?;
+        let kube_config = kube::Config::infer()
+            .await
+            .map_err(kube::Error::InferConfig)?;
+        let kube_client = new_kube_client(kube_config)?;
         let pvc_api: Api<PersistentVolumeClaim> =
             Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_api: Api<StatefulSet> = Api::namespaced(kube_client.clone(), &cfg.namespace);
@@ -967,11 +968,8 @@ impl WorkerScaler {
             pvcs.push(pvc_template.clone());
             volume_mounts.push(VolumeMount {
                 mount_path: format!("{}/{}/worker-{}", root_path, task_id, worker_id),
-                mount_propagation: None,
                 name,
-                read_only: None,
-                sub_path: None,
-                sub_path_expr: None,
+                ..Default::default()
             })
         }
 
@@ -1862,12 +1860,21 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use k8s_openapi::{
         api::core::v1::{Pod, PodCondition},
         apimachinery::pkg::apis::meta::v1::Time,
     };
     use load_data::task::LoadTaskStates;
     use rand::prelude::*;
+    use replication_worker::new_kube_client;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::{self, timeout},
+    };
 
     use crate::worker_scaler::{
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
@@ -2011,6 +2018,57 @@ mod tests {
         server.abort();
     }
 
+    async fn pending_pod_get() -> (TcpStream, JoinHandle<kube::Result<Pod>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = kube::Config::new(format!("http://{}", addr).parse().unwrap());
+        // Simulate a kubeconfig that picked up HTTPS_PROXY. The API must be
+        // reachable directly without changing the test process environment.
+        config.proxy_url = Some("http://127.0.0.1:0".parse().unwrap());
+        let client = new_kube_client(config).unwrap();
+        let pods = kube::Api::<Pod>::namespaced(client, "tidb-serverless");
+        let get = tokio::spawn(async move { pods.get("worker").await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut method = [0; 4];
+        socket.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"GET ");
+        (socket, get)
+    }
+
+    #[tokio::test]
+    async fn test_kube_client_times_out_on_stalled_response() {
+        let start = time::Instant::now();
+        let (_socket, get) = timeout(Duration::from_secs(5), pending_pod_get())
+            .await
+            .unwrap();
+        // Start virtual time only after the request reached the socket.
+        time::pause();
+        let err = timeout(Duration::from_secs(300), get)
+            .await
+            .expect("stalled Kubernetes request did not time out")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, kube::Error::Service(_)));
+        assert!(start.elapsed() >= Duration::from_secs(295));
+    }
+
+    #[tokio::test]
+    async fn test_kube_client_returns_503_without_waiting_for_retry_after() {
+        let (mut socket, get) = timeout(Duration::from_secs(5), pending_pod_get())
+            .await
+            .unwrap();
+        socket
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let err = timeout(Duration::from_secs(5), get)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, kube::Error::Api(status) if status.code == 503));
+    }
+
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
     }
@@ -2024,10 +2082,11 @@ mod tests {
         pod.status = Some(Default::default());
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
-        let now = chrono::Utc::now();
-        let now_ts = now.timestamp();
+        // Kubernetes sends RFC 3339 times. Cleanup deadlines use Unix seconds.
+        let ready_at: Time = serde_json::from_str(r#""2023-11-14T22:13:20.500Z""#).unwrap();
+        let now_ts = 1_700_000_000;
         status.conditions = Some(vec![PodCondition {
-            last_transition_time: Some(Time(now)),
+            last_transition_time: Some(ready_at),
             message: Some("pod has been ready".to_string()),
             reason: Some("PodReady".to_string()),
             status: "True".to_string(),

@@ -594,11 +594,11 @@ itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
 ], default-features = true }
-k8s-openapi = { version = "0.20.0", features = [
-    "v1_26",
+k8s-openapi = { version = "0.28.0", features = [
+    "v1_32",
 ], default-features = true }
 keyed_priority_queue = { version = "0.4", default-features = true }
-kube = { version = "0.87.2", features = [
+kube = { version = "4.2.1", features = [
     "client",
     "derive",
     "openssl-tls",

@@ -1196,7 +1196,8 @@ Design rationale.
 - Allows blocking or heavy operations without gRPC impact.
 
 ### TLS and security
-The status server accepts either plain or TLS connections.
+The status server accepts HTTP/1.1 over plain TCP or TLS. Keep the Hyper protocol
+setting and the shared TLS acceptor's ALPN list in sync.
 It uses the PD security manager to build the acceptor.
 
 Certificate gating.
