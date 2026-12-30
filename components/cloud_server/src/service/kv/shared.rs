@@ -60,9 +60,12 @@ use tikv::{
         txn::{SchedulerPool, sched_pool::TaskSpawner},
     },
 };
+#[cfg(feature = "goruntime-trial")]
+use tikv_util::task_timer::set_thread_timers;
 use tikv_util::{
     poll_watch::{Work, watch, watch_timers},
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+    task_timer::timeout,
     thread_group::{self, GroupProperties},
     time::Instant,
 };
@@ -646,13 +649,12 @@ impl Worker {
     fn start(&self, anywhere: bool, task: impl Future<Output = ()> + Send + 'static) {
         #[cfg(feature = "goruntime-trial")]
         if self.go {
-            let handle = self.handle.clone();
             let store = self.store.clone();
             let mut task = Box::pin(task);
             let task = std::future::poll_fn(move |cx| {
-                let _guard = handle.enter();
-                // The pool's threads belong to no store.
+                // The pool's threads belong to no store and to no Tokio runtime.
                 thread_group::change_properties(&store);
+                set_thread_timers(|due| Box::pin(proc::WorkerSleep::until(due)));
                 task.as_mut().poll(cx)
             });
             if anywhere {
@@ -681,6 +683,16 @@ impl Worker {
                 _ = stop.changed() => {},
                 () = task => {},
             }
+        };
+        // The HTTP/2 library sets Tokio timers for its keepalive.
+        #[cfg(feature = "goruntime-trial")]
+        let task = {
+            let context = self.go.then(|| self.handle.clone());
+            let mut task = Box::pin(task);
+            std::future::poll_fn(move |cx| {
+                let _context = context.as_ref().map(Handle::enter);
+                task.as_mut().poll(cx)
+            })
         };
         self.start(false, watch(work, tikv_util::init_task_local(task)));
     }
@@ -740,7 +752,7 @@ async fn admit<
     let Some(tls) = tls else {
         return serve(stream, Arc::new(reads)).await;
     };
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
+    match timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await {
         Ok(Ok((stream, allowed))) => {
             reads.refused = allowed.err();
             serve(stream, Arc::new(reads)).await
@@ -1115,6 +1127,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(feature = "goruntime-trial")]
+    #[test]
+    fn test_only_connections_have_a_tokio_context() {
+        use tikv_util::{poll_watch::in_request_task, task_timer::sleep_until};
+
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let (_cancel, stop) = watch::channel(false);
+        let worker = Worker {
+            go: true,
+            store: None,
+            handle: rt.handle().clone(),
+            stop,
+        };
+        let look = |done: std::sync::mpsc::Sender<_>| async move {
+            // Nothing drives the Tokio runtime, so a Tokio timer would never fire.
+            sleep_until(std::time::Instant::now() + WATCH_INTERVAL).await;
+            done.send((in_request_task(), Handle::try_current().is_ok()))
+                .unwrap();
+        };
+        let limit = std::time::Duration::from_secs(10);
+        let (done, result) = std::sync::mpsc::channel();
+        for work in [Work::Command, Work::RaftLoop] {
+            worker.spawner(work)(Box::pin(look(done.clone())));
+            assert_eq!(result.recv_timeout(limit).unwrap(), (true, false));
+        }
+        worker.start_connection(Work::Network, look(done));
+        assert_eq!(result.recv_timeout(limit).unwrap(), (true, true));
+    }
 
     #[test]
     fn test_busy_workers_look_for_messages() {

@@ -211,7 +211,6 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
     // ============================================================
     // Query helpers
     // ============================================================
-    let runtime = dfs.get_runtime().handle().clone();
     let scored_query = make_scored_query(&PlainFtsQueryInfo {
         query: "alpha".to_string(),
         top_k: 10,
@@ -236,7 +235,6 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
         let snap = shard.new_snap_access();
         let mut reader = snap
             .new_fts_reader(
-                &runtime,
                 table_id,
                 scored_query.info(),
                 scored_schema.clone(),
@@ -274,7 +272,6 @@ fn test_fts_indexed_and_unindexed_mvcc_end_to_end_scored_and_unscored() {
         let snap = shard.new_snap_access();
         let mut reader = snap
             .new_fts_reader(
-                &runtime,
                 table_id,
                 noscore_query.info(),
                 noscore_schema.clone(),

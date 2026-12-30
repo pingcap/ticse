@@ -31,6 +31,7 @@ use hyper::{
     rt::Executor,
 };
 use kvproto::{raft_serverpb::Done, tikvpb::BatchRaftMessage};
+use tikv_util::task_timer::timeout;
 use tokio::sync::{oneshot, watch};
 use tonic::client::Grpc;
 
@@ -127,7 +128,7 @@ impl Link {
 
     async fn stream(self, batches: impl Stream<Item = BatchRaftMessage> + Send + 'static) -> End {
         let connect = self.dialer.connect(&self.addr);
-        let requests = match tokio::time::timeout(self.connect_timeout, connect).await {
+        let requests = match timeout(self.connect_timeout, connect).await {
             Ok(Ok(requests)) => requests,
             failed => return End::Unreachable(format!("{:?}", failed.map(|r| r.err()))),
         };

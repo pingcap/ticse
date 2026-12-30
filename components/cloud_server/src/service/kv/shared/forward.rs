@@ -41,7 +41,7 @@ use prometheus::{IntCounter, IntCounterVec, register_int_counter_vec};
 use tikv::server::{
     Config, FORWARD_METADATA_KEY, KEYSPACE_ID_METADATA_KEY, metrics::GRPC_PROXY_MSG_COUNTER_VEC,
 };
-use tikv_util::rpc_peer::CLIENT_PEER_METADATA_KEY;
+use tikv_util::{rpc_peer::CLIENT_PEER_METADATA_KEY, task_timer::timeout};
 use tonic::{Status, body::BoxBody};
 
 use super::dial::Dialer;
@@ -318,7 +318,7 @@ impl Forwarder {
             });
             Ok::<_, io::Error>(link)
         };
-        let reply = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        let reply = timeout(CONNECT_TIMEOUT, connect)
             .await??
             .as_mut()
             .unwrap()

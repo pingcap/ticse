@@ -1302,15 +1302,7 @@ fn test_fts_schema_drop_untracks_and_cleans_files() {
     let output_schema = snap
         .new_schema_from_columns(table_id, &schema_without_fts.columns)
         .unwrap();
-    let error = match snap.new_fts_reader(
-        engine.fs.get_runtime().handle(),
-        table_id,
-        query.info(),
-        output_schema,
-        800,
-        None,
-        None,
-    ) {
+    let error = match snap.new_fts_reader(table_id, query.info(), output_schema, 800, None, None) {
         Ok(_) => panic!("FTS reader was created for a dropped index"),
         Err(error) => error,
     };
@@ -2369,15 +2361,7 @@ fn test_fts_reader_rejects_disabled_columnar_reads() {
         ..Default::default()
     });
     let snap = SnapAccess::new(&shard).unwrap();
-    let error = match snap.new_fts_reader(
-        engine.fs.get_runtime().handle(),
-        table_id,
-        query.info(),
-        schema,
-        20,
-        None,
-        None,
-    ) {
+    let error = match snap.new_fts_reader(table_id, query.info(), schema, 20, None, None) {
         Ok(_) => panic!("FTS reader was created with columnar reads disabled"),
         Err(error) => error,
     };
@@ -2487,7 +2471,7 @@ fn test_fts_reader_matches_unindexed_exact_source_omitted_from_projection() {
     // The coordinator validates and retains only the request-level info. It
     // does not resolve a physical query before constructing a table reader.
     CloudColumnarReaders::new(
-        runtime.clone(),
+        runtime,
         snap.clone(),
         vec![TableCtx {
             table_id,
@@ -2502,18 +2486,11 @@ fn test_fts_reader_matches_unindexed_exact_source_omitted_from_projection() {
         0,
     )
     .unwrap();
-    let error = match snap.new_fts_reader(
-        &runtime,
-        table_id,
-        &query_info,
-        output_schema.clone(),
-        20,
-        None,
-        None,
-    ) {
-        Ok(_) => panic!("match expression unexpectedly resolved without tracked layout"),
-        Err(error) => error,
-    };
+    let error =
+        match snap.new_fts_reader(table_id, &query_info, output_schema.clone(), 20, None, None) {
+            Ok(_) => panic!("match expression unexpectedly resolved without tracked layout"),
+            Err(error) => error,
+        };
     assert!(
         error
             .to_string()
@@ -2536,15 +2513,7 @@ fn test_fts_reader_matches_unindexed_exact_source_omitted_from_projection() {
 
     let snap = SnapAccess::new(&shard).unwrap();
     let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            &query_info,
-            output_schema.clone(),
-            20,
-            None,
-            None,
-        )
+        .new_fts_reader(table_id, &query_info, output_schema.clone(), 20, None, None)
         .unwrap();
     let output = block_on(async {
         reader.set_unbounded_handle_range().await.unwrap();
@@ -2618,17 +2587,8 @@ fn test_fts_reader_matches_unindexed_rows_with_legacy_body_layout() {
         .fts_index(index_def)
         .schema();
     let snap = SnapAccess::new(&shard).unwrap();
-    let runtime = engine.fs.get_runtime().handle().clone();
     let mut reader = snap
-        .new_fts_reader(
-            &runtime,
-            table_id,
-            &query_info,
-            output_schema.clone(),
-            20,
-            None,
-            None,
-        )
+        .new_fts_reader(table_id, &query_info, output_schema.clone(), 20, None, None)
         .unwrap();
     let output = block_on(async {
         reader.set_unbounded_handle_range().await.unwrap();
@@ -3066,15 +3026,7 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
     let score_from_independent_reader = |table_id| {
         let schema = output_schema(table_id);
         let mut reader = snap
-            .new_fts_reader(
-                &runtime_handle,
-                table_id,
-                &query_info,
-                schema,
-                60,
-                None,
-                None,
-            )
+            .new_fts_reader(table_id, &query_info, schema, 60, None, None)
             .unwrap();
         let output = block_on(async {
             reader.set_unbounded_handle_range().await.unwrap();
@@ -3205,7 +3157,6 @@ fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard).unwrap();
-    let runtime = engine.fs.get_runtime().handle().clone();
 
     // Keep an older version in an "old" memtable so tombstones are preserved and
     // can shadow it later.
@@ -3271,7 +3222,6 @@ fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
     let read_scored = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
-                &runtime,
                 table_id,
                 scored_query.info(),
                 scored_schema.clone(),
@@ -3352,7 +3302,6 @@ fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
     let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
-                &runtime,
                 table_id,
                 noscore_query.info(),
                 noscore_schema.clone(),
@@ -3583,7 +3532,6 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
     };
     let snap =
         SnapAccess::new_with_fts_caches(&shard, fts_delta_cache.clone(), prepared_cache.clone());
-    let runtime = engine.fs.get_runtime().handle().clone();
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
     // `CfTable::put_batch` needs a snapshot to decide whether to keep a tombstone
@@ -3646,7 +3594,6 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
     let read_scored = |snapshot: &SnapAccess, read_ts: u64| -> Block {
         let mut reader = snapshot
             .new_fts_reader(
-                &runtime,
                 table_id,
                 scored_query.info(),
                 scored_schema.clone(),
@@ -3774,7 +3721,6 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
         missing.set_query_text("nonexistenttoken".to_string());
         let mut missing_reader = reconstructed
             .new_fts_reader(
-                &runtime,
                 table_id,
                 &missing,
                 scored_schema.clone(),
@@ -3815,7 +3761,6 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
     let read_noscore = |read_ts: u64| -> crate::table::columnar::Block {
         let mut reader = snap
             .new_fts_reader(
-                &runtime,
                 table_id,
                 noscore_query.info(),
                 noscore_schema.clone(),
@@ -4102,18 +4047,9 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback(
     };
     let snap =
         SnapAccess::new_with_fts_caches(&shard, FtsDeltaCache::disabled(), prepared_cache.clone());
-    let runtime = engine.fs.get_runtime().handle().clone();
     let read = |snapshot: &SnapAccess| {
         let mut reader = snapshot
-            .new_fts_reader(
-                &runtime,
-                table_id,
-                &info,
-                output_schema.clone(),
-                70,
-                None,
-                None,
-            )
+            .new_fts_reader(table_id, &info, output_schema.clone(), 70, None, None)
             .unwrap();
         let mut output = block_on(async {
             reader.set_unbounded_handle_range().await.unwrap();

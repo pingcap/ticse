@@ -2816,7 +2816,6 @@ impl SnapAccessCore {
     /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
-        _runtime: &Handle,
         table_id: i64,
         query_info: &tipb::FtsQueryInfo,
         output_schema: Schema,
@@ -4877,7 +4876,6 @@ impl CloudColumnarReader {
                 .map(Bytes::copy_from_slice);
 
             snap_access.new_fts_reader(
-                &runtime,
                 table_id,
                 query_info.as_ref(),
                 schema,

@@ -16,7 +16,7 @@ use std::{
 
 use crossbeam::channel::{RecvTimeoutError, TryRecvError};
 use fail::fail_point;
-use futures::channel::oneshot;
+use futures::{FutureExt, channel::oneshot, future::BoxFuture, ready};
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use raftstore::store::{
@@ -34,6 +34,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
+    task_timer::sleep_until,
     time::{Instant, InstantExt, duration_to_sec, monotonic_raw_now_millis},
     warn,
     yatp_pool::FuturePool,
@@ -360,6 +361,10 @@ impl LoopLoad {
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(10);
 
+fn next_tick() -> BoxFuture<'static, ()> {
+    sleep_until(StdInstant::now() + RECEIVE_TIMEOUT).boxed()
+}
+
 /// What a turn of the loop waited for.
 type FirstMsg = std::result::Result<(u64, Box<PeerMsg>), RecvTimeoutError>;
 
@@ -503,10 +508,9 @@ impl RaftWorker {
     /// The same loop as a task that waits without holding its thread. Ends
     /// when it no longer belongs on these threads or the store must stop.
     async fn run_lodged(&mut self, turn: &mut Turn, on: &Arc<StoreTaskSpawner>) {
-        let mut ticks = tokio::time::interval(RECEIVE_TIMEOUT);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = next_tick();
         while self.router.lodging.raft_stays(on) && self.begin_turn() {
-            let first = std::future::poll_fn(|cx| self.poll_receive(&mut ticks, on, cx)).await;
+            let first = std::future::poll_fn(|cx| self.poll_receive(&mut tick, on, cx)).await;
             let start = StdInstant::now();
             if self.receive_msgs(&mut turn.inboxes, first).is_err() {
                 return;
@@ -533,7 +537,7 @@ impl RaftWorker {
 
     fn poll_receive(
         &mut self,
-        ticks: &mut tokio::time::Interval,
+        tick: &mut BoxFuture<'static, ()>,
         on: &Arc<StoreTaskSpawner>,
         cx: &mut Context<'_>,
     ) -> Poll<FirstMsg> {
@@ -552,7 +556,9 @@ impl RaftWorker {
         if !self.router.lodging.raft_stays(on) {
             return Poll::Ready(Err(RecvTimeoutError::Timeout));
         }
-        ticks.poll_tick(cx).map(|_| Err(RecvTimeoutError::Timeout))
+        ready!(tick.as_mut().poll(cx));
+        *tick = next_tick();
+        Poll::Ready(Err(RecvTimeoutError::Timeout))
     }
 
     fn start_aux_workers(&mut self) {
@@ -2339,7 +2345,6 @@ fn rebuild_cold_deadline_heap_if_needed(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use futures::future::BoxFuture;
     use kvproto::metapb;
     use tempfile::TempDir;
 

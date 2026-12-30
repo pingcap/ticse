@@ -45,7 +45,7 @@ use std::{
 };
 
 use collections::HashMap;
-use futures::{compat::Future01CompatExt, future::BoxFuture, task::AtomicWaker};
+use futures::{future::BoxFuture, task::AtomicWaker};
 use parking_lot::Mutex;
 use pin_project::{pin_project, pinned_drop};
 use yatp::queue::multilevel::{self, LEVEL_NUM, TaskLevelManager};
@@ -55,7 +55,7 @@ use super::{
     QueuedSlice, SliceDispatch, TaskMetadata, YatpDispatchContext, YatpKeyspaceFairQueue,
     install_fair_cpu_permit, maybe_fair_cpu_guard,
 };
-use crate::timer::GLOBAL_TIMER_HANDLE;
+use crate::task_timer::sleep_until;
 
 /// After this time a poll is asked to give up the thread, whatever the settings
 /// of its pool say. It does so at its next check. Until then, every other task
@@ -223,7 +223,7 @@ impl Turns {
         }
         let turns = self.clone();
         (self.spawn)(Box::pin(async move {
-            let _ = GLOBAL_TIMER_HANDLE.delay(at).compat().await;
+            sleep_until(at).await;
             turns.timer.store(false, Ordering::SeqCst);
             turns.hand_out(None);
         }));

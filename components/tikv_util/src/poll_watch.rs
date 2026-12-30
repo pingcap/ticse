@@ -33,6 +33,7 @@ use prometheus::{
 use crate::{
     shared_cpu::note_poll,
     sys::thread::{GRPC_SERVER_THREAD, UNIFIED_READ_POOL_THREAD},
+    task_timer::sleep_until,
 };
 
 /// The kinds of work that share threads.
@@ -127,8 +128,8 @@ const TIMER_INTERVAL: Duration = Duration::from_millis(100);
 /// Measures how late the threads that run this task notice a timer.
 pub async fn watch_timers() {
     loop {
-        let due = tokio::time::Instant::now() + TIMER_INTERVAL;
-        tokio::time::sleep_until(due).await;
+        let due = Instant::now() + TIMER_INTERVAL;
+        sleep_until(due).await;
         TIMER_DELAY.observe(due.elapsed().as_secs_f64());
     }
 }
@@ -147,6 +148,13 @@ struct Current {
 thread_local! {
     static CURRENT: Cell<Option<Current>> = const { Cell::new(None) };
     static POLLS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a task of a request runs on this thread, on whatever runtime. Ask
+/// this and not `tokio::runtime::Handle::try_current`: the shared workers need
+/// not be Tokio's.
+pub fn in_request_task() -> bool {
+    CURRENT.get().is_some()
 }
 
 /// Measures a part of the poll that runs on this thread.

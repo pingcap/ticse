@@ -6,8 +6,8 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 use api_version::KvFormat;
 use paste::paste;
 use tikv_util::{
-    cooperative_checkpoint, cooperative_safe_points_active, time::Instant,
-    yatp_pool::YatpDispatchContext,
+    cooperative_checkpoint, cooperative_safe_points_active, poll_watch::in_request_task,
+    time::Instant, yatp_pool::YatpDispatchContext,
 };
 use yatp::task::future::reschedule;
 
@@ -137,7 +137,7 @@ impl RescheduleChecker {
         self.prev_key_count += 1;
         if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS)) && self.slice_exhausted()
         {
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if in_request_task() || tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::yield_now().await;
             } else {
                 reschedule().await;
