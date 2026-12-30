@@ -17,7 +17,6 @@
 #[cfg(test)]
 pub(crate) mod requests;
 
-#[cfg(test)]
-pub(crate) mod worker;
+pub mod worker;
 
 pub mod history;
