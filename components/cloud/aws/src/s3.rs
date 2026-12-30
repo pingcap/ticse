@@ -754,6 +754,10 @@ mod tests {
 
     use super::*;
 
+    // Upload failpoints are process-wide. Only the test injecting them needs
+    // exclusive access, so ordinary uploads can still run in parallel.
+    static UPLOAD_FAILPOINTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
     #[test]
     fn test_s3_get_content_md5() {
         // base64 encode md5sum "helloworld"
@@ -812,6 +816,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_s3_storage_multi_part() {
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let magic_contents = "567890";
 
         let bucket_name = StringNonEmpty::required("mybucket".to_string()).unwrap();
@@ -987,8 +992,17 @@ mod tests {
         assert!(ret.unwrap() == 4);
         assert!(!buf.is_empty());
 
-        // inject put error
+        let _guard = UPLOAD_FAILPOINTS.write().await;
         let s3_put_obj_err_fp = "s3_put_obj_err";
+        let s3_timeout_injected_fp = "s3_timeout_injected";
+        let s3_sleep_injected_fp = "s3_sleep_injected";
+        tikv_util::defer!({
+            fail::remove(s3_put_obj_err_fp);
+            fail::remove(s3_sleep_injected_fp);
+            fail::remove(s3_timeout_injected_fp);
+        });
+
+        // inject put error
         fail::cfg(s3_put_obj_err_fp, "return").unwrap();
         s.put(
             "mykey",
@@ -999,10 +1013,6 @@ mod tests {
         .unwrap_err();
 
         fail::remove(s3_put_obj_err_fp);
-
-        // test timeout
-        let s3_timeout_injected_fp = "s3_timeout_injected";
-        let s3_sleep_injected_fp = "s3_sleep_injected";
 
         // inject 100ms timeout
         fail::cfg(s3_timeout_injected_fp, "return(100)").unwrap();
@@ -1027,9 +1037,6 @@ mod tests {
         )
         .await
         .unwrap();
-        fail::remove(s3_sleep_injected_fp);
-        fail::remove(s3_timeout_injected_fp);
-
         client.assert_requests_match(&[]);
     }
 
@@ -1081,6 +1088,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_s3_storage_with_virtual_host() {
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let magic_contents = "abcd";
         let bucket_name = StringNonEmpty::required("bucket2".to_string()).unwrap();
         let mut bucket = BucketConf::default(bucket_name);
@@ -1124,6 +1132,7 @@ mod tests {
     async fn test_real_s3_storage() {
         use tikv_util::time::Limiter;
 
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let bucket = BucketConf {
             endpoint: Some(StringNonEmpty::required("http://127.0.0.1:9000".to_owned()).unwrap()),
             bucket: StringNonEmpty::required("bucket".to_owned()).unwrap(),
