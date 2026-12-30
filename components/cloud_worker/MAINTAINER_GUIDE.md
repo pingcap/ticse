@@ -888,7 +888,8 @@ Reasoning:
 
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
-- If a pod never becomes Ready, the task is rejected.
+- Each dedicated or shared pod wait has one deadline covering polling sleeps
+  and in-flight Kubernetes API requests.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
