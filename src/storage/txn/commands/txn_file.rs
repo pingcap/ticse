@@ -465,31 +465,6 @@ impl TxnFileCommand {
     }
 
     #[maybe_async::both]
-    async fn get_conflict_write(
-        &self,
-        snap_access: &SnapAccess,
-    ) -> kvengine::table::Result<Option<(Vec<u8>, UserMeta)>> {
-        snap_access
-            .get_txn_file_conflict_write(self.txn_file())
-            .await
-    }
-
-    // TODO: choose best match algorithm based on stats.
-    #[maybe_async::both]
-    async fn check_constraint(&self, snap_access: &SnapAccess) -> MvccResult<()> {
-        if let Some(already_exist_key) = snap_access
-            .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
-            .await?
-        {
-            return Err(ErrorInner::AlreadyExist {
-                key: already_exist_key,
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    #[maybe_async::both]
     #[allow(dead_code)]
     async fn check_constraint_by_linear_match(&self, snap_access: &SnapAccess) -> MvccResult<()> {
         let Some((start_key, end_key)) = self.scan_range(snap_access) else {
@@ -648,7 +623,10 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access).await? {
+            if let Some((key, conflict_um)) = snap_access
+                .get_txn_file_conflict_write(self.txn_file())
+                .await?
+            {
                 let lock_prefix = self.lock_prefix.as_ref().unwrap();
                 return Err(ErrorInner::WriteConflict {
                     start_ts: self.ts(),
@@ -661,7 +639,12 @@ impl TxnFileCommand {
                 .into());
             }
             if self.txn_file().get_inserts() + self.txn_file().get_check_not_exists() > 0 {
-                self.check_constraint(snap_access).await?;
+                if let Some(key) = snap_access
+                    .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
+                    .await?
+                {
+                    return Err(ErrorInner::AlreadyExist { key }.into());
+                }
                 let start_ts = self.lock_prefix.as_ref().unwrap().ts;
                 concurrency_manager.update_max_ts(start_ts, || format!("prewrite-{}", start_ts))?;
             }
@@ -1974,16 +1957,17 @@ impl TxnFilePessimisticActionChecker {
     }
 }
 
-#[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
-    #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+    fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
         self.set_current_inner_key(entry.key());
-        if let Err(e) = self.check_pessimistic_action(entry).await {
-            self.err = Some(e);
-            return Ok(false);
-        }
-        Ok(true)
+        self.err = self.check_pessimistic_action(entry).err();
+        Ok(self.err.is_none())
+    }
+
+    async fn check_async(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+        self.set_current_inner_key(entry.key());
+        self.err = self.check_pessimistic_action_async(entry).await.err();
+        Ok(self.err.is_none())
     }
 }
 
