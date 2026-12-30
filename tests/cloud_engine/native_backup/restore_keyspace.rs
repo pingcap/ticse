@@ -2160,6 +2160,51 @@ fn test_restore_packed_backup_with_cmek(
     run_test_restore_packed_backup(target_keyspace, false, cmek, runtime, dfs);
 }
 
+// Serve the target keyspace and one matching TiFlash rule. Record any DELETE.
+fn mock_tiflash_rule(runtime: &Runtime, id: u32) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use std::{
+        convert::Infallible,
+        future::ready,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use hyper::{
+        Body, Method, Request, Response, Server,
+        service::{make_service_fn, service_fn},
+    };
+    use serde_json::json;
+
+    let deleted = Arc::new(AtomicBool::new(false));
+    let removed = deleted.clone();
+    let service = service_fn(move |req: Request<Body>| {
+        let body = match (req.method(), req.uri().path()) {
+            (&Method::GET, "/pd/api/v2/keyspaces/ks1") => json!({"id": 1, "name": "ks1"}),
+            (&Method::GET, "/pd/api/v2/keyspaces/ks2") => json!({"id": 2, "name": "ks2"}),
+            (&Method::POST, "/pd/api/v1/config/region-label/rule") => json!("ok"),
+            (&Method::GET, "/pd/api/v1/config/placement-rule/tiflash") => {
+                let (start, end) = ApiV2::get_txn_keyspace_range(id);
+                json!({"rules": [{
+                    "id": "r1", "start_key": hex::encode(start), "end_key": hex::encode(end)
+                }]})
+            }
+            (&Method::DELETE, "/pd/api/v1/config/rule/tiflash/r1") => {
+                removed.store(true, Ordering::SeqCst);
+                json!("ok")
+            }
+            _ => panic!("unexpected PD request: {:?}", req.uri()),
+        };
+        ready(Ok::<_, Infallible>(Response::new(Body::from(
+            body.to_string(),
+        ))))
+    });
+    let server = Server::bind(&([127, 0, 0, 1], 0).into()).serve(make_service_fn(move |_| {
+        ready(Ok::<_, Infallible>(service.clone()))
+    }));
+    let endpoint = server.local_addr().to_string();
+    runtime.spawn(server);
+    (endpoint, deleted)
+}
+
 fn run_test_restore_packed_backup(
     target_keyspace: u32,
     copy_to_elsewhere: bool,
@@ -2363,27 +2408,33 @@ fn run_test_restore_packed_backup(
                 .any(|shard| !shard.get_snapshot().blob_id_map.is_empty())
         );
     }
-    let packed_path = unpacked_path;
-
-    let result = restore_keyspace::restore_keyspace(
-        KEYSPACE_ID,
-        target_keyspace,
-        restore_keyspace::RestoreSource::PackedBackupName(packed_path),
-        None,
-        s3fs.clone(),
+    // Only an accepted same-name restore may delete the target's TiFlash rule.
+    let (endpoint, rule_deleted) = mock_tiflash_rule(&runtime, target_keyspace);
+    let result = restore_keyspace::restore_keyspace_with_cfg(
         RestoreConfig {
+            pd: pd_client::Config::new(vec![endpoint]),
             tolerate_err: 0,
             timeout_restore_snapshot: ReadableDuration::secs(20),
             ..Default::default()
         },
-        cluster.get_pd_client(),
+        &format!("ks{KEYSPACE_ID}"),
+        &format!("ks{target_keyspace}"),
+        restore_keyspace::RestoreSource::PackedBackupName(unpacked_path),
         None,
+        s3fs.clone(),
+        cluster.get_pd_client(),
         &runtime,
         None,
         None,
         Arc::new(DummyStepReporter::default()),
         None,
         None,
+    );
+    assert_eq!(
+        rule_deleted.load(std::sync::atomic::Ordering::SeqCst),
+        target_keyspace == KEYSPACE_ID && result.is_ok(),
+        "unexpected TiFlash rule deletion for restore result {:?}",
+        result
     );
     if cmek == PackedRestoreCmek::Target {
         let err = result.unwrap_err();

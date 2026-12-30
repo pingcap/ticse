@@ -624,7 +624,7 @@ The core loop is:
 ```
 Init -> LoadBackupMeta -> ExtractBackupShards
 -> ResolveLocks -> FlushShards -> TruncateTs
--> SplitRegions -> AlignRegions
+-> [RemoveTiFlashReplicas] -> SplitRegions -> AlignRegions
 -> RestoreSnapshotsToServers -> RetainSstFiles -> Finalize
 ```
 
@@ -1280,11 +1280,10 @@ Use higher values for large keyspaces to avoid split storms.
 
 ### TiFlash replica removal
 
-In-place keyspace restore removes TiFlash replicas first:
-- TiFlash may lag or keep stale data.
-- The restore waits for TiFlash to acknowledge removal before proceeding.
-- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
-  calls entirely.
+Same-name restores remove TiFlash placement rules after encryption checks
+and before splitting the target. Rejecting an encrypted target leaves its
+rules intact. Restore waits for TiFlash to acknowledge replica removal to
+avoid serving stale data.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.

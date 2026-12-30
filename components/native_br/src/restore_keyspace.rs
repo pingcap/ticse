@@ -232,12 +232,12 @@ pub enum RestoreStep {
     Init,
     InstantBackup,
     CaptureOnlineSnapshot,
-    RemoveTiFlashReplicas,
     LoadBackupMeta,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
     TruncateTs,
+    RemoveTiFlashReplicas,
     SplitRegions,
     AlignRegions,
     RestoreSnapshotsToServers,
@@ -558,7 +558,7 @@ fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Res
 /// Resolves the source and target keyspace names before restoring from
 /// `source`.
 pub fn restore_keyspace_with_cfg(
-    config: RestoreConfig,
+    mut config: RestoreConfig,
     keyspace_name: &str,
     target_keyspace_name: &str,
     source: RestoreSource,
@@ -579,23 +579,15 @@ pub fn restore_keyspace_with_cfg(
         .id;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
-    let target_keyspace_id = if keyspace_name != target_keyspace_name {
+    let same_name = keyspace_name == target_keyspace_name;
+    config.remove_tiflash_replicas = same_name;
+    let target_keyspace_id = if !same_name {
         let target_id = runtime
             .block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?
             .id;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {
-        reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
-        if let Err(e) = runtime.block_on(remove_tiflash_replica_of_keyspace(
-            keyspace_id,
-            &pd_control,
-            pd_client.clone(),
-        )) {
-            error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
-            return Err(e);
-        }
-        step!("Removed keyspace {keyspace_name} tiflash replica");
         keyspace_id
     };
     restore_keyspace(
@@ -1164,6 +1156,19 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     );
 
     cluster.prepare_restore_encryption_meta(runtime)?;
+
+    if config.remove_tiflash_replicas {
+        let Some(pd_control) = cluster.pd_control.as_ref() else {
+            return Err(box_err!("TiFlash replica removal requires PD HTTP control"));
+        };
+        reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
+        runtime.block_on(remove_tiflash_replica_of_keyspace(
+            cluster.target_keyspace_id,
+            pd_control,
+            cluster.pd_client.clone(),
+        ))?;
+        step!("Removed TiFlash replicas for {keyspace_tag}");
+    }
 
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
