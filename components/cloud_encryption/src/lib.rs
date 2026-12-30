@@ -1093,6 +1093,11 @@ impl MasterKeyConfig {
                     ))
                 }
                 Some(KmsVendor::Test) => {
+                    #[cfg(test)]
+                    if self.key_id == tests::HELD_KMS {
+                        tests::KMS_ASKED.add_permits(1);
+                        tests::KMS_ANSWERS.acquire().await.unwrap().forget();
+                    }
                     let mut master_key = if self.cipher_text.is_empty() {
                         self.key_id.as_bytes().to_vec()
                     } else {
@@ -1763,18 +1768,24 @@ impl EncryptionKeyManager {
     ///
     /// Might be used by TiFlash FFI.
     pub fn current_key_by_shard(&self, shard_id: u64) -> Result<EncryptionKey> {
-        let key_ref = self.shard_to_current_key.get(&shard_id).ok_or_else(|| {
-            EncryptionKeyError::InvalidEncryptionState(format!(
-                "no data key found for shard {}",
-                shard_id
-            ))
-        })?;
+        // Getting a key may wait for the KMS, so not under the maps' locks.
+        let key_ref = self
+            .shard_to_current_key
+            .get(&shard_id)
+            .map(|key_ref| key_ref.clone())
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(format!(
+                    "no data key found for shard {}",
+                    shard_id
+                ))
+            })?;
         if key_ref.unencrypted {
             return Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(key_ref.keyspace_id));
         }
         let entry = self
             .keyspace_to_encryption_entry
             .get(&key_ref.keyspace_id)
+            .map(|entry| entry.clone())
             .ok_or_else(|| {
                 EncryptionKeyError::InvalidEncryptionState(format!(
                     "encryption info unknown for keyspace {}",
@@ -1850,7 +1861,12 @@ impl EncryptionKeyManager {
             return Ok(None);
         }
 
-        if let Some(entry) = self.keyspace_to_encryption_entry.get(&keyspace_id) {
+        // Getting a key may wait for the KMS, so not under the map's lock.
+        let entry = self
+            .keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .map(|entry| entry.clone());
+        if let Some(entry) = entry {
             let data_key_id = entry.current_data_key_id();
             let data_key = entry.get_data_key(data_key_id)?;
             return Ok(Some(data_key));
@@ -1905,9 +1921,11 @@ impl EncryptionKeyManager {
             }
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & MAX_DATA_KEY_ID;
+                // Getting a key may wait for the KMS, so not under the map's lock.
                 let entry = self
                     .keyspace_to_encryption_entry
                     .get(&keyspace_id)
+                    .map(|entry| entry.clone())
                     .ok_or_else(|| {
                         EncryptionKeyError::InvalidEncryptionState(format!(
                             "encryption info unknown for keyspace {}",
@@ -2510,6 +2528,7 @@ mod tests {
 
     use lazy_static::lazy_static;
     use rand::Rng;
+    use tokio::sync::Semaphore;
 
     use super::*;
 
@@ -4147,6 +4166,66 @@ mod tests {
             decrypted_master_key.export(),
             decrypted_master_key2.export()
         );
+    }
+
+    /// The test KMS holds requests for this key until the test lets it answer.
+    pub(super) const HELD_KMS: &str = "held-kms";
+    pub(super) static KMS_ASKED: Semaphore = Semaphore::const_new(0);
+    pub(super) static KMS_ANSWERS: Semaphore = Semaphore::const_new(0);
+
+    #[test]
+    fn test_no_map_is_locked_while_the_kms_answers() {
+        const KEYSPACE: u32 = 202;
+        const SHARD: u64 = 7;
+        const DATA_KEY: u32 = 1;
+        let ask: [fn(&EncryptionKeyManager) -> Result<()>; 3] = [
+            |mgr| mgr.current_key_by_keyspace(KEYSPACE).map(drop),
+            |mgr| mgr.current_key_by_shard(SHARD).map(drop),
+            |mgr| {
+                let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | DATA_KEY;
+                mgr.get_data_key_by_header(KEYSPACE, header, None).map(drop)
+            },
+        ];
+        let master_key = MasterKey::new_with_kms_vendor(&[7; 32], KmsVendor::Test);
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(DATA_KEY)
+            .unwrap();
+        let mut meta = initial_meta(KEYSPACE, 10, DATA_KEY);
+        meta.mut_master_key().vendor = "test".to_owned();
+        meta.mut_master_key().cmek_id = HELD_KMS.to_owned();
+        meta.mut_master_key().ciphertext = vec![7; 32];
+        meta.mut_data_keys()
+            .get_mut(&DATA_KEY)
+            .unwrap()
+            .set_ciphertext(data_key.export());
+
+        for ask in ask {
+            // A new manager has no key yet.
+            let mgr = EncryptionKeyManager::new_for_test();
+            let entry = KeyspaceEncryptionEntry::new(KEYSPACE, &meta, mgr.runtime.clone());
+            mgr.keyspace_to_encryption_entry
+                .insert(KEYSPACE, Arc::new(entry));
+            let key_ref = EncryptionKeyRef {
+                keyspace_id: KEYSPACE,
+                data_key_id: DATA_KEY,
+                unencrypted: false,
+            };
+            mgr.shard_to_current_key.insert(SHARD, key_ref);
+            std::thread::scope(|scope| {
+                let asking = scope.spawn(|| ask(&mgr));
+                mgr.runtime.block_on(KMS_ASKED.acquire()).unwrap().forget();
+                let locked = [
+                    mgr.keyspace_to_encryption_entry
+                        .try_get_mut(&KEYSPACE)
+                        .is_locked(),
+                    mgr.shard_to_current_key.try_get_mut(&SHARD).is_locked(),
+                ];
+                KMS_ANSWERS.add_permits(1);
+                asking.join().unwrap().unwrap();
+                assert_eq!(locked, [false, false]);
+            });
+        }
     }
 
     #[test]
