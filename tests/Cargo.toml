@@ -167,7 +167,7 @@ protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }
 raftstore = { workspace = true }
-rand = "0.8.3"
+rand = "0.10.1"
 replication_worker = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }

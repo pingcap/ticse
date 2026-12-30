@@ -1556,7 +1556,7 @@ dependencies = [
  "prometheus",
  "raft",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "security",
  "serde",
  "serde_derive",
@@ -1834,7 +1834,7 @@ dependencies = [
  "kvengine",
  "kvproto",
  "pd_client",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "serde_json",
  "slog",
@@ -2355,7 +2355,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "serde_derive",
  "serde_json",
@@ -2432,7 +2432,7 @@ dependencies = [
  "protobuf 2.8.0",
  "raft",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rcgen",
  "recovery",
  "regex",
@@ -2524,7 +2524,7 @@ dependencies = [
  "prometheus-static-metric",
  "protobuf 2.8.0",
  "quick_cache",
- "rand 0.8.5",
+ "rand 0.10.1",
  "replication_worker",
  "resource_metering",
  "rfenginepb",
@@ -2582,7 +2582,7 @@ dependencies = [
  "libc",
  "panic_hook",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "static_assertions",
  "thiserror 1.0.69",
  "tikv_alloc",
@@ -2634,7 +2634,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pd_client",
  "prometheus",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "slog",
  "slog-global",
@@ -3697,7 +3697,7 @@ dependencies = [
  "openssl",
  "prometheus",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "serde_derive",
  "slog",
@@ -3976,7 +3976,7 @@ dependencies = [
  "openssl",
  "prometheus",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rust-ini",
  "slog",
  "slog-global",
@@ -4051,7 +4051,7 @@ checksum = "ec3245a0ca564e7f3c797d20d833a6870f57a728ac967d5225b3ffdef4465011"
 dependencies = [
  "lazy_static",
  "log",
- "rand 0.8.5",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -4100,7 +4100,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "slog",
  "slog-global",
@@ -5876,7 +5876,7 @@ dependencies = [
  "protobuf 2.8.0",
  "quick-xml",
  "quick_cache",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rcgen",
  "recovery",
  "regex",
@@ -6309,7 +6309,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rfengine",
  "rfstore",
  "security",
@@ -6816,7 +6816,7 @@ dependencies = [
  "proptest",
  "protobuf 2.8.0",
  "raft",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "rfengine",
  "rfenginepb",
@@ -7382,7 +7382,7 @@ dependencies = [
  "log_wrappers",
  "prometheus",
  "prometheus-static-metric",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "security",
  "semver 1.0.4",
@@ -7528,7 +7528,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c80231409c20246a13fddb31776fb942c38553c51e871f8cbd687a4cfb5843d"
 dependencies = [
  "phf_shared",
- "rand 0.8.5",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -7884,7 +7884,7 @@ dependencies = [
  "bitflags 2.13.0",
  "lazy_static",
  "num-traits",
- "rand 0.8.5",
+ "rand 0.8.8",
  "rand_chacha 0.3.0",
  "rand_xorshift",
  "regex-syntax",
@@ -8241,7 +8241,7 @@ dependencies = [
  "getset",
  "protobuf 2.8.0",
  "raft-proto",
- "rand 0.8.5",
+ "rand 0.8.8",
  "slog",
  "thiserror 1.0.69",
 ]
@@ -8302,7 +8302,7 @@ dependencies = [
  "protobuf 2.8.0",
  "raft",
  "raft-proto",
- "rand 0.8.5",
+ "rand 0.10.1",
  "resource_metering",
  "security",
  "serde",
@@ -8341,9 +8341,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.8.5"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34af8d1a0e25924bc5b7c43c079c942339d8f0a8b57c39049bef581b46327404"
+checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha 0.3.0",
@@ -8441,7 +8441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32cb0b9bc82b0a0876c2dd994a7e7a2683d3e7390ca40e6886785ef0c7e3ee31"
 dependencies = [
  "num-traits",
- "rand 0.8.5",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -8863,7 +8863,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prometheus-static-metric",
- "rand 0.8.5",
+ "rand 0.10.1",
  "security",
  "serde",
  "serde_derive",
@@ -8895,7 +8895,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "serde_derive",
  "slog",
@@ -8945,7 +8945,7 @@ dependencies = [
  "quick_cache",
  "raft",
  "raft-proto",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "rfenginepb",
  "rstest",
@@ -9027,7 +9027,7 @@ dependencies = [
  "raft",
  "raft-proto",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "resource_control",
  "resource_metering",
  "rfengine",
@@ -10407,7 +10407,7 @@ dependencies = [
  "log_wrappers",
  "openssl",
  "prometheus",
- "rand 0.8.5",
+ "rand 0.10.1",
  "serde",
  "serde_derive",
  "slog",
@@ -11030,7 +11030,7 @@ dependencies = [
  "protobuf 2.8.0",
  "quick-xml",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "replication_worker",
  "reqwest 0.11.23",
@@ -11161,7 +11161,7 @@ dependencies = [
  "protobuf 2.8.0",
  "raft",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "resolved_ts",
  "resource_metering",
  "security",
@@ -11222,7 +11222,7 @@ dependencies = [
  "protobuf 2.8.0",
  "raft",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "reqwest 0.11.23",
  "resource_control",
@@ -11302,7 +11302,7 @@ dependencies = [
  "grpcio",
  "kvproto",
  "log",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rand_isaac",
  "security",
  "slog",
@@ -11381,7 +11381,7 @@ dependencies = [
  "raft",
  "raft-proto",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "rand_xorshift",
  "replication_worker",
  "resource_control",
@@ -11614,7 +11614,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "slog",
  "slog-global",
  "smallvec",
@@ -11652,7 +11652,7 @@ dependencies = [
  "panic_hook",
  "profiler",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "safemem",
  "serde",
@@ -11765,7 +11765,7 @@ dependencies = [
  "quick_cache",
  "raft",
  "raftstore",
- "rand 0.8.5",
+ "rand 0.10.1",
  "recovery",
  "regex",
  "reqwest 0.11.23",
@@ -11840,7 +11840,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prost 0.13.5",
- "rand 0.8.5",
+ "rand 0.8.8",
  "regex",
  "semver 1.0.4",
  "serde",
@@ -12021,7 +12021,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.10.1",
  "regex",
  "serde",
  "serde_json",
@@ -12451,7 +12451,7 @@ dependencies = [
  "indexmap 1.6.2",
  "pin-project",
  "pin-project-lite",
- "rand 0.8.5",
+ "rand 0.8.8",
  "slab",
  "tokio",
  "tokio-util",
@@ -12685,7 +12685,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
  "cfg-if 0.1.10",
- "rand 0.8.5",
+ "rand 0.7.3",
  "static_assertions",
 ]
 
@@ -12702,7 +12702,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "panic_hook",
- "rand 0.8.5",
+ "rand 0.10.1",
  "slog",
  "slog-global",
  "thiserror 1.0.69",
@@ -13491,7 +13491,7 @@ dependencies = [
  "proc-macro2",
  "prost 0.11.9",
  "protobuf 2.8.0",
- "rand 0.8.5",
+ "rand 0.8.8",
  "rand 0.9.3",
  "rand_core 0.6.4",
  "rand_core 0.9.3",
@@ -13607,7 +13607,7 @@ source = "git+https://github.com/youjiali1995/xorf?branch=0.8.0-custom-serde#965
 dependencies = [
  "bytes",
  "libm",
- "rand 0.8.5",
+ "rand 0.8.8",
  "serde",
 ]
 
@@ -13652,7 +13652,7 @@ dependencies = [
  "num_cpus",
  "parking_lot_core 0.9.12",
  "prometheus",
- "rand 0.8.5",
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -13666,7 +13666,7 @@ dependencies = [
  "kvproto",
  "libc",
  "prometheus",
- "rand 0.8.5",
+ "rand 0.10.1",
  "resource_control",
  "serde",
  "serde_json",
@@ -13811,7 +13811,7 @@ version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "835688a7a1b5d2dfaeb5b7e1b4cfb979e7095a70cd1c72fe083f4904ef3e995e"
 dependencies = [
- "rand 0.8.5",
+ "rand 0.8.8",
 ]
 
 [[package]]
