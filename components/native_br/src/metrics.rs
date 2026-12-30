@@ -16,6 +16,31 @@ use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
+    pub static ref RAFT_LOG_BACKUP_KEYSPACE_DURATION_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "native_br_raft_log_backup_keyspace_duration_seconds",
+            "Duration of one scheduled keyspace backup attempt or manifest GC scan, excluding scheduling and retry delays",
+            &["operation", "result"],
+            exponential_buckets(0.001, 2.0, 22).unwrap()
+        )
+        .unwrap();
+    pub static ref RAFT_LOG_BACKUP_MANIFESTS: IntGauge = register_int_gauge!(
+        "native_br_raft_log_backup_manifests",
+        "Known retained Raft-log manifests across active keyspace runners",
+    )
+    .unwrap();
+    pub static ref RAFT_LOG_BACKUP_MANIFEST_CHANGES: IntCounterVec = register_int_counter_vec!(
+        "native_br_raft_log_backup_manifest_changes_total",
+        "Raft-log manifests published or expired in object storage",
+        &["operation"],
+    )
+    .unwrap();
+    pub static ref RAFT_LOG_BACKUP_MANIFEST_GC: IntCounterVec = register_int_counter_vec!(
+        "native_br_raft_log_backup_manifest_gc_total",
+        "Raft-log manifest scans by outcome, including scans without expiration",
+        &["result"],
+    )
+    .unwrap();
     pub static ref NATIVE_BR_BACKUP_SUCCESS: IntCounter =
         register_int_counter!("native_br_backup_success", "Number of success backup").unwrap();
     pub static ref NATIVE_BR_BACKUP_ERROR: IntCounter =

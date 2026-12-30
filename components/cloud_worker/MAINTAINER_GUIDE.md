@@ -1066,10 +1066,13 @@ startup-only `native-br.raft-log-backup-enabled` setting starts the designated
 worker's scheduler and keyspace config provider. Scheduling waits for the first
 PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
 `pd.watch-keyspace-config` on each store.
-Each keyspace runner reads the initial GC safe point, then drives backups and
-GC renewal concurrently so renewal can proceed during a backup. Interval changes
-use elapsed time since the last successful backup, or since the runner started
-before its first success. The manager cancels the runner for a disabled keyspace.
+Each enabled keyspace runner serializes manifest GC with capture and publication.
+MVCC safe point renewal runs independently. Disabling backup stops both loops.
+Set `raft_log_backup_retention` to a positive duration such as `7d` to expire
+manifests older than that window by backup TSO. Missing, zero or invalid values
+disable deletion. The hourly scan can remove the last manifest. Without a
+retained manifest, the next backup must refresh snapshots because Store export
+state can outlive its files. DFS GC reclaims the underlying objects separately.
 Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
 `"10"` to request a refresh on every tenth successful scheduled backup. A
 missing, zero, or invalid value disables periodic refresh requests. The task

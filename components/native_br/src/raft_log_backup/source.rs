@@ -62,7 +62,7 @@ impl BackupMetaRef {
         }
     }
 
-    fn object_key(&self, prefix: &str) -> String {
+    pub(super) fn object_key(&self, prefix: &str) -> String {
         format!("{}{self}", backup_root(prefix))
     }
 }

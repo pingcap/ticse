@@ -1174,6 +1174,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     };
     use rfstore::store::raft_log_backup::policy::{
         RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL, RAFT_LOG_BACKUP_INTERVAL,
+        RAFT_LOG_BACKUP_RETENTION,
     };
 
     let runtime = Runtime::new().unwrap();
@@ -1566,6 +1567,33 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         error
     );
 
+    // Expire the last manifest of an idle keyspace while other keyspaces still
+    // have backups. The long interval keeps scheduled capture out of this step.
+    runtime
+        .block_on(backup_client.set_backup_interval(3, Some(Duration::from_secs(300))))
+        .unwrap();
+    cluster.wait_backup_policy(3, true);
+    let old_ts = TimeStamp::compose(client.get_ts().physical() - 60_000, 0);
+    let expired = runtime
+        .block_on(backup_client.backup(3, old_ts.into_inner(), false))
+        .unwrap();
+    let old_meta = runtime.block_on(dfs.read_backup_meta(&expired)).unwrap();
+    runtime
+        .block_on(pd_client.patch_keyspace_config(
+            3,
+            std::collections::HashMap::from([(
+                RAFT_LOG_BACKUP_RETENTION.to_owned(),
+                Some("30s".to_owned()),
+            )]),
+            None,
+        ))
+        .unwrap();
+    wait.must_wait(
+        || backups(3).is_empty(),
+        || "manifest GC did not expire the last backup".into(),
+    );
+    assert!(!backups(2).is_empty());
+
     // A Store without a status listener cannot acknowledge the barrier.
     // The other Stores still cover the keyspace, so expect a published warning.
     let mut store = metapb::Store::default();
@@ -1590,6 +1618,12 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     // GetMinTS allocates one timestamp from each group before taking the minimum.
     assert_eq!(manifest.backup_ts, slow_ts + 1);
     assert!(!manifest.regions.is_empty());
+    // The Store still had the expired snapshot, but the new manifest must
+    // reference snapshots created after the old publication.
+    for region in &manifest.regions {
+        let snapshot = region.get_state().get_initial_snapshot();
+        assert!(snapshot.segment_meta_id > old_meta.segment_meta_id_upper_bound);
+    }
     assert!(
         manifest
             .regions

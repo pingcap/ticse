@@ -24,6 +24,10 @@ use tokio::sync::watch;
 /// Missing, invalid, or zero disables both.
 pub const RAFT_LOG_BACKUP_INTERVAL: &str = "raft_log_backup_interval";
 
+/// A positive duration enables expiration of Raft-log manifests for this
+/// keyspace.
+pub const RAFT_LOG_BACKUP_RETENTION: &str = "raft_log_backup_retention";
+
 /// A positive count sets how many scheduled backups elapse between initial
 /// snapshot refresh requests. Missing, invalid, or zero disables the requests.
 pub const RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL: &str =
@@ -62,7 +66,15 @@ impl BackupPolicy {
         self.config
             .get(keyspace_id, RAFT_LOG_BACKUP_INTERVAL)
             .as_deref()
-            .and_then(parse_backup_interval)
+            .and_then(parse_positive_duration)
+    }
+
+    /// Missing, invalid, or zero retention leaves manifests untouched.
+    pub fn backup_retention(&self, keyspace_id: u32) -> Option<Duration> {
+        self.config
+            .get(keyspace_id, RAFT_LOG_BACKUP_RETENTION)
+            .as_deref()
+            .and_then(parse_positive_duration)
     }
 
     /// Returns the synced initial snapshot refresh interval in backup counts.
@@ -85,13 +97,13 @@ impl BackupPolicy {
             .get_map()
             .into_iter()
             .filter_map(|(keyspace_id, config)| {
-                parse_backup_interval(config.get(RAFT_LOG_BACKUP_INTERVAL)?).map(|_| keyspace_id)
+                parse_positive_duration(config.get(RAFT_LOG_BACKUP_INTERVAL)?).map(|_| keyspace_id)
             })
             .collect()
     }
 }
 
-fn parse_backup_interval(value: &str) -> Option<Duration> {
+fn parse_positive_duration(value: &str) -> Option<Duration> {
     let interval = value.parse::<ReadableDuration>().ok()?.0;
     (!interval.is_zero()).then_some(interval)
 }

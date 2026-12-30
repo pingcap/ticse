@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 use kvengine::dfs::Dfs;
 use kvproto::{errorpb, metapb::Store};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
@@ -27,12 +27,13 @@ use rfstore::store::raft_log_backup::exporting;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv_util::time::Instant;
+use txn_types::TimeStamp;
 
-use super::{BackupMetaRef, BackupStorageExt, keyspace_region_range};
+use super::{BackupMetaRef, BackupStorageExt, EnumerateBackupMetasOptions, keyspace_region_range};
 use crate::{
     backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
     error::{Error, Result},
-    metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
+    metrics::{NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD, RAFT_LOG_BACKUP_MANIFEST_CHANGES},
     online_snapshot::OnlineSnapshotBarrier,
     restore_keyspace::RestoreDeadline,
 };
@@ -102,6 +103,44 @@ impl RaftLogBackupClient {
             security_mgr,
             config,
         })
+    }
+
+    /// Removes expired manifests and counts the remaining backups in this
+    /// keyspace. Without a retention policy this only lists manifests.
+    /// DFS GC owns the underlying snapshots, segments and data files.
+    pub async fn gc_manifests(
+        &self,
+        keyspace_id: u32,
+        retention: Option<Duration>,
+    ) -> Result<usize> {
+        let cutoff = match retention {
+            Some(ttl) if !ttl.is_zero() => {
+                let now = self.pd_client.get_min_tso().await?;
+                Duration::from_millis(now.physical()).saturating_sub(ttl)
+            }
+            _ => Duration::ZERO,
+        };
+        let manifests = self
+            .dfs
+            .enumerate_backup_metas(EnumerateBackupMetasOptions::Keyspace {
+                keyspace_id,
+                min_ts: 0,
+            });
+        futures::pin_mut!(manifests);
+        let mut retained = 0;
+        while let Some(manifest) = manifests.try_next().await? {
+            let backup = manifest.value;
+            if Duration::from_millis(TimeStamp::new(backup.backup_ts).physical()) >= cutoff {
+                retained += 1;
+                continue;
+            }
+            let key = backup.object_key(&self.dfs.get_prefix());
+            self.dfs.delete_object(key.clone(), key).await?;
+            RAFT_LOG_BACKUP_MANIFEST_CHANGES
+                .with_label_values(&["expired"])
+                .inc();
+        }
+        Ok(retained)
     }
 
     /// Publishes a complete keyspace checkpoint and returns its manifest
@@ -233,6 +272,9 @@ impl RaftLogBackupClient {
             max_exported_index = max_exported_index.max(state.exported_index);
         }
         let backup = self.dfs.write_backup_meta(keyspace_id, &meta).await?;
+        RAFT_LOG_BACKUP_MANIFEST_CHANGES
+            .with_label_values(&["published"])
+            .inc();
         let missing_commit_count = meta
             .regions
             .iter()

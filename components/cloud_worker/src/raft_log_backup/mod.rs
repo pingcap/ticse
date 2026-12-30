@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     mem,
     sync::{
         Arc,
@@ -16,6 +17,10 @@ use std::{
 use native_br::{
     error::{Error, Result},
     gc::SERVICE_SAFE_POINT_TTL,
+    metrics::{
+        RAFT_LOG_BACKUP_KEYSPACE_DURATION_SECONDS, RAFT_LOG_BACKUP_MANIFEST_GC,
+        RAFT_LOG_BACKUP_MANIFESTS,
+    },
     raft_log_backup::RaftLogBackupClient,
 };
 use pd_client::{PdClient, keyspace_config::KeyspaceConfigProvider};
@@ -24,10 +29,11 @@ use tikv_util::{DeferContext, backoff::ExponentialBackoff, error, warn};
 use tokio::{
     runtime::Handle,
     task::JoinHandle,
-    time::{Instant, sleep},
+    time::{Instant, sleep, sleep_until},
 };
 
 const GC_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MANIFEST_GC_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Owns automatic backup scheduling and GC protection from PD policy.
 pub struct RaftLogBackupController {
@@ -103,6 +109,22 @@ struct BackupSchedule {
     retry_at: Instant,
     backoff: ExponentialBackoff,
     backups_since_snapshot_request: u64,
+    next_manifest_gc: Option<Instant>,
+    manifest_count: usize,
+}
+
+impl BackupSchedule {
+    // Each runner contributes to one worker-wide gauge without a keyspace label.
+    fn set_manifest_count(&mut self, count: usize) {
+        RAFT_LOG_BACKUP_MANIFESTS.add(count as i64 - self.manifest_count as i64);
+        self.manifest_count = count;
+    }
+}
+
+impl Drop for BackupSchedule {
+    fn drop(&mut self) {
+        self.set_manifest_count(0);
+    }
 }
 
 impl KeyspaceBackupRunner {
@@ -131,15 +153,17 @@ impl KeyspaceBackupRunner {
                 retry_at: started_at,
                 backoff: retry_backoff(),
                 backups_since_snapshot_request: 0,
+                next_manifest_gc: None,
+                manifest_count: 0,
             };
             loop {
-                let delay = self
+                let next_backup = self
                     .reconcile_backup(&mut schedule, &last_safe_backup_ts)
                     .await;
-                let changed = match delay {
-                    Some(delay) => tokio::select! {
+                let changed = match next_backup {
+                    Some(backup) => tokio::select! {
                         changed = config_changes.changed() => changed,
-                        _ = sleep(delay) => continue,
+                        _ = sleep_until(schedule.next_manifest_gc.map_or(backup, |gc| gc.min(backup))) => continue,
                     },
                     None => config_changes.changed().await,
                 };
@@ -158,42 +182,64 @@ impl KeyspaceBackupRunner {
         &self,
         schedule: &mut BackupSchedule,
         last_safe_backup_ts: &AtomicU64,
-    ) -> Option<Duration> {
+    ) -> Option<Instant> {
         let keyspace_id = self.keyspace_id;
         let interval = self.policy.backup_interval(keyspace_id)?;
         let now = Instant::now();
-        let delay = interval
-            .saturating_sub(now.duration_since(schedule.last_backup_at))
-            .max(schedule.retry_at.saturating_duration_since(now));
-        if !delay.is_zero() {
-            return Some(delay);
+        let backup_at = (schedule.last_backup_at + interval).max(schedule.retry_at);
+        let retention = self.policy.backup_retention(keyspace_id);
+        let gc_due = match schedule.next_manifest_gc {
+            Some(next) => now >= next,
+            None => retention.is_some() || now >= backup_at,
+        };
+        if gc_due {
+            let gc = self.client.gc_manifests(keyspace_id, retention);
+            let retained = match time_keyspace_operation("manifest_gc", gc).await {
+                Ok(retained) => {
+                    RAFT_LOG_BACKUP_MANIFEST_GC
+                        .with_label_values(&["success"])
+                        .inc();
+                    retained
+                }
+                Err(err) => {
+                    // A partially completed sweep may have removed the last manifest.
+                    RAFT_LOG_BACKUP_MANIFEST_GC
+                        .with_label_values(&["error"])
+                        .inc();
+                    warn!("raft-log manifest GC failed"; "keyspace_id" => keyspace_id, "err" => ?err);
+                    0
+                }
+            };
+            schedule.set_manifest_count(retained);
+            schedule.next_manifest_gc = Some(Instant::now() + MANIFEST_GC_INTERVAL);
+        }
+        if Instant::now() < backup_at {
+            return Some(backup_at);
         }
 
         // The count can grow indefinitely while periodic refresh is disabled.
         let backup_count = schedule.backups_since_snapshot_request.saturating_add(1);
-        let force_generate_initial_snapshot = self
+        let periodic_refresh = self
             .policy
             .initial_snapshot_interval(keyspace_id)
             .is_some_and(|interval| backup_count >= interval.get());
-        if let Err(err) = self
-            .backup(last_safe_backup_ts, force_generate_initial_snapshot)
-            .await
-        {
+        // Store export state can outlive the last manifest. Its segments may
+        // already have been reclaimed, even for an idle Region.
+        let force_generate_initial_snapshot = schedule.manifest_count == 0 || periodic_refresh;
+        let backup = self.backup(last_safe_backup_ts, force_generate_initial_snapshot);
+        if let Err(err) = time_keyspace_operation("backup", backup).await {
             warn!("raft-log backup failed"; "keyspace_id" => keyspace_id, "err" => ?err);
             let delay = schedule.backoff.next_delay().unwrap();
             schedule.retry_at = Instant::now() + delay;
-            return Some(delay);
+            return Some(schedule.retry_at);
         }
 
         schedule.last_backup_at = Instant::now();
         schedule.retry_at = schedule.last_backup_at;
         schedule.backoff = retry_backoff();
-        schedule.backups_since_snapshot_request = if force_generate_initial_snapshot {
-            0
-        } else {
-            backup_count
-        };
-        Some(interval)
+        schedule.set_manifest_count(schedule.manifest_count + 1);
+        schedule.backups_since_snapshot_request = if periodic_refresh { 0 } else { backup_count };
+        Some(schedule.last_backup_at + interval)
     }
 
     async fn backup(
@@ -305,6 +351,19 @@ impl Drop for KeyspaceBackupRunner {
         });
         drop(cleanup_task);
     }
+}
+
+async fn time_keyspace_operation<T>(
+    operation: &'static str,
+    task: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let start = Instant::now();
+    let result = task.await;
+    let outcome = if result.is_ok() { "success" } else { "error" };
+    RAFT_LOG_BACKUP_KEYSPACE_DURATION_SECONDS
+        .with_label_values(&[operation, outcome])
+        .observe(start.elapsed().as_secs_f64());
+    result
 }
 
 fn retry_backoff() -> ExponentialBackoff {
