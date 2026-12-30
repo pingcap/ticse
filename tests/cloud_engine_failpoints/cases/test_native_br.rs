@@ -1566,6 +1566,12 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         error
     );
 
+    // A Store without a status listener cannot acknowledge the barrier.
+    // The other Stores still cover the keyspace, so expect a published warning.
+    let mut store = metapb::Store::default();
+    store.set_id(pd_client.alloc_id().unwrap());
+    pd_client.put_store(store).unwrap();
+
     // Keep the source allocator behind group 0 and check the scheduled cutoff.
     let slow_ts = client.get_ts().into_inner();
     pd_client.set_group_tso(1, slow_ts);
@@ -1583,6 +1589,13 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .unwrap();
     // GetMinTS allocates one timestamp from each group before taking the minimum.
     assert_eq!(manifest.backup_ts, slow_ts + 1);
+    assert!(!manifest.regions.is_empty());
+    assert!(
+        manifest
+            .regions
+            .iter()
+            .all(|region| region.has_missing_commit_record)
+    );
     worker.shutdown();
 }
 

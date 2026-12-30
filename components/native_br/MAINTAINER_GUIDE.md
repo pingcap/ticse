@@ -720,13 +720,13 @@ pipeline. Architectural requirements for the replay/restore boundary:
   their own continuity.
   Workload policy mutation is gated by `testexport` to keep test controls out
   of the production client API.
-- Timestamp barriers establish the commit boundary by installing a new marker
-  and draining old markers before capture. A fixed delay alone cannot establish
-  that boundary.
-  Drain timeout or marker expiry still permits capture; the selected Region
-  metadata retains `has_missing_commit_record` through retries and publication.
-  This warning means timestamp completeness is unproven. Deployments requiring
-  that guarantee must enable transaction timestamp checks and the Store barrier.
+- With timestamp checks enabled, Raft-log backup shares the online snapshot
+  barrier. Every active Store, including followers that may become leaders,
+  must fence commits through the inclusive cutoff before capture. The client
+  checks Store membership again after all capture retries. A failed barrier
+  or membership check marks every selected Region with `has_missing_commit_record`
+  because the affected ranges are unknown. This permits publication with
+  unproven timestamp completeness. Complete Region coverage remains mandatory.
 - Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -757,8 +757,9 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - [Range requests](src/raft_log_backup/client.rs) discover Store-local leaders
   independently of PD's leader view; worker and Store protocols upgrade together.
   The client owns complete coverage and Region-ID uniqueness; manifests trust
-  that result. Preparation failures leave coverage missing and share the retry
-  budget with transport failures. Request validation failures still fail fast.
+  that result. Region preparation failures leave coverage missing and share
+  the retry budget with transport failures. Request validation failures still
+  fail fast.
 - Backup requests choose whether to force initial-snapshot generation from
   durable metadata. Already-covered snapshot indexes are successful no-ops.
   Forced generation preserves existing manifests and replay tails, without

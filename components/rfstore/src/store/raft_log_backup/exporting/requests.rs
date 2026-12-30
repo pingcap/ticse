@@ -45,14 +45,6 @@ pub struct BackupRange {
     pub ranges: Vec<(Bytes, Bytes)>,
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
-    /// Installs the Store-wide transaction boundary before snapshot reads.
-    pub backup_ts: Option<u64>,
-    /// Old-marker drain timeout, using the lightweight backup default if
-    /// absent.
-    pub backup_ts_wait_secs: Option<u64>,
-    /// Old-marker timestamp age limit, using the lightweight backup default if
-    /// absent.
-    pub backup_ts_ttl_secs: Option<u64>,
 }
 
 impl BackupRange {

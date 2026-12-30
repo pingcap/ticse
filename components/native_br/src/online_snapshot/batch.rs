@@ -318,6 +318,7 @@ pub(super) async fn capture_online_pack_sources(
         context.client,
         context.branch_ts,
         context.timeout,
+        None,
         context.deadline,
     )
     .await
@@ -728,6 +729,7 @@ impl CaptureContext<'_> {
                             self.branch_ts,
                             self.deadline
                                 .cap_timeout(self.timeout, "Store capture retry preparation")?,
+                            None,
                         )
                         .await
                     })

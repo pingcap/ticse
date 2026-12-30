@@ -33,6 +33,8 @@ use crate::{
     backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
     error::{Error, Result},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
+    online_snapshot::OnlineSnapshotBarrier,
+    restore_keyspace::RestoreDeadline,
 };
 
 /// Request budgets and retry policy shared by all Raft-group operations.
@@ -48,7 +50,8 @@ pub struct RaftLogBackupClientConfig {
     /// Maximum retry rounds after the first attempt. Zero disables retries;
     /// `usize::MAX` retries until the overall timeout.
     pub max_retries: usize,
-    /// Installs the Store timestamp barrier and drains old transaction markers.
+    /// Checks the cluster-wide commit barrier. Failure flags every captured
+    /// Region as potentially missing commit records.
     pub check_backup_ts: bool,
     /// Maximum time each Store waits for old transaction markers to be
     /// released.
@@ -115,13 +118,7 @@ impl RaftLogBackupClient {
     ) -> Result<BackupMetaRef> {
         let begin = Instant::now();
         let regions = self
-            .load_log_backup_state_for(
-                keyspace_id,
-                BackupOptions {
-                    backup_ts,
-                    force_generate_initial_snapshot,
-                },
-            )
+            .capture_regions(keyspace_id, backup_ts, force_generate_initial_snapshot)
             .await?;
         // Read after capture: even if GC protection expired during an outage,
         // the manifest must not promise history that GC could have removed.
@@ -135,6 +132,51 @@ impl RaftLogBackupClient {
             "force_generate_initial_snapshot" => force_generate_initial_snapshot,
             "takes" => ?begin.saturating_elapsed());
         Ok(backup)
+    }
+
+    /// Followers can take leadership after capture, so complete Region coverage
+    /// alone cannot prove that every Store fenced commits through backup_ts.
+    async fn capture_regions(
+        &self,
+        keyspace_id: u32,
+        backup_ts: u64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<Vec<RegionMeta>> {
+        let capture = self.load_log_backup_state_for(keyspace_id, force_generate_initial_snapshot);
+        if !self.config.check_backup_ts {
+            return capture.await;
+        }
+
+        let pd = self.pd_client.as_ref();
+        let deadline = RestoreDeadline::after(self.config.timeout)?;
+        // Both protocols fence commits through an inclusive timestamp. Online
+        // snapshot prepare records a Store-wide boundary, independent of any
+        // Region or capture. Later snapshots at or below backup_ts can safely
+        // reuse it, even if a follower has since become leader.
+        let barrier = OnlineSnapshotBarrier::prepare(
+            pd,
+            &self.security_mgr,
+            &self.http_client,
+            backup_ts,
+            self.config.backup_ts_wait_timeout,
+            Some(self.config.backup_ts_ttl),
+            deadline,
+        )
+        .await;
+        // A slow barrier must leave the full coverage retry budget available.
+        let mut regions = capture.await?;
+        let result = match barrier {
+            Ok(barrier) => barrier.validate(pd, deadline).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            warn!("raft-log backup could not verify the commit barrier";
+                "keyspace_id" => keyspace_id, "backup_ts" => backup_ts, "err" => ?err);
+            for region in &mut regions {
+                region.has_missing_commit_record = true;
+            }
+        }
+        Ok(regions)
     }
 
     /// Reads the effective GC boundary, including inherited cluster-level
@@ -191,15 +233,15 @@ impl RaftLogBackupClient {
             max_exported_index = max_exported_index.max(state.exported_index);
         }
         let backup = self.dfs.write_backup_meta(keyspace_id, &meta).await?;
-        let regions_with_missing_commit_record = meta
+        let missing_commit_count = meta
             .regions
             .iter()
-            .filter_map(|region| region.has_missing_commit_record.then_some(region.region_id))
-            .collect::<Vec<_>>();
-        if !regions_with_missing_commit_record.is_empty() {
+            .filter(|region| region.has_missing_commit_record)
+            .count();
+        if missing_commit_count > 0 {
             NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
-            warn!("raft-log backup: has missing commit record";
-                "backup" => %backup, "regions" => ?regions_with_missing_commit_record);
+            warn!("raft-log backup may have missing commit records";
+                "backup" => %backup, "affected_regions" => missing_commit_count);
         }
         info!("published raft-log backup meta";
             "keyspace_id" => keyspace_id,
@@ -293,7 +335,7 @@ impl RaftLogBackupClient {
     async fn load_log_backup_state_for(
         &self,
         keyspace: u32,
-        opts: BackupOptions,
+        force_generate_initial_snapshot: bool,
     ) -> Result<Vec<RegionMeta>> {
         let (start, end) = keyspace_region_range(keyspace);
         let keyspace_range = Bytes::from(start.into_encoded())..Bytes::from(end.into_encoded());
@@ -314,12 +356,18 @@ impl RaftLogBackupClient {
                 let mut requests = stores
                     .iter()
                     .map(|store| {
-                        let request = self
-                            .http_client
-                            .request(self.backup_range_request(&opts, store, &missing));
-                        let request = tokio::time::timeout(config.request_timeout, request);
+                        let request = self.backup_range_request(
+                            force_generate_initial_snapshot,
+                            store,
+                            &missing,
+                        );
                         async move {
-                            request.await.map_err(|error| {
+                            tokio::time::timeout(
+                                config.request_timeout,
+                                self.http_client.request(request?),
+                            )
+                            .await
+                            .map_err(|error| {
                                 security::HttpClientError::Timeout(error.to_string())
                             })?
                         }
@@ -356,11 +404,6 @@ impl RaftLogBackupClient {
     }
 }
 
-struct BackupOptions {
-    backup_ts: u64,
-    force_generate_initial_snapshot: bool,
-}
-
 /// Retryable failures yield an empty message so uncovered ranges are retried.
 async fn succeed<T: Message>(req: http::Response<hyper::Body>) -> Result<T> {
     let status = req.status();
@@ -392,29 +435,25 @@ impl RaftLogBackupClient {
     /// Builds the Store HTTP request for these backup ranges.
     fn backup_range_request(
         &self,
-        opts: &BackupOptions,
+        force_generate_initial_snapshot: bool,
         store: &Store,
         ranges: &[Range<Bytes>],
-    ) -> http::Request<hyper::Body> {
+    ) -> std::result::Result<http::Request<hyper::Body>, security::HttpClientError> {
+        let uri = self
+            .security_mgr
+            .build_uri(format!("{}/raft-log-backup/backup", store.status_address))?;
         let backup_range = exporting::BackupRange {
             cluster_id: self.cluster_id,
             ranges: ranges
                 .iter()
                 .map(|range| (range.start.clone(), range.end.clone()))
                 .collect(),
-            force_generate_initial_snapshot: opts.force_generate_initial_snapshot,
-            backup_ts: self.config.check_backup_ts.then_some(opts.backup_ts),
-            backup_ts_wait_secs: Some(self.config.backup_ts_wait_timeout.as_secs()),
-            backup_ts_ttl_secs: Some(self.config.backup_ts_ttl.as_secs()),
+            force_generate_initial_snapshot,
         };
-        let uri = self
-            .security_mgr
-            .build_uri(format!("{}/raft-log-backup/backup", store.status_address))
-            .unwrap();
-        let body = serde_json::to_vec(&backup_range).unwrap();
-        http::Request::post(uri)
+        let body = serde_json::to_vec(&backup_range)?;
+        Ok(http::Request::post(uri)
             .body(hyper::Body::from(body))
-            .unwrap()
+            .unwrap())
     }
 
     /// Merges complete Region captures from one Store's HTTP response.
