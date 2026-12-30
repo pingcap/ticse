@@ -137,16 +137,29 @@ pub(in crate::store) fn progress(
 /// A measurement-only join key for the test fixture's 4096 clustered integer
 /// handles. Never serialize arbitrary keys or row contents.
 pub(in crate::store) fn row(region: u64, term: u64, index: u64, op: &str, key: &[u8]) {
-    if !enabled() || key.len() != 19 || key[0] != b't' || &key[9..11] != b"_r" {
+    if !enabled() {
         return;
     }
-    let handle = u64::from_be_bytes(key[11..].try_into().unwrap()) ^ (1 << 63);
-    if (1..=4096).contains(&handle) {
+    if let Some(handle) = fixture_handle(key) {
         emit(format!(
             "R\t{}\t{region}\t{term}\t{index}\t{op}\t{handle}",
             now()
         ));
     }
+}
+
+// Apply receives the outer API v2 key, while some builders use inner keys.
+fn fixture_handle(key: &[u8]) -> Option<u64> {
+    let inner = match key.len() {
+        19 => key,
+        23 => &key[4..],
+        _ => return None,
+    };
+    if inner[0] != b't' || &inner[9..11] != b"_r" {
+        return None;
+    }
+    let h = u64::from_be_bytes(inner[11..].try_into().ok()?) ^ (1 << 63);
+    (1..=4096).contains(&h).then_some(h)
 }
 
 /// Record all units before consuming the original envelopes. Attribute bytes
@@ -184,4 +197,24 @@ pub(super) fn end(turn: u64, actual: usize, elapsed: Duration) {
         now(),
         elapsed.as_micros()
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture_handle;
+    #[test]
+    fn synthetic_handle_accepts_api_v2_and_inner_record_keys() {
+        for h in [0u64, 1, 1024, 4096, 4097] {
+            let mut key = api_version::ApiV2::get_txn_keyspace_prefix(1);
+            key.push(b't');
+            key.extend_from_slice(&(55u64 ^ (1 << 63)).to_be_bytes());
+            key.extend_from_slice(b"_r");
+            key.extend_from_slice(&(h ^ (1 << 63)).to_be_bytes());
+            let expected = matches!(h, 1 | 1024 | 4096).then_some(h);
+            assert_eq!(fixture_handle(&key), expected);
+            assert_eq!(fixture_handle(&key[4..]), expected);
+            key[14] = b'i';
+            assert_eq!(fixture_handle(&key), None);
+        }
+    }
 }
