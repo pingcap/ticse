@@ -1,11 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
+use tikv::config::TikvConfig;
 use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::alloc_node_id_vec;
@@ -27,7 +28,7 @@ fn try_update_config(status_addr: String, key: &str, value: &str) -> HttpResult<
     })
 }
 
-fn update_config(status_addr: String, key: &str, value: &str) {
+pub(crate) fn update_config(status_addr: String, key: &str, value: &str) {
     try_update_config(status_addr, key, value).unwrap();
 }
 
@@ -42,6 +43,250 @@ fn get_config(status_addr: String) -> serde_json::Value {
             .unwrap();
         serde_json::from_slice(&resp).unwrap()
     })
+}
+
+#[test]
+fn test_compaction_demand_metrics_are_exported_in_both_routing_modes() {
+    use std::num::NonZeroUsize;
+
+    let nodes = alloc_node_id_vec(2);
+    let local_first = nodes[1];
+    let cluster = ServerCluster::new(nodes.clone(), move |node, cfg| {
+        cfg.kvengine.num_local_compactors = (node == local_first).then_some(NonZeroUsize::MIN);
+        cfg.dfs.remote_compactor_addr.clear();
+        cfg.server.simplify_metrics = true;
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let client = hyper::Client::new();
+        for node in nodes {
+            for encoding in ["identity", "gzip"] {
+                let req = hyper::Request::get(format!("http://{}/metrics", cluster.status_addr(node)))
+                    .header(hyper::header::ACCEPT_ENCODING, encoding)
+                    .body(hyper::Body::empty())
+                    .unwrap();
+                let response = client.request(req).await.unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::OK);
+                let gzip = response.headers().get(hyper::header::CONTENT_ENCODING)
+                    .is_some_and(|header| header == "gzip");
+                assert_eq!(gzip, encoding == "gzip");
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                if gzip {
+                    assert!(body.starts_with(&[0x1f, 0x8b]));
+                    continue;
+                }
+                let metrics = std::str::from_utf8(&body).unwrap();
+                let series: Vec<_> = metrics.lines()
+                    .filter(|line| line.starts_with("tikv_server_pending_tasks") || line.starts_with("tikv_server_running_tasks"))
+                    .collect();
+                assert_eq!(series, [
+                    r#"tikv_server_pending_tasks{workload_type="compaction"} 0"#,
+                    r#"tikv_server_pending_tasks_oldest_age_seconds{workload_type="compaction"} 0"#,
+                    r#"tikv_server_running_tasks{location="local",workload_type="compaction"} 0"#,
+                    r#"tikv_server_running_tasks{location="remote",workload_type="compaction"} 0"#,
+                ]);
+            }
+        }
+    });
+}
+
+#[test]
+fn test_online_compaction_route_is_applied_and_persisted() {
+    let nodes = alloc_node_id_vec(1);
+    let node = nodes[0];
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    let mut cluster = ServerCluster::new(nodes, |_, cfg| {
+        cfg.cfg_path = config_file.path().to_str().unwrap().to_owned();
+        cfg.dfs.remote_compactor_addr.clear();
+    });
+    let status = cluster.status_addr(node);
+    let engine = cluster.get_kvengine(node);
+    let key = "dfs.remote-compactor-addr";
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+
+    let first = "http://worker-a:19000/compact?pool=blue";
+    // Set, replace and clear the URL; an invalid write must preserve the last good
+    // route.
+    for expected in [
+        first,
+        "http://[::1]:80/compact",
+        "http://worker-b/compact?pool=green",
+        "",
+        "",
+    ] {
+        update_config(status.clone(), key, expected);
+        if expected == first {
+            for (invalid, message) in [
+                ("/relative", "must be an absolute HTTP(S) URL"),
+                ("https://worker:19000/compact", "must use HTTP when"),
+                ("http://worker:70000/compact", "invalid port"),
+                ("http://worker:abc/compact", "invalid port"),
+                ("http://worker:/compact", "empty port"),
+                ("http://:80/compact", "empty host"),
+            ] {
+                let err = try_update_config(status.clone(), key, invalid).unwrap_err();
+                assert!(err.to_string().contains(message), "{}: {}", invalid, err);
+            }
+            try_update_config(status.clone(), "dfs.allow-fallback-local", "false").unwrap_err();
+        }
+        assert_eq!(
+            get_config(status.clone())["dfs"]["remote-compactor-addr"],
+            expected
+        );
+        let routes = engine.comp_client.get_remote_compactors();
+        if expected.is_empty() {
+            assert!(routes.is_empty());
+        } else {
+            assert_eq!(routes, [expected]);
+        }
+        let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+        assert_eq!(persisted.dfs.remote_compactor_addr, expected);
+    }
+
+    // The test cluster rebuilds startup config; load the persisted DFS route.
+    drop(engine);
+    cluster.restart_node(node, Duration::ZERO, false, |_, cfg| {
+        cfg.dfs.remote_compactor_addr = TikvConfig::from_file(config_file.path(), None)
+            .unwrap()
+            .dfs
+            .remote_compactor_addr;
+    });
+    assert!(
+        cluster
+            .get_kvengine(node)
+            .comp_client
+            .get_remote_compactors()
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_startup_compaction_route_matches_store_transport() {
+    let (mut cfg, dir) = TikvConfig::with_tmp().unwrap();
+    let path = dir.path().join("tikv.toml");
+    for (tls, route, valid) in [
+        (false, "", true),
+        (true, "", true),
+        (false, "http://worker:19000/compact?pool=blue", true),
+        (true, "https://worker:19000/compact", true),
+        (false, "/relative", false),
+        (false, "http://worker:70000/compact", false),
+        (false, "https://worker/compact", false),
+        (true, "http://worker/compact", false),
+    ] {
+        cfg.security = if tls {
+            test_util::new_security_cfg(None)
+        } else {
+            SecurityConfig::default()
+        };
+        cfg.dfs.remote_compactor_addr = route.to_owned();
+        cfg.write_to_file(&path).unwrap();
+        let mut loaded = TikvConfig::from_file(&path, None).unwrap();
+        loaded.compatible_adjust();
+        loaded.adjust_cpu_limited_worker_counts();
+        let result = loaded.validate();
+        if valid {
+            result.unwrap();
+            assert_eq!(loaded.dfs.remote_compactor_addr, route);
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("dfs.remote-compactor-addr"),
+                "{}: {}",
+                route,
+                err
+            );
+        }
+    }
+}
+
+#[test]
+fn test_online_compaction_route_requires_https_with_ca() {
+    use kvengine::{config_manager::DfsConfigManager, test_engine::new_test_engine};
+    use online_config::OnlineConfig;
+    use tikv::config::{ConfigController, Module};
+
+    let (engine, _apply_tx) = new_test_engine();
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.security = test_util::new_security_cfg(None);
+    cfg.validate().unwrap();
+    let config_file = std::path::PathBuf::from(&cfg.cfg_path);
+    let manager = DfsConfigManager::new(engine.engine.clone());
+    let controller = ConfigController::new(cfg);
+    controller.register(Module::Dfs, Box::new(manager));
+    let key = "dfs.remote-compactor-addr";
+    let https = "https://worker:19000/compact";
+
+    // The dry run accepts the route without changing the live engine.
+    let current = controller.get_current();
+    let mut candidate = current.clone();
+    candidate.dfs.remote_compactor_addr = https.to_owned();
+    assert_eq!(
+        controller.dry_run(&candidate).unwrap(),
+        current.diff(&candidate)
+    );
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+    controller.update_config(key, https).unwrap();
+
+    // A rejected downgrade preserves both the active route and the config on disk.
+    let err = controller
+        .update_config(key, "http://worker:19000/compact")
+        .unwrap_err();
+    assert!(err.to_string().contains("must use HTTPS"), "{}", err);
+    assert_eq!(engine.comp_client.get_remote_compactors(), [https]);
+    let persisted = TikvConfig::from_file(&config_file, None).unwrap();
+    assert_eq!(persisted.dfs.remote_compactor_addr, https);
+
+    controller.update_config(key, "").unwrap();
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+    let persisted = TikvConfig::from_file(&config_file, None).unwrap();
+    assert!(persisted.dfs.remote_compactor_addr.is_empty());
+}
+
+#[test]
+fn test_dry_run_block_cache_capacity_requires_enabled_cache() {
+    use file_system::IoRateLimiter;
+    use kvengine::table::sstable::BlockCacheType;
+    use online_config::{ConfigManager, OnlineConfig};
+    use tikv::storage::{
+        TestStorageBuilderApiV1, config_manager::StorageConfigManager,
+        lock_manager::MockLockManager,
+    };
+    use tikv_util::config::ReadableSize;
+
+    // Both configurations expose a KV engine through RaftKv.
+    for cache_type in [BlockCacheType::None, BlockCacheType::Quick] {
+        let nodes = alloc_node_id_vec(1);
+        let node = nodes[0];
+        let cluster =
+            ServerCluster::new(nodes, |_, cfg| cfg.kvengine.block_cache_type = cache_type);
+        let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            cluster.get_raft_kv(node).unwrap(),
+            MockLockManager::new(),
+        )
+        .build()
+        .unwrap();
+        let manager = StorageConfigManager::new(
+            storage.get_engine(),
+            storage.get_concurrency_manager(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            storage.get_scheduler(),
+            storage.get_runtime_config(),
+            false,
+        );
+
+        // A capacity change requires a live cache that dispatch can resize.
+        let current = &cluster.get_node_config(node).storage;
+        let mut candidate = current.clone();
+        candidate.block_cache.capacity = Some(ReadableSize::mb(8).into());
+        let change = current.diff(&candidate);
+        assert!(change.contains_key("block_cache"));
+        if cache_type == BlockCacheType::None {
+            assert!(manager.dry_run(&change).is_empty());
+        } else {
+            assert_eq!(manager.dry_run(&change), change);
+        }
+    }
 }
 
 #[test]

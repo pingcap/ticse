@@ -143,6 +143,7 @@ pub struct RemoteRequest {
     pub key: String,
     pub cop_req: Vec<u8>,
     pub req_body: Bytes,
+    pub worker_url: Arc<str>,
 }
 
 pub async fn remote_request(
@@ -201,12 +202,8 @@ pub async fn remote_handle_request(
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let worker_url = remote_ctx
-        .kvengine_config
-        .value()
-        .remote_worker_addr
-        .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
+    let resp_body =
+        remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline).await?;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -314,7 +311,7 @@ impl Deref for RemoteContext {
 
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
-    pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
+    pub remote_worker_provider: Arc<dyn RemoteWorkerProvider>,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -350,21 +347,36 @@ struct RemoteDagCandidate<'a> {
     eligibility_reason: Option<RemoteDecisionReason>,
 }
 
-pub trait CopWorkerProvider: Send + Sync {
+pub trait RemoteWorkerProvider: Send + Sync {
+    /// Returns the ordinary cop worker for DAG and DB9 requests.
     fn get(&self, keyspace_id: u32, start_ts: u64) -> Option<String>;
+
+    /// Returns the worker for ANALYZE and CHECKSUM, preferring the dedicated
+    /// worker.
+    fn get_for_statistics(&self) -> Option<Arc<str>>;
 }
 
-pub struct StaticCopWorkerProvider {
+pub struct StaticRemoteWorkerProvider {
     config: Arc<VersionTrack<KvEngineConfig>>,
 }
 
-impl CopWorkerProvider for StaticCopWorkerProvider {
+impl RemoteWorkerProvider for StaticRemoteWorkerProvider {
     fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
         let addr = self.config.value().remote_coprocessor_addr.clone();
         if addr.is_empty() {
             return None;
         }
         Some(addr)
+    }
+
+    fn get_for_statistics(&self) -> Option<Arc<str>> {
+        let config = self.config.value();
+        let addr = if config.remote_worker_addr.is_empty() {
+            config.remote_coprocessor_addr.as_str()
+        } else {
+            config.remote_worker_addr.as_str()
+        };
+        (!addr.is_empty()).then(|| Arc::from(addr))
     }
 }
 
@@ -379,14 +391,14 @@ impl RemoteContext {
         let client = security_mgr
             .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
-        let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
+        let remote_worker_provider = Arc::new(StaticRemoteWorkerProvider {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                cop_worker_provider,
+                remote_worker_provider,
                 runtime,
                 client,
                 lazy_remote_patterns,
@@ -413,9 +425,8 @@ impl RemoteContext {
         }));
     }
 
-    pub fn active_worker_addr(&self) -> Option<String> {
-        let addr = self.core.kvengine_config.value().remote_worker_addr.clone();
-        (!addr.is_empty()).then_some(addr)
+    pub fn active_worker_addr(&self) -> Option<Arc<str>> {
+        self.remote_worker_provider.get_for_statistics()
     }
 
     #[cfg(test)]
@@ -624,7 +635,7 @@ pub(crate) fn try_remote_dag_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -704,7 +715,7 @@ pub(crate) fn try_remote_db9_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -911,7 +922,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
@@ -934,7 +945,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
