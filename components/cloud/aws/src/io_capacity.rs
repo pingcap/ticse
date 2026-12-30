@@ -56,7 +56,7 @@ impl AwsIoCapacityProvider {
             .map_err(other)?;
         let identity: IdentityDocument = serde_json::from_str(document.as_ref()).map_err(other)?;
         let credentials = new_credentials_provider(http_client.clone());
-        let sdk_config = aws_config::defaults(BehaviorVersion::v2024_03_28())
+        let sdk_config = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(identity.region))
             .http_client(http_client)
             .credentials_provider(credentials)
@@ -337,7 +337,7 @@ mod tests {
     fn test_provider(events: Vec<ReplayEvent>) -> (AwsIoCapacityProvider, StaticReplayClient) {
         let http_client = StaticReplayClient::new(events);
         let config = aws_sdk_ec2::Config::builder()
-            .behavior_version(BehaviorVersion::v2024_03_28())
+            .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-west-2"))
             .credentials_provider(Credentials::from_keys("abc", "xyz", None))
             .http_client(http_client.clone())
