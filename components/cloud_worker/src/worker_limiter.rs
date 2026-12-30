@@ -15,7 +15,7 @@
 use std::{
     error::Error,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Once,
         atomic::{AtomicI64, Ordering},
     },
     time::Duration,
@@ -33,7 +33,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{
-    WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM, WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
+    COPROCESSOR_CAPACITY, WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM,
+    WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
 };
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -421,6 +422,17 @@ fn concurrency(cpu_quota: f64, factor: f64) -> usize {
 }
 
 impl WorkerLimiter {
+    /// Production runs one worker per process. The registry retains the first
+    /// limiter even when tests restart a worker in the same process.
+    pub(crate) fn register_coprocessor_capacity(&self) {
+        static REGISTER: Once = Once::new();
+        REGISTER.call_once(|| {
+            if let Err(err) = prometheus::register(Box::new(self.clone())) {
+                warn!("failed to register coprocessor capacity"; "error" => ?err);
+            }
+        });
+    }
+
     pub fn new(
         global_concurrency_factor: f64,
         keyspace_concurrency_factor: f64,
@@ -581,73 +593,26 @@ impl WorkerLimiter {
     }
 }
 
-/// Registration follows server lifetime so tests can restart workers in one
-/// process.
-pub(crate) struct CapacityRegistration(CoprocessorCapacity);
-
-impl CapacityRegistration {
-    pub(crate) fn register(limiter: WorkerLimiter) -> Option<Self> {
-        let capacity = CoprocessorCapacity::new(limiter);
-        match prometheus::register(Box::new(capacity.clone())) {
-            Ok(()) => Some(Self(capacity)),
-            Err(err) => {
-                warn!("failed to register coprocessor capacity"; "error" => ?err);
-                None
-            }
-        }
-    }
-}
-
-impl Drop for CapacityRegistration {
-    fn drop(&mut self) {
-        if let Err(err) = prometheus::unregister(Box::new(self.0.clone())) {
-            warn!("failed to unregister coprocessor capacity"; "error" => ?err);
-        }
-    }
-}
-
 /// Read semaphore state at scrape time, including permits released by
 /// cancellation.
-#[derive(Clone)]
-struct CoprocessorCapacity {
-    limiter: WorkerLimiter,
-    gauges: [prometheus::IntGauge; 3],
-}
-
-impl CoprocessorCapacity {
-    fn new(limiter: WorkerLimiter) -> Self {
-        let gauges = [
-            ("global_permits_limit", "Configured global permits"),
-            ("global_available_permits", "Available global permits"),
-            ("exhausted_keyspaces", "Keyspaces with no permits available"),
-        ]
-        .map(|(name, help)| {
-            prometheus::IntGauge::with_opts(
-                prometheus::Opts::new(format!("tikv_worker_limiter_{name}"), help)
-                    .const_label("type", "coprocessor"),
-            )
-            .unwrap()
-        });
-        Self { limiter, gauges }
-    }
-}
-
-impl prometheus::core::Collector for CoprocessorCapacity {
+impl prometheus::core::Collector for WorkerLimiter {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
-        self.gauges.iter().flat_map(|g| g.desc()).collect()
+        COPROCESSOR_CAPACITY.iter().flat_map(|g| g.desc()).collect()
     }
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
         let exhausted = self
-            .limiter
             .keyspace_semaphores
             .iter()
             .filter(|s| s.available_permits() == 0)
             .count();
-        self.gauges[0].set(self.limiter.global_limit as i64);
-        self.gauges[1].set(self.limiter.global_semaphore.available_permits() as i64);
-        self.gauges[2].set(exhausted as i64);
-        self.gauges.iter().flat_map(|g| g.collect()).collect()
+        COPROCESSOR_CAPACITY[0].set(self.global_limit as i64);
+        COPROCESSOR_CAPACITY[1].set(self.global_semaphore.available_permits() as i64);
+        COPROCESSOR_CAPACITY[2].set(exhausted as i64);
+        COPROCESSOR_CAPACITY
+            .iter()
+            .flat_map(|g| g.collect())
+            .collect()
     }
 }
 
@@ -708,9 +673,8 @@ mod tests {
         use prometheus::core::Collector;
 
         let limiter = dag_limiter(Duration::ZERO);
-        let capacity = super::CoprocessorCapacity::new(limiter.clone());
         let snapshot = || {
-            capacity
+            limiter
                 .collect()
                 .iter()
                 .map(|family| family.get_metric()[0].get_gauge().get_value() as usize)
