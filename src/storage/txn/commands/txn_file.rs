@@ -399,13 +399,9 @@ impl TxnFileCommand {
                 return Ok(Some((key, Either::Left(lock))));
             }
         }
-<<<<<<< HEAD
-        Ok(snap_access.get_txn_file_conflict_lock(self.txn_file()))
-=======
         Ok(snap_access
             .get_txn_file_conflict_lock(self.txn_file())
-            .await?)
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+            .await)
     }
 
     #[maybe_async::both]
@@ -1492,11 +1488,7 @@ mod tests {
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-<<<<<<< HEAD
-        EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
-=======
-        EXTRA_CF, EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+        EXTRA_CF, EncryptionState, GLOBAL_SHARD_END_KEY, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TxnChunkBuilder,
@@ -1556,16 +1548,7 @@ mod tests {
         for i in start..end {
             let key = engine.key_builder().i_to_key(i);
             chunk_builder
-<<<<<<< HEAD
-                .add_entry(InnerKey::from_outer_key(&key), OP_PUT, &key)
-=======
-                .add_entry(
-                    InnerKey::from_outer_key(&key),
-                    op,
-                    PessimisticAction::SkipCheck,
-                    &key,
-                )
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+                .add_entry(InnerKey::from_outer_key(&key), op, &key)
                 .unwrap();
         }
 
