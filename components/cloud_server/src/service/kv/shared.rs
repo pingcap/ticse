@@ -800,7 +800,7 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         #[cfg(feature = "goruntime-trial")]
         if pool.go {
             pool.start_connection(Work::Network, async move {
-                match socket.into_std().and_then(proc::TcpStream::from_accepted) {
+                match socket.into_std().and_then(proc::TcpStream::from_std) {
                     Ok(socket) => admit(socket, tls, reads).await,
                     Err(err) => error!("socket registration failed"; "err" => %err),
                 }
@@ -1030,7 +1030,11 @@ impl SharedWorkers {
                 let enter = move || thread_group::set_properties(props.clone());
                 rt.with_sys_and_custom_hooks(enter, || {});
                 let rt = rt.enable_all().build().unwrap();
-                let _watch = keep_watching(rt.handle().clone());
+                // The goroutine pool has a monitor thread that does this.
+                let _watch = sockets
+                    .iter()
+                    .any(|(_, go)| !go)
+                    .then(|| keep_watching(rt.handle().clone()));
                 rt.block_on(async move {
                     let (cancel, shutdown) = watch::channel(false);
                     let worker = |go| Worker {
