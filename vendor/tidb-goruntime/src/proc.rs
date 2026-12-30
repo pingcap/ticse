@@ -3026,7 +3026,6 @@ fn workers() -> &'static Workers {
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
                     .name(format!("goroutine-worker-{index}"))
-                    .stack_size(10 << 20)
                     .spawn(move || run_worker(worker))
                     .expect("goroutine worker thread");
                 shared

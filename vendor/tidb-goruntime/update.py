@@ -6,7 +6,8 @@
 CHECKOUT is a clone of https://github.com/ngaut/tidb that has COMMIT. The
 modules are copied as they are, except for the edits in EDITS. Their unit
 tests need the rest of TiDB's workspace and run there. Don't edit the copies:
-change TiDB, or add an edit here.
+change TiDB. To check them, run this for the commit that src/lib.rs names; it
+must change nothing.
 """
 
 import json
@@ -38,14 +39,6 @@ PARTS = ["proc/config", "proc/netpoll", "proc/timer_heap"]
 # (file, original, replacement). Each original must occur exactly once.
 EDITS = [
     ("proc.rs", "pub use gostd::time::nanotime;", "pub use crate::time::nanotime;"),
-    # A store's requests need more than the default 2 MiB. The workers that run
-    # them on Tokio have as much, see `STACK_SIZE` in cloud_server.
-    (
-        "proc.rs",
-        '.name(format!("goroutine-worker-{index}"))\n',
-        '.name(format!("goroutine-worker-{index}"))\n'
-        "                    .stack_size(10 << 20)\n",
-    ),
 ]
 
 DEPENDENCIES = [
