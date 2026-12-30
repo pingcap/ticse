@@ -602,9 +602,7 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. Increase it when older compactors must reject new
 /// requests.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
-// v3 has the same row file encoding. Only v4 acknowledges the scanned SSTs.
-pub(crate) const BASE_COMPACTOR_VERSION: u32 = 3;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -678,7 +676,7 @@ pub struct CompactionRequest {
 
     pub compaction_tp: CompactionType,
     /// Required version of remote compactor.
-    /// Minimum worker version required for this request.
+    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
@@ -3679,12 +3677,6 @@ impl Engine {
                 .map(|(&reference, &physical)| (reference, physical))
                 .collect();
         }
-        if req.compactor_version == BASE_COMPACTOR_VERSION && conversion.row_ssts().next().is_some()
-        {
-            // Older workers reject before writing any output. This allows
-            // the existing local fallback to reuse the reserved file IDs.
-            req.compactor_version = CURRENT_COMPACTOR_VERSION;
-        }
         shard.record_max_used_gc_safe_point(conversion.gc_safe_point.into());
         req.compaction_tp = CompactionType::ColumnarMajor(conversion);
         let mut cs = self.compact_columnar_inputs(req, data).await?;
@@ -5632,7 +5624,7 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if !(BASE_COMPACTOR_VERSION..=CURRENT_COMPACTOR_VERSION).contains(&req.compactor_version) {
+    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
         return Err(CompactionNotRetryable(format!(
             "invalid compactor_version {}",
             req.compactor_version

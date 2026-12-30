@@ -1343,8 +1343,10 @@ Why:
   non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
 - `L0ToColumnar` consumes up to 32 pending ordinary SSTs and 32 flushed
-  files together. A v4 worker acknowledges the ordinary SSTs scanned by
-  the existing Major loader. Incremental output goes to columnar L0.
+  files together. Incremental output goes to columnar L0.
+  Upgrade workers before TiKV and roll them back last. Both versions use
+  compactor protocol v3, so TiKV checks the worker's `row_ssts` response
+  against the requested ordinary SSTs before publishing the result.
   Publication checks the schema, restore version and columnar revision,
   and removes only acknowledged inputs. A first build queues ordinary SSTs
   that arrived after its inputs were frozen.
