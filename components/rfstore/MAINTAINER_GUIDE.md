@@ -584,8 +584,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   serialized envelopes must not introduce a competing identity check.
   Segment cluster/store IDs are debug provenance reserved for future use;
   readers must not validate them.
-- Publication owns initial-snapshot selection and generation. Backup-triggered
-  publications may request a refresh when the data sequence advances.
+- Publication owns initial-snapshot selection and generation. A forced refresh
+  gives idle Regions a new segment meta ID even at the same data sequence.
   Every new snapshot republishes its complete tail from the
   local Raft log. Each read uses `raft-log-export-region-size-limit` as a
   soft byte limit, including the entry that crosses it. A partial read is
@@ -620,8 +620,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - A progress command immediately after known coverage certifies its own index
   as a replay no-op. `exported_index` remains the capture boundary and
   `nop_after_index` records the archive boundary. Equal indexes indicate an
-  empty no-op suffix. Idle captures reuse this coverage. Raft log GC retains
-  the no-op suffix so the next active publication can archive it with later
+  empty no-op suffix. Ordinary idle captures reuse this coverage. Raft log GC
+  retains the no-op suffix so the next publication can archive it with later
   entries and keep the replay range contiguous.
 - Only a successful publication CAS advances the backup revision. Keep ingest
   independent of backup progress so mixed-version replicas agree before export

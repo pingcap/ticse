@@ -760,10 +760,9 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   that result. Region preparation failures leave coverage missing and share
   the retry budget with transport failures. Request validation failures still
   fail fast.
-- Backup requests choose whether to force initial-snapshot generation from
-  durable metadata. Already-covered snapshot indexes are successful no-ops.
-  Forced generation preserves existing manifests and replay tails, without
-  forcing a data flush.
+- Forced refresh republishes every initial snapshot and its replay tail from
+  durable metadata and local logs without forcing a data flush. Even an idle
+  Region needs a fresh segment meta ID to let GC advance as older manifests expire.
   Export eligibility comes from PD keyspace policy; backup requests preserve it.
 - A backup has one `RegionMeta` per Region ID. [ResolvedBackupMeta](src/raft_log_backup/manifest.rs)
   resolves each selected snapshot and verifies log coverage from its index

@@ -677,17 +677,29 @@ impl Runner {
             return RegionExportDelta::new_snap(ctx, reason, None, size_limit);
         };
         // A restored peer can carry coverage ahead of local preprocessing.
-        let can_refresh_snapshot = previous.exported_index <= ctx.preprocessed_index
-            && previous.get_initial_snapshot().index < ctx.meta.data_sequence;
-        if can_refresh_snapshot {
-            if previous.replay_index() < ctx.truncated_index {
-                return RegionExportDelta::new_snap(ctx, "log_gc", None, size_limit);
-            }
+        // Wait for it to catch up before replacing that coverage.
+        if previous.exported_index > ctx.preprocessed_index {
             if force_generate_initial_snapshot {
-                return RegionExportDelta::new_snap(ctx, "forced_refresh", None, size_limit);
+                return Err(crate::Error::ExportNotReady {
+                    region_id: requested.id(),
+                    peer_id,
+                    message: "preprocessing is behind the published backup index".to_owned(),
+                });
             }
+            return Ok(RegionExportDelta::append_tail(ctx, LogTail::default()));
         }
-        if previous.exported_index >= ctx.preprocessed_index {
+        if previous.replay_index() < ctx.truncated_index
+            && previous.get_initial_snapshot().index < ctx.meta.data_sequence
+        {
+            return RegionExportDelta::new_snap(ctx, "log_gc", None, size_limit);
+        }
+        // GC retains all segment metadata from the oldest referenced snapshot
+        // onward. Give even idle Regions a new segment meta ID so an unchanged
+        // data sequence cannot keep that entire history alive.
+        if force_generate_initial_snapshot {
+            return RegionExportDelta::new_snap(ctx, "forced_refresh", None, size_limit);
+        }
+        if previous.exported_index == ctx.preprocessed_index {
             return Ok(RegionExportDelta::append_tail(ctx, LogTail::default()));
         }
 
@@ -880,8 +892,8 @@ mod tests {
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
         let a = exporter.seed(&a, 30, 30, None, &[]);
-        let b = exporter.seed(&b, 30, 30, None, &[]);
-        let (updates, _) = exporter.flush(vec![a, b, a], 2, false);
+        let b = exporter.seed(&b, 30, 30, Some((30, 30)), &[]);
+        let (updates, _) = exporter.flush(vec![a, b, a], 2, true);
         let segment = dfs
             .get_runtime()
             .block_on(SegmentMeta::read(dfs.as_ref(), SEGMENT_META_ID))
@@ -1237,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_noop_suffix_reuses_coverage_without_uploading() {
+    fn test_idle_region_republishes_snapshot_and_noop_suffix_only_when_forced() {
         let dir = tempfile::tempdir().unwrap();
         let region = region_in_keyspace(301, 501, 17);
         let exporter = exporter_with_dfs(
@@ -1245,28 +1257,21 @@ mod tests {
             Config::default(),
             Arc::new(LocalFs::new(dir.path())),
         );
-        let target = exporter.seed(&region, 100, 101, Some((100, 101)), &[entry(101, 1, b"")]);
-        exporter.dfs.get_runtime().block_on(async {
-            for force_generate_initial_snapshot in [false, true] {
-                let (completion, completed) = oneshot::channel();
-                exporter.scheduler.submit(Task {
-                    regions: vec![target],
-                    force_generate_initial_snapshot,
-                    completion,
-                });
-                // No test peer acknowledges proposals. Both captures must
-                // return the already committed coverage directly.
-                let results = tokio::time::timeout(Duration::from_secs(3), completed)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let state = results[&region.id].as_ref().unwrap().get_state();
-                assert_eq!(state.get_initial_snapshot().index, 100);
-                assert_eq!(state.exported_index, 101);
-                assert_eq!(state.replay_index(), 100);
-            }
-        });
+        let suffix = [entry(101, 1, b"")];
+        let target = exporter.seed(&region, 100, 101, Some((100, 101)), &suffix);
+        let (_, reused) = exporter.flush(vec![target], 0, false);
+        let previous = reused[&region.id].get_state();
+        assert_eq!(previous.exported_index, 101);
+        assert_eq!(previous.replay_index(), 100);
         assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        let (updates, refreshed) = exporter.flush(vec![target], 1, true);
+        let snapshot = refreshed[&region.id].get_state().get_initial_snapshot();
+        assert_eq!(snapshot.index, 100);
+        assert!(snapshot.segment_meta_id > previous.get_initial_snapshot().segment_meta_id);
+        assert_eq!(updates[0].2.get_state().get_initial_snapshot(), snapshot);
+        let archive = read_archive(exporter.dfs.as_ref(), snapshot.segment_meta_id);
+        assert_eq!(archive[&(17, region.id)], suffix);
     }
 
     #[test]

@@ -1074,7 +1074,7 @@ Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
 `"10"` to request a refresh on every tenth successful scheduled backup. A
 missing, zero, or invalid value disables periodic refresh requests. The task
 keeps its count across config changes and starts at zero when recreated. The
-refresh uses durable Region data and can reuse a snapshot at the same index.
+refresh republishes even idle Regions so their old segment metadata can expire.
 Scheduled capture uses PD's minimum TSO across groups so its cutoff is valid
 even when the source group's clock trails the default group. Unavailable or
 non-advancing timestamps use the backup retry path. Before capture, an effective

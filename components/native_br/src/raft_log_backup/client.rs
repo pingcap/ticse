@@ -108,8 +108,8 @@ impl RaftLogBackupClient {
     /// reference. The caller selects the backup timestamp and owns GC
     /// protection for continuity between backups. The manifest records the
     /// effective GC boundary observed after capture as `safe_ts`.
-    /// The force option refreshes snapshots from durable metadata without
-    /// forcing a data flush; already covered snapshot indexes are reused.
+    /// The force option republishes every Region's initial snapshot from
+    /// durable metadata, even at the same Raft index, without a data flush.
     pub async fn backup(
         &self,
         keyspace_id: u32,
