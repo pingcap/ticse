@@ -1353,8 +1353,9 @@ Why:
 - Reads merge pending rows with the same snapshot's columnar data through
   MVCC. Row compaction and blob GC must preserve the pending files until
   publication. A merge source must drain both queues.
-- `SchemaOutOfDate` suspends conversion until schema refresh. If the pending
-  queues overflow, clear derived files and release both queues. Keep the
+- `SchemaOutOfDate` suspends conversion until schema refresh. Only the
+  unconverted L0 count triggers overflow cleanup, since one ingest can add
+  many SSTs. On overflow, clear derived files and release both queues. Keep the
   schema in metadata and snapshots. The columnar reader checks readiness
   before filtering empty tables so an unbuilt table triggers a retry.
 

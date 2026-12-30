@@ -1305,10 +1305,13 @@ fn stale_schema_shard(count: usize) -> (TestEngine, Arc<crate::Shard>) {
     let (engine, shard, ..) = setup_l2_gc(30, false, false);
     shard.set_active(false);
     shard.set_outdated_schema_ver(10);
+    let mut cs = crate::new_change_set(shard.id, shard.ver);
+    let tables = cs.mut_ingest_files().mut_table_creates();
     for i in 0..count {
         let sst = ingest_sst(&engine, i * 10, 100);
-        apply_synchronously(&engine, &shard, ingest_change(&shard, &sst, 3));
+        tables.push(sst.to_table_create(WRITE_CF, 3));
     }
+    apply_synchronously(&engine, &shard, cs);
     let data = shard.get_data();
     assert_eq!(data.col_levels.unconverted_ingest_files.len(), count);
     assert!(shard.get_compaction_priority().is_none());
@@ -1317,9 +1320,26 @@ fn stale_schema_shard(count: usize) -> (TestEngine, Arc<crate::Shard>) {
 
 #[test]
 fn test_stale_schema_clear_retains_unbuilt_table_on_replay() {
-    let (engine, shard) = stale_schema_shard(32);
-    let overflow = ingest_change(&shard, &ingest_sst(&engine, 320, 100), 3);
-    apply_synchronously(&engine, &shard, overflow);
+    let (engine, shard) = stale_schema_shard(33);
+
+    // Only the 33rd L0 triggers a clear, even with 33 pending ingest SSTs.
+    let add_l0s = |count| {
+        let mut cs = crate::new_change_set(shard.id, shard.ver);
+        let key = engine.key_builder.gen_row_inner_key(30, 0);
+        for id in engine.id_allocator.alloc_id(count).unwrap() {
+            let mut builder =
+                super::L0Builder::new(id, DEF_BLOCK_SIZE, id.into(), ChecksumType::Crc32, None);
+            let value = table::Value::new_with_meta_version(table::BIT_DELETE, id, 0, &[]);
+            builder.add(WRITE_CF, key.as_ref(), &value, None).unwrap();
+            let (l0, bytes) = builder.finish().unwrap();
+            block_on(engine.fs.create(id, bytes, dfs::Options::default())).unwrap();
+            cs.mut_ingest_files().l0_creates.push(l0);
+        }
+        apply_synchronously(&engine, &shard, cs);
+    };
+    add_l0s(32);
+    assert!(shard.get_compaction_priority().is_none());
+    add_l0s(1);
     let priority = shard.get_compaction_priority();
     assert!(matches!(priority, Some(CompactionPriority::ColumnarClear)));
     let snapshot = || shard.new_snap_access().display();
@@ -1328,7 +1348,11 @@ fn test_stale_schema_clear_retains_unbuilt_table_on_replay() {
     let clear = run_compaction(&engine, engine.trigger_remove_columnar_compaction(&shard));
     let clear = apply_synchronously(&engine, &shard, clear);
     meta.apply_change_set(&clear);
-    assert!(shard.get_compaction_priority().is_none());
+    // Clearing columnar state releases the L0s for row compaction.
+    assert!(matches!(
+        shard.get_compaction_priority(),
+        Some(CompactionPriority::L0 { .. })
+    ));
     for saved in [meta.to_change_set(), snapshot()] {
         let replay = crate::ShardMeta::new(1, &saved);
         assert_eq!(replay.schema.file_id(), schema_id);

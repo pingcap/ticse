@@ -301,7 +301,7 @@ pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
-const MAX_UNCONVERTED_FILE_COUNT: usize = 32;
+const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
 // WRITE CF has 3 levels (at most one overlapping SST each) plus overlapping
 // L0. Eight files covers that common case without letting an L0 pile monopolize
@@ -2024,21 +2024,22 @@ impl Shard {
             let Some(schema_file) = data.schema_file.as_ref() else {
                 return Some(CompactionPriority::ColumnarClear);
             };
-            // Release pinned inputs on overflow. Keep the schema so readers
-            // can identify tables that need a new baseline.
+            // A single ingest can add many SSTs. Only unconverted L0s
+            // indicate a backlog while we wait for a schema update.
             if self.get_outdated_schema_ver() == schema_file.get_version() {
-                let count = data.col_levels.pending_input_count();
-                if count > MAX_UNCONVERTED_FILE_COUNT {
+                let l0_count = data.col_levels.unconverted_l0s.len();
+                if l0_count > MAX_UNCONVERTED_L0_FILE_COUNTS {
                     ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
-                        "{} schema is outdated and has {count} pending files, clear columnar files.",
+                        "{} schema is outdated and has {l0_count} unconverted L0 files, clear columnar files.",
                         self.tag()
                     );
                     return Some(CompactionPriority::ColumnarClear);
                 }
                 warn!(
-                    "{} schema is outdated and has {count} pending files, wait for schema update.",
-                    self.tag()
+                    "{} schema is outdated and has {l0_count} unconverted L0 files and {} pending ingest SSTs, wait for schema update.",
+                    self.tag(),
+                    data.col_levels.unconverted_ingest_files.len()
                 );
                 return None;
             }

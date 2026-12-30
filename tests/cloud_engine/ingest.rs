@@ -559,7 +559,7 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         engine.set_shard_active(id, false);
     }
 
-    // One SST plus 32 concurrent ingests crosses the stale-schema clear threshold.
+    // Exceed one conversion batch with ordinary SSTs alone.
     let eval = Mutex::new(EvalContext::default());
     let count = if built { 33 } else { 1 };
     let data: Vec<_> = (0..count * 10).map(|i| (key(i), value(&eval, i))).collect();
@@ -588,19 +588,17 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
     let pending_files = &applied.get_snapshot().unconverted_ingest_files;
     assert_eq!(pending_files.len(), if built { count } else { 0 });
 
-    // NULL in a NOT NULL column triggers SchemaOutOfDate and clears derived data.
+    // A NULL in a NOT NULL column pauses conversion until the schema refresh.
     if stale {
         engine.set_shard_active(id, true);
-        let cleared = || {
-            engine.refresh_shard_states(&shard);
-            shard.get_columnar_table_ids().is_empty()
-        };
-        assert!(try_wait(cleared, 15));
+        assert!(try_wait(
+            || !shard.has_compaction_priority() && !shard.is_compacting(),
+            15
+        ));
     }
     let snap = shard.new_snap_access();
-    let pending = built && !stale;
-    assert_eq!(snap.has_unconverted_ingest_files(), pending);
-    assert_eq!(snap.can_read_columnar_table(30), pending);
+    assert_eq!(snap.has_unconverted_ingest_files(), built);
+    assert_eq!(snap.can_read_columnar_table(30), built);
     assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
     verify_data(&mut cluster.new_client(), &data);
 
@@ -657,8 +655,8 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         assert_eq!(remote.get_meta_seq(), snap.get_meta_seq());
         assert_eq!(payload.get_mem_table_sequence(), snap.get_write_sequence());
         let tables = remote.filter_columnar_table_ids_not_empty(&[30]);
-        if !pending {
-            // A first build or schema rebuild must not look like an empty table.
+        if !built {
+            // A first build must not look like an empty table.
             let err = tables.unwrap_err();
             assert!(err.to_string().contains("columnar table 30 is not ready"));
             continue;
