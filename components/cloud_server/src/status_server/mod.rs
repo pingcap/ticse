@@ -4722,6 +4722,7 @@ impl StatusServer {
             router: self.router.clone(),
         };
         // Start to serve.
+        let builder = builder.http1_only(true);
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let peer_identity = conn.peer_identity();
             let ctx = ctx.clone();
