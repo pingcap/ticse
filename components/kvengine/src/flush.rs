@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 use crate::{
     table::{
         BoundedDataSet, InnerKey, SnapVersion, memtable, memtable::CfTable, sstable,
-        sstable::Builder,
+        sstable::builder::FormatBuilder,
     },
     util::{TxnFileRefPropertyHelper, new_l0_create_pb},
     *,
@@ -43,6 +43,7 @@ const ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL: Duration = Duration::from
 pub(crate) struct FlushTask {
     pub(crate) id_ver: IdVer,
     pub(crate) range: ShardRange,
+    pub(crate) block_format: sstable::BlockFormat,
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
@@ -51,6 +52,7 @@ pub(crate) struct FlushTask {
 impl FlushTask {
     fn new(
         shard: &Shard,
+        block_format: sstable::BlockFormat,
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
         encryption_state: EncryptionState,
@@ -58,6 +60,7 @@ impl FlushTask {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
             range: shard.range.clone(),
+            block_format,
             normal,
             initial,
             encryption_state,
@@ -72,12 +75,32 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
-        Self::new(shard, Some(mem_tbl), None, shard.get_encryption_state())
+    pub(crate) fn new_normal(
+        shard: &Shard,
+        mem_tbl: memtable::CfTable,
+        block_format: sstable::BlockFormat,
+    ) -> Self {
+        Self::new(
+            shard,
+            block_format,
+            Some(mem_tbl),
+            None,
+            shard.get_encryption_state(),
+        )
     }
 
-    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
-        Self::new(shard, None, Some(initial), shard.get_encryption_state())
+    pub(crate) fn new_initial(
+        shard: &Shard,
+        initial: InitialFlush,
+        block_format: sstable::BlockFormat,
+    ) -> Self {
+        Self::new(
+            shard,
+            block_format,
+            None,
+            Some(initial),
+            shard.get_encryption_state(),
+        )
     }
 
     pub(crate) fn table_double_overbound(
@@ -455,7 +478,7 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) async fn build_l0_tables(
+    async fn build_l0_tables(
         &self,
         m: &CfTable,
         task: &FlushTask,
@@ -478,7 +501,8 @@ impl Engine {
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
         if l0_builder_start_cf == LOCK_CF {
-            let mut write_cf_builder = Builder::new(
+            let mut write_cf_builder = FormatBuilder::new(
+                task.block_format,
                 fids.pop().unwrap(),
                 opts.block_size,
                 self.l0_flush_compression,
@@ -520,7 +544,8 @@ impl Engine {
                 l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder)?);
             }
         }
-        let mut l0_builder = sstable::L0Builder::new_with_compression(
+        let mut l0_builder = sstable::L0Builder::new_with_format(
+            task.block_format,
             l0_fid,
             opts.block_size,
             m.get_snap_version(),
@@ -568,7 +593,7 @@ impl Engine {
         Ok(l0s)
     }
 
-    fn finish_builder_for_l0(builder: &mut Builder) -> Result<(L0Create, Bytes)> {
+    fn finish_builder_for_l0(builder: &mut FormatBuilder) -> Result<(L0Create, Bytes)> {
         let mut data_buf = Vec::with_capacity(builder.estimated_size());
         let mut res = builder.finish(0, &mut data_buf)?;
         let l0_create = new_l0_create_pb(
@@ -903,6 +928,7 @@ mod tests {
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            block_format: sstable::BlockFormat::BlockV1,
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
@@ -924,6 +950,7 @@ mod tests {
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            block_format: sstable::BlockFormat::BlockV1,
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),

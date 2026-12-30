@@ -74,7 +74,13 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
 
     // The last checkpoint exceeds u8 and remains representable by u16.
     let mut states = vec![CellState::Value; u16::MAX as usize];
-    states[0] = CellState::Null;
+    let last = states.len() - 1;
+    states[last] = CellState::Null;
+    let (_, ranks, _) = encode_states(&states, StateEncoding::ValueOrNull).unwrap();
+    assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65472);
+
+    // Moving the NULL before the last checkpoint reduces its rank by one.
+    states.swap(0, last);
     let (_, ranks, count) = encode_states(&states, StateEncoding::ValueOrNull).unwrap();
     assert_eq!(ranks.len(), 2046);
     assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65471);
@@ -82,6 +88,8 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     states.push(CellState::Absent);
     encode_states(&states, StateEncoding::Bitmaps).unwrap_err();
     assert!(bitmap_state_sizes(states.len(), 2, 1).is_err());
+    states.fill(CellState::Value);
+    encode_states(&states, StateEncoding::AllValue).unwrap_err();
 }
 
 #[test]
@@ -493,6 +501,10 @@ fn byte_planes_keep_cumulative_column_ends_distinct_from_checkpoints() {
     read_column_value_end(&cumulative, 1, 3, 2, 2, 3).unwrap_err();
     read_column_value_end(&cumulative, 2, 3, 2, 1, 2).unwrap_err();
 
+    assert_eq!(
+        read_end_range(&[1, 2, 3, 0, 0, 0], 1, 3, 2, 64).unwrap(),
+        (1, 3)
+    );
     let values = vec![b"xy".as_slice(); 65];
     let ends: Vec<_> = (2..=130).step_by(2).collect();
     let mut bounded = Vec::new();

@@ -10,9 +10,9 @@ use farmhash;
 use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
-use super::{super::table::Value, blockv1_builder::BlockV1Builder};
+use super::{BlockFormat, BlockV1Builder, split_columns_block_builder::SplitColumnsBlockBuilder};
 use crate::table::{
-    ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, SnapVersion,
+    ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, SnapVersion, Value,
     ZSTD_COMPRESSION,
     blobtable::BlobRef,
     compression::{lz4_compress_append, zstd_compress_append},
@@ -38,9 +38,13 @@ pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
 pub const PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE: &[u8] = b"blob_eligible_inline_size";
 pub const PROP_KEY_ENCRYPTION_VER: &[u8] = b"encryption_ver";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"l0_ver"; // keep the l0_ver for compatibility.
+/// Data-block format for both current and old-version sections.
+///
+/// Its absence means Block V1 for compatibility with SSTs written before
+/// multiple data-block formats were introduced.
+pub(super) const PROP_KEY_DATA_BLOCK_FORMAT: &[u8] = b"data_block_format";
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
-pub const BLOCK_FORMAT_V1: u32 = 1;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
 pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
@@ -53,6 +57,8 @@ pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 /// large and exceed LZ4's supported input size, causing block corruption.
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/4615.
 pub const DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5 GiB
+
+const DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TableBuilderOptions {
@@ -90,7 +96,6 @@ pub(crate) struct EntrySlice {
     end_offs: Vec<u32>,
 }
 
-#[allow(dead_code)]
 impl EntrySlice {
     /// Appends an entry only if its cumulative end offset fits in u32.
     /// Format errors leave the entry slice unchanged.
@@ -145,22 +150,27 @@ impl EntrySlice {
         &slice[start_off..self.end_offs[i] as usize]
     }
 
-    pub(crate) fn size(&self) -> usize {
-        self.buf.len() + self.end_offs.len() * 4
-    }
-
     pub(crate) fn reset(&mut self) {
         self.buf.truncate(0);
         self.end_offs.truncate(0);
     }
 }
 
-/// Builds a BlockV1 SST using the shared SST writing pipeline.
+/// Builds a Block V1 SST.
 ///
-/// The block encoder remains private; callers retain the existing construction,
-/// entry, reset and finalization interfaces.
-#[derive(Default)]
+/// Format-aware engine paths use the crate-private [`FormatBuilder`]. This
+/// wrapper keeps the public Block V1 construction path without exposing the
+/// format-specific builder contract.
 pub struct Builder(BuilderImpl<BlockV1Builder>);
+
+/// Persisted format identifier for an original SST data block.
+pub const BLOCK_FORMAT_V1: u32 = super::BLOCK_V1_FORMAT_ID;
+
+impl Default for Builder {
+    fn default() -> Self {
+        Self::new(0, 0, NO_COMPRESSION, 0, ChecksumType::default(), None)
+    }
+}
 
 impl Builder {
     // compression_lvl is the compression level for zstd compression only.
@@ -172,7 +182,7 @@ impl Builder {
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        Self(BuilderImpl::new(
+        Self(BuilderImpl::new_with_block_builder(
             sst_fid,
             block_size,
             compression_tp,
@@ -201,7 +211,12 @@ impl Builder {
         self.0.reset(sst_fid);
     }
 
-    /// Adds an entry in increasing key order, with a key's versions together.
+    /// Adds one entry. Keys must be added in increasing order.
+    ///
+    /// # Errors
+    ///
+    /// Any error invalidates this builder. The caller must discard it instead
+    /// of retrying, finishing, or resetting it.
     pub fn add(
         &mut self,
         inner_key: InnerKey<'_>,
@@ -244,28 +259,19 @@ impl Builder {
     }
 }
 
-#[cfg(test)]
-impl Builder {
-    fn set_old_block_uncompressed_size_limit(&mut self, limit: usize) {
-        self.0.old_block_uncompressed_size_limit = limit;
-    }
-
-    pub fn skip_old_kv_size(&mut self) {
-        self.0.skip_old_kv_size = true;
-    }
-}
-
-/// Builds current and old-version SST sections using one statically selected
-/// block encoder. Properties, indexes and file layout are shared.
-struct BuilderImpl<B> {
+/// Builds one SST using one statically selected data-block implementation.
+///
+/// Current and old-version entries remain in separate physical sections, but
+/// both sections use `DataBlockBuilder`.
+pub(super) struct BuilderImpl<DataBlockBuilder> {
     /// The unique identifier for the SSTable being built.
     sst_fid: u64,
     /// Responsible for constructing the current data block, handling the latest
     /// versions of keys.
-    block_builder: BlockWriter<B>,
+    current_writer: BlockWriter<DataBlockBuilder>,
     /// Responsible for constructing the old data block, handling older versions
     /// of keys.
-    old_builder: BlockWriter<B>,
+    old_version_writer: BlockWriter<DataBlockBuilder>,
     /// The target size for each block within the SSTable.
     block_size: usize,
     /// The type of checksum used for data integrity verification.
@@ -308,26 +314,38 @@ struct BuilderImpl<B> {
     is_lock_cf: bool,
     max_lock_ts: u64,
 
-    /// The maximum allowed **uncompressed** size for the current old-version
-    /// block.
+    /// The maximum allowed **uncompressed** size for either current or
+    /// old-version block.
     ///
     /// This limit exists to avoid generating blocks that exceed compression
     /// library input limits (e.g., LZ4) and to prevent producing malformed
     /// blocks on disk.
-    old_block_uncompressed_size_limit: usize,
+    block_uncompressed_size_limit: usize,
     /// Leaves `PROP_KEY_OLD_KV_SIZE` out, as a binary older than it did.
     #[cfg(test)]
     skip_old_kv_size: bool,
 }
 
-impl<B: BlockBuilder> Default for BuilderImpl<B> {
-    fn default() -> Self {
+impl<DataBlockBuilder: BlockBuilder> BuilderImpl<DataBlockBuilder> {
+    /// Creates an SST builder statically specialized for `DataBlockBuilder`.
+    pub(super) fn new_with_block_builder(
+        sst_fid: u64,
+        block_size: usize,
+        compression_tp: u8,
+        compression_lvl: i32,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let mut current_writer = BlockWriter::default();
+        current_writer.set_compression(compression_tp, compression_lvl);
+        let mut old_version_writer = BlockWriter::default();
+        old_version_writer.set_compression(compression_tp, compression_lvl);
         Self {
-            sst_fid: 0,
-            block_builder: BlockWriter::default(),
-            old_builder: BlockWriter::default(),
-            block_size: 0,
-            checksum_type: ChecksumType::default(),
+            sst_fid,
+            current_writer,
+            old_version_writer,
+            block_size,
+            checksum_type,
             key_hashes: Vec::new(),
             smallest: Vec::new(),
             biggest: Vec::new(),
@@ -340,59 +358,32 @@ impl<B: BlockBuilder> Default for BuilderImpl<B> {
             total_blob_size: 0,
             min_blob_size: None,
             blob_eligible_inline_size: 0,
-            encryption_key: None,
+            encryption_key,
             snap_version: SnapVersion::default(),
             is_lock_cf: false,
             max_lock_ts: 0,
-            old_block_uncompressed_size_limit: DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            block_uncompressed_size_limit: DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
             #[cfg(test)]
             skip_old_kv_size: false,
         }
     }
-}
 
-impl<B: BlockBuilder> BuilderImpl<B> {
-    // compression_lvl is the compression level for zstd compression only.
-    fn new(
-        sst_fid: u64,
-        block_size: usize,
-        compression_tp: u8,
-        compression_lvl: i32,
-        checksum_type: ChecksumType,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Self {
-        let mut x = Self::default();
-        x.sst_fid = sst_fid;
-        x.checksum_type = checksum_type;
-        x.block_size = block_size;
-        x.block_builder.compression_tp = compression_tp;
-        x.block_builder.compression_lvl = compression_lvl;
-        x.old_builder.compression_tp = compression_tp;
-        x.old_builder.compression_lvl = compression_lvl;
-        x.encryption_key = encryption_key;
-        x
-    }
-
-    fn set_snap_version(&mut self, snap_version: SnapVersion) {
+    pub(super) fn set_snap_version(&mut self, snap_version: SnapVersion) {
         self.snap_version = snap_version;
     }
 
-    fn set_is_lock_cf(&mut self) {
+    pub(super) fn set_is_lock_cf(&mut self) {
         self.is_lock_cf = true;
     }
 
-    /// Records the `blob_eligible_inline_size` property: the bytes of inline
-    /// values at least `min_blob_size` long, which lets compactions decide
-    /// whether separating large values is worthwhile. Only WRITE_CF values are
-    /// ever separated, so only WRITE_CF tables need it.
-    fn set_min_blob_size(&mut self, min_blob_size: u32) {
+    pub(super) fn set_min_blob_size(&mut self, min_blob_size: u32) {
         self.min_blob_size = Some(min_blob_size);
     }
 
-    fn reset(&mut self, sst_fid: u64) {
+    pub(super) fn reset(&mut self, sst_fid: u64) {
         self.sst_fid = sst_fid;
-        self.block_builder.reset_all();
-        self.old_builder.reset_all();
+        self.current_writer.reset_all();
+        self.old_version_writer.reset_all();
         self.key_hashes.truncate(0);
         self.smallest.truncate(0);
         self.biggest.truncate(0);
@@ -414,72 +405,202 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         buf.put_slice(val);
     }
 
-    // Keys must be added in increasing order; otherwise, an out-of-order error will
-    // be returned.
-    fn add(
+    fn check_current_block_uncompressed_size(&self) -> Result<()> {
+        let size = self.current_writer.uncompressed_block_size();
+        if size > self.block_uncompressed_size_limit {
+            return Err(Error::CurrentVersionBlockTooLarge {
+                size,
+                limit: self.block_uncompressed_size_limit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds one entry. Keys must be added in increasing order.
+    ///
+    /// # Errors
+    ///
+    /// Any error invalidates this builder because block finalization and
+    /// old-version size checks can fail after partially updating its state. The
+    /// caller must discard the builder instead of retrying, finishing, or
+    /// resetting it.
+    pub(super) fn add(
         &mut self,
         inner_key: InnerKey<'_>,
         val: &Value,
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
+        self.add_with_admission(
+            inner_key,
+            val,
+            blob_ref,
+            |builder, key, value, blob_ref, target, allow_rotate| {
+                if allow_rotate && !builder.is_empty() && builder.estimated_size() > target {
+                    return Ok(BlockAdmission::Rotate);
+                }
+                builder.add_entry(key, value, blob_ref);
+                Ok(BlockAdmission::Added)
+            },
+        )
+    }
+
+    pub(super) fn add_with_admission<F>(
+        &mut self,
+        inner_key: InnerKey<'_>,
+        val: &Value,
+        blob_ref: Option<BlobRef>,
+        mut admit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(
+            &mut DataBlockBuilder,
+            &[u8],
+            Value,
+            Option<BlobRef>,
+            usize,
+            bool,
+        ) -> Result<BlockAdmission>,
+    {
         let key = inner_key.deref();
         let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
-        match self.block_builder.last_key_order(key) {
+        match self.current_writer.last_key_order(key) {
             Some(Ordering::Equal) => {
-                self.block_builder
+                self.current_writer
                     .set_last_entry_old_ver_if_zero(val.version);
-                self.old_builder.add_entry(key, *val, blob_ref);
-                let uncompressed_size = self.old_builder.uncompressed_block_size();
-                if uncompressed_size > self.old_block_uncompressed_size_limit {
-                    return Err(Error::OldVersionBlockTooLarge {
-                        size: uncompressed_size,
-                        limit: self.old_block_uncompressed_size_limit,
-                    });
+                // The first old version adds an 8-byte link to the current
+                // entry after that block's normal post-add limit check.
+                self.check_current_block_uncompressed_size()?;
+                let starts_new_old_key = self
+                    .old_version_writer
+                    .last_key_order(key)
+                    .is_some_and(|order| order != Ordering::Equal);
+                if matches!(
+                    admit(
+                        &mut self.old_version_writer.block_builder,
+                        key,
+                        *val,
+                        blob_ref,
+                        self.block_size,
+                        starts_new_old_key,
+                    )?,
+                    BlockAdmission::Rotate
+                ) {
+                    self.old_version_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
+                    if !matches!(
+                        admit(
+                            &mut self.old_version_writer.block_builder,
+                            key,
+                            *val,
+                            blob_ref,
+                            self.block_size,
+                            false,
+                        )?,
+                        BlockAdmission::Added
+                    ) {
+                        return Err(Error::InvalidFileSize);
+                    }
                 }
-                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
-                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
-                self.old_entries += 1;
+                self.record_old_entry_stats(key, val, value_blob_ref.as_ref())?;
             }
             Some(Ordering::Greater) => {
                 return Err(Error::OutOfOrder(
-                    self.block_builder.last_key().to_vec(),
+                    self.current_writer.last_key().to_vec(),
                     key.to_vec(),
                 ));
             }
             _ => {
-                // Only try to finish block when the key is different than last.
-                if self.block_builder.need_finish_block(self.block_size) {
-                    self.block_builder
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                if matches!(
+                    admit(
+                        &mut self.current_writer.block_builder,
+                        key,
+                        *val,
+                        blob_ref,
+                        self.block_size,
+                        true,
+                    )?,
+                    BlockAdmission::Rotate
+                ) {
+                    self.current_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
+                    if !matches!(
+                        admit(
+                            &mut self.current_writer.block_builder,
+                            key,
+                            *val,
+                            blob_ref,
+                            self.block_size,
+                            false,
+                        )?,
+                        BlockAdmission::Added
+                    ) {
+                        return Err(Error::InvalidFileSize);
+                    }
                 }
-                if self.old_builder.need_finish_block(self.block_size) {
-                    self.old_builder
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                if self.old_version_writer.need_finish_block(self.block_size) {
+                    self.old_version_writer.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        self.block_uncompressed_size_limit,
+                    )?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64
-                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
-                self.block_builder.add_entry(key, *val, blob_ref);
-                self.key_hashes.push(farmhash::fingerprint64(key));
-                if self.smallest.is_empty() {
-                    self.smallest.extend_from_slice(key);
-                }
-                if self.max_ts < val.version {
-                    self.max_ts = val.version;
-                }
-                // Only count tombstones of the latest (main-region) version of a
-                // key. Old-version entries go into `old_builder` and are tracked
-                // separately by `old_entries`; counting their tombstones here
-                // would make `tombs` inconsistent with `entries` (which only
-                // covers the main region) and skew the tombstone-ratio used to
-                // trigger major compaction. See issue #5409.
-                if val.value_len() == 0 {
-                    self.tombs += 1;
-                }
+                self.check_current_block_uncompressed_size()?;
+                self.record_current_entry_stats(key, val, value_blob_ref.as_ref());
             }
         }
-        // Blob and eligible-inline totals include every version; `kv_size`
-        // above only counts the latest version of each key.
+        self.record_common_entry_stats(val, value_blob_ref.as_ref());
+        Ok(())
+    }
+
+    // Check the hard limit after admission and before counting this version.
+    fn record_old_entry_stats(
+        &mut self,
+        key: &[u8],
+        val: &Value,
+        value_blob_ref: Option<&BlobRef>,
+    ) -> Result<()> {
+        let uncompressed_size = self.old_version_writer.uncompressed_block_size();
+        if uncompressed_size > self.block_uncompressed_size_limit {
+            return Err(Error::OldVersionBlockTooLarge {
+                size: uncompressed_size,
+                limit: self.block_uncompressed_size_limit,
+            });
+        }
+        self.old_kv_size += (key.len() + val.user_meta_len()) as u64
+            + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+        self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
+        self.old_entries += 1;
+        Ok(())
+    }
+
+    fn record_current_entry_stats(
+        &mut self,
+        key: &[u8],
+        val: &Value,
+        value_blob_ref: Option<&BlobRef>,
+    ) {
+        self.kv_size += (key.len() + val.user_meta_len()) as u64
+            + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+        self.key_hashes.push(farmhash::fingerprint64(key));
+        if self.smallest.is_empty() {
+            self.smallest.extend_from_slice(key);
+        }
+        self.max_ts = self.max_ts.max(val.version);
+        // Only the latest version contributes to entries and tombs. Counting
+        // historical deletes would inflate the major compaction ratio (#5409).
+        if val.value_len() == 0 {
+            self.tombs += 1;
+        }
+    }
+
+    fn record_common_entry_stats(&mut self, val: &Value, value_blob_ref: Option<&BlobRef>) {
+        // Blob and eligible-inline totals include every version.
         if let Some(blob_ref) = value_blob_ref {
             self.total_blob_size += blob_ref.len as u64;
         } else if self
@@ -489,33 +610,27 @@ impl<B: BlockBuilder> BuilderImpl<B> {
             self.blob_eligible_inline_size += val.value_len() as u64;
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
-            // Lock-CF files in generic engine tests may contain arbitrary bytes
-            // rather than MVCC lock encodings. Preserve the historical
-            // parse_ts-based behavior here: ignore malformed lock payloads when
-            // collecting the optional max_lock_ts SST property.
+            // Generic engine tests can write arbitrary lock-CF bytes. Ignore
+            // malformed locks when collecting the optional max_lock_ts.
             if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
-                let ts = ts.into_inner();
-                if self.max_lock_ts < ts {
-                    self.max_lock_ts = ts;
-                }
+                self.max_lock_ts = self.max_lock_ts.max(ts.into_inner());
             }
         }
-        Ok(())
     }
 
-    fn estimated_size(&self) -> usize {
-        let mut size = self.block_builder.buf.len()
-            + self.old_builder.buf.len()
-            + self.block_builder.block_size()
-            + self.old_builder.block_size();
+    pub(super) fn estimated_size(&self) -> usize {
+        let mut size = self.current_writer.buf.len()
+            + self.old_version_writer.buf.len()
+            + self.current_writer.block_size()
+            + self.old_version_writer.block_size();
         size += size / 32; // reserve extra capacity to avoid reallocate.
         size
     }
 
-    fn encrypt_blocks(
+    fn encrypt_blocks<ConcreteBlockBuilder>(
         base_off: u32,
         encryption_key: &EncryptionKey,
-        block_builder: &BlockWriter<B>,
+        block_builder: &BlockWriter<ConcreteBlockBuilder>,
         data_buf: &mut Vec<u8>,
     ) {
         let timer = tikv_util::time::Instant::now_coarse();
@@ -536,43 +651,50 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         }
     }
 
-    fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
-        if !self.block_builder.is_empty() {
-            let last_key = self.block_builder.last_key();
-            self.biggest.extend_from_slice(last_key);
-            self.block_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+    pub(super) fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
+        if !self.current_writer.is_empty() {
+            self.biggest
+                .extend_from_slice(self.current_writer.last_key());
+            self.current_writer.finish_block(
+                self.sst_fid,
+                self.checksum_type,
+                self.block_uncompressed_size_limit,
+            )?;
         }
-        if !self.old_builder.is_empty() {
-            self.old_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+        if !self.old_version_writer.is_empty() {
+            self.old_version_writer.finish_block(
+                self.sst_fid,
+                self.checksum_type,
+                self.block_uncompressed_size_limit,
+            )?;
         }
-        assert_eq!(self.block_builder.block_keys.length() > 0, true);
+        assert!(self.current_writer.block_keys.length() > 0);
         if let Some(encryption_key) = &self.encryption_key {
-            Self::encrypt_blocks(base_off, encryption_key, &self.block_builder, data_buf);
+            Self::encrypt_blocks(base_off, encryption_key, &self.current_writer, data_buf);
         } else {
-            data_buf.extend_from_slice(self.block_builder.buf.as_slice());
+            data_buf.extend_from_slice(self.current_writer.buf.as_slice());
         }
-        let data_section_size = self.block_builder.buf.len() as u32;
+        let data_section_size = self.current_writer.buf.len() as u32;
         if let Some(encryption_key) = &self.encryption_key {
             Self::encrypt_blocks(
                 base_off + data_section_size,
                 encryption_key,
-                &self.old_builder,
+                &self.old_version_writer,
                 data_buf,
             );
         } else {
-            data_buf.extend_from_slice(self.old_builder.buf.as_slice());
+            data_buf.extend_from_slice(self.old_version_writer.buf.as_slice());
         }
-        let old_data_section_size = self.old_builder.buf.len() as u32;
+        let old_data_section_size = self.old_version_writer.buf.len() as u32;
 
-        self.block_builder.build_index(base_off, self.checksum_type);
-        data_buf.extend_from_slice(self.block_builder.buf.as_slice());
-        let index_section_size = self.block_builder.buf.len() as u32;
-        self.old_builder
+        self.current_writer
+            .build_index(base_off, self.checksum_type);
+        data_buf.extend_from_slice(self.current_writer.buf.as_slice());
+        let index_section_size = self.current_writer.buf.len() as u32;
+        self.old_version_writer
             .build_index(base_off + data_section_size, self.checksum_type);
-        data_buf.extend_from_slice(self.old_builder.buf.as_slice());
-        let old_index_section_size = self.old_builder.buf.len() as u32;
+        data_buf.extend_from_slice(self.old_version_writer.buf.as_slice());
+        let old_index_section_size = self.old_version_writer.buf.len() as u32;
         let aux_index_section_size = if let Ok(filter) = BinaryFuse8::try_from(&self.key_hashes) {
             let bin = filter.to_vec();
             let origin_len = data_buf.len();
@@ -590,7 +712,7 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         footer.old_index_offset = footer.index_offset + index_section_size;
         footer.aux_index_offset = footer.old_index_offset + old_index_section_size;
         footer.properties_offset = footer.aux_index_offset + aux_index_section_size;
-        footer.compression_type = self.block_builder.compression_tp;
+        footer.compression_type = self.current_writer.compression_tp;
         footer.checksum_type = self.checksum_type.value();
         footer.table_format_version = TABLE_FORMAT_V1;
         footer.magic = if self.snap_version.is_not_zero() {
@@ -672,32 +794,208 @@ impl<B: BlockBuilder> BuilderImpl<B> {
                 &self.snap_version.into_inner().to_le_bytes(),
             );
         }
+        let block_format = DataBlockBuilder::FORMAT;
+        if block_format != BlockFormat::BlockV1 {
+            Self::add_property(
+                buf,
+                PROP_KEY_DATA_BLOCK_FORMAT,
+                &block_format.persisted_id().to_le_bytes(),
+            );
+        }
         let checksum = self.checksum_type.checksum(&buf[(origin_len + 4)..]);
         LittleEndian::write_u32(&mut buf[origin_len..], checksum);
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.smallest.is_empty()
     }
 
-    fn get_smallest(&self) -> &[u8] {
+    pub(super) fn get_smallest(&self) -> &[u8] {
         self.smallest.as_slice()
     }
 
-    fn get_biggest(&self) -> &[u8] {
+    pub(super) fn get_biggest(&self) -> &[u8] {
         self.biggest.as_slice()
     }
 
-    fn get_compression_type(&self) -> u8 {
-        self.block_builder.compression_tp
+    pub(super) fn get_compression_type(&self) -> u8 {
+        self.current_writer.compression_tp
     }
 
-    fn get_compression_level(&self) -> i32 {
-        self.block_builder.compression_lvl
+    pub(super) fn get_compression_level(&self) -> i32 {
+        self.current_writer.compression_lvl
     }
 
-    fn get_total_blob_size(&self) -> u64 {
+    pub(super) fn get_total_blob_size(&self) -> u64 {
         self.total_blob_size
+    }
+}
+
+#[cfg(test)]
+impl BuilderImpl<SplitColumnsBlockBuilder> {
+    pub(super) fn force_columns_only_for_test(&mut self) {
+        self.current_writer
+            .block_builder
+            .force_columns_only_for_test();
+        self.old_version_writer
+            .block_builder
+            .force_columns_only_for_test();
+    }
+
+    pub(super) fn force_rows_only_for_test(&mut self) {
+        self.current_writer
+            .block_builder
+            .force_implicit_columns_for_test(&[]);
+        self.old_version_writer
+            .block_builder
+            .force_implicit_columns_for_test(&[]);
+    }
+}
+
+enum FormatBuilderImpl {
+    BlockV1(BuilderImpl<BlockV1Builder>),
+    SplitColumns(BuilderImpl<SplitColumnsBlockBuilder>),
+}
+
+/// Closed composition boundary for an SST's selected data-block format.
+///
+/// Callers choose the persisted format once and use the common SST lifecycle;
+/// the concrete variants and format-specific admission remain private here.
+pub(crate) struct FormatBuilder(FormatBuilderImpl);
+
+impl FormatBuilder {
+    /// Creates an SST builder whose data blocks use `format`.
+    pub(crate) fn new(
+        format: BlockFormat,
+        sst_fid: u64,
+        block_size: usize,
+        compression_tp: u8,
+        compression_lvl: i32,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let inner = match format {
+            BlockFormat::BlockV1 => {
+                FormatBuilderImpl::BlockV1(BuilderImpl::new_with_block_builder(
+                    sst_fid,
+                    block_size,
+                    compression_tp,
+                    compression_lvl,
+                    checksum_type,
+                    encryption_key,
+                ))
+            }
+            BlockFormat::SplitColumnsBlock => {
+                FormatBuilderImpl::SplitColumns(BuilderImpl::new_with_block_builder(
+                    sst_fid,
+                    block_size,
+                    compression_tp,
+                    compression_lvl,
+                    checksum_type,
+                    encryption_key,
+                ))
+            }
+        };
+        Self(inner)
+    }
+
+    /// Adds one entry through the admission policy of the selected format.
+    ///
+    /// Keys must be added in increasing order. Any returned error invalidates
+    /// the builder; callers must discard it instead of retrying or finishing.
+    pub(crate) fn add(
+        &mut self,
+        key: InnerKey<'_>,
+        value: &Value,
+        blob_ref: Option<BlobRef>,
+    ) -> Result<()> {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.add(key, value, blob_ref),
+            FormatBuilderImpl::SplitColumns(builder) => {
+                builder.add_split_columns(key, value, blob_ref)
+            }
+        }
+    }
+
+    pub(crate) fn reset(&mut self, sst_fid: u64) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.reset(sst_fid),
+            FormatBuilderImpl::SplitColumns(builder) => builder.reset(sst_fid),
+        }
+    }
+
+    pub(crate) fn set_snap_version(&mut self, snap_version: SnapVersion) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.set_snap_version(snap_version),
+            FormatBuilderImpl::SplitColumns(builder) => builder.set_snap_version(snap_version),
+        }
+    }
+
+    pub(crate) fn set_is_lock_cf(&mut self) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.set_is_lock_cf(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.set_is_lock_cf(),
+        }
+    }
+
+    /// Records the inline-value bytes eligible for blob separation.
+    pub(crate) fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.set_min_blob_size(min_blob_size),
+            FormatBuilderImpl::SplitColumns(builder) => builder.set_min_blob_size(min_blob_size),
+        }
+    }
+
+    /// Returns a capacity estimate for the finished SST.
+    pub(crate) fn estimated_size(&self) -> usize {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.estimated_size(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.estimated_size(),
+        }
+    }
+
+    /// Finishes the SST and appends it to `data_buf` at `base_off`.
+    pub(crate) fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
+        match &mut self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.finish(base_off, data_buf),
+            FormatBuilderImpl::SplitColumns(builder) => builder.finish(base_off, data_buf),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.is_empty(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.is_empty(),
+        }
+    }
+
+    pub(crate) fn smallest(&self) -> &[u8] {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_smallest(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_smallest(),
+        }
+    }
+
+    pub(crate) fn biggest(&self) -> &[u8] {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_biggest(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_biggest(),
+        }
+    }
+
+    pub(crate) fn total_blob_size(&self) -> u64 {
+        match &self.0 {
+            FormatBuilderImpl::BlockV1(builder) => builder.get_total_blob_size(),
+            FormatBuilderImpl::SplitColumns(builder) => builder.get_total_blob_size(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Builder {
+    /// Omits old-version sizing properties to exercise legacy SST reads.
+    pub fn skip_old_kv_size(&mut self) {
+        self.0.skip_old_kv_size = true;
     }
 }
 
@@ -810,59 +1108,96 @@ impl Footer {
     }
 }
 
-/// Entry state and body encoding required by the shared SST writer.
+/// Operations required from each concrete SST block builder.
 ///
-/// Entries arrive in key order; versions of one key remain together. Encoders
-/// do not own compression, checksums, indexes, encryption or file properties.
+/// Implementations own only format-specific entry state and encoding. The
+/// format-independent framing, compression, checksum, addressing, and index
+/// construction remain in the enclosing writer.
 pub(super) trait BlockBuilder: Send + Sized {
-    /// Creates an empty encoder.
+    /// Persisted format produced by this concrete builder.
+    const FORMAT: BlockFormat;
+
+    /// Creates an empty concrete builder selected by the task entry point.
     fn new() -> Self;
 
-    /// Whether the current block contains no entries.
+    /// Returns whether the current logical block contains no entries.
     fn is_empty(&self) -> bool;
 
-    /// First key in a nonempty block.
+    /// Returns the first key in the current logical block.
     fn first_key(&self) -> &[u8];
 
-    /// Last key in a nonempty block.
+    /// Returns the last key in the current logical block.
     fn last_key(&self) -> &[u8];
 
     /// Compares the last key with `key`, or returns `None` for an empty block.
     fn last_key_order(&self, key: &[u8]) -> Option<Ordering>;
 
-    /// Buffers an entry. Encoding failures are reported during finalization.
+    /// Appends an entry without failure.
+    ///
+    /// Every implementation must accept all entries admitted by the SST
+    /// builder. Format-specific encoding failures are reported by
+    /// [`Self::finish_into`], after which the enclosing builder is discarded.
     fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>);
 
-    /// Links the latest entry to its first historical version if not yet
-    /// linked.
+    /// Links the last current entry to its first old-version entry if unset.
     fn patch_last_old_version(&mut self, version: u64);
 
-    /// Exact body size, including its format header and patched history links,
-    /// excluding outer compression, checksums and encryption. Empty blocks
-    /// report zero and must not be finalized.
+    /// Returns the exact uncompressed logical body size, including the format
+    /// header and body metadata but excluding the outer checksum, compression,
+    /// encryption, and addressing.
     fn uncompressed_size(&self) -> usize;
 
-    /// Cheap estimate for soft rotation only, separate from serialized size.
-    /// Rotation happens only before the next distinct key.
+    /// Returns a cheap, monotonically non-decreasing estimate used only for
+    /// soft block-rotation decisions.
+    ///
+    /// It need not include fixed headers or body metadata and is not a
+    /// persisted-size or hard-limit contract.
     fn estimated_size(&self) -> usize;
 
-    /// Appends the complete body without changing entry state. On error, output
-    /// is unspecified; reset or drop the enclosing writer before reuse.
+    /// Selects the final body layout before the enclosing writer checks its
+    /// uncompressed size and serializes it. The default keeps the current
+    /// layout for formats that do not need a final selection step.
+    fn prepare_finish(
+        &mut self,
+        _compression_tp: u8,
+        _compression_lvl: i32,
+        _max_uncompressed_size: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Takes a body already encoded with the writer's configured compression.
+    /// A builder may return one after comparing complete candidate bodies.
+    fn take_prepared_encoded_body(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Appends the complete uncompressed logical body without mutating the
+    /// accumulated entry state.
+    ///
+    /// On error, the appended portion of `dst` is unspecified and the
+    /// enclosing builder must be discarded.
     fn finish_into(&self, dst: &mut Vec<u8>) -> Result<()>;
 
-    /// Clears per-block state while retaining reusable allocations.
+    /// Clears the logical block while retaining reusable allocations.
     fn reset(&mut self);
 }
 
-/// Writes block bodies with shared compression, checksums and indexes.
+pub(super) enum BlockAdmission {
+    Added,
+    Rotate,
+}
+
+/// Writes a sequence of SST data blocks around a format-private builder.
 ///
-/// The concrete encoder owns only entry state and body encoding. Output and
-/// compression buffers are retained across blocks.
-pub(super) struct BlockWriter<B> {
+/// This type owns compression, checksum, block addressing, and index metadata.
+/// Format-specific entry encoding remains behind the private block-builder
+/// contract.
+struct BlockWriter<ConcreteBlockBuilder> {
     // Final block data after encoding and compression
     buf: Vec<u8>,
-    // Temporary buffer for collecting entries before building block
-    block: B,
+    // Concrete format-specific builder selected once for the enclosing task.
+    block_builder: ConcreteBlockBuilder,
     // First key of each block for building index
     block_keys: EntrySlice,
     // Block addresses for tracking data locations
@@ -872,38 +1207,65 @@ pub(super) struct BlockWriter<B> {
     compression_tp: u8,
     // Compression level for ZSTD compression
     compression_lvl: i32,
-    // Temporary buffer for compression
+    // Reusable buffer for the uniquely selected uncompressed block body.
     compression_buf: Vec<u8>,
 }
 
-impl<B: BlockBuilder> BlockWriter<B> {
-    #[cfg(test)]
-    pub(super) fn get_buf(&self) -> &Vec<u8> {
-        &self.buf
+impl<ConcreteBlockBuilder: BlockBuilder> Default for BlockWriter<ConcreteBlockBuilder> {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            block_builder: ConcreteBlockBuilder::new(),
+            block_keys: EntrySlice::default(),
+            block_addrs: Vec::new(),
+            compression_tp: NO_COMPRESSION,
+            compression_lvl: 0,
+            compression_buf: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn encode_block_body(
+    body: &[u8],
+    compression_tp: u8,
+    compression_lvl: i32,
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    match compression_tp {
+        NO_COMPRESSION => output.extend_from_slice(body),
+        LZ4_COMPRESSION => {
+            output.put_u32_le(u32::try_from(body.len()).map_err(|_| Error::InvalidFileSize)?);
+            lz4_compress_append(body, output)?;
+        }
+        ZSTD_COMPRESSION => zstd_compress_append(body, compression_lvl, output)?,
+        _ => panic!("unexpected compression type {}", compression_tp),
+    }
+    Ok(())
+}
+
+impl<ConcreteBlockBuilder: BlockBuilder> BlockWriter<ConcreteBlockBuilder> {
+    fn set_compression(&mut self, compression_tp: u8, compression_lvl: i32) {
+        self.compression_tp = compression_tp;
+        self.compression_lvl = compression_lvl;
+    }
+    fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
+        self.block_builder.last_key_order(key)
     }
 
     fn is_empty(&self) -> bool {
-        self.block.is_empty()
+        self.block_builder.is_empty()
     }
 
     fn last_key(&self) -> &[u8] {
-        self.block.last_key()
-    }
-
-    fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
-        self.block.last_key_order(key)
+        self.block_builder.last_key()
     }
 
     fn set_last_entry_old_ver_if_zero(&mut self, ver: u64) {
-        self.block.patch_last_old_version(ver);
-    }
-
-    pub(super) fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>) {
-        self.block.add_entry(key, val, blob_ref);
+        self.block_builder.patch_last_old_version(ver);
     }
 
     fn uncompressed_block_size(&self) -> usize {
-        self.block.uncompressed_size()
+        self.block_builder.uncompressed_size()
     }
 
     fn need_finish_block(&self, target_block_size: usize) -> bool {
@@ -911,44 +1273,81 @@ impl<B: BlockBuilder> BlockWriter<B> {
     }
 
     fn block_size(&self) -> usize {
-        self.block.estimated_size()
+        self.block_builder.estimated_size()
     }
 
-    // Note: on error, the buffer content is unspecified/invalid.
-    // Callers must reset (or drop) the builder before reusing it.
-    pub(super) fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
-        self.block_keys.append(self.block.first_key());
-        self.block_addrs
-            .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
-        self.buf.put_u32_le(0); // checksum place holder.
-        let begin_off = self.buf.len();
-        let buf = if self.compression_tp == NO_COMPRESSION {
-            &mut self.buf
+    /// Finishes the current logical block and appends its common framing.
+    ///
+    /// On error, this writer is invalid because its buffers and block metadata
+    /// may have been partially updated. The caller must discard it.
+    fn finish_block(
+        &mut self,
+        sst_fid: u64,
+        checksum_tp: ChecksumType,
+        max_uncompressed_size: usize,
+    ) -> Result<()> {
+        self.block_builder.prepare_finish(
+            self.compression_tp,
+            self.compression_lvl,
+            max_uncompressed_size,
+        )?;
+        let prepared_size = self.block_builder.uncompressed_size();
+        if prepared_size > max_uncompressed_size {
+            return Err(Error::Other(format!(
+                "prepared block body exceeds uncompressed size limit: size {}, limit {}",
+                prepared_size, max_uncompressed_size
+            )));
+        }
+        let block_addr = BlockAddress::new(
+            sst_fid,
+            u32::try_from(self.buf.len()).map_err(|_| Error::InvalidFileSize)?,
+        );
+        let block_start = self.buf.len();
+        self.buf.put_u32_le(0);
+        let encoded_start = self.buf.len();
+        if let Some(encoded_body) = self.block_builder.take_prepared_encoded_body() {
+            self.buf.extend_from_slice(&encoded_body);
         } else {
-            self.compression_buf.truncate(0);
-            &mut self.compression_buf
-        };
-        self.block.finish_into(buf)?;
-        debug_assert_eq!(
-            if self.compression_tp == NO_COMPRESSION {
-                self.buf.len() - begin_off
+            let result = if self.compression_tp == NO_COMPRESSION {
+                self.block_builder.finish_into(&mut self.buf)
+            } else {
+                self.compression_buf.clear();
+                self.block_builder.finish_into(&mut self.compression_buf)
+            };
+            if let Err(error) = result {
+                self.buf.truncate(block_start);
+                return Err(error);
+            }
+            let body_len = if self.compression_tp == NO_COMPRESSION {
+                self.buf.len() - encoded_start
             } else {
                 self.compression_buf.len()
-            },
-            self.block.uncompressed_size()
-        );
-        if self.compression_tp != NO_COMPRESSION {
-            encode_block_body(
-                &self.compression_buf,
-                self.compression_tp,
-                self.compression_lvl,
-                &mut self.buf,
-            )?;
+            };
+            if body_len != self.block_builder.uncompressed_size() {
+                self.buf.truncate(block_start);
+                return Err(Error::Other(format!(
+                    "block body size changed during finalization: predicted {}, encoded {}",
+                    self.block_builder.uncompressed_size(),
+                    body_len
+                )));
+            }
+            if self.compression_tp != NO_COMPRESSION {
+                if let Err(error) = encode_block_body(
+                    &self.compression_buf,
+                    self.compression_tp,
+                    self.compression_lvl,
+                    &mut self.buf,
+                ) {
+                    self.buf.truncate(block_start);
+                    return Err(error);
+                }
+            }
         }
-        let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
-        let slice = self.buf.as_mut_slice();
-        LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
-        self.block.reset();
+        let checksum = checksum_tp.checksum(&self.buf[encoded_start..]);
+        LittleEndian::write_u32(&mut self.buf[block_start..encoded_start], checksum);
+        self.block_keys.append(self.block_builder.first_key());
+        self.block_addrs.push(block_addr);
+        self.block_builder.reset();
         Ok(())
     }
 
@@ -959,10 +1358,12 @@ impl<B: BlockBuilder> BlockWriter<B> {
     }
 
     fn reset_all(&mut self) {
-        self.block.reset();
+        self.block_builder.reset();
         self.buf.truncate(0);
         self.block_keys.reset();
         self.block_addrs.truncate(0);
+        // The concrete block-builder type survives output-SST rotation while
+        // this method clears only per-file state.
     }
 
     fn build_index(&mut self, base_off: u32, checksum_tp: ChecksumType) {
@@ -1003,47 +1404,6 @@ impl<B: BlockBuilder> BlockWriter<B> {
         let checksum = checksum_tp.checksum(&slice[4..]);
         LittleEndian::write_u32(slice, checksum)
     }
-}
-
-impl<B: BlockBuilder> Default for BlockWriter<B> {
-    fn default() -> Self {
-        Self {
-            buf: Vec::new(),
-            block: B::new(),
-            block_keys: EntrySlice::default(),
-            block_addrs: Vec::new(),
-            compression_tp: NO_COMPRESSION,
-            compression_lvl: 0,
-            compression_buf: Vec::new(),
-        }
-    }
-}
-
-/// Appends a block body using the SST's compression framing.
-/// Compression failures preserve the original output prefix.
-pub(super) fn encode_block_body(
-    body: &[u8],
-    compression_tp: u8,
-    compression_lvl: i32,
-    output: &mut Vec<u8>,
-) -> Result<()> {
-    let original_len = output.len();
-    let result = match compression_tp {
-        NO_COMPRESSION => {
-            output.extend_from_slice(body);
-            Ok(())
-        }
-        LZ4_COMPRESSION => {
-            output.put_u32_le(body.len() as u32);
-            lz4_compress_append(body, output)
-        }
-        ZSTD_COMPRESSION => zstd_compress_append(body, compression_lvl, output),
-        _ => panic!("unexpected compression type {}", compression_tp),
-    };
-    if result.is_err() {
-        output.truncate(original_len);
-    }
-    result
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -1097,7 +1457,11 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 #[path = "tests/builder_compatibility.rs"]
-mod compatibility_tests;
+mod builder_compatibility_tests;
+
+#[cfg(test)]
+#[path = "tests/builder_block_size.rs"]
+mod block_size_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1107,19 +1471,8 @@ mod tests {
     use super::*;
     use crate::table::{
         BIT_BLOB_REF,
-        sstable::{BlockCache, BlockCacheType, SsTable},
+        sstable::{BlockCache, BlockCacheType, BlockV1Builder, SsTable},
     };
-
-    #[test]
-    fn test_entry_slice() {
-        let mut es = EntrySlice::default();
-        es.append("abc".as_bytes());
-        let val_buf = Value::encode_buf(1, &[1], 1, "abc".as_bytes());
-        let val = Value::decode(&val_buf);
-        es.append_value(val, None);
-        // dbg!(es.buf);
-        // dbg!(es.end_offs);
-    }
 
     #[test]
     fn test_property_key() {
@@ -1204,7 +1557,7 @@ mod tests {
 
         // Size is the sum of buf size and end_offs size (4 bytes per entry)
         let expected_size = b"key1".len() + b"key2".len() + 8;
-        assert_eq!(slice.size(), expected_size);
+        assert_eq!(slice.buf.len() + slice.end_offs.len() * 4, expected_size);
     }
 
     #[test]
@@ -1242,27 +1595,22 @@ mod tests {
         assert_eq!(addr.curr_off, 2000);
     }
 
-    // Helper function to create a test BlockBuilder
-    fn create_test_block_builder() -> BlockWriter<BlockV1Builder> {
-        BlockWriter {
-            block: BlockV1Builder::default(),
-            block_keys: EntrySlice::default(),
-            block_addrs: Vec::new(),
-            buf: Vec::new(),
-            compression_buf: Vec::new(),
-            compression_tp: LZ4_COMPRESSION,
-            compression_lvl: 3,
-        }
+    // Helper function to create a test BlockWriter
+    fn create_block_v1_test_writer() -> BlockWriter<BlockV1Builder> {
+        let mut builder = BlockWriter::default();
+        builder.compression_tp = LZ4_COMPRESSION;
+        builder.compression_lvl = 3;
+        builder
     }
 
     #[test]
     fn test_block_builder_reset() {
-        let mut builder = create_test_block_builder();
+        let mut builder = create_block_v1_test_writer();
         let raw_key = format!("key{}", 0).into_bytes();
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
 
-        builder.add_entry(key.deref(), value, None);
+        builder.block_builder.add_entry(key.deref(), value, None);
 
         builder.reset_all();
 
@@ -1274,14 +1622,14 @@ mod tests {
 
     #[test]
     fn test_block_builder_size() {
-        let mut builder = create_test_block_builder();
+        let mut builder = create_block_v1_test_writer();
 
         // Add some entries
         for i in 0..5 {
             let raw_key = format!("key{}", i).into_bytes();
             let key = InnerKey::from_inner_buf(&raw_key);
             let value = create_test_value(100, format!("value{}", i).as_bytes());
-            builder.add_entry(key.deref(), value, None);
+            builder.block_builder.add_entry(key.deref(), value, None);
         }
 
         let size = builder.block_size();
@@ -1290,20 +1638,26 @@ mod tests {
 
     #[test]
     fn test_block_builder_finish_block() {
-        let mut builder = create_test_block_builder();
+        let mut builder = create_block_v1_test_writer();
 
         // Add some entries
         for i in 0..5 {
             let raw_key = format!("key{}", i).into_bytes();
             let key = InnerKey::from_inner_buf(&raw_key);
             let value = create_test_value(100, format!("value{}", i).as_bytes());
-            builder.add_entry(key.deref(), value, None);
+            builder.block_builder.add_entry(key.deref(), value, None);
         }
 
         let sst_fid = 123;
         let checksum_type = ChecksumType::Crc32c;
 
-        builder.finish_block(sst_fid, checksum_type).unwrap();
+        builder
+            .finish_block(
+                sst_fid,
+                checksum_type,
+                DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            )
+            .unwrap();
 
         // Check if the block has been reset
         assert!(builder.is_empty());
@@ -1316,7 +1670,7 @@ mod tests {
 
     #[test]
     fn test_block_builder_build_index() {
-        let mut builder = create_test_block_builder();
+        let mut builder = create_block_v1_test_writer();
 
         // Add some blocks
         for i in 0..3 {
@@ -1325,11 +1679,17 @@ mod tests {
                 let raw_key = format!("block{}_key{}", i, j).into_bytes();
                 let key = InnerKey::from_inner_buf(&raw_key);
                 let value = create_test_value(100, format!("value{}_{}", i, j).as_bytes());
-                builder.add_entry(key.deref(), value, None);
+                builder.block_builder.add_entry(key.deref(), value, None);
             }
 
             // Finish the block
-            builder.finish_block(123, ChecksumType::Crc32c).unwrap();
+            builder
+                .finish_block(
+                    123,
+                    ChecksumType::Crc32c,
+                    DEFAULT_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+                )
+                .unwrap();
         }
 
         // Clear the buffer before building the index
@@ -1345,7 +1705,7 @@ mod tests {
 
     #[test]
     fn test_block_builder_get_index_common_prefix_len() {
-        let mut builder = create_test_block_builder();
+        let mut builder = create_block_v1_test_writer();
 
         // Add block keys with common prefix
         builder.block_keys.append(b"prefix_block1");
@@ -1357,49 +1717,22 @@ mod tests {
 
     #[test]
     fn test_block_builder_compress_lz4() {
-        let mut builder = create_test_block_builder();
+        let input = [0; 1000];
+        let mut output = Vec::new();
+        encode_block_body(&input, LZ4_COMPRESSION, 3, &mut output).unwrap();
 
-        // Fill compression buffer with some data
-        builder.compression_buf.extend_from_slice(&[0; 1000]);
-
-        let original_compression_buf_len = builder.compression_buf.len();
-        let original_buf_len = builder.buf.len();
-
-        encode_block_body(
-            &builder.compression_buf,
-            LZ4_COMPRESSION,
-            builder.compression_lvl,
-            &mut builder.buf,
-        )
-        .unwrap();
-
-        // Buffer should now contain the compressed data
-        assert!(builder.buf.len() > original_buf_len);
-        assert!(builder.buf.len() < original_compression_buf_len);
+        assert!(!output.is_empty());
+        assert!(output.len() < input.len());
     }
 
     #[test]
     fn test_block_builder_compress_zstd() {
-        let mut builder = create_test_block_builder();
-        builder.compression_tp = ZSTD_COMPRESSION;
+        let input = [0; 1000];
+        let mut output = Vec::new();
+        encode_block_body(&input, ZSTD_COMPRESSION, 3, &mut output).unwrap();
 
-        // Fill compression buffer with some data
-        builder.compression_buf.extend_from_slice(&[0; 1000]);
-
-        let original_buf_len = builder.buf.len();
-        let original_compression_buf_len = builder.compression_buf.len();
-
-        encode_block_body(
-            &builder.compression_buf,
-            ZSTD_COMPRESSION,
-            builder.compression_lvl,
-            &mut builder.buf,
-        )
-        .unwrap();
-
-        // Buffer should now contain the compressed data
-        assert!(builder.buf.len() > original_buf_len);
-        assert!(builder.buf.len() < original_compression_buf_len);
+        assert!(!output.is_empty());
+        assert!(output.len() < input.len());
     }
 
     #[test]
@@ -1415,9 +1748,9 @@ mod tests {
         assert_eq!(opts.flush_split_l0, false);
     }
 
-    // Helper function to create a test Builder instance
-    fn create_test_builder() -> Builder {
-        Builder::new(
+    // Helper for tests that assert the existing Block V1 encoding.
+    fn create_block_v1_test_builder() -> BuilderImpl<BlockV1Builder> {
+        BuilderImpl::<BlockV1Builder>::new_with_block_builder(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1436,78 +1769,72 @@ mod tests {
 
     #[test]
     fn test_builder_new() {
-        let builder = create_test_builder();
+        let builder = create_block_v1_test_builder();
 
-        assert_eq!(builder.0.sst_fid, 123);
-        assert_eq!(builder.0.block_size, 4096);
-        assert_eq!(builder.0.checksum_type, ChecksumType::Crc32c);
-        assert!(builder.0.smallest.is_empty());
-        assert!(builder.0.biggest.is_empty());
-        assert_eq!(builder.0.max_ts, 0);
-        assert_eq!(builder.0.old_entries, 0);
-        assert_eq!(builder.0.tombs, 0);
-        assert_eq!(builder.0.kv_size, 0);
+        assert_eq!(builder.sst_fid, 123);
+        assert_eq!(builder.block_size, 4096);
+        assert_eq!(builder.checksum_type, ChecksumType::Crc32c);
+        assert!(builder.smallest.is_empty());
+        assert!(builder.biggest.is_empty());
+        assert_eq!(builder.max_ts, 0);
+        assert_eq!(builder.old_entries, 0);
+        assert_eq!(builder.tombs, 0);
+        assert_eq!(builder.kv_size, 0);
     }
 
     #[test]
     fn test_builder_reset() {
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
 
         // Add some data
-        builder.0.smallest = b"small".to_vec();
-        builder.0.biggest = b"big".to_vec();
-        builder.0.max_ts = 100;
-        builder.0.old_entries = 5;
-        builder.0.tombs = 3;
-        builder.0.kv_size = 1000;
+        builder.smallest = b"small".to_vec();
+        builder.biggest = b"big".to_vec();
+        builder.max_ts = 100;
+        builder.old_entries = 5;
+        builder.tombs = 3;
+        builder.kv_size = 1000;
 
         // Reset the builder
         builder.reset(456);
 
-        assert_eq!(builder.0.sst_fid, 456);
-        assert!(builder.0.smallest.is_empty());
-        assert!(builder.0.biggest.is_empty());
-        assert_eq!(builder.0.max_ts, 0);
-        assert_eq!(builder.0.old_entries, 0);
-        assert_eq!(builder.0.tombs, 0);
-        assert_eq!(builder.0.kv_size, 0);
+        assert_eq!(builder.sst_fid, 456);
+        assert!(builder.smallest.is_empty());
+        assert!(builder.biggest.is_empty());
+        assert_eq!(builder.max_ts, 0);
+        assert_eq!(builder.old_entries, 0);
+        assert_eq!(builder.tombs, 0);
+        assert_eq!(builder.kv_size, 0);
     }
 
-    #[rstest::rstest]
-    #[case(false)]
-    #[case(true)]
-    fn test_builder_tombs_count_main_region_only(#[case] legacy: bool) {
+    #[test]
+    fn test_builder_tombs_count_main_region_only() {
         // A tombstone in the latest (main-region) version of a key is counted,
         // but a tombstone that is only an old version of a key is not. This
         // keeps `tombs` consistent with `entries` (which only covers the main
         // region). See issue #5409.
 
         // Case 1: latest version is a tombstone -> counted.
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
         let raw_key = b"key1".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
         // Higher version is added first (descending order within a key).
         let tomb = Value::new_tombstone(100);
         builder.add(key, &tomb, None).unwrap();
-        assert_eq!(builder.0.tombs, 1);
-        assert_eq!(builder.0.old_entries, 0);
+        assert_eq!(builder.tombs, 1);
+        assert_eq!(builder.old_entries, 0);
 
         // Case 2: latest version has a value, old version is a tombstone ->
         // only the old version is a tombstone, so it must NOT be counted.
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
         let raw_key = b"key1".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
         let latest = create_test_value(100, b"value");
         builder.add(key, &latest, None).unwrap();
         let old_tomb = Value::new_tombstone(50);
         builder.add(key, &old_tomb, None).unwrap();
-        assert_eq!(builder.0.old_entries, 1);
-        assert_eq!(builder.0.tombs, 0);
+        assert_eq!(builder.old_entries, 1);
+        assert_eq!(builder.tombs, 0);
 
-        if legacy {
-            builder.skip_old_kv_size();
-            builder.0.tombs = 1; // Legacy footers counted the historical deletion too.
-        }
         let mut buf = Vec::with_capacity(builder.estimated_size());
         builder.finish(0, &mut buf).unwrap();
         let table = SsTable::new(
@@ -1518,13 +1845,108 @@ mod tests {
         .unwrap();
         assert_eq!(table.entries, 1);
         assert_eq!(table.old_entries, 1);
-        assert_eq!(table.tombs, u32::from(legacy));
-        assert_eq!(table.latest_tombs, 0);
+        assert_eq!(table.tombs, 0);
+    }
+
+    #[test]
+    fn test_split_and_block_v1_properties_match_across_rotations() {
+        // Force rotations of both current and historical blocks.
+        fn builder<B: BlockBuilder>() -> BuilderImpl<B> {
+            let mut builder = BuilderImpl::new_with_block_builder(
+                123,
+                1,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::Crc32c,
+                None,
+            );
+            builder.set_min_blob_size(4);
+            builder
+        }
+        let mut v1 = builder::<BlockV1Builder>();
+        let mut split = builder::<SplitColumnsBlockBuilder>();
+
+        // Separate a new blob and pass through a reference from an older SST.
+        let latest = Value::new_with_meta_version(BIT_BLOB_REF, 20, 0, b"blob");
+        let mut old_blob = [0; mem::size_of::<BlobRef>()];
+        BlobRef::new(3, 0, 9, 48).serialize(&mut old_blob);
+        let old = Value::new_with_meta_version(BIT_BLOB_REF, 10, 0, &old_blob);
+        let inline = Value::new_with_meta_version(0, 25, 1, b"mvalue");
+        for (key, value, blob) in [
+            (b"a", latest, Some(BlobRef::new(7, 0, 8, 32))),
+            (b"a", Value::new_tombstone(15), None),
+            (b"a", Value::new_with_version(b"abcd", 10), None),
+            (b"b", Value::new_tombstone(30), None),
+            (b"b", old, None),
+            (b"c", inline, None),
+        ] {
+            let key = InnerKey::from_inner_buf(key);
+            v1.add(key, &value, blob).unwrap();
+            split.add_split_columns(key, &value, blob).unwrap();
+        }
+
+        // Split has its own format property and checksum. Check the common
+        // properties through the reader for each format.
+        let mut v1_buf = Vec::new();
+        let mut split_buf = Vec::new();
+        v1.finish(0, &mut v1_buf).unwrap();
+        split.finish(0, &mut split_buf).unwrap();
+        assert_eq!(v1.key_hashes, split.key_hashes);
+        assert_eq!((v1.old_kv_size, v1.old_blob_size), (55, 48));
+        assert_eq!((split.old_kv_size, split.old_blob_size), (55, 48));
+        for (format, buf) in [
+            (BlockFormat::BlockV1, v1_buf),
+            (BlockFormat::SplitColumnsBlock, split_buf),
+        ] {
+            let table = SsTable::new(
+                std::sync::Arc::new(crate::table::file::InMemFile::new(123, buf.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            assert_eq!(table.data_block_format(), format);
+            assert_eq!(table.max_ts, 30);
+            assert_eq!((table.entries, table.old_entries, table.tombs), (3, 3, 1));
+            assert_eq!((table.kv_size, table.total_blob_size()), (41, 17));
+            assert_eq!(table.blob_eligible_inline_size, Some(9));
+        }
+    }
+
+    fn create_split_test_builder() -> BuilderImpl<SplitColumnsBlockBuilder> {
+        BuilderImpl::new_with_block_builder(
+            123,
+            4096,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::Crc32c,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_split_old_block_limit_excludes_rejected_version_from_stats() {
+        let key = InnerKey::from_inner_buf(b"k");
+        let mut builder = create_split_test_builder();
+        for version in [3, 2] {
+            let value = Value::new_with_version(b"v", version);
+            builder.add_split_columns(key, &value, None).unwrap();
+        }
+        // The current entry already includes its history link. Only the
+        // historical block grows when we try to append another version.
+        builder.block_uncompressed_size_limit = builder.current_writer.uncompressed_block_size();
+        let rejected = Value::new_with_meta_version(BIT_BLOB_REF, 1, 0, b"blob");
+        let blob = BlobRef::new(7, 0, 8, 32);
+        assert!(matches!(
+            builder.add_split_columns(key, &rejected, Some(blob)),
+            Err(Error::OldVersionBlockTooLarge { .. })
+        ));
+        assert_eq!((builder.old_entries, builder.old_kv_size), (1, 2));
+        assert_eq!((builder.old_blob_size, builder.total_blob_size), (0, 0));
     }
 
     #[test]
     fn test_builder_is_empty() {
-        let builder = Builder::new(
+        let builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1547,7 +1969,7 @@ mod tests {
 
     #[test]
     fn test_builder_smallest_and_biggest() {
-        let mut builder = Builder::new(
+        let mut builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1585,16 +2007,22 @@ mod tests {
         assert_eq!(result.biggest, b"key3");
     }
 
+    fn assert_max_lock_ts(lock: &[u8], expected: u64) {
+        let key = InnerKey::from_inner_buf(b"key");
+        let value = Value::new_with_version(lock, 1);
+        let mut v1 = create_block_v1_test_builder();
+        let mut split = create_split_test_builder();
+        v1.set_is_lock_cf();
+        split.set_is_lock_cf();
+        v1.add(key, &value, None).unwrap();
+        split.add_split_columns(key, &value, None).unwrap();
+        assert_eq!(v1.max_lock_ts, expected);
+        assert_eq!(split.max_lock_ts, expected);
+    }
+
     #[test]
     fn test_lock_cf_max_lock_ts_ignores_invalid_lock_bytes() {
-        let mut builder = create_test_builder();
-        builder.set_is_lock_cf();
-        let value = Value::new_with_meta_version(0, 1, 0, b"not-a-lock");
-        builder
-            .add(InnerKey::from_inner_buf(b"key"), &value, None)
-            .unwrap();
-
-        assert_eq!(builder.0.max_lock_ts, 0);
+        assert_max_lock_ts(b"not-a-lock", 0);
     }
 
     #[test]
@@ -1615,20 +2043,12 @@ mod tests {
                 .unwrap();
         }
 
-        let mut builder = create_test_builder();
-        builder.set_is_lock_cf();
-        let shared_lock_bytes = shared_locks.to_bytes();
-        let value = Value::new_with_meta_version(0, 1, 0, &shared_lock_bytes);
-        builder
-            .add(InnerKey::from_inner_buf(b"key"), &value, None)
-            .unwrap();
-
-        assert_eq!(builder.0.max_lock_ts, 40);
+        assert_max_lock_ts(&shared_locks.to_bytes(), 40);
     }
 
     #[test]
     fn test_builder_estimated_size() {
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
 
         // Add some data to increase the estimated size
         for i in 0..10 {
@@ -1644,7 +2064,7 @@ mod tests {
 
     #[test]
     fn test_builder_finish() {
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
 
         // Add some data
         for i in 0..10 {
@@ -1662,60 +2082,8 @@ mod tests {
     }
 
     #[test]
-    fn test_old_block_uncompressed_size_limit_exceeded() {
-        let key = InnerKey::from_inner_buf(b"key");
-        let v3 = create_test_value(3, b"value");
-        let v2 = create_test_value(2, b"value");
-        let v1 = create_test_value(1, b"value");
-
-        // Probe the exact uncompressed old-block sizes for 1 and 2 old entries.
-        let mut probe = Builder::new(
-            123,                  // sst_fid
-            4096,                 // block_size
-            LZ4_COMPRESSION,      // compression_tp
-            3,                    // compression_lvl
-            ChecksumType::Crc32c, // checksum_type
-            None,                 // encryption_key
-        );
-
-        probe.set_old_block_uncompressed_size_limit(usize::MAX);
-        probe.add(key, &v3, None).unwrap();
-        probe.add(key, &v2, None).unwrap();
-        let size_for_one_old = probe.0.old_builder.uncompressed_block_size();
-        probe.add(key, &v1, None).unwrap();
-        let size_for_two_old = probe.0.old_builder.uncompressed_block_size();
-        assert!(size_for_two_old > size_for_one_old);
-
-        let mut builder = Builder::new(
-            123,                  // sst_fid
-            4096,                 // block_size
-            LZ4_COMPRESSION,      // compression_tp
-            3,                    // compression_lvl
-            ChecksumType::Crc32c, // checksum_type
-            None,                 // encryption_key
-        );
-
-        // Latest version goes to the data block builder.
-        builder.add(key, &v3, None).unwrap();
-
-        // Old versions are appended into the old-version block builder.
-        builder.set_old_block_uncompressed_size_limit(size_for_one_old);
-        builder.add(key, &v2, None).unwrap();
-
-        builder.set_old_block_uncompressed_size_limit(size_for_two_old - 1);
-        let err = builder.add(key, &v1, None).unwrap_err();
-        match err {
-            Error::OldVersionBlockTooLarge { size, limit } => {
-                assert_eq!(size, size_for_two_old);
-                assert_eq!(limit, size_for_two_old - 1);
-            }
-            other => panic!("unexpected error: {:?}", other),
-        }
-    }
-
-    #[test]
     fn test_builder_add_with_keyspace_id() {
-        let mut builder = Builder::new(
+        let mut builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1731,12 +2099,12 @@ mod tests {
         builder.add(key, &value, None).unwrap();
 
         // Should have successfully added entry with keyspace ID prepended
-        assert!(!builder.0.block_builder.is_empty());
+        assert!(!builder.current_writer.is_empty());
     }
 
     #[test]
     fn test_builder_add_out_of_order() {
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
 
         let raw_key = b"test_key_1".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
@@ -1751,7 +2119,7 @@ mod tests {
 
     #[test]
     fn test_builder_add_with_blob_ref() {
-        let mut builder = create_test_builder();
+        let mut builder = create_block_v1_test_builder();
 
         let raw_key = b"test_key".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
@@ -1763,7 +2131,7 @@ mod tests {
         builder.add(key, &value, Some(blob_ref)).unwrap();
 
         // Should have successfully added entry with blob reference
-        assert!(!builder.0.block_builder.is_empty());
+        assert!(!builder.current_writer.is_empty());
     }
 
     // Test for Builder's add method with encrypted data
@@ -1773,7 +2141,7 @@ mod tests {
         // For now, just verify the code path works without actual encryption
         let encryption_key = create_test_encryption_key();
 
-        let mut builder = Builder::new(
+        let mut builder = BuilderImpl::<BlockV1Builder>::new_with_block_builder(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1789,7 +2157,7 @@ mod tests {
         builder.add(key, &value, None).unwrap();
 
         // Should have successfully added entry
-        assert!(!builder.0.block_builder.is_empty());
+        assert!(!builder.current_writer.is_empty());
     }
 
     #[test]

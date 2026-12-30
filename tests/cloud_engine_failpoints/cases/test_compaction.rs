@@ -4,6 +4,7 @@
 use std::{thread, time::Duration};
 
 use futures::executor::block_on;
+use kvengine::ia::util::IaConfig;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
 use tikv_util::{
@@ -148,10 +149,12 @@ fn test_resume_failed_file_gc_compaction() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.kvengine.ia = IaConfig::disabled();
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(500);
         cfg.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     // Use a registered keyspace so the GC safe point can be set through PD
     // below, rather than injected into the engine cache directly.
     let keyspace_id =
@@ -223,9 +226,11 @@ fn test_file_gc_skipped_on_critical_low_space() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
+        cfg.kvengine.ia = IaConfig::disabled();
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         cfg.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     let keyspace_id =
         block_on(cluster.create_keyspace(&Default::default(), Duration::from_secs(10)));
     let pd_client = cluster.get_pd_client();

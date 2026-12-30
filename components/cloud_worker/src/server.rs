@@ -28,8 +28,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
 };
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    CompactionCtx, CompactionRequest, CompactionType, INCOMPATIBLE_COMPACTOR_ERROR_CODE,
+    IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     compaction::prefetch::{SegmentFetcher, StreamedInputs, open_inputs},
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
@@ -408,6 +408,19 @@ async fn handle_compaction(
     }
     let comp_req = result.unwrap();
 
+    if let Err(err) = comp_req.validate_compactor_compatibility() {
+        warn!(
+            "received incompatible compaction request: {}; engine_id={}, shard_id={}, shard_ver={}, compactor_version={}, block_format={:?}",
+            err,
+            comp_req.engine_id,
+            comp_req.shard_id,
+            comp_req.shard_ver,
+            comp_req.compactor_version,
+            comp_req.block_format,
+        );
+        return http_response!(INCOMPATIBLE_COMPACTOR_ERROR_CODE, err.to_string());
+    }
+
     let keyspace_id = 0; // Keyspace is not supported yet.
     // Try to acquire a permit with timeout
     let timeout = ctx.compaction_limiter.wait_timeout();
@@ -643,18 +656,6 @@ async fn execute_remote_compaction(
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
     let master_key = ctx.master_key.clone();
-
-    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
-        warn!(
-            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
-            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
-        );
-        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
-        return Ok(hyper::Response::builder()
-            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
-            .body(err_str.into())
-            .unwrap());
-    }
 
     if comp_req.input_size == 0 {
         warn!("input_size not set: {:?}", comp_req);

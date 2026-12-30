@@ -8,7 +8,9 @@ use paste::paste;
 use tikv_util::{cooperative_checkpoint, cooperative_safe_points_active, time::Instant};
 use yatp::task::future::reschedule;
 
-use super::{OwnedKvPair, OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
+use super::{
+    OwnedKvPair, OwnedKvPairEntry, OwnedRowPairEntry, RowValue, Storage, range::*, ranges_iter::*,
+};
 use crate::error::StorageError;
 
 const KEY_BUFFER_CAPACITY: usize = 64;
@@ -55,6 +57,7 @@ pub struct RangesScanner<T, F> {
     scan_backward_in_range: bool,
     is_key_only: bool,
     load_commit_ts: bool,
+    row_value_column_count: Option<usize>,
     skip_scan: Option<SkipScan>,
 
     scanned_rows_per_range: Vec<usize>,
@@ -121,9 +124,13 @@ impl RescheduleChecker {
     #[inline(always)]
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
-        if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS))
-            && self.prev_start.saturating_elapsed() > self.max_time_slice
-        {
+        if force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS) {
+            self.check_time_slice().await;
+        }
+    }
+
+    async fn check_time_slice(&mut self) {
+        if self.prev_start.saturating_elapsed() > self.max_time_slice {
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::yield_now().await;
             } else {
@@ -147,7 +154,7 @@ pub struct RangesScannerOptions<T> {
 
 pub struct IndexedKvPair {
     key: Vec<u8>,
-    value: Vec<u8>,
+    value: RowValue,
     keyspace: Option<u32>,
     offset: usize,
     commit_ts: Option<u64>,
@@ -163,6 +170,13 @@ impl IndexedKvPair {
     }
 
     pub fn from_kv_pair_entry<F: KvFormat>(entry: OwnedKvPairEntry) -> Result<Self, StorageError> {
+        Self::from_row_pair_entry::<F>(entry.into())
+    }
+
+    /// Wraps a query row without encoding its value or copying its backing.
+    pub fn from_row_pair_entry<F: KvFormat>(
+        entry: OwnedRowPairEntry,
+    ) -> Result<Self, StorageError> {
         let (keyspace, user_key) =
             F::strip_keyspace(&entry.key).map_err(|e| StorageError(anyhow::Error::new(e)))?;
         let offset = entry.key.len() - user_key.len();
@@ -181,6 +195,12 @@ impl IndexedKvPair {
     }
 
     pub fn value(&self) -> &[u8] {
+        self.value.as_bytes()
+    }
+
+    /// Returns the value representation without materializing column-backed
+    /// rows.
+    pub fn row_val(&self) -> &RowValue {
         &self.value
     }
 
@@ -213,7 +233,7 @@ impl Debug for IndexedKvPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexedKvPair")
             .field("key", &log_wrappers::Value(self.key()))
-            .field("value", &log_wrappers::Value(self.value()))
+            .field("value", &self.value)
             .field("keyspace", &self.keyspace)
             .field("commit_ts", &self.commit_ts)
             .finish()
@@ -266,6 +286,16 @@ macro_rules! scan_next_entry {
     }};
 }
 
+macro_rules! scan_next_row_entry {
+    ($expr:expr) => {{
+        if $expr.is_snapshot_sync() && !cooperative_safe_points_active() {
+            $expr.scan_next_row_entry()
+        } else {
+            $expr.scan_next_row_entry_async().await
+        }
+    }};
+}
+
 macro_rules! get_entry {
     ($expr:expr, ($($args:expr),*)) => {{
         try_sync!($expr, get_entry, ($($args),*))
@@ -291,6 +321,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             scan_backward_in_range,
             is_key_only,
             load_commit_ts,
+            row_value_column_count: None,
             skip_scan: None,
             scanned_rows_per_range: Vec::with_capacity(ranges_len),
             current_range: IntervalRange {
@@ -303,6 +334,36 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             reschedule,
             keys_since_reschedule_check: 0,
             rescheduler: RescheduleChecker::new(reschedule.max_time_slice),
+        }
+    }
+
+    /// Offers owned row views for a projection of this many stored columns.
+    /// `None` retains the byte path; point ranges always use byte access.
+    pub fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        self.row_value_column_count = projected_column_count;
+        self.storage
+            .set_row_value_column_count(projected_column_count);
+    }
+
+    /// Bounds row decoding between scheduling checks using this scan's policy.
+    /// `None` preserves disabled caller-owned cooperative checks.
+    pub fn decode_batch_size(&self) -> Option<usize> {
+        if cooperative_safe_points_active() {
+            (self.reschedule.check_keys != 0).then_some(self.reschedule.check_keys)
+        } else {
+            Some(CHECK_KEYS)
+        }
+    }
+
+    /// Accounts for CPU work performed after fetching a batch, without counting
+    /// its storage operations again. Also checks a final partial batch.
+    pub async fn check_reschedule_after_decode(&mut self) {
+        if cooperative_safe_points_active() {
+            if self.reschedule.check_keys != 0 {
+                cooperative_checkpoint().await;
+            }
+        } else {
+            self.rescheduler.check_time_slice().await;
         }
     }
 
@@ -385,6 +446,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                         None
                     } else {
                         get_entry!(self.storage, (self.is_key_only, self.load_commit_ts, r))?
+                            .map(Into::into)
                     }
                 }
                 IterStatus::NewRange(Range::Interval(mut r)) => {
@@ -405,7 +467,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                                 r
                             )
                         )?;
-                        scan_next_entry!(self.storage)?
+                        self.scan_next_row().await?
                     }
                 }
                 IterStatus::Continue => {
@@ -430,7 +492,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     if exhausted {
                         None
                     } else {
-                        scan_next_entry!(self.storage)?
+                        self.scan_next_row().await?
                     }
                 }
                 IterStatus::Drained => {
@@ -472,12 +534,20 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     *r += 1;
                 }
 
-                let row = IndexedKvPair::from_kv_pair_entry::<F>(row)?;
+                let row = IndexedKvPair::from_row_pair_entry::<F>(row)?;
                 return Ok(Some(row));
             } else {
                 // No more row in the range.
                 self.ranges_iter.notify_drained();
             }
+        }
+    }
+
+    async fn scan_next_row(&mut self) -> Result<Option<OwnedRowPairEntry>, StorageError> {
+        if self.row_value_column_count.is_some() {
+            scan_next_row_entry!(self.storage)
+        } else {
+            Ok(scan_next_entry!(self.storage)?.map(Into::into))
         }
     }
 
@@ -583,8 +653,8 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         }
     }
 
-    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedKvPairEntry>) {
-        if let Some(OwnedKvPairEntry { key, .. }) = some_row {
+    fn update_scanned_range_from_scanned_row(&mut self, some_row: &Option<OwnedRowPairEntry>) {
+        if let Some(OwnedRowPairEntry { key, .. }) = some_row {
             self.working_range_end_key.clear();
             self.working_range_end_key.extend(key);
             if !self.scan_backward_in_range {

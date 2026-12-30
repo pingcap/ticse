@@ -67,6 +67,13 @@ pub trait RowBlock: Send + Sync {
         scratch: &'a mut Vec<u8>,
     ) -> Result<RowCell<'a>>;
 
+    /// Identifies the shared backing when this object wraps one individual
+    /// row. The returned object must stay alive with `self`, and all wrappers
+    /// of the same source must return that same object. `None` identifies self.
+    fn column_source(&self) -> Option<&dyn RowBlock> {
+        None
+    }
+
     /// Writes the complete original row into `out`, replacing its contents.
     fn encode_row(&self, row: usize, out: &mut Vec<u8>) -> Result<()>;
 }
@@ -81,6 +88,17 @@ pub struct ColumnRow {
 }
 
 impl ColumnRow {
+    fn column_source(&self) -> &dyn RowBlock {
+        self.block.column_source().unwrap_or(self.block.as_ref())
+    }
+
+    /// Tests whether rows share one live backing block. Each row still
+    /// handles its own cell lookups, including any inline fields.
+    pub fn shares_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.block, &other.block)
+            || std::ptr::addr_eq(self.column_source(), other.column_source())
+    }
+
     /// Shares requested IDs with the backing before field reads. Registration
     /// does not materialize the row or limit subsequent access to other IDs.
     pub fn set_requested_columns(&self, columns: &RequestedColumns) {
@@ -266,5 +284,83 @@ mod tests {
         let value = RowValue::from_columns(block, usize::MAX, 1);
         value.try_as_bytes().unwrap_err();
         value.try_into_bytes().unwrap_err();
+    }
+
+    struct WrappedRow {
+        source: Arc<TestBlock>,
+        inline_value: u8,
+    }
+
+    impl RowBlock for WrappedRow {
+        fn column_source(&self) -> Option<&dyn RowBlock> {
+            Some(self.source.as_ref())
+        }
+
+        fn cell<'a>(
+            &'a self,
+            row: usize,
+            column_id: i64,
+            scratch: &'a mut Vec<u8>,
+        ) -> Result<RowCell<'a>> {
+            match column_id {
+                4 => Ok(RowCell::Value(std::slice::from_ref(&self.inline_value))),
+                5 => Ok(RowCell::Value(&[])),
+                _ => self.source.cell(row, column_id, scratch),
+            }
+        }
+
+        fn encode_row(&self, _: usize, _: &mut Vec<u8>) -> Result<()> {
+            panic!("cell reads must not encode rows")
+        }
+    }
+
+    #[test]
+    fn test_column_rows_share_backing_and_keep_individual_inline_values() {
+        let source = Arc::new(TestBlock {
+            encodes: Arc::new(AtomicUsize::new(0)),
+        });
+        let wrap = |index| {
+            let RowValue::Columns(row) = RowValue::from_columns(
+                Arc::new(WrappedRow {
+                    source: source.clone(),
+                    inline_value: 30 + index as u8,
+                }),
+                index,
+                1,
+            ) else {
+                unreachable!()
+            };
+            row
+        };
+        let rows = [wrap(3), wrap(1)];
+        let RowValue::Columns(direct) = RowValue::from_columns(source, 1, 1) else {
+            unreachable!()
+        };
+        let other = Arc::new(TestBlock {
+            encodes: Arc::new(AtomicUsize::new(0)),
+        });
+        let RowValue::Columns(foreign) = RowValue::from_columns(other, 1, 1) else {
+            unreachable!()
+        };
+        assert!(rows[0].shares_source(&rows[1]));
+        assert!(rows[0].shares_source(&direct));
+        assert!(!rows[0].shares_source(&foreign));
+
+        std::thread::scope(|scope| {
+            for row in &rows {
+                scope.spawn(move || {
+                    let mut scratch = Vec::new();
+                    let id = row.row_index as u8;
+                    assert_eq!(row.cell(1, &mut scratch).unwrap(), RowCell::Value(&[id]));
+                    assert_eq!(row.cell(2, &mut scratch).unwrap(), RowCell::Null);
+                    assert_eq!(row.cell(3, &mut scratch).unwrap(), RowCell::Missing);
+                    assert_eq!(
+                        row.cell(4, &mut scratch).unwrap(),
+                        RowCell::Value(&[30 + id])
+                    );
+                    assert_eq!(row.cell(5, &mut scratch).unwrap(), RowCell::Value(&[]));
+                });
+            }
+        });
     }
 }

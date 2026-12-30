@@ -14,39 +14,62 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! BlockV1 entry buffering and body encoding, independent of SST framing.
+//! Existing Block V1 builder implementation.
 
 use std::cmp::Ordering;
 
 use bytes::BufMut;
 
-use super::builder::{BLOCK_FORMAT_V1, BlockBuilder, EntrySlice, key_diff_idx};
+use super::{
+    BLOCK_V1_FORMAT_ID,
+    builder::{BlockBuilder, EntrySlice, key_diff_idx},
+};
 use crate::table::{BIT_HAS_OLD_VERSION, Result, VALUE_VERSION_LEN, Value, blobtable::BlobRef};
 
-/// Encodes sorted entries, common key prefixes and old-version links.
+/// Builds entries using the existing Block V1 encoding.
 ///
-/// The body contains the format ID, entry count, entry offsets, common key
-/// prefix and encoded entries. Compression, checksum and block indexes belong
-/// to the enclosing writer.
+/// The uncompressed layout is:
+///
+/// ```text
+/// +----------------------+-------------------+
+/// | Block Format ID      | 4 bytes           |
+/// | Number of Entries    | 4 bytes           |
+/// | Entry Offsets        | 4 bytes per entry |
+/// | Common Prefix Length | 2 bytes           |
+/// | Common Prefix Data   | variable          |
+/// | Encoded Entries      | variable          |
+/// +----------------------+-------------------+
+/// ```
 #[derive(Default)]
 pub(super) struct BlockV1Builder {
     tmp_keys: EntrySlice,
     tmp_vals: EntrySlice,
     old_vers: Vec<u64>,
     entry_sizes: Vec<u32>,
-    // Exact entry bytes, including old-version links patched after insertion.
+    // Exact encoded entry bytes, including old-version links patched later.
     encoded_entries_size: usize,
-    // Late old-version links update entry_sizes but not this rotation estimate.
+    // Historical block-rotation estimate; late old-version links are excluded
+    // to preserve existing V1 block boundaries.
     kv_size: usize,
     common_prefix_len: usize,
 }
 
 impl BlockV1Builder {
+    fn reset(&mut self) {
+        self.tmp_keys.reset();
+        self.tmp_vals.reset();
+        self.old_vers.truncate(0);
+        self.entry_sizes.truncate(0);
+        self.encoded_entries_size = 0;
+        self.kv_size = 0;
+        self.common_prefix_len = 0;
+    }
+
     fn build_entry(&self, buf: &mut Vec<u8>, i: usize, common_prefix_len: usize) {
         let key = self.tmp_keys.get_entry(i);
         let key_suffix = &key[common_prefix_len..];
-        // The key suffix length is encoded as a u16. Remember to update the entry size
-        // calculation (in fn add_entry()) if the key suffix length type changes.
+        // The key suffix length is encoded as a u16. Remember to update the
+        // entry-size calculation in `add_entry` if this type changes.
         buf.put_u16_le(key_suffix.len() as u16);
         buf.extend_from_slice(key_suffix);
         let val_bin = self.tmp_vals.get_entry(i);
@@ -56,7 +79,7 @@ impl BlockV1Builder {
         if old_ver != 0 {
             meta |= BIT_HAS_OLD_VERSION;
         } else {
-            // The val meta from the old table may have `metaHasOld` flag, need to unset it.
+            // The value from an old table may still have this flag set.
             meta &= !BIT_HAS_OLD_VERSION;
         }
         buf.push(meta);
@@ -69,64 +92,18 @@ impl BlockV1Builder {
         buf.extend_from_slice(v.get_value());
     }
 
-    fn uncompressed_size_with(
-        num_entries: usize,
-        encoded_entries_size: usize,
-        common_prefix_len: usize,
-    ) -> usize {
-        // The uncompressed block layout (excluding checksum):
-        // - format id (4)
-        // - num entries (4)
-        // - entry offsets (4 * n)
-        // - common prefix length (2)
-        // - common prefix bytes (common_prefix_len)
-        // - entries data (encoded_entries_size - n * common_prefix_len)
-        4 + 4
-            + num_entries * 4
-            + 2
-            + common_prefix_len
-            + (encoded_entries_size - num_entries * common_prefix_len)
-    }
-
-    fn common_prefix_len(&self) -> usize {
-        let first_key = self.tmp_keys.get_entry(0);
-        let last_key = self.tmp_keys.get_last();
-        key_diff_idx(first_key, last_key)
-    }
-}
-
-impl BlockBuilder for BlockV1Builder {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    /// Clears per-block state while retaining allocated buffers.
-    fn reset(&mut self) {
-        self.tmp_keys.reset();
-        self.tmp_vals.reset();
-        self.old_vers.truncate(0);
-        self.entry_sizes.truncate(0);
-        self.encoded_entries_size = 0;
-        self.kv_size = 0;
-        self.common_prefix_len = 0;
-    }
-
-    /// Whether the current block contains no entries.
     fn is_empty(&self) -> bool {
         self.tmp_keys.length() == 0
     }
 
-    /// First key in the current block. Requires a nonempty block.
     fn first_key(&self) -> &[u8] {
         self.tmp_keys.get_entry(0)
     }
 
-    /// Last key in the current block. Requires a nonempty block.
     fn last_key(&self) -> &[u8] {
         self.tmp_keys.get_last()
     }
 
-    /// Compares the last key with the next key, if the block is nonempty.
     fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
         if self.is_empty() {
             None
@@ -135,7 +112,23 @@ impl BlockBuilder for BlockV1Builder {
         }
     }
 
-    /// Records the first old version without changing the soft size estimate.
+    fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>) {
+        self.tmp_keys.append(key);
+        self.tmp_vals.append_value(val, blob_ref);
+        self.old_vers.push(0);
+        let encoded_size = if blob_ref.is_some() {
+            val.encoded_size_with_blob_ref()
+        } else {
+            val.encoded_size()
+        };
+        // The key suffix length is encoded as a u16.
+        let entry_size = 2 + key.len() + encoded_size;
+        self.entry_sizes.push(entry_size as u32);
+        self.encoded_entries_size += entry_size;
+        self.kv_size += entry_size;
+        self.common_prefix_len = self.common_prefix_len();
+    }
+
     fn patch_last_old_version(&mut self, ver: u64) {
         let last_old_ver_idx = self.old_vers.len() - 1;
         if self.old_vers[last_old_ver_idx] == 0 {
@@ -146,24 +139,25 @@ impl BlockBuilder for BlockV1Builder {
         }
     }
 
-    /// Buffers an entry in key order using the existing value encoding.
-    fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>) {
-        self.tmp_keys.append(key);
-        self.tmp_vals.append_value(val, blob_ref);
-        self.old_vers.push(0);
-        let encoded_size = if blob_ref.is_some() {
-            val.encoded_size_with_blob_ref()
-        } else {
-            val.encoded_size()
-        };
-        let entry_size = /*key_suffix length in bytes*/ 2 + key.len() + encoded_size;
-        self.entry_sizes.push(entry_size as u32);
-        self.encoded_entries_size += entry_size;
-        self.kv_size += entry_size;
-        self.common_prefix_len = self.common_prefix_len();
+    fn uncompressed_size_with(
+        num_entries: usize,
+        encoded_entries_size: usize,
+        common_prefix_len: usize,
+    ) -> usize {
+        // The uncompressed layout, excluding the checksum:
+        // - format id (4)
+        // - number of entries (4)
+        // - entry offsets (4 * n)
+        // - common prefix length (2)
+        // - common prefix
+        // - entries without their common key prefix
+        4 + 4
+            + num_entries * 4
+            + 2
+            + common_prefix_len
+            + (encoded_entries_size - num_entries * common_prefix_len)
     }
 
-    /// Exact body size, including late old-version links.
     fn uncompressed_size(&self) -> usize {
         let num_entries = self.tmp_keys.length();
         if num_entries == 0 {
@@ -176,32 +170,83 @@ impl BlockBuilder for BlockV1Builder {
         )
     }
 
-    /// Historical rotation estimate, excluding framing and late old-version
-    /// links.
     fn estimated_size(&self) -> usize {
         self.kv_size - self.tmp_keys.length() * self.common_prefix_len
     }
 
-    /// Appends the uncompressed BlockV1 body, including its format ID.
-    /// Requires a nonempty block. The writer adds compression and checksum.
-    fn finish_into(&self, buf: &mut Vec<u8>) -> Result<()> {
+    fn common_prefix_len(&self) -> usize {
+        key_diff_idx(self.first_key(), self.last_key())
+    }
+
+    fn finish_into(&self, dst: &mut Vec<u8>) {
         let common_prefix_len = self.common_prefix_len();
         let num_entries = self.tmp_keys.length();
-        buf.put_u32_le(BLOCK_FORMAT_V1);
-        buf.put_u32_le(num_entries as u32);
+        dst.put_u32_le(BLOCK_V1_FORMAT_ID);
+        dst.put_u32_le(num_entries as u32);
         let mut offset = 0u32;
         for i in 0..num_entries {
-            buf.put_u32_le(offset);
-            // The entry size calculated in the first pass use full key size, we need to
-            // subtract common prefix size.
+            dst.put_u32_le(offset);
+            // Entry sizes use the full key; the stored entry omits the common
+            // prefix.
             offset += self.entry_sizes[i] - common_prefix_len as u32;
         }
-        buf.put_u16_le(common_prefix_len as u16);
-        let common_prefix = &self.tmp_keys.get_entry(0)[..common_prefix_len];
-        buf.extend_from_slice(common_prefix);
+        dst.put_u16_le(common_prefix_len as u16);
+        dst.extend_from_slice(&self.first_key()[..common_prefix_len]);
         for i in 0..num_entries {
-            self.build_entry(buf, i, common_prefix_len);
+            self.build_entry(dst, i, common_prefix_len);
         }
-        Ok(())
     }
 }
+
+impl BlockBuilder for BlockV1Builder {
+    const FORMAT: super::BlockFormat = super::BlockFormat::BlockV1;
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        BlockV1Builder::is_empty(self)
+    }
+
+    fn first_key(&self) -> &[u8] {
+        BlockV1Builder::first_key(self)
+    }
+
+    fn last_key(&self) -> &[u8] {
+        BlockV1Builder::last_key(self)
+    }
+
+    fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
+        BlockV1Builder::last_key_order(self, key)
+    }
+
+    fn add_entry(&mut self, key: &[u8], val: Value, blob_ref: Option<BlobRef>) {
+        BlockV1Builder::add_entry(self, key, val, blob_ref);
+    }
+
+    fn patch_last_old_version(&mut self, version: u64) {
+        BlockV1Builder::patch_last_old_version(self, version);
+    }
+
+    fn uncompressed_size(&self) -> usize {
+        BlockV1Builder::uncompressed_size(self)
+    }
+
+    fn estimated_size(&self) -> usize {
+        BlockV1Builder::estimated_size(self)
+    }
+
+    fn finish_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        BlockV1Builder::finish_into(self, dst);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        BlockV1Builder::reset(self);
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/blockv1_builder.rs"]
+mod tests;

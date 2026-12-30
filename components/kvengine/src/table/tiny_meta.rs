@@ -1202,6 +1202,10 @@ fn remove_stale_compact_file(path: &Path) -> KvResult<()> {
 }
 
 #[cfg(test)]
+#[path = "sstable/tests/tiny_meta_block_format.rs"]
+mod block_format_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{
         iter::FromIterator,

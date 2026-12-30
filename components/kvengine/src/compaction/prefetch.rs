@@ -991,7 +991,7 @@ mod tests {
         WRITE_CF,
         dfs::InMemFs,
         table::{
-            self, InnerKey, Iterator, Value,
+            self, InnerKey, Value,
             sstable::{BlockCache, test_util::new_table_builder_for_test},
         },
     };

@@ -18,7 +18,7 @@ use std::{fmt, sync::Arc};
 
 use bytes::{Buf, BytesMut};
 
-use super::{BlockIterator, DataBlockSection, Index, SsTable};
+use super::{DataBlockSection, Index, SsTable, block_iterator::SstBlockIterator};
 use crate::table::{
     InnerKey, Iterator,
     file::FillOrigin,
@@ -29,18 +29,24 @@ use crate::table::{
 enum IterState {
     NewVersion,
     OldVersion,
-    OldVersioDone,
+    OldVersionDone,
 }
 
-/// Navigates an SST and its MVCC history using independent block cursors.
-pub struct TableIterator {
+/// Iterates one SST using a statically selected data-block iterator.
+///
+/// `BlockIter` decodes both current and old-version data blocks. The two
+/// sections keep independent indexes and cursors, but one SST never mixes data
+/// block formats. The concrete type remains known throughout navigation, so
+/// block-local operations do not perform runtime format dispatch.
+pub(super) struct TableIterator<BlockIter: SstBlockIterator> {
     t: SsTable,
     idx: Arc<Index>,
     old_idx: Option<Arc<Index>>,
     b_pos: i32,
-    bi: BlockIterator,
+    current: Option<BlockIter>,
     old_b_pos: i32,
-    old_bi: BlockIterator,
+    old: Option<BlockIter>,
+    old_position_valid: bool,
     reversed: bool,
     fill_cache: bool,
     valid: bool,
@@ -50,14 +56,19 @@ pub struct TableIterator {
     decryption_buf: Vec<u8>,
 }
 
-impl fmt::Debug for TableIterator {
+impl<BlockIter: SstBlockIterator> fmt::Debug for TableIterator<BlockIter> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableIterator")
             .field("t", &self.t)
             .field("b_pos", &self.b_pos)
-            .field("bi", &self.bi)
+            .field("current_loaded", &self.current.is_some())
             .field("old_b_pos", &self.old_b_pos)
-            .field("old_bi", &self.old_bi)
+            .field("old_loaded", &self.old.is_some())
+            .field("old_position_valid", &self.old_position_valid)
+            .field(
+                "old_error",
+                &self.old.as_ref().and_then(|old| old.error().as_ref()),
+            )
             .field("reversed", &self.reversed)
             .field("valid", &self.valid)
             .field("key_buf", &self.key_buf)
@@ -67,18 +78,24 @@ impl fmt::Debug for TableIterator {
     }
 }
 
-impl TableIterator {
-    /// Creates a cursor with the requested scan direction and cache policy.
-    pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
+impl<BlockIter: SstBlockIterator> TableIterator<BlockIter> {
+    /// Creates an iterator after [`SsTable`] selects the persisted decoder.
+    pub(super) fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
+        assert_eq!(
+            t.data_block_format(),
+            BlockIter::FORMAT,
+            "SST data-block format does not match its table iterator"
+        );
         let idx = t.try_load_index(fill_cache).expect("load index");
         Self {
             t,
             idx,
             old_idx: None,
             b_pos: 0,
-            bi: BlockIterator::default(),
+            current: None,
             old_b_pos: 0,
-            old_bi: BlockIterator::default(),
+            old: None,
+            old_position_valid: false,
             reversed,
             fill_cache,
             valid: false,
@@ -92,15 +109,72 @@ impl TableIterator {
     fn reset(&mut self) {
         self.valid = false;
         self.iter_state = IterState::NewVersion;
-        self.old_bi.reset_current_entry();
+        self.old_position_valid = false;
     }
 
-    fn selected_block(&self) -> &BlockIterator {
+    fn current(&self) -> &BlockIter {
+        self.current
+            .as_ref()
+            .expect("current block must be loaded before access")
+    }
+
+    fn current_mut(&mut self) -> &mut BlockIter {
+        self.current
+            .as_mut()
+            .expect("current block must be loaded before access")
+    }
+
+    fn old(&self) -> &BlockIter {
+        self.old
+            .as_ref()
+            .expect("old-version block must be loaded before access")
+    }
+
+    fn old_mut(&mut self) -> &mut BlockIter {
+        self.old
+            .as_mut()
+            .expect("old-version block must be loaded before access")
+    }
+
+    fn selected_block(&self) -> &BlockIter {
         if self.iter_state == IterState::NewVersion {
-            &self.bi
+            self.current()
         } else {
-            &self.old_bi
+            self.old()
         }
+    }
+
+    pub(super) fn encode_value_into(&mut self, dst: &mut Vec<u8>) {
+        if self.iter_state == IterState::NewVersion {
+            self.current_mut().encode_value_into(dst);
+        } else {
+            self.old_mut().encode_value_into(dst);
+        }
+    }
+
+    /// Positions at `key` for an exact lookup without reconstructing the key.
+    ///
+    /// An exact lookup only needs the block whose smallest key is at or before
+    /// `key`. A miss at the end of that block cannot be present in the next
+    /// block, whose smallest key is strictly greater than `key`.
+    pub(super) fn seek_for_point_get(&mut self, key: InnerKey<'_>) -> table::Result<bool> {
+        self.reset();
+        if self.idx.num_blocks() == 0 {
+            return Ok(false);
+        }
+        let block = self.idx.seek_block(key).saturating_sub(1);
+        self.set_block_for_seek(block)?;
+        self.current_mut().seek(key);
+        self.valid = self.current_entry_valid();
+        Ok(self.valid && self.current().key_equals(key))
+    }
+
+    /// Reconstructs the current key only when old-version navigation needs it.
+    pub(super) fn materialize_key_for_old_versions(&mut self) {
+        self.current
+            .as_ref()
+            .expect("current block must be loaded before key materialization")
+            .copy_key_into(&mut self.key_buf);
     }
 
     fn set_block(&mut self, b_pos: i32) -> table::Result<()> {
@@ -114,10 +188,11 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
-            .and_then(|block| self.bi.set_block(block));
+            .and_then(|block| BlockIter::attach(block, self.t.keyspace_id));
         match block {
-            Ok(()) => {
+            Ok(current) => {
                 self.b_pos = b_pos;
+                self.current = Some(current);
                 Ok(())
             }
             Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
@@ -134,70 +209,81 @@ impl TableIterator {
 
     fn set_block_for_seek(&mut self, b_pos: usize) -> table::Result<()> {
         let b_pos = b_pos as i32;
-        if self.bi.is_loaded() && self.b_pos == b_pos {
+        if self.current.is_some() && self.b_pos == b_pos {
             return Ok(());
         }
         self.set_block(b_pos)
     }
 
     fn set_old_block(&mut self, idx: &Index, b_pos: i32) -> table::Result<()> {
+        self.old_position_valid = false;
+        let block = self.t.load_data_block(
+            DataBlockSection::Old,
+            idx,
+            b_pos as usize,
+            &mut self.block_buf,
+            &mut self.decryption_buf,
+            self.fill_cache,
+        )?;
+        self.old = Some(BlockIter::attach(block, self.t.keyspace_id)?);
         self.old_b_pos = b_pos;
-        self.t
-            .load_data_block(
-                DataBlockSection::Old,
-                idx,
-                b_pos as usize,
-                &mut self.block_buf,
-                &mut self.decryption_buf,
-                self.fill_cache,
-            )
-            .and_then(|block| self.old_bi.set_block(block))
-            .inspect_err(|_| {
-                self.old_bi.clear();
-                self.old_bi.reset_current_entry();
-            })
+        Ok(())
     }
 
-    // Rewind and block transitions enter a block from the same direction.
     fn enter_block(&mut self, b_pos: i32) -> table::Result<()> {
         if b_pos < 0 || b_pos as usize >= self.idx.num_blocks() {
             return Ok(());
         }
         self.set_block(b_pos)?;
         if self.reversed {
-            self.bi.seek_to_last();
+            self.current_mut().seek_to_last();
         } else {
-            self.bi.seek_to_first();
+            self.current_mut().seek_to_first();
         }
         self.sync_block_iterator();
         Ok(())
     }
 
     fn sync_block_iterator(&mut self) {
-        self.valid = self.bi.valid();
+        self.valid = self.current_entry_valid();
         if self.valid {
-            self.bi.copy_key_into(&mut self.key_buf);
+            self.materialize_key_for_old_versions();
         }
     }
 
-    fn same_old_key(&self) -> bool {
-        if self.old_bi.version() == 0 {
-            // Return false when old block is not initialized.
-            // When there is only one entry in old block, the common prefix will be equal to
-            // the key of the entry. Without this check, the function will return true
-            // before other fields are corectly set.
-            // See https://github.com/tidbcloud/cloud-storage-engine/issues/2062.
-            return false;
+    fn current_entry_valid(&self) -> bool {
+        match self.current().error() {
+            None => true,
+            Some(table::Error::Eof) => false,
+            Some(err) => panic!(
+                "failed to navigate block: {:?}, file: {}, block: {:?}",
+                err,
+                self.t.id(),
+                self.b_pos
+            ),
         }
-
-        self.old_bi.key_equals(self.key())
     }
 
+    /// A forward scan can reuse the successor of the last history entry
+    /// when the next key's history starts in the same block.
     fn can_reuse_next_old_key(&self) -> bool {
         !self.reversed
             && self.iter_state == IterState::NewVersion
-            && self.old_bi.version() != 0
-            && self.old_bi.next_key_equals(self.key())
+            && self.old_position_valid
+            && self.old().next_key_equals(self.key())
+    }
+
+    fn advance_old(&mut self) {
+        self.old_mut().next();
+        if let Some(err) = self.old().error().clone() {
+            self.old_position_valid = false;
+            panic!(
+                "failed to navigate old-version block: {:?}, file: {}, block: {:?}",
+                err,
+                self.t.id(),
+                self.old_b_pos
+            );
+        }
     }
 
     fn get_old_idx(&mut self) -> Arc<Index> {
@@ -211,38 +297,38 @@ impl TableIterator {
         self.old_idx.as_ref().unwrap().clone()
     }
 
-    fn seek_old_block(&mut self) -> table::Result<()> {
-        assert!(self.iter_state == IterState::NewVersion);
+    fn seek_old_block(&mut self, first_old_version: u64) -> table::Result<()> {
         let old_idx = self.get_old_idx();
-        let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
-        if old_b_pos == -1 {
-            old_b_pos = 0;
-        }
-        if !self.old_bi.is_loaded() || old_b_pos != self.old_b_pos {
+        let old_b_pos = old_idx.seek_block(self.key()).saturating_sub(1) as i32;
+        if self.old.is_none() || old_b_pos != self.old_b_pos {
             self.set_old_block(&old_idx, old_b_pos)?;
         }
-        self.old_bi
-            .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-        assert!(self.old_bi.valid());
-        assert!(self.bi.old_version() == self.old_bi.version());
+        let key = InnerKey::from_normalized(self.key_buf.chunk());
+        let old = self.old.as_mut().expect("old block loaded");
+        old.seek(key);
+        if let Some(err) = old.error() {
+            return Err(err.clone());
+        }
+        assert_eq!(first_old_version, old.value_version());
+        self.old_position_valid = true;
         self.iter_state = IterState::OldVersion;
         Ok(())
     }
 
-    /// Changes the direction used by subsequent navigation calls.
-    pub fn set_reversed(&mut self, reversed: bool) {
+    #[cfg(test)]
+    pub(super) fn set_reversed(&mut self, reversed: bool) {
         self.reversed = reversed;
     }
 }
 
-impl table::Iterator for TableIterator {
+impl<BlockIter: SstBlockIterator> table::Iterator for TableIterator<BlockIter> {
     fn next(&mut self) -> table::Result<()> {
         self.iter_state = IterState::NewVersion;
-        if self.bi.is_loaded() {
+        if self.current.is_some() {
             if self.reversed {
-                self.bi.prev();
+                self.current_mut().prev();
             } else {
-                self.bi.next();
+                self.current_mut().next();
             }
             self.sync_block_iterator();
             if self.valid {
@@ -251,65 +337,51 @@ impl table::Iterator for TableIterator {
             // Save the destination before loading it. On NotReady the block
             // stays unloaded, so retrying next does not advance a second time.
             self.b_pos += if self.reversed { -1 } else { 1 };
-            self.bi.clear();
+            self.current = None;
         }
         self.enter_block(self.b_pos)
     }
 
     fn next_version(&mut self) -> table::Result<bool> {
-        if self.bi.old_version() == 0 {
+        if !self.valid || self.iter_state == IterState::OldVersionDone {
             return Ok(false);
         }
-        if self.iter_state == IterState::OldVersioDone {
-            return Ok(false);
-        }
-        let mut same_old_key = self.same_old_key();
-        if !same_old_key && self.can_reuse_next_old_key() {
-            // Exhausted history retains its last entry. Reuse the successor
-            // for the next key before falling back to an index seek.
-            self.old_bi.next();
-            same_old_key = true;
-        }
-        if same_old_key {
-            if self.iter_state == IterState::NewVersion {
-                // Revisiting a key may leave the old cursor on a later version.
-                // All history for this key is in the loaded block.
-                if self.old_bi.version() != self.bi.old_version() {
-                    self.old_bi
-                        .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-                }
-                assert_eq!(self.bi.old_version(), self.old_bi.version(), "{:?}", self);
-            } else {
-                // Check the successor before advancing so exhaustion retains
-                // the last value without decoding and restoring another entry.
-                if !self.old_bi.next_key_equals(self.key()) {
-                    self.iter_state = IterState::OldVersioDone;
-                    return Ok(false);
-                }
-                self.old_bi.next();
+        if self.iter_state == IterState::NewVersion {
+            let Some(first_old_version) = self.current().first_old_version() else {
+                return Ok(false);
+            };
+            if self.can_reuse_next_old_key() {
+                self.advance_old();
+                assert_eq!(first_old_version, self.old().value_version(), "{:?}", self);
+                self.iter_state = IterState::OldVersion;
+                return Ok(true);
             }
-            self.iter_state = IterState::OldVersion;
-            return Ok(true);
+
+            // History may need a cold block. Leave the current entry readable
+            // until the old cursor has been positioned successfully.
+            return match self.seek_old_block(first_old_version) {
+                Ok(()) => Ok(true),
+                Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
+                    not_ready.with_origin(FillOrigin::OldSstBlock),
+                )),
+                Err(err) => panic!(
+                    "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}",
+                    err,
+                    self.t.id(),
+                    self.key(),
+                    self.b_pos,
+                    self.old_b_pos,
+                ),
+            };
         }
-        match self.seek_old_block() {
-            Ok(()) => Ok(true),
-            // Only the history cursor was touched. Keep the current entry
-            // readable so a version search can resume from it.
-            Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
-                not_ready.with_origin(FillOrigin::OldSstBlock),
-            )),
-            Err(err) => panic!(
-                "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.valid={}",
-                err,
-                self.t.id(),
-                self.key(),
-                self.b_pos,
-                self.old_b_pos,
-                self.bi.old_version(),
-                self.old_bi.version(),
-                self.old_bi.valid(),
-            ),
+
+        // Probe the next key without invalidating the last readable value.
+        if !self.old().next_key_equals(self.key()) {
+            self.iter_state = IterState::OldVersionDone;
+            return Ok(false);
         }
+        self.advance_old();
+        Ok(true)
     }
 
     fn rewind(&mut self) -> table::Result<()> {
@@ -329,12 +401,12 @@ impl table::Iterator for TableIterator {
         let idx = self.idx.seek_block(key);
         if idx > 0 {
             self.set_block_for_seek(idx - 1)?;
-            self.bi.seek(key);
+            self.current_mut().seek(key);
             self.sync_block_iterator();
         }
         if !self.valid && idx < self.idx.num_blocks() {
             self.set_block_for_seek(idx)?;
-            self.bi.seek_to_first();
+            self.current_mut().seek_to_first();
             self.sync_block_iterator();
         }
         // A reverse seek past the last key steps back from the end of its block.
@@ -345,19 +417,23 @@ impl table::Iterator for TableIterator {
     }
 
     fn key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.key_buf.chunk())
+        InnerKey::from_normalized(self.key_buf.chunk())
     }
 
     fn value(&self) -> Value {
         self.selected_block().value()
     }
 
+    fn row_value(&self, projected_column_count: usize) -> Option<table::RowValueEntry<'_>> {
+        self.selected_block().row_value(projected_column_count)
+    }
+
     fn version(&self) -> u64 {
-        self.selected_block().version()
+        self.selected_block().value_version()
     }
 
     fn meta(&self) -> u8 {
-        self.selected_block().meta()
+        self.selected_block().value_meta()
     }
 
     fn value_len(&self) -> usize {

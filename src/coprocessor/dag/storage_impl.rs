@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use tidb_query_common::storage::{
-    IntervalRange, OwnedKvPairEntry, PointRange, Result as QeResult, Storage,
+    IntervalRange, OwnedKvPairEntry, OwnedRowPairEntry, PointRange, Result as QeResult, Storage,
 };
 use txn_types::Key;
 
@@ -17,6 +17,7 @@ pub struct TikvStorage<S: Store> {
     scanner: Option<S::Scanner>,
     cf_stats_backlog: Statistics,
     met_newer_ts_data_backlog: NewerTsCheckState,
+    row_value_column_count: Option<usize>,
 }
 
 impl<S: Store> TikvStorage<S> {
@@ -30,6 +31,7 @@ impl<S: Store> TikvStorage<S> {
             } else {
                 NewerTsCheckState::Unknown
             },
+            row_value_column_count: None,
         }
     }
 
@@ -42,6 +44,13 @@ impl<S: Store> TikvStorage<S> {
 impl<S: Store> Storage for TikvStorage<S> {
     type Statistics = Statistics;
 
+    fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        self.row_value_column_count = projected_column_count;
+        if let Some(scanner) = &mut self.scanner {
+            scanner.set_row_value_column_count(projected_column_count);
+        }
+    }
+
     #[maybe_async]
     async fn begin_scan(
         &mut self,
@@ -53,6 +62,7 @@ impl<S: Store> Storage for TikvStorage<S> {
         let lower = Some(Key::from_raw(&range.lower_inclusive));
         let upper = Some(Key::from_raw(&range.upper_exclusive));
         if let Some(scanner) = &mut self.scanner {
+            scanner.set_row_value_column_count(self.row_value_column_count);
             self.cf_stats_backlog.add(&scanner.take_statistics());
             if scanner.met_newer_ts_data() == NewerTsCheckState::Met {
                 // always override if we met newer ts data
@@ -86,6 +96,10 @@ impl<S: Store> Storage for TikvStorage<S> {
             // There is no transform from storage error to QE's StorageError,
             // so an intermediate error is needed.
         );
+        self.scanner
+            .as_mut()
+            .unwrap()
+            .set_row_value_column_count(self.row_value_column_count);
         Ok(())
     }
 
@@ -135,6 +149,44 @@ impl<S: Store> Storage for TikvStorage<S> {
                 "region_id" => snap_info.map(|(_, region)| region),
                 "key" => log_wrappers::Value::key(entry.key.as_slice()),
                 "value" => log_wrappers::Value::value(entry.value.as_slice()),
+                "commit_ts" => ?entry.commit_ts,
+            );
+        }
+        Ok(entry)
+    }
+
+    #[maybe_async]
+    async fn scan_next_row_entry(&mut self) -> QeResult<Option<OwnedRowPairEntry>> {
+        // `begin_scan` always initializes the scanner.
+        let entry = self
+            .scanner
+            .as_mut()
+            .unwrap()
+            .next_row_entry()
+            .await
+            .map_err(Error::from)?;
+        let entry = match entry {
+            Some((key, value, commit_ts)) => Some(OwnedRowPairEntry {
+                key: key
+                    .into_raw()
+                    .map_err(|err| Error::Other(format!("failed to decode scanned key: {err}")))?,
+                value,
+                commit_ts: commit_ts.map(|ts| ts.into_inner()),
+            }),
+            None => None,
+        };
+        if let Some(entry) = entry.as_ref() {
+            let read_ts = self.store.get_read_ts();
+            let snap_info = self
+                .get_kvengine_snap()
+                .map(|snap| (snap.get_keyspace_id(), snap.get_id()));
+            txn_debug!(trace_event::types::Category::ReadDetails,
+                "TikvStorage::scan_next_row_entry";
+                "read_ts" => read_ts,
+                "keyspace_id" => snap_info.map(|(keyspace, _)| keyspace),
+                "region_id" => snap_info.map(|(_, region)| region),
+                "key" => log_wrappers::Value::key(entry.key.as_slice()),
+                "value_len" => entry.value.len(),
                 "commit_ts" => ?entry.commit_ts,
             );
         }

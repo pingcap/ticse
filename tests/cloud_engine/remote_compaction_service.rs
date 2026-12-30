@@ -18,7 +18,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use hyper::{Body, Client, Request};
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionRequest, FileMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
+    CompactionRequest, FileMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
     dfs::{Dfs, FileType, Options as DfsOptions},
     l1_plus_compaction_for_test,
     table::{ChecksumType, InnerKey, NO_COMPRESSION, Value, sstable::Builder},
@@ -77,7 +77,7 @@ fn l1_plus_request(
         engine_id: 1,
         shard_id: 1,
         shard_ver: 1,
-        compactor_version: CURRENT_COMPACTOR_VERSION,
+        compactor_version: kvengine::config::Config::default().compaction_request_version,
         outer_end: GLOBAL_SHARD_END_KEY.to_vec(),
         file_ids: output_ids.collect(),
         compaction_tp: l1_plus_compaction_for_test(vec![upper.0], vec![lower.0], 1),

@@ -6,7 +6,7 @@ use std::{mem::ManuallyDrop, pin::Pin, sync::Arc};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use kvengine::{
     ShardMeta, UserMeta,
-    table::{InnerKey, Value, table},
+    table::{InnerKey, Value, sstable::BlockFormat, table},
 };
 use kvproto::{import_sstpb::SstMeta, raft_cmdpb::RaftCmdRequest};
 use legacy_sst::{Reader as LegacySstReader, TableIterator as LegacySstIterator};
@@ -332,13 +332,21 @@ pub(crate) fn convert_sst(
     importer: Arc<SstImporter>,
     req: &RaftCmdRequest,
     shard_meta: ShardMeta,
+    block_format: BlockFormat,
 ) -> crate::Result<kvenginepb::ChangeSet> {
     info!("{} convert sst {:?}", shard_meta.tag(), req);
     let region_id = req.get_header().get_region_id();
     let region_ver = req.get_header().get_region_epoch().get_version();
     let mut it = RocksEntriesIterator::new(importer, req)?;
     let ingest_id = it.ingest_id()?.to_vec();
-    let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
+    let cs = kv.build_ingest_files(
+        region_id,
+        region_ver,
+        &mut it,
+        ingest_id,
+        shard_meta,
+        block_format,
+    )?;
     it.result?;
     Ok(cs)
 }

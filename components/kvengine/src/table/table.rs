@@ -19,6 +19,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use log_wrappers::Value as LogValue;
 use thiserror::Error;
+use tidb_query_common::storage::RowValue;
 
 use super::blobtable::BlobRef;
 use crate::{GLOBAL_SHARD_END_KEY, dfs};
@@ -56,6 +57,15 @@ pub struct SourceCursor {
     pub key: Vec<u8>,
     /// MVCC version currently held by this source, before outer filtering.
     pub version: u64,
+}
+
+/// A positioned entry whose payload owns its backing independently of the
+/// iterator. User metadata is borrowed until the iterator moves.
+pub struct RowValueEntry<'a> {
+    pub value: RowValue,
+    pub meta: u8,
+    pub version: u64,
+    pub user_meta: &'a [u8],
 }
 
 /// Synchronous navigation. An uncached async-backed SST returns
@@ -98,6 +108,15 @@ pub trait Iterator: Send {
     fn key(&self) -> InnerKey<'_>;
 
     fn value(&self) -> Value;
+
+    /// Returns an owned field-addressable row when the current entry supports
+    /// it. Callers fall back to `value()` for byte values. Requires a valid
+    /// position; requesting metadata alone must not call this method.
+    /// `projected_column_count` excludes integer handles and virtual fields.
+    /// Implementations may keep full physical rows on the byte path.
+    fn row_value(&self, _projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        None
+    }
 
     /// Returns the current entry's version. The iterator must be valid.
     ///
@@ -339,8 +358,7 @@ pub struct Value {
     /// Each bit in the `meta` field indicates a specific property:
     /// - Bit 1 (BIT_DELETE): Value has been marked for deletion.
     /// - Bit 2 (BIT_HAS_OLD_VERSION): Value has an old version available.
-    /// - Bit 3 (BIT_BLOB_REF): Value is a reference to a blob (set if
-    ///   `blob_ptr` points to a `BlobRef`).
+    /// - Bit 3 (BIT_BLOB_REF): Value is a reference to a blob.
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
@@ -349,12 +367,13 @@ pub struct Value {
     /// The row version
     pub version: u64,
 
-    /// Pointer to blob data, which can represent two states:
-    /// 1. If `BIT_BLOB_REF` is set, this pointer points to a `BlobRef`,
-    ///    indicating that the value is a reference to external blob data.
-    /// 2. If `BIT_BLOB_REF` is not set, this pointer points to the actual blob
-    ///    data stored in memory.
-    blob_ptr: *const u8,
+    /// Optional value backing when value bytes are not contiguous with
+    /// `user_meta`.
+    ///
+    /// For an unresolved BlobRef this points to its serialized bytes. It may
+    /// also point to an ordinary value reconstructed in a decoder-owned
+    /// buffer; `meta` remains the only source of truth for BlobRef semantics.
+    separated_value_ptr: *const u8,
 }
 
 impl Value {
@@ -365,7 +384,7 @@ impl Value {
             user_meta_len: Default::default(),
             len: Default::default(),
             version: Default::default(),
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -380,7 +399,7 @@ impl Value {
             user_meta_len: 0,
             len,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -434,10 +453,10 @@ impl Value {
         debug_assert!(!self.ptr.is_null(),);
         // SAFETY: len > 0 and ptr is non-null; destination buffer is sized by caller.
         unsafe {
-            let value_ptr = if self.blob_ptr.is_null() {
+            let value_ptr = if self.separated_value_ptr.is_null() {
                 self.ptr.add(self.user_meta_len())
             } else {
-                self.blob_ptr
+                self.separated_value_ptr
             };
             ptr::copy(value_ptr, buf[offset..].as_mut_ptr(), self.value_len());
         }
@@ -461,14 +480,14 @@ impl Value {
             user_meta_len,
             len: (buf.len() - offset - user_meta_len as usize) as u32,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
     pub(crate) fn decode_with_separate_value(preamble: &[u8], value: &[u8]) -> Self {
         let mut decoded = Self::decode(preamble);
         decoded.len = value.len() as u32;
-        decoded.blob_ptr = value.as_ptr();
+        decoded.separated_value_ptr = value.as_ptr();
         decoded
     }
 
@@ -485,7 +504,34 @@ impl Value {
             user_meta_len,
             len: buf.len() as u32 - user_meta_len as u32,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
+        }
+    }
+
+    /// Creates a value whose user metadata and value bytes live in separate
+    /// backing slices. This is used by block decoders that keep the two
+    /// regions in independent arenas.
+    pub(super) fn new_with_separate_value(
+        meta: u8,
+        version: u64,
+        user_meta: &[u8],
+        value: &[u8],
+    ) -> Self {
+        assert!(user_meta.len() <= u8::MAX as usize);
+        assert!(value.len() <= u32::MAX as usize);
+        let user_meta_len = user_meta.len() as u8;
+        let value_len = value.len() as u32;
+        Self {
+            ptr: user_meta.as_ptr(),
+            meta,
+            user_meta_len,
+            len: value_len,
+            version,
+            separated_value_ptr: if value.is_empty() {
+                ptr::null()
+            } else {
+                value.as_ptr()
+            },
         }
     }
 
@@ -497,7 +543,7 @@ impl Value {
             user_meta_len: 0,
             len: 0,
             version,
-            blob_ptr: ptr::null(),
+            separated_value_ptr: ptr::null(),
         }
     }
 
@@ -566,10 +612,10 @@ impl Value {
             return &[];
         }
         unsafe {
-            if self.blob_ptr.is_null() {
+            if self.separated_value_ptr.is_null() {
                 slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len())
             } else {
-                slice::from_raw_parts::<u8>(self.blob_ptr, self.value_len())
+                slice::from_raw_parts::<u8>(self.separated_value_ptr, self.value_len())
             }
         }
     }
@@ -601,7 +647,7 @@ impl Value {
 
     pub fn fill_in_blob(&mut self, blob: &[u8]) {
         assert!(self.is_blob_ref());
-        self.blob_ptr = blob.as_ptr();
+        self.separated_value_ptr = blob.as_ptr();
         self.len = blob.len() as u32;
         self.meta &= !BIT_BLOB_REF;
     }
@@ -655,6 +701,8 @@ pub enum Error {
     InvalidMagicNumber,
     #[error("IO error: {0}")]
     Io(String),
+    #[error("EOF")]
+    Eof,
     #[error("Schema out of date: {0}")]
     SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
@@ -677,6 +725,8 @@ pub enum Error {
     OutOfOrder(Vec<u8>, Vec<u8>),
     #[error("old-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
     OldVersionBlockTooLarge { size: usize, limit: usize },
+    #[error("current-version block too large: predicted {size} bytes exceeds limit {limit} bytes")]
+    CurrentVersionBlockTooLarge { size: usize, limit: usize },
     #[error("lz4 compress bound failed for input {input_size} bytes")]
     Lz4CompressBoundFailed { input_size: usize },
     #[error("lz4 compression failed for input {input_size} bytes")]
@@ -795,6 +845,12 @@ impl Debug for InnerKey<'_> {
 }
 
 impl<'a> InnerKey<'a> {
+    /// Borrows bytes whose keyspace prefix has already been removed.
+    /// The inner key itself may start with a valid API V2 prefix.
+    pub(crate) fn from_normalized(key: &'a [u8]) -> Self {
+        Self { key }
+    }
+
     pub fn from_inner_buf(key: &'a [u8]) -> Self {
         Self { key }.trim_keyspace()
     }
@@ -851,6 +907,12 @@ impl Debug for OwnedInnerKey {
 }
 
 impl OwnedInnerKey {
+    /// Takes ownership of normalized inner bytes without stripping a second
+    /// keyspace prefix.
+    pub(crate) fn from_normalized(inner: bytes::Bytes) -> Self {
+        Self { inner }
+    }
+
     pub fn new(mut inner: bytes::Bytes) -> Self {
         if ApiV2::is_txn_key(inner.chunk()) {
             inner = inner.slice(KEYSPACE_PREFIX_LEN..);
@@ -872,7 +934,7 @@ impl OwnedInnerKey {
     /// Borrows the normalized inner key without stripping another keyspace
     /// prefix.
     pub fn as_ref(&self) -> InnerKey<'_> {
-        InnerKey { key: &self.inner }
+        InnerKey::from_normalized(&self.inner)
     }
 
     pub fn into_inner(self) -> bytes::Bytes {
@@ -1357,7 +1419,7 @@ mod tests {
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, 0); // Version should be default (0)
         assert!(value.ptr.is_null()); // Pointer should be null
-        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+        assert!(value.separated_value_ptr.is_null());
         assert!(value.is_empty()); // Value should be empty
     }
 
@@ -1393,7 +1455,7 @@ mod tests {
         assert_eq!(value.user_meta_len, 0); // User metadata length should be 0
         assert_eq!(value.len, 0); // Length should be 0
         assert_eq!(value.version, version); // Version should be the one provided
-        assert!(value.blob_ptr.is_null()); // Blob pointer should be null
+        assert!(value.separated_value_ptr.is_null());
     }
 
     #[test]
@@ -1801,7 +1863,7 @@ mod tests {
             user_meta_len: 0, // Length is 0
             len: 0,
             version: 1,
-            blob_ptr: std::ptr::null(),
+            separated_value_ptr: std::ptr::null(),
         };
         assert_eq!(value.user_meta_len(), 0);
         let user_meta = value.user_meta();

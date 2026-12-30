@@ -3668,6 +3668,10 @@ impl table::Iterator for PrefixedRowIterator {
         self.iter.value()
     }
 
+    fn row_value(&self, projected_column_count: usize) -> Option<table::RowValueEntry<'_>> {
+        self.iter.row_value(projected_column_count)
+    }
+
     fn version(&self) -> u64 {
         self.iter.version()
     }

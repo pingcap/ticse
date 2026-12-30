@@ -5,19 +5,18 @@ use std::fmt;
 
 use crate::{
     LevelHandler,
-    table::{
-        InnerKey, Iterator, Value, search,
-        sstable::{SsTable, TableIterator},
-    },
+    table::{InnerKey, Iterator, RowValueEntry, Value, search, sstable::SsTable},
 };
 
-// ConcatIterator concatenates the sequences defined by several iterators.  (It
-// only works with TableIterators, probably just because it's faster to not be
-// so generic.)
+/// Concatenates the ordered, non-overlapping SSTs in one level or table list.
+///
+/// This iterator owns SSTs rather than preconstructed child iterators so every
+/// table transition can ask the selected [`SsTable`] to construct the table
+/// iterator matching its persisted data-block format.
 pub(crate) struct ConcatIterator {
     // Should always use `set_idx` to set `idx` & `iter`.
     idx: i32,
-    iter: Option<Box<TableIterator>>,
+    iter: Option<Box<dyn Iterator>>,
 
     level: LevelHandler,
     reversed: bool,
@@ -28,7 +27,7 @@ impl fmt::Debug for ConcatIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConcatIterator")
             .field("idx", &self.idx)
-            .field("iter", &self.iter)
+            .field("iter_loaded", &self.iter.is_some())
             .field("reversed", &self.reversed)
             .finish()
     }
@@ -154,6 +153,13 @@ impl Iterator for ConcatIterator {
 
     fn value(&self) -> Value {
         self.iter.as_ref().unwrap().value()
+    }
+
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        self.iter
+            .as_ref()
+            .unwrap()
+            .row_value(projected_column_count)
     }
 
     fn version(&self) -> u64 {

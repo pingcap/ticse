@@ -2,7 +2,9 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod test_blob_store;
+mod test_block_format_compaction;
 mod test_columnar;
+mod test_compaction_request;
 mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;

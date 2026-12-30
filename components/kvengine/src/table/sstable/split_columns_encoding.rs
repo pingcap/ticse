@@ -822,7 +822,7 @@ pub(super) fn encode_byte_planes(
 /// Derives the suffix length for a nonempty fixed-key block.
 pub(super) fn fixed_key_suffix_len(key_suffix_bytes: usize, row_count: usize) -> Result<usize> {
     if row_count == 0 || !key_suffix_bytes.is_multiple_of(row_count) {
-        return Err(invalid("fixed key suffix area has an invalid length"));
+        return Err(invalid("fixed key suffix arena is invalid"));
     }
     Ok(key_suffix_bytes / row_count)
 }

@@ -27,7 +27,7 @@ use kvengine::{
     CF_NAMES, EXTRA_CF, EncryptionState, IoContext, LOCK_CF, NUM_CFS, WRITE_CF,
     dfs::{DFSConfig, FileType},
     table::{
-        Iterator, Value,
+        Value,
         blobtable::{blobtable::BlobTable, builder::BlobFooter},
         file::{File, InMemFile},
         sstable::{BlockCache, Footer, L0Footer, L0Table, SsTable},

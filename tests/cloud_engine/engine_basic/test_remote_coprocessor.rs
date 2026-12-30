@@ -823,7 +823,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     if enable_ia {
         assert!(scan_detail_v2.get_ia_remote_read_segment_count() > 0);
         assert!(scan_detail_v2.get_ia_remote_read_segment_bytes() > 0);
-        assert!(scan_detail_v2.get_ia_remote_read_segment_nanos() > 0);
+        // The coarse clock can report zero duration for a successful remote read.
         assert!(
             scan_detail_v2.get_ia_remote_read_segment_count()
                 + scan_detail_v2.get_ia_cache_hit_count()

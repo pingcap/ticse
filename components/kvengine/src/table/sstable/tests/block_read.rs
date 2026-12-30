@@ -139,7 +139,7 @@ async fn test_data_block_cache_reuse_and_ownership_after_eviction(#[case] mode: 
     for (old, index) in [(false, &index), (true, &old_index)] {
         let pos = index.num_blocks() - 1;
         let addr = index.get_block_addr(pos);
-        let key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        let key = table.data_block_cache_key(addr);
         let uncached = mode
             .read(|| load_test_data_block(&table, old, index, pos, false))
             .await

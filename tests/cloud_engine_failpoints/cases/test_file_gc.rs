@@ -17,6 +17,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use futures::executor::block_on;
+use kvengine::ia::util::IaConfig;
 use pd_client::PdClient;
 use test_cloud_server::{
     MajorCompactionTarget, ServerCluster, client::RequestOptions, keyspace::CreateKeyspaceOptions,
@@ -58,6 +59,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.ia = IaConfig::disabled();
         // Keep both transactions in one memtable until the explicit flush.
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(1);
         // Trigger the leader-only file-GC tick fast enough for the test. Must
@@ -69,6 +71,7 @@ fn test_tombstone_check_tick_triggers_tombstone_l0_compaction() {
         // would stretch that past the test window.
         conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     cluster.wait_pd_region_count(1);
     // Route the data into a registered keyspace so the GC safe point can be set
     // through PD below. A direct engine-cache injection would be wiped by the
@@ -188,6 +191,7 @@ fn test_file_gc_keeps_live_keys_while_dropping_deleted() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.ia = IaConfig::disabled();
         // Keep both transactions in one memtable until the explicit flush.
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(1);
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -196,6 +200,7 @@ fn test_file_gc_keeps_live_keys_while_dropping_deleted() {
         // exact deleted fraction.
         conf.kvengine.file_gc_compaction_ratio = 0.1;
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
     // Put 0..100, then delete only 0..50 in the same generation and flush once:
@@ -274,10 +279,12 @@ fn test_file_gc_does_not_resurrect_across_levels() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.ia = IaConfig::disabled();
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
         conf.kvengine.file_gc_compaction_ratio = 0.1;
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
     // Seat the PUTs at the last level with a major compaction.
@@ -346,6 +353,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.ia = IaConfig::disabled();
         // Trigger the leader-only file-GC tick fast enough for the test. Must
         // stay >= raft_base_tick_interval (50ms in tests).
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -355,6 +363,7 @@ fn test_file_gc_tick_triggers_old_version_compaction() {
         // depend on the exact file layout.
         conf.kvengine.file_gc_compaction_ratio = 0.1;
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     cluster.wait_pd_region_count(1);
     // Route the data into a registered keyspace so the GC safe point can be set
     // through PD below. A direct engine-cache injection would be wiped by the
@@ -487,12 +496,14 @@ fn test_file_gc_tick_in_place_drops_last_level_tombstones() {
         FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.ia = IaConfig::disabled();
         conf.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
         conf.kvengine.file_gc_compaction_min_interval = ReadableDuration::secs(0);
         // The last-level in-place rewrite is off by default for rolling-upgrade
         // safety; enable it so this test exercises the L3 drop path.
         conf.kvengine.file_gc_compaction_allow_l3 = true;
     });
+    assert!(!cluster.get_kvengine(node_id).is_ia_enabled());
     cluster.wait_pd_region_count(1);
     let mut client = cluster.new_client();
     // A safe point captured before the writes: injecting it keeps the major

@@ -55,7 +55,7 @@ use crate::{
         file::FdCache,
         memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
-        sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
+        sstable::{BlockCache, BlockFormat, MAGIC_NUMBER, builder::FormatBuilder, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, parse_txn_chunk_id},
@@ -107,6 +107,11 @@ impl Engine {
     #[inline]
     pub fn local_disk_sync_progress_targets(&self) -> Vec<(PathBuf, Arc<AtomicU64>)> {
         self.core.local_disk_sync_progress_targets()
+    }
+
+    /// Returns the block format selected for newly created WRITE_CF blocks.
+    pub fn block_format(&self) -> BlockFormat {
+        self.core.opts.block_format()
     }
 
     // By default, the no WALs for KvEngine.
@@ -1121,10 +1126,11 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
         let mut tasks = Vec::with_capacity(mem_tbls.len() - 1);
+        let block_format = self.opts.block_format();
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_snap_version().is_not_zero() {
-                tasks.push(FlushTask::new_normal(shard, mem_tbl));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl, block_format));
             }
         }
         if !tasks.is_empty() {
@@ -1174,6 +1180,7 @@ impl EngineCore {
             }
         }
         let columnar_table_ids = data.columnar_table_ids.clone();
+        let block_format = self.opts.block_format();
         self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -1185,6 +1192,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
+            block_format,
         )]));
         Ok(())
     }
@@ -1253,6 +1261,7 @@ impl EngineCore {
         iter: &mut dyn table::Iterator,
         ingest_id: Vec<u8>,
         meta: ShardMeta,
+        block_format: BlockFormat,
     ) -> Result<kvenginepb::ChangeSet> {
         let (shard, level_snapshot) = self.wait_for_legacy_ingest_l0_apply(
             shard_id,
@@ -1275,7 +1284,8 @@ impl EngineCore {
         let max_table_size = self.opts.table_builder_options.max_table_size;
         let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
         let checksum_type = self.comp_client.checksum_type;
-        let mut builder = table::sstable::Builder::new(
+        let mut builder = FormatBuilder::new(
+            block_format,
             0,
             block_size,
             ZSTD_COMPRESSION,

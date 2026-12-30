@@ -644,7 +644,8 @@ Why:
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
   `value_len`; forwarding iterators must delegate all three to their child.
   `value()` is reserved for callers that need the payload, since an encoded-row
-  implementation may reconstruct that payload on demand.
+  implementation may reconstruct that payload on demand. `value_len` excludes
+  headers and user metadata. `has_newer` requests only version existence.
 - Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
   A visible-row budget could read an arbitrarily long run of skipped keys.
 
@@ -789,7 +790,103 @@ both ranges without reading it twice. A remembered Region SST start avoids
 index reads outside the hot span. Unloaded WRITE/L0 metadata outside the span
 disables only the Region-wide fallback, not the hot-span search.
 
-### 10.4 File Types
+### 10.4 SST Data-Block Formats
+
+- The versioned SST property `data_block_format = 2` selects
+  SplitColumnsBlock for current and old-version sections. A missing property
+  means Block V1. The SplitColumnsBlock body is replaced in place under ID 2
+  and `SPLT`; the reader rejects Hybrid bodies without required row metadata.
+- One SST uses one codec for both data sections, although the sections and
+  indexes remain physically separate and different SSTs may use different
+  formats. `SsTable` is the reader selection boundary: `new_iterator` selects
+  scans and `get` selects point reads.
+- `kvengine.block-format` accepts `block` or `split-columns-block` and defaults
+  to `block`. Split writers and readers must be deployed together because ID 2
+  and `SPLT` do not distinguish the previous layout. The setting is snapshotted
+  in each `FlushTask`, legacy restore job, or constructed `CompactionRequest`; one
+  request preserves the same format through remote retry and local fallback,
+  while pending scheduler work can create a fresh request from current config.
+  The option applies only to WRITE_CF; LOCK_CF and EXTRA_CF stay on Block V1.
+  `BlockFormat::default()` intentionally remains Block V1 so older compaction
+  requests without this field retain their original behavior. Once a Split
+  writer is selected, fallback records remain inside the Split wire rather
+  than switching an individual block to Block V1.
+- Bulk load and the cloud-worker `/write_sst` endpoint keep using the public
+  Block V1 builder and do not follow `kvengine.block-format`; later row
+  compaction may rewrite those SSTs into the selected format.
+- `BlockWriter<B>` owns compression configuration, checksum, encryption,
+  addressing, and indexes for both codecs. Split uses this shared framing and
+  compression path after choosing a valid body layout.
+- SplitColumnsBlock stores keys, row metadata, user metadata, raw values,
+  BlobRefs, and old-version links in separate streams. One header mode applies
+  to the whole block: Raw (tag 0) keeps original values, while Hybrid (tag 4)
+  has optional row-record and column sections. The selected column set defines
+  one layout: selecting no columns leaves all present cells in row records;
+  selecting every observed column omits the row-record section; selecting a
+  subset uses both sections. In Hybrid, each selected column ID is omitted from
+  every row record. Its column state identifies Absent, explicit NULL, or Value
+  for each row, and its non-NULL values remain in row order. Other present
+  cells stay inline in sorted row records. The reader merges the two ID
+  streams to reconstruct one row. Equal-length key suffixes need no end stream.
+  Two distinct column states share one bitmap. Three require separate value
+  and NULL bitmaps. Only value bitmaps carry `u16` ranks, with zero implicit
+  for the first group. Row ranks remain `u32`.
+  No table ID or table-run directory is persisted. The writer selects Hybrid
+  only when all keys have the same recognized table-record prefix;
+  other blocks use Raw. The column representation is schema-blind.
+- The block checksum covers directory and checkpoint payloads. Opening a block
+  validates its structure; field payloads may be validated lazily when read.
+  Decoder errors fail stop.
+- RawValue rows use a sparse cumulative-end stream to locate their payloads in
+  the shared raw arena. Hybrid stores the original RowV2 length and present-field
+  count in two byte-plane arrays indexed by physical row; other record kinds
+  have zero entries. NULLs count as present; missing fields do not. Exact length
+  accounting and read-path selection must use these arrays without preparing
+  fields. Hybrid requires the row-metadata wire flag; older Hybrid bytes are
+  rejected. Raw retains the input value bytes. BlobRefs have fixed width,
+  and tombstones have no payload.
+- RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
+  Checksummed RowV2, malformed, non-RowV2, and over-limit rows keep their
+  original bytes in `RawValue` records.
+  Tombstones and BlobRefs are separate record kinds and never enter column
+  value ordinals.
+- Accumulate per-column inline savings only after row admission. A row
+  that triggers rotation can be retried. Final selection compares serialized
+  layouts with the configured compressor. Blocks rotate only at key boundaries,
+  and blocks containing different table prefixes use Raw. The selected layout
+  is fixed when the block is finalized; Block V1 keeps its historical rotation
+  behavior.
+- The public `Iterator` interface remains format-agnostic. Split metadata and
+  row-view access never prepare complete-row field descriptors. Only complete
+  byte reads prepare and encode RowV2, caching the result until navigation.
+  Metadata access uses `version()`, `meta()`, and `value_len()` without row
+  reconstruction. TableScan may retain a row view backed by the immutable block
+  and fill projected columns directly; complete-value callers retain the byte
+  interface. The shared `RowBlock` contract hides Split offsets and keeps
+  request-owned lookup state separate from the block cache.
+- `Error::Eof` is the only normal block boundary. Decoder and corruption errors
+  fail stop rather than appearing as a miss. An error from `Builder::add`
+  invalidates the enclosing builder; callers must discard it.
+- A remote compactor requires protocol version 4 to write SplitColumnsBlock.
+  Protocol version 3 remains valid for Block V1 output but cannot select
+  SplitColumnsBlock; versions below 3 are no longer executable. The Block V1
+  request token remains the legacy `"block"`
+  on that JSON wire and in persisted configuration even though the Rust variant
+  is `BlockV1`; new readers also accept `block-v1` as an alias.
+
+`SplitColumnsBlock` is unrelated to analytical `table::columnar::Block` and to
+`flush_split_l0`, which splits physical L0 files.
+
+Why:
+
+- Persisting the format distinguishes Block V1 and Split SSTs, so each can
+  select its reader. Previous and redesigned Split bodies share ID 2 and
+  `SPLT` and cannot be distinguished by those markers.
+- Selecting readers at the SST boundary and writers at builder construction
+  keeps concrete codecs out of higher-level L0 callers while sharing outer SST
+  machinery.
+
+### 10.5 File Types
 
 kvengine uses multiple file types with different lifecycles:
 
@@ -1120,6 +1217,28 @@ Why:
 - Request is JSON-serialized and includes a required protocol version.
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
+- SplitColumnsBlock changes only the request protocol: workers must be rebuilt
+  with the shared `kvengine` executor and accept protocol 4. Worker registration
+  remains a URL and the ChangeSet response wire is unchanged.
+
+Rollout order:
+
+- Upgrade every peer that may read an SST, then every remote worker.
+- Restart stores with `compaction-request-version = 4` while keeping
+  `block-format = "block"`; the protocol option is not online-configurable.
+- Verify that v4 requests complete remotely before enabling Split: the worker
+  success histogram count must advance, with no incompatible-worker or local-
+  fallback warnings. A successful compaction alone is insufficient because it
+  may have fallen back locally.
+- Enable `split-columns-block` online only after the v4 remote path is healthy.
+- Registration has no capability field, and a 501 response falls back locally
+  (or fails when fallback is disabled) without trying another worker. Therefore
+  no v3 worker may remain when stores start sending v4 requests.
+- After a Split SST is visible, do not roll any reader back below Split support
+  until all such SSTs have been removed or rewritten.
+- Before any Split SST exists, rolling a store back to a v3 binary also requires
+  restoring `compaction-request-version = 3` in that restart. An old store may
+  parse the numeric v4 setting but cannot execute a v4 local fallback.
 
 Fallback behavior:
 
@@ -2117,13 +2236,12 @@ Temporary writers and independent IA eviction need separate protection. See
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
-- SST readers receive an owning `DataBlockHandle`; eviction cannot invalidate
-  an active reader. [CacheItem](src/table/sstable/cache_item.rs) owns the cached
-  representation and its payload accounting. BlockV1 retains `Bytes` without
-  another allocation or reference-counting layer. Shared file slices are
-  detached on cache insertion so a block cannot pin an entire SST; cache-bypass
-  reads retain the original backing. Current and old-version blocks use the
-  same loading path with their respective section boundaries.
+- An owning `DataBlockHandle` survives eviction. [CacheItem](src/table/sstable/cache_item.rs)
+  stores BlockV1 `Bytes` separately from generic byte entries. Handle preparation
+  validates the header once, so iterators can trust its bounds on cache hits
+  and bypass reads. Cache insertion detaches shared slices to avoid pinning an
+  entire SST. Current and old-version blocks share the same loading path with
+  their respective section boundaries.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

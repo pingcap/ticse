@@ -1036,6 +1036,17 @@ fn test_worker_close_counts_coprocessor_rejections_after_upload() {
     }
 }
 
+// Protocol validation precedes admission. Empty FTS cleanup reaches the worker
+// lifecycle hooks and can complete without any input files.
+fn empty_compaction_body() -> Vec<u8> {
+    serde_json::to_vec(&kvengine::CompactionRequest {
+        compactor_version: kvengine::config::Config::default().compaction_request_version,
+        compaction_tp: kvengine::CompactionType::FtsCleanup(Default::default()),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 #[test]
 fn test_worker_close_dispatches_admitted_compaction() {
     use std::sync::mpsc;
@@ -1051,12 +1062,7 @@ fn test_worker_close_dispatches_admitted_compaction() {
             OperationGate::wait(&paused);
         });
 
-    // Version validation runs on the worker runtime without needing input files.
-    let body = serde_json::to_vec(&kvengine::CompactionRequest {
-        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
-        ..Default::default()
-    })
-    .unwrap();
+    let body = empty_compaction_body();
     let request = http::Request::post(format!("http://{}/compact", worker.addr()))
         .body(hyper::Body::from(body))
         .unwrap();
@@ -1077,7 +1083,7 @@ fn test_worker_close_dispatches_admitted_compaction() {
             .unwrap()
             .unwrap()
     });
-    assert_eq!(status, kvengine::INCOMPATIBLE_COMPACTOR_ERROR_CODE);
+    assert_eq!(status, http::StatusCode::OK);
     worker.shutdown();
 }
 
@@ -1096,13 +1102,7 @@ fn test_worker_shutdown_drains_detached_compaction() {
             entered.send(()).unwrap();
             OperationGate::wait(&paused);
         });
-    // Compatibility validation runs inside accepted execution. No input files
-    // are needed to hold that execution after its HTTP waiter disconnects.
-    let body = serde_json::to_vec(&kvengine::CompactionRequest {
-        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
-        ..Default::default()
-    })
-    .unwrap();
+    let body = empty_compaction_body();
     let connection = fixture.runtime.block_on(async {
         use tokio::io::AsyncWriteExt;
         let mut stream = tokio::net::TcpStream::connect(&fixture.worker_config().addr)

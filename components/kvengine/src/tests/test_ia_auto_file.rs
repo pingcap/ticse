@@ -20,7 +20,6 @@ use test_util::init_log_for_test;
 use txn_types::TimeStamp;
 
 use crate::{
-    Iterator,
     ia::{
         ia_auto_file::{IaAutoFile, TransitResult},
         manager::IaManager,

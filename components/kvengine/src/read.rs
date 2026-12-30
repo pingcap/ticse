@@ -26,6 +26,7 @@ use kvenginepb::TxnFileRefs;
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
 use serde::{Deserialize, Serialize};
+use tidb_query_common::storage::RowValue;
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -625,6 +626,18 @@ impl BoundedDataSet for SnapAccess {
     }
 }
 
+// Both query forms share the same LSM traversal. The existence query never
+// asks an SST to reconstruct its row value.
+enum NewerRead<'a> {
+    Exists,
+    Value(&'a mut Vec<u8>),
+}
+
+enum NewerReadResult {
+    Exists,
+    Value(table::Value),
+}
+
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
@@ -733,6 +746,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
@@ -762,6 +777,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
@@ -789,6 +806,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_mem_table_iterator(cf, reversed),
@@ -833,6 +852,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_delta_write_iterator(since_ts),
@@ -1792,6 +1813,8 @@ impl SnapAccessCore {
             met_newer_ts: false,
             key,
             val: table::Value::new(),
+            row_value_column_count: None,
+            row_value: None,
             skipped_tombstones: 0,
             cursor_state: CursorState::NeedsPosition,
             inner: merge_iter,
@@ -1900,9 +1923,19 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self
-            .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
-            .await?;
+        item.val = match self
+            .read_newer(
+                cf,
+                inner_key,
+                version,
+                NewerRead::Value(item.owned_val.as_mut().unwrap()),
+            )
+            .await?
+        {
+            Some(NewerReadResult::Value(value)) => value,
+            None => table::Value::new(),
+            Some(NewerReadResult::Exists) => unreachable!("value lookup returned existence"),
+        };
         if item.val.is_blob_ref() {
             item.owned_blob = Some(
                 self.fetch_blob(BlobRef::try_deserialize(item.val.get_value())?)
@@ -1915,54 +1948,76 @@ impl SnapAccessCore {
 
     /// Returns whether `key` has a version newer than `version`.
     ///
-    /// This metadata-only probe deliberately leaves blob references unresolved.
-    /// Callers that only need version existence must not pay the object-store
-    /// IO or failure cost of materializing an invisible blob value.
+    /// SST lookup reads version metadata without reconstructing rows or
+    /// resolving blob references. Memtables retain their
+    /// transaction-file-aware lookup.
     #[maybe_async::both]
     pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<bool> {
         let inner_key = InnerKey::from_outer_key(key);
-        let mut value_owner = vec![];
         Ok(self
-            .get_newer_val(cf, inner_key, version, &mut value_owner)
+            .read_newer(cf, inner_key, version, NewerRead::Exists)
             .await?
-            .is_valid())
+            .is_some())
     }
 
     #[maybe_async::both]
-    async fn get_newer_val(
+    async fn read_newer(
         &self,
         cf: usize,
         inner_key: InnerKey<'_>,
         version: u64,
-        out_val_owner: &mut Vec<u8>,
-    ) -> table::Result<table::Value> {
+        mut read: NewerRead<'_>,
+    ) -> table::Result<Option<NewerReadResult>> {
         self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
+        let mut mem_value_owner = vec![];
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key, version, out_val_owner)?;
+            let owner = match &mut read {
+                NewerRead::Exists => &mut mem_value_owner,
+                NewerRead::Value(owner) => owner,
+            };
+            let v = tbl.get_newer(inner_key, version, owner)?;
             if v.is_valid() {
-                return Ok(v);
+                return Ok(Some(match read {
+                    NewerRead::Exists => NewerReadResult::Exists,
+                    NewerRead::Value(_) => NewerReadResult::Value(v),
+                }));
             }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0)?;
-                if v.is_valid() {
-                    return Ok(v);
+                let found = match &mut read {
+                    NewerRead::Exists => tbl
+                        .has_newer(inner_key, version, key_hash, 0)?
+                        .then_some(NewerReadResult::Exists),
+                    NewerRead::Value(owner) => {
+                        let value = tbl.get_newer(inner_key, version, key_hash, owner, 0)?;
+                        value.is_valid().then_some(NewerReadResult::Value(value))
+                    }
+                };
+                if found.is_some() {
+                    return Ok(found);
                 }
             }
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh
-                .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await?;
-            if v.is_valid() {
-                return Ok(v);
+            let found = match &mut read {
+                NewerRead::Exists => lh
+                    .has_newer(inner_key, version, key_hash)
+                    .await?
+                    .then_some(NewerReadResult::Exists),
+                NewerRead::Value(owner) => {
+                    let value = lh.get_newer(inner_key, version, key_hash, owner).await?;
+                    value.is_valid().then_some(NewerReadResult::Value(value))
+                }
+            };
+            if found.is_some() {
+                return Ok(found);
             }
         }
-        Ok(table::Value::new())
+        Ok(None)
     }
 
     #[maybe_async::both]
@@ -3376,6 +3431,10 @@ pub struct Iterator {
     met_newer_ts: bool,
     pub(crate) key: BytesMut,
     val: table::Value,
+    // Only field-aware consumers opt in. `val` retains metadata while the
+    // owned row view supplies the payload, including lazy legacy byte access.
+    row_value_column_count: Option<usize>,
+    row_value: Option<RowValue>,
     skipped_tombstones: usize,
     cursor_state: CursorState,
     pub(crate) inner: Box<dyn table::Iterator>,
@@ -3403,9 +3462,47 @@ impl Iterator {
         self.key.chunk()
     }
 
+    /// Offers field access for a projection of this many stored columns.
+    /// `None` retains byte access. Full physical rows may also use bytes;
+    /// blob resolution is unchanged.
+    pub fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        if self.row_value_column_count == projected_column_count {
+            return;
+        }
+        self.row_value_column_count = projected_column_count;
+        // A reused scanner may already be positioned. Preserve a resolved blob
+        // and its statistics; blobs never expose field-addressable rows.
+        if self.valid() && !table::is_blob_ref(self.inner.meta()) {
+            self.val = self.current_value();
+        }
+    }
+
+    /// Retains the current row independently of subsequent iterator movement.
+    /// Byte-backed entries are copied once; split rows share their block.
+    pub fn row_val(&mut self) -> table::Result<RowValue> {
+        match &self.row_value {
+            Some(row) => Ok(row.clone()),
+            None => Ok(self.val()?.to_vec().into()),
+        }
+    }
+
+    /// Returns the logical payload length without encoding a split row.
+    /// Blob-backed values preserve the byte interface's resolution/statistics.
+    pub fn value_len(&mut self) -> table::Result<usize> {
+        match &self.row_value {
+            Some(row) => Ok(row.len()),
+            None => Ok(self.val()?.len()),
+        }
+    }
+
     /// Reads the current value. A deferred blob read error invalidates the
     /// cursor.
     pub fn val(&mut self) -> table::Result<&[u8]> {
+        if let Some(row) = &self.row_value {
+            return row
+                .try_as_bytes()
+                .map_err(|err| table::Error::Other(err.to_string()));
+        }
         if self.val.is_blob_ref() {
             if let BlobResolver::Deferred {
                 prefetcher,
@@ -3491,8 +3588,26 @@ impl Iterator {
         table::with_not_ready_retry(|| self.advance_to(outer_boundary, max_nexts)).await
     }
 
+    fn current_value(&mut self) -> table::Value {
+        if let Some(entry) = self
+            .row_value_column_count
+            .and_then(|count| self.inner.row_value(count))
+        {
+            let value = table::Value::new_with_meta_version(
+                entry.meta,
+                entry.version,
+                entry.user_meta.len() as u8,
+                entry.user_meta,
+            );
+            self.row_value = Some(entry.value);
+            return value;
+        }
+        self.row_value = None;
+        self.inner.value()
+    }
+
     fn update_item(&mut self) -> table::Result<()> {
-        let mut val = self.inner.value();
+        let mut val = self.current_value();
         if val.is_blob_ref() {
             if let BlobResolver::Eager {
                 owned_blob,
@@ -3528,6 +3643,7 @@ impl Iterator {
     fn invalidate_position(&mut self) {
         // Drop the borrowed view before releasing its backing bytes.
         self.val = table::Value::new();
+        self.row_value = None;
         match &mut self.blob_resolver {
             BlobResolver::Skip => {}
             BlobResolver::Deferred { stats_recorded, .. } => *stats_recorded = false,
@@ -7004,6 +7120,122 @@ mod tests {
         new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
     }
 
+    #[maybe_async::test]
+    async fn test_split_row_views_preserve_mvcc_and_survive_scan_drop() {
+        use tidb_query_common::storage::{RowCell, RowValue};
+        use tidb_query_datatype::{
+            codec::{
+                data_type::ScalarValue,
+                row::v2::{
+                    RowSlice,
+                    encoder_for_test::{Column, RowEncoder},
+                },
+                table::encode_row_key,
+            },
+            expr::EvalContext,
+        };
+
+        use crate::table::sstable::{BlockFormat, FormatBuilder};
+
+        let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = FormatBuilder::new(
+            BlockFormat::SplitColumnsBlock,
+            sst_id,
+            2048,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::Crc32c,
+            None,
+        );
+        let mut expected = Vec::new();
+        for handle in 1..=8 {
+            let key = encode_row_key(42, handle);
+            for version in (1..=70u64).rev() {
+                let mut row = Vec::new();
+                row.write_row(
+                    &mut EvalContext::default(),
+                    vec![
+                        Column::new(1, ScalarValue::Bytes(Some(vec![b'x'; 256]))),
+                        Column::new(2, ScalarValue::Int(Some(version as i64))),
+                        Column::new(4, ScalarValue::Bytes(None)),
+                    ],
+                )
+                .unwrap();
+                let deleted = handle == 4 && version == 37;
+                let user_meta = UserMeta::new(version - 1, version).to_array();
+                let encoded = table::Value::encode_buf(
+                    if deleted { table::BIT_DELETE } else { OP_PUT },
+                    &user_meta,
+                    version,
+                    if deleted { &[] } else { &row },
+                );
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(&key),
+                        &table::Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+                if version == 37 && !deleted {
+                    expected.push((key.clone(), row));
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        builder.finish(0, &mut bytes).unwrap();
+        let file = InMemFile::new(sst_id, bytes.into()).await;
+        let sst =
+            SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
+        assert!(sst.footer().old_data_len() > 0);
+
+        for reversed in [false, true] {
+            let snap = new_snap_access_with_sst(sst.clone());
+            let mut iter = snap.new_iterator(WRITE_CF, reversed, false, Some(37), false);
+            iter.set_row_value_column_count(Some(0));
+            iter.rewind().await.unwrap();
+            let mut retained = Vec::new();
+            while iter.valid() {
+                assert_eq!(iter.version(), 37);
+                assert_eq!(iter.user_meta(), UserMeta::new(36, 37).to_array());
+                let value = iter.row_val().unwrap();
+                assert!(matches!(value, RowValue::Columns(_)));
+                assert_eq!(value.len(), iter.value_len().unwrap());
+                retained.push((iter.key().to_vec(), value));
+                iter.next().await.unwrap();
+            }
+            assert!(iter.met_newer_ts());
+            assert_eq!(iter.take_skipped_tombstones(), 1);
+            drop(iter);
+            drop(snap);
+
+            // Retained rows keep old-version blocks alive after navigation
+            // crosses those blocks and the scanner and snapshot are dropped.
+            let expected_rows: Vec<_> = if reversed {
+                expected.iter().rev().collect()
+            } else {
+                expected.iter().collect()
+            };
+            assert_eq!(retained.len(), expected_rows.len());
+            let mut scratch = Vec::new();
+            for ((key, value), (expected_key, expected_row)) in
+                retained.into_iter().zip(expected_rows)
+            {
+                assert_eq!(&key, expected_key);
+                let RowValue::Columns(row) = &value else {
+                    unreachable!();
+                };
+                let expected_cells = RowSlice::from_bytes(expected_row).unwrap();
+                assert_eq!(
+                    row.cell(2, &mut scratch).unwrap(),
+                    RowCell::Value(expected_cells.get(2).unwrap().unwrap())
+                );
+                assert_eq!(row.cell(3, &mut scratch).unwrap(), RowCell::Missing);
+                assert_eq!(row.cell(4, &mut scratch).unwrap(), RowCell::Null);
+                assert_eq!(value.try_into_bytes().unwrap(), *expected_row);
+            }
+        }
+    }
+
     #[test]
     fn test_async_blob_prefetch_selects_only_overlapping_tables() {
         let sst = build_test_table_with_kvs(&[("key00".to_owned(), "value".to_owned())]);
@@ -7129,7 +7361,14 @@ mod tests {
                 );
                 assert_eq!(iter.val().unwrap(), value);
                 assert_eq!(iter.iter_stats().total_size, total_size);
-                assert_eq!(iter.val().unwrap(), value);
+                // Switching scan modes must preserve the resolved blob
+                // and its one-time charge, including deferred reads.
+                for projected_column_count in [Some(0), None, Some(0)] {
+                    iter.set_row_value_column_count(projected_column_count);
+                    assert_eq!(iter.val().unwrap(), value);
+                    assert_eq!(iter.row_val().unwrap().try_into_bytes().unwrap(), value);
+                    assert_eq!(iter.value_len().unwrap(), value.len());
+                }
                 assert_eq!(iter.take_iter_stats().total_size, total_size);
                 iter.next_async().await.unwrap();
             }
@@ -7211,6 +7450,111 @@ mod tests {
         assert!(iter.valid());
         iter.val().unwrap_err();
         assert!(!iter.valid());
+    }
+
+    #[maybe_async::test]
+    async fn test_has_newer_matches_value_lookup_for_sst_formats() {
+        use tidb_query_datatype::{
+            codec::{
+                data_type::ScalarValue,
+                row::v2::encoder_for_test::{Column, RowEncoder},
+                table::encode_row_key,
+            },
+            expr::EvalContext,
+        };
+
+        use crate::table::sstable::{BlockFormat, FormatBuilder};
+
+        let mut row = vec![];
+        row.write_row(
+            &mut EvalContext::default(),
+            vec![
+                Column::new(1, ScalarValue::Bytes(Some(vec![b'x'; 48]))),
+                Column::new(2, ScalarValue::Int(Some(10))),
+                Column::new(4, ScalarValue::Bytes(None)),
+            ],
+        )
+        .unwrap();
+
+        for format in [BlockFormat::BlockV1, BlockFormat::SplitColumnsBlock] {
+            let sst_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let mut builder = FormatBuilder::new(
+                format,
+                sst_id,
+                64 * 1024,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::Crc32c,
+                None,
+            );
+            for handle in 1..=16 {
+                if handle == 7 {
+                    continue;
+                }
+                let key = encode_row_key(42, handle);
+                let newest_version = if handle == 16 { 40 } else { 30 };
+                for version in [newest_version, 20, 10] {
+                    let deleted = handle == 4 && version == newest_version;
+                    let value = table::Value::new_with_meta_version(
+                        if deleted { table::BIT_DELETE } else { OP_PUT },
+                        version,
+                        0,
+                        if deleted { &[] } else { &row },
+                    );
+                    builder
+                        .add(InnerKey::from_inner_buf(&key), &value, None)
+                        .unwrap();
+                }
+            }
+            let mut bytes = vec![];
+            builder.finish(0, &mut bytes).unwrap();
+            // The async test uses an async-only file, which rejects sync block
+            // reads even when the snapshot contains an empty sync memtable.
+            let file = InMemFile::new(sst_id, bytes.into()).await;
+            let sst =
+                SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
+            assert_eq!(sst.data_block_format(), format);
+            let snap = new_snap_access_with_sst(sst);
+
+            // Include equality within the SST's max timestamp, a tombstone,
+            // an interior key gap, and misses on both sides of the table.
+            for (handle, version, expected) in [
+                (1, 29, true),
+                (1, 30, false),
+                (1, 35, false),
+                (4, 29, true),
+                (4, 30, false),
+                (7, 0, false),
+                (0, 0, false),
+                (17, 0, false),
+                (16, 39, true),
+                (16, 40, false),
+                (16, u64::MAX, false),
+            ] {
+                let key = encode_row_key(42, handle);
+                let has_newer = snap.has_newer(WRITE_CF, &key, version).await.unwrap();
+                assert_eq!(has_newer, expected);
+                let value = snap.get_newer(WRITE_CF, &key, version).await.unwrap();
+                assert_eq!(value.is_valid(), expected);
+                if expected {
+                    assert!(value.version > version);
+                    assert_eq!(value.is_deleted(), handle == 4);
+                    if handle != 4 {
+                        assert_eq!(value.get_value(), row);
+                    }
+                }
+            }
+
+            // Filtering both newer versions must still reconstruct the exact
+            // visible row from the old-version area for each format.
+            let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(15), false);
+            iter.rewind().await.unwrap();
+            assert!(iter.valid());
+            assert_eq!(iter.key(), encode_row_key(42, 1));
+            assert_eq!(iter.version(), 10);
+            assert_eq!(iter.val().unwrap(), row);
+            assert!(iter.met_newer_ts());
+        }
     }
 
     #[test]

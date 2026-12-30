@@ -239,6 +239,10 @@ impl Iterator for HeapMergeIterator<'_> {
         self.heap[0].iter.value()
     }
 
+    fn row_value(&self, projected_column_count: usize) -> Option<RowValueEntry<'_>> {
+        self.heap[0].iter.row_value(projected_column_count)
+    }
+
     fn version(&self) -> u64 {
         // Exhausting older versions clears the heap's version marker but leaves
         // the child positioned on its last valid entry.

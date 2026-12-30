@@ -31,6 +31,25 @@ pub struct OwnedKvPairEntry {
     pub commit_ts: Option<u64>,
 }
 
+/// An owned query row that can retain shared storage backing across scan steps.
+#[derive(Debug)]
+pub struct OwnedRowPairEntry {
+    pub key: Vec<u8>,
+    pub value: RowValue,
+    /// The commit timestamp, when requested by the scan.
+    pub commit_ts: Option<u64>,
+}
+
+impl From<OwnedKvPairEntry> for OwnedRowPairEntry {
+    fn from(entry: OwnedKvPairEntry) -> Self {
+        Self {
+            key: entry.key,
+            value: entry.value.into(),
+            commit_ts: entry.commit_ts,
+        }
+    }
+}
+
 /// The abstract storage interface. The table scan and index scan executor
 /// relies on a `Storage` implementation to provide source data.
 #[maybe_async::async_trait]
@@ -50,6 +69,17 @@ pub trait Storage: Send {
 
     #[maybe_async]
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
+
+    /// Offers field access with the number of deduplicated stored columns to
+    /// read. `None` retains byte access; a storage implementation may also
+    /// return bytes when this count is at least the row's present-field count.
+    fn set_row_value_column_count(&mut self, _projected_column_count: Option<usize>) {}
+
+    /// Fetches the next row, retaining storage backing when supported.
+    #[maybe_async]
+    fn scan_next_row_entry(&mut self) -> Result<Option<OwnedRowPairEntry>> {
+        Ok(self.scan_next_entry().await?.map(Into::into))
+    }
 
     /// Where supported, advance the open interval to an inclusive forward or
     /// exclusive backward boundary. The caller also filters returned keys,
@@ -104,6 +134,15 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     #[maybe_async]
     async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
         (**self).scan_next_entry().await
+    }
+
+    fn set_row_value_column_count(&mut self, projected_column_count: Option<usize>) {
+        (**self).set_row_value_column_count(projected_column_count);
+    }
+
+    #[maybe_async]
+    async fn scan_next_row_entry(&mut self) -> Result<Option<OwnedRowPairEntry>> {
+        (**self).scan_next_row_entry().await
     }
 
     #[maybe_async]

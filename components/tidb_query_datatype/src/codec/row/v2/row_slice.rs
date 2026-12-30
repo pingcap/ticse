@@ -69,6 +69,9 @@ impl RowSlice<'_> {
     ///
     /// If the id is found with no offset(It will only happen when the row data
     /// is broken), `Error::ColumnOffset` will be returned.
+    // Called for every projected column; keep the hit/miss result in the decoder
+    // instead of materializing it across a function call for every field.
+    #[inline(always)]
     pub fn search_in_non_null_ids(&self, id: i64) -> Result<Option<(usize, usize)>> {
         if !self.id_valid(id) {
             return Ok(None);
@@ -147,6 +150,12 @@ impl RowSlice<'_> {
             RowSlice::Big { values, .. } => values.slice,
             RowSlice::Small { values, .. } => values.slice,
         }
+    }
+
+    /// Returns whether the encoded row carries a TiDB row-level checksum.
+    #[inline]
+    pub fn has_checksum(&self) -> bool {
+        self.origin()[1] & super::Flags::CHECKSUM.bits != 0
     }
 
     #[inline]
