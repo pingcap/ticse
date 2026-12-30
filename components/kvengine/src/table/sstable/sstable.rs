@@ -184,18 +184,6 @@ impl SsTable {
         Ok(Value::decode(out_val_owner.as_slice()))
     }
 
-    /// Reads the visible version, filling cold data blocks as needed.
-    pub async fn get_async(
-        &self,
-        key: InnerKey<'_>,
-        version: u64,
-        key_hash: u64,
-        out_val_owner: &mut Vec<u8>,
-        level: usize,
-    ) -> Result<Value> {
-        table::with_not_ready_retry(|| self.get(key, version, key_hash, out_val_owner, level)).await
-    }
-
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
         if let Some(keyspace_id) = self.keyspace_id {
             let mut outer_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -266,19 +254,6 @@ impl SsTable {
             return Ok(val);
         }
         Ok(table::Value::new())
-    }
-
-    /// Reads a newer version, filling its data block if needed.
-    pub async fn get_newer_async(
-        &self,
-        key: InnerKey<'_>,
-        version: u64,
-        key_hash: u64,
-        out_val_owner: &mut Vec<u8>,
-        level: usize,
-    ) -> Result<Value> {
-        table::with_not_ready_retry(|| self.get_newer(key, version, key_hash, out_val_owner, level))
-            .await
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
