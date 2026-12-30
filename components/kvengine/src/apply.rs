@@ -36,7 +36,6 @@ use crate::{
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
-    pub(crate) columnar_rules: ColumnarRules,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SsTable>,
     pub blob_tables: HashMap<u64, BlobTable>,
@@ -111,7 +110,6 @@ impl ChangeSet {
     pub fn new(change_set: kvenginepb::ChangeSet) -> Self {
         Self {
             change_set,
-            columnar_rules: ColumnarRules::default(),
             l0_tables: HashMap::new(),
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),
@@ -546,8 +544,7 @@ pub(crate) fn estimate_tables_size_from_snapshot(
 }
 
 impl EngineCore {
-    /// Apply a prepared edit using the columnar rules selected during
-    /// preparation.
+    /// Apply a prepared edit using its recorded columnar rules.
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
@@ -997,7 +994,7 @@ impl EngineCore {
         buidler.set_cfs(new_cfs);
 
         let mut new_col_levels = data.col_levels.clone();
-        cs.columnar_rules.apply_table_change(
+        ColumnarRules::from_change_set(cs).apply_table_change(
             cs.sequence,
             tc,
             &mut new_col_levels.revision,
@@ -1250,7 +1247,7 @@ impl EngineCore {
         let mut new_cfs = old_data.cfs.clone();
         let mut columnar_table_ids = old_data.columnar_table_ids.clone();
         let mut col_levels = old_data.col_levels.clone();
-        cs.columnar_rules.apply_ingest(
+        ColumnarRules::from_change_set(cs).apply_ingest(
             ingest_files,
             old_data.data_bound(),
             &mut columnar_table_ids,
@@ -1430,8 +1427,7 @@ impl EngineCore {
         );
         let old_data = shard.get_data();
         let mut levels = ColumnarLevels::new();
-        levels.revision = cs
-            .columnar_rules
+        levels.revision = ColumnarRules::from_change_set(cs)
             .revision_after_clear(old_data.col_levels.revision, cs.sequence);
         let mut builder = ShardDataBuilder::new(old_data);
         builder.clear_schema(restore_version);
@@ -1453,7 +1449,8 @@ impl EngineCore {
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
         // The ordered ShardMeta check already accepted this exact transition.
-        cs.columnar_rules.finish_ingest_conversion(
+        let rules = ColumnarRules::from_change_set(cs);
+        rules.finish_ingest_conversion(
             cs.sequence,
             col_comp,
             &mut new_col_levels.revision,
@@ -1522,7 +1519,7 @@ impl EngineCore {
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
-        if cs.columnar_rules.compaction_clears_schema(col_comp) {
+        if rules.compaction_clears_schema(col_comp) {
             builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);

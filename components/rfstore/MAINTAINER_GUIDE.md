@@ -768,8 +768,8 @@ Meta persistence strategy.
 - Diffs are stored under `KV_ENGINE_META_DIFF_KEY` when enabled.
 - Snapshot diffs are stored under `KV_ENGINE_META_SNAP_DIFF_KEY`.
 - Diffs are merged on load to reconstruct full `ShardMeta`.
-- Checkpoint legacy columnar edits during Raft catch-up before writing v1 diffs.
-  Full rewrites also occur when diffs exceed the size threshold.
+- Replay each diff using its own `columnar_version`. Rewrite the full
+  metadata when diffs exceed the size threshold.
 
 Prepare and apply phases.
 - `ApplyMsg::PrepareChangeSet` calls `engine.prepare_change_set` in a background thread.

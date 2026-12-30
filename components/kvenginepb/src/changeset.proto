@@ -50,18 +50,13 @@ message ChangeSet {
   Snapshot snapshot_diff = 27;
   ClearColumnar clear_columnar_with_restore_version = 28;
   FtsUpdate fts_update = 29;
-  // Raft proposals use 1 for incremental ingest conversion. Unmarked Raft
-  // entries predate the upgrade and invalidate columnar coverage on ingest.
+  // Raft and metadata diffs use 1 for incremental conversion. Unmarked
+  // entries invalidate columnar coverage on ingest.
   uint32 columnar_version = 30;
 }
 
 // A set of small changesets of the same peer.
-message ChangeSets {
-  repeated ChangeSet change_sets = 1;
-  // Format boundary for persisted KV_ENGINE_META_DIFF_KEY entries.
-  // 0 indicates pre-upgrade history replayed with legacy columnar/ingest rules.
-  uint32 format_version = 2;
-}
+message ChangeSets { repeated ChangeSet change_sets = 1; }
 
 message Compaction {
   int32 cf = 1;

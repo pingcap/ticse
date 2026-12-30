@@ -565,13 +565,9 @@ impl ShardMeta {
         self.raft_log_backup_region_state = Some(Arc::new(state));
     }
 
-    /// Apply a local edit using the current columnar rules.
+    /// Apply an edit with the same rules during preprocessing and replay.
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
-        self.apply_change_set_with_rules(cs, ColumnarRules::default());
-    }
-
-    /// Apply the rules selected by the Raft entry or persisted diff container.
-    pub fn apply_change_set_with_rules(&mut self, cs: &pb::ChangeSet, rules: ColumnarRules) {
+        let rules = ColumnarRules::from_change_set(cs);
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         self.seq = cs.sequence;
@@ -831,7 +827,8 @@ impl ShardMeta {
     }
 
     /// Check inputs under the same rules that will be used to apply the edit.
-    pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet, rules: ColumnarRules) -> bool {
+    pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
+        let rules = ColumnarRules::from_change_set(cs);
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         if self.seq >= cs.sequence {
@@ -1051,12 +1048,9 @@ impl ShardMeta {
 
     /// Historical proposals checked existing files only, before batch
     /// validation was added.
-    pub fn check_raft_ingest_overlap(
-        &self,
-        ingest: &pb::IngestFiles,
-        rules: ColumnarRules,
-    ) -> Option<(u64, u64)> {
-        match rules {
+    pub fn check_raft_ingest_overlap(&self, cs: &pb::ChangeSet) -> Option<(u64, u64)> {
+        let ingest = cs.get_ingest_files();
+        match ColumnarRules::from_change_set(cs) {
             ColumnarRules::Legacy => self.check_existing_ingest_overlap(ingest),
             ColumnarRules::Incremental => self.check_overlap_for_ingest(ingest),
         }
@@ -2623,20 +2617,17 @@ pub(crate) fn snapshot_pending_ingests(snap: &pb::Snapshot, pending: &[u64]) -> 
 }
 
 /// Columnar semantics shared by metadata preprocessing and engine apply.
-/// Local edits use current rules. Persisted diffs follow their container
-/// version.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColumnarRules {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnarRules {
     /// Pre-upgrade entries invalidate the ingested table's columnar coverage.
     Legacy,
     /// Track ingested files until conversion publishes their columnar data.
-    #[default]
     Incremental,
 }
 
 impl ColumnarRules {
-    /// Only Raft entries derive their rules from the individual proposal.
-    pub fn from_raft(cs: &pb::ChangeSet) -> Self {
+    /// Raft and persisted diffs use the rules recorded on each entry.
+    pub(crate) fn from_change_set(cs: &pb::ChangeSet) -> Self {
         match cs.columnar_version {
             0 => Self::Legacy,
             _ => Self::Incremental,
@@ -3076,8 +3067,13 @@ pub fn is_columnar_l2_gc(comp: &pb::ColumnarCompaction) -> bool {
         && inputs.iter().all(|file| file.level == 2)
 }
 
+/// Current columnar semantics for newly produced edits and proposals.
+pub const COLUMNAR_VERSION: u32 = 1;
+
+/// Construct a new edit. Existing Raft entries retain their recorded version.
 pub fn new_change_set(shard_id: u64, shard_ver: u64) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
+    cs.columnar_version = COLUMNAR_VERSION;
     cs.set_shard_id(shard_id);
     cs.set_shard_ver(shard_ver);
     cs
@@ -3862,20 +3858,20 @@ mod tests {
                 let changesets = vec![
                     {
                         // destroy_range
-                        let mut cs = pb::ChangeSet::default();
+                        let mut cs = new_change_set(meta.id, meta.ver);
                         cs.set_destroy_range(table_change.clone());
                         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
                         cs
                     },
                     {
                         // truncate_ts
-                        let mut cs = pb::ChangeSet::default();
+                        let mut cs = new_change_set(meta.id, meta.ver);
                         cs.set_truncate_ts(table_change.clone());
                         cs
                     },
                     {
                         // trim_over_bound
-                        let mut cs = pb::ChangeSet::default();
+                        let mut cs = new_change_set(meta.id, meta.ver);
                         cs.set_trim_over_bound(table_change.clone());
                         cs
                     },
@@ -3888,7 +3884,7 @@ mod tests {
 
                     let mut meta = meta.clone();
                     assert_eq!(
-                        meta.is_duplicated_change_set(&mut cs, ColumnarRules::Incremental),
+                        meta.is_duplicated_change_set(&mut cs),
                         is_duplicated,
                         "case {} cs {:?}",
                         idx,
@@ -4074,7 +4070,7 @@ mod tests {
         assert_eq!(meta.check_overlap_for_ingest(ingest), None);
         meta.apply_change_set(&cs);
         cs.sequence += 1;
-        assert!(meta.is_duplicated_change_set(&mut cs, ColumnarRules::Incremental));
+        assert!(meta.is_duplicated_change_set(&mut cs));
         let mut meta = ShardMeta::new(1, &meta.to_change_set());
         assert_eq!(meta.unconverted_ingest_files, [10, 11]);
         let mut rewrite = pb::Compaction {

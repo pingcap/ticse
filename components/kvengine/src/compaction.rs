@@ -458,6 +458,14 @@ impl CompactionClient {
             // here than anywhere else.
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         };
+        // The requesting engine selects the rules. A newer worker may also
+        // serve pre-upgrade leaders that forward unknown protobuf fields.
+        let mut cs = self.dispatch_compaction(&ctx).await?;
+        cs.columnar_version = COLUMNAR_VERSION;
+        Ok(cs)
+    }
+
+    async fn dispatch_compaction(&self, ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         let req = &ctx.req;
         let destination = if self.for_restore {
             CompactionDestination::Local
@@ -467,7 +475,7 @@ impl CompactionClient {
                 .unwrap_or(CompactionDestination::LegacyRemote)
         };
         let mut remote_compactor = match destination {
-            CompactionDestination::Local => return local_compact(&ctx).await,
+            CompactionDestination::Local => return local_compact(ctx).await,
             CompactionDestination::LegacyRemote | CompactionDestination::Remote => {
                 self.get_remote_compactor()
             }
@@ -476,7 +484,7 @@ impl CompactionClient {
             if matches!(destination, CompactionDestination::Remote) {
                 return Err(RemoteCompactorUnavailable);
             }
-            local_compact(&ctx).await
+            local_compact(ctx).await
         } else {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
@@ -487,7 +495,7 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
-                            break local_compact(&ctx).await;
+                            break local_compact(ctx).await;
                         } else {
                             warn!("{} remote compactor is incompatible: {:?}", tag, e);
                             break Err(FallbackLocalCompactorDisabled);
@@ -537,7 +545,7 @@ impl CompactionClient {
                             }
                         }
                         if self.allow_fallback_local {
-                            break local_compact(&ctx).await;
+                            break local_compact(ctx).await;
                         }
                         warn!("{} no remote compactor available", tag);
                         break Err(FallbackLocalCompactorDisabled);
@@ -2190,7 +2198,7 @@ impl Engine {
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             direct_destroy_stats.observe(COMPACTION_TYPE_DESTROY_RANGE);
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs.mut_destroy_range()
                 .set_columnar_deletes(columnar_deletes.into());
@@ -2227,8 +2235,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
         cs.mut_destroy_range()
@@ -2293,7 +2299,7 @@ impl Engine {
 
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             // Must `set_truncate_ts` for checking the type of ChangeSet properly.
             cs.set_truncate_ts(pb::TableChange::default());
             cs
@@ -2322,8 +2328,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         Ok(Some(cs))
     }
 
@@ -2417,7 +2421,7 @@ impl Engine {
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs.mut_trim_over_bound()
                 .set_columnar_deletes(columnar_deletes.into());
@@ -2453,8 +2457,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
         cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
 
@@ -2510,7 +2512,7 @@ impl Engine {
         );
 
         let mut res_cs = if over_bounds.is_empty() && col_over_bounds.is_empty() {
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(meta.id, meta.ver);
             if !deletes.is_empty() {
                 cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             }
@@ -2546,8 +2548,6 @@ impl Engine {
             tc.set_columnar_deletes(columnar_deletes.into());
             cs
         };
-        res_cs.set_shard_id(meta.id);
-        res_cs.set_shard_ver(meta.ver);
         res_cs.set_property_key(TRIM_OVER_BOUND.to_string());
         res_cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
         Ok(res_cs)
@@ -3405,9 +3405,7 @@ impl Engine {
             );
             if is_manual {
                 // Return empty change set to remove the manual compaction property.
-                let mut cs = pb::ChangeSet::new();
-                cs.set_shard_id(shard.id);
-                cs.set_shard_ver(shard.ver);
+                let mut cs = new_change_set(shard.id, shard.ver);
                 cs.set_major_compaction(pb::MajorCompaction::new());
                 return Some(Ok(cs));
             } else {
@@ -3869,9 +3867,7 @@ impl Engine {
 
             // Updating tracked index is a small metadata update, so no need to go through
             // the full remote compaction path.
-            let mut ret = pb::ChangeSet::new();
-            ret.set_shard_id(shard.id);
-            ret.set_shard_ver(shard.ver);
+            let mut ret = new_change_set(shard.id, shard.ver);
             ret.set_fts_update(fts_update);
 
             info!(
@@ -3940,9 +3936,7 @@ impl Engine {
             update.mut_remove_tracked_indexes().push(tbl_idx_id);
         }
 
-        let mut cs = pb::ChangeSet::default();
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
+        let mut cs = new_change_set(shard.id, shard.ver);
         cs.set_fts_update(update);
 
         info!(
@@ -4813,9 +4807,7 @@ impl Engine {
                 "{} trigger vector index removed in local, table_id: {}, index_id: {}, col_id: {}",
                 tag, table_id, index_id, col_id
             );
-            let mut cs = pb::ChangeSet::default();
-            cs.set_shard_id(shard.id);
-            cs.set_shard_ver(shard.ver);
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.set_update_vector_index(vector_index_update.to_pb_without_added());
             return Some(Ok(cs));
         }
@@ -11145,6 +11137,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
             assert_eq!(result.shard_id, 42);
+            assert_eq!(result.columnar_version, COLUMNAR_VERSION);
             assert!(client.get_remote_compactors().is_empty());
 
             let fallback_url = format!("http://{addr}/incompatible/compact");

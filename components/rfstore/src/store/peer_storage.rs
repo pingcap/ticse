@@ -13,7 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ColumnarRules, ShardMeta, encryption_state_from_shard_properties};
+use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -1155,8 +1155,6 @@ pub fn write_engine_meta_bytes(
     );
 }
 
-const ENGINE_META_DIFF_FORMAT_VERSION: u32 = 1;
-
 pub fn write_engine_meta_diff(
     raft: &rfengine::RfEngine,
     raft_wb: &mut rfengine::WriteBatch,
@@ -1185,23 +1183,16 @@ pub fn write_engine_meta_diff(
     };
 
     let diffs = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_DIFF_KEY);
-    let (mut merged_diffs, legacy_len) =
-        decode_engine_meta_diffs(diffs.as_deref(), Some(snap_diff_cs));
+    let mut merged_diffs = decode_engine_meta_diffs(diffs.as_deref(), Some(snap_diff_cs));
     merged_diffs.change_sets.push(cs.clone());
-    merged_diffs.format_version = ENGINE_META_DIFF_FORMAT_VERSION;
 
     let shard_meta_bin = get_states_from_wb_or_engine(raft, raft_wb, peer_id, KV_ENGINE_META_KEY)
         .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
-    let need_rewrite = legacy_len > 0
-        || merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
+    let need_rewrite =
+        merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
     if need_rewrite {
-        let rebuilt = rebuild_engine_meta(
-            store_id,
-            &shard_meta_bin,
-            &merged_diffs.change_sets,
-            legacy_len,
-        );
+        let rebuilt = rebuild_engine_meta(store_id, &shard_meta_bin, &merged_diffs.change_sets);
         write_engine_meta(raft_wb, peer_id, &rebuilt);
     } else if !cs.has_snapshot_diff() && !cs.has_update_schema_meta() {
         raft_wb.set_state(
@@ -1229,18 +1220,11 @@ fn get_states_from_wb_or_engine(
 fn decode_engine_meta_diffs(
     diffs: Option<&[u8]>,
     snap_diff: Option<kvenginepb::ChangeSet>,
-) -> (kvenginepb::ChangeSets, usize) {
+) -> kvenginepb::ChangeSets {
     let mut merged_diffs = kvenginepb::ChangeSets::default();
     if let Some(diffs) = diffs {
         merged_diffs.merge_from_bytes(diffs).unwrap();
     }
-    // Only the persisted prefix uses the container's rules. A v1 container
-    // can predate columnar_version on individual Raft proposals.
-    let legacy_len = if merged_diffs.format_version == 0 {
-        merged_diffs.change_sets.len()
-    } else {
-        0
-    };
     if let Some(cs) = snap_diff {
         let last_seq = merged_diffs
             .change_sets
@@ -1250,23 +1234,14 @@ fn decode_engine_meta_diffs(
             merged_diffs.change_sets.push(cs);
         }
     }
-    (merged_diffs, legacy_len)
+    merged_diffs
 }
 
-fn rebuild_engine_meta(
-    store_id: u64,
-    base: &[u8],
-    diffs: &[kvenginepb::ChangeSet],
-    legacy_len: usize,
-) -> ShardMeta {
+fn rebuild_engine_meta(store_id: u64, base: &[u8], diffs: &[kvenginepb::ChangeSet]) -> ShardMeta {
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(base).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    let (legacy, current) = diffs.split_at(legacy_len);
-    for cs in legacy {
-        shard_meta.apply_change_set_with_rules(cs, ColumnarRules::Legacy);
-    }
-    for cs in current {
+    for cs in diffs {
         shard_meta.apply_change_set(cs);
     }
     shard_meta
@@ -1342,8 +1317,8 @@ pub(crate) fn decode_engine_meta(
     let snap_diff = snap_diff
         .filter(|bytes| !bytes.is_empty())
         .map(|bytes| protobuf::parse_from_bytes(bytes).unwrap());
-    let (diffs, legacy_len) = decode_engine_meta_diffs(diffs, snap_diff);
-    let mut shard_meta = rebuild_engine_meta(store_id, base, &diffs.change_sets, legacy_len);
+    let diffs = decode_engine_meta_diffs(diffs, snap_diff);
+    let mut shard_meta = rebuild_engine_meta(store_id, base, &diffs.change_sets);
     if !diffs.change_sets.is_empty() {
         shard_meta.rebuild_txn_file_locks_from_properties();
     }
@@ -1598,7 +1573,7 @@ mod tests {
 
         use crate::store::{
             PreprocessContext, PreprocessRef, PreprocessResult, initial_region,
-            rlog::COLUMNAR_VERSION, tests::new_test_peer_env,
+            tests::new_test_peer_env,
         };
 
         let (store, peer_id, shard, keyspace) = (1, 10, 10, 42);
@@ -1643,65 +1618,66 @@ mod tests {
             let first = i as i64 * 10 + 1;
             snap.table_creates.push(table(1000 + i, 99, first));
         }
-        let mut full = ShardMeta::new(store, &base);
-        let base = full.marshal();
+        let base = ShardMeta::new(store, &base);
         let previous = thread_group::current_properties();
         thread_group::set_properties(Some(Default::default()));
         tikv_util::defer!(thread_group::set_properties(previous));
         let region = initial_region(store, shard, peer_id);
         let (mut fsm, mut raft_ctx, _dir) = new_test_peer_env(&region, None);
-        fsm.peer.mut_store().shard_meta = Some(full.clone());
+        fsm.peer.mut_store().shard_meta = Some(base.clone());
+        raft_ctx.cfg.enable_kv_engine_meta_diff = true;
+        raft_ctx.cfg.kv_engine_meta_diff_rewrite_percent = 100;
         let mut ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
         let raft = ctx.raft;
+        write_engine_meta(&mut ctx.writes, peer_id, &base);
         let mut peer = PreprocessRef::from_peer(&mut fsm.peer);
-        let from_batch =
-            |wb: &rfengine::WriteBatch| load_engine_meta_from_wb(wb, store, peer_id).unwrap();
-        let mut catch_up = |mut cs: ChangeSet| {
+        let mut catch_up = |ctx: &mut PreprocessContext<'_>, mut cs: ChangeSet| {
             let mut entry = Entry::default();
             entry.index = std::mem::take(&mut cs.sequence);
-            let result = peer.preprocess_change_set(&mut ctx, &entry, cs, false);
+            let result = peer.preprocess_change_set(ctx, &entry, cs, false);
             assert!(matches!(result, PreprocessResult::Ok), "{:?}", result);
-            from_batch(&ctx.writes)
+            let diffs = ctx
+                .writes
+                .get_state(peer_id, KV_ENGINE_META_DIFF_KEY)
+                .unwrap();
+            assert!(!diffs.is_empty());
+            let live = peer.shard_meta.as_ref().unwrap();
+            let restored = load_engine_meta_from_wb(&ctx.writes, store, peer_id).unwrap();
+            assert_eq!(restored.seq, live.seq);
+            assert_eq!(
+                restored.columnar_l2_snap_version,
+                live.columnar_l2_snap_version
+            );
+            [
+                decode_engine_meta(store, &live.marshal(), None, None),
+                restored,
+            ]
         };
 
-        // Compare v0 snapshots, diffs and Raft after build, invalidation and rewrite.
+        // Compare full snapshots and diff replay during pre-upgrade Raft catch-up.
         let mut build = edit(101);
+        build.columnar_version = 0;
         let comp = build.mut_columnar_compaction();
         comp.target_level = 2;
         comp.snap_version = 20;
         comp.columnar_table_ids = vec![30];
         let mut old = ingest(102, 901, 30, 1);
+        old.columnar_version = 0;
         let l0 = new_l0_create_pb(905, key(30, 11), key(30, 20), 0);
         old.mut_ingest_files().l0_creates.push(l0);
         let mut major = edit(103);
+        major.columnar_version = 0;
         let change = major.mut_major_compaction().mut_sstable_change();
         let deleted = change.table_deletes.push_default();
         (deleted.id, deleted.level, deleted.cf) = (901, 3, cf);
         change.table_creates.push(table(902, 30, 1));
-        let seed = |base: &[u8], edits: &ChangeSets| {
-            let mut wb = rfengine::WriteBatch::new();
-            write_engine_meta_bytes(&mut wb, peer_id, shard, keyspace, base);
-            let bytes = edits.write_to_bytes().unwrap();
-            wb.set_state(peer_id, shard, keyspace, KV_ENGINE_META_DIFF_KEY, &bytes);
-            wb
-        };
         let mut convert = edit(106);
-        convert.columnar_version = COLUMNAR_VERSION;
         let comp = convert.mut_columnar_compaction();
         comp.snap_version = 30;
         comp.row_ssts = vec![903];
         comp.set_input_schema(schema.clone());
-        let mut legacy = ChangeSets::default();
         for cs in [build, old, major] {
-            full.apply_change_set_with_rules(&cs, ColumnarRules::Legacy);
-            legacy.change_sets.push(cs.clone());
-            for mut meta in [
-                decode_engine_meta(store, &full.marshal(), None, None),
-                from_batch(&seed(&base, &legacy)),
-                catch_up(cs),
-            ] {
-                assert_eq!(meta.seq, full.seq);
-                assert_eq!(meta.columnar_l2_snap_version, full.columnar_l2_snap_version);
+            for mut meta in catch_up(&mut ctx, cs) {
                 assert_eq!((meta.schema.file_ver(), meta.schema.restore_ver()), (10, 0));
                 if meta.seq == 101 {
                     check(&meta, &[30, 31], &[], 0);
@@ -1716,8 +1692,9 @@ mod tests {
         }
 
         // Persist the legacy prefix with a newer data watermark.
-        let mut wb = seed(&base, &legacy);
-        let mut loaded = from_batch(&wb);
+        let mut wb = std::mem::take(&mut *ctx.writes);
+        let mut loaded = load_engine_meta_from_wb(&wb, store, peer_id).unwrap();
+        write_engine_meta(&mut ctx.writes, peer_id, &loaded);
         loaded.data_sequence = 102;
         write_engine_meta_diff(raft, &mut wb, peer_id, &loaded, None, 100);
         raft.write(wb).unwrap();
@@ -1731,16 +1708,13 @@ mod tests {
             assert_eq!(raw.is_empty(), checkpoint);
             if !checkpoint {
                 let saved: ChangeSets = protobuf::parse_from_bytes(raw).unwrap();
-                assert_eq!(saved.format_version, ENGINE_META_DIFF_FORMAT_VERSION);
                 assert_eq!(saved.change_sets.last(), Some(cs));
             }
             raft.write(wb).unwrap();
             load()
         };
-        // Upgrade below the threshold, then mix unstamped and stamped edits in v1.
-        let mut first = ingest(104, 903, 31, 1);
-        first.columnar_version = COLUMNAR_VERSION;
-        let upgraded = persist(&first, 100, true);
+        // Append current edits to legacy diffs and replay the mixed history.
+        let upgraded = persist(&ingest(104, 903, 31, 1), 100, false);
         assert_eq!(upgraded.data_sequence, 102);
         check(&upgraded, &[31], &[903], 0);
         let next = persist(&ingest(105, 904, 31, 11), 100, false);
@@ -1753,39 +1727,36 @@ mod tests {
         check(&rewritten, &[31], &[904, 906], 106);
         assert_eq!(rewritten.data_sequence, 102);
 
-        // Compare the schema floor after Raft and v0 checkpoints with a v1 diff.
+        // Both versions preserve the schema floor. Only a new clear advances revision.
         let mut clear = edit(108);
+        clear.columnar_version = 0;
         let reset = clear.mut_clear_columnar_with_restore_version();
         reset.restore_version = 2;
-        legacy.change_sets = vec![clear.clone()].into();
-        let cleared = from_batch(&seed(&base, &legacy));
-        check(&cleared, &[], &[], 0);
+        let cleared = persist(&clear, 100, false);
+        check(&cleared, &[], &[], 106);
         assert_eq!(cleared.schema.restore_ver(), 2);
         clear.set_clear_columnar_with_restore_version(Default::default());
-        let checkpoint = catch_up(clear.clone());
-        check(&checkpoint, &[], &[], 0);
-        legacy.change_sets[0] = clear.clone();
-        clear.columnar_version = COLUMNAR_VERSION;
+        let [snapshot, replayed] = catch_up(&mut ctx, clear.clone());
+        check(&snapshot, &[], &[], 0);
+        check(&replayed, &[], &[], 0);
+        clear.sequence = 109;
+        clear.columnar_version = kvengine::COLUMNAR_VERSION;
         let diff = persist(&clear, 100, false);
-        check(&diff, &[], &[], 108);
-        raft.write(seed(&full.marshal(), &legacy)).unwrap();
-        let mut next = ingest(109, 907, 31, 31);
-        next.columnar_version = COLUMNAR_VERSION;
-        let saved = persist(&next, 100, true);
+        check(&diff, &[], &[], 109);
+        raft.write(std::mem::take(&mut *ctx.writes)).unwrap();
+        let saved = persist(&ingest(109, 907, 31, 31), 100, false);
         assert!(saved.all_files().contains_key(&907));
-        for mut meta in [checkpoint, saved, diff] {
+        for mut meta in [snapshot, replayed, saved, diff] {
             assert!(!meta.schema.is_valid());
             assert_eq!((meta.schema.file_ver(), meta.schema.restore_ver()), (10, 0));
             assert!(meta.columnar_l2_snap_version.is_zero());
             let mut update = edit(110);
-            update.columnar_version = COLUMNAR_VERSION;
             update.set_update_schema_meta(schema.clone());
             update.mut_update_schema_meta().version = 9;
-            let rules = ColumnarRules::from_raft(&update);
-            assert!(meta.is_duplicated_change_set(&mut update, rules));
+            assert!(meta.is_duplicated_change_set(&mut update));
             update.mut_update_schema_meta().version = 10;
-            assert!(!meta.is_duplicated_change_set(&mut update, rules));
-            meta.apply_change_set_with_rules(&update, rules);
+            assert!(!meta.is_duplicated_change_set(&mut update));
+            meta.apply_change_set(&update);
             assert_eq!(meta.schema.file_id(), schema.file_id);
         }
     }

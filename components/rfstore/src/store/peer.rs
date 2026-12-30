@@ -20,9 +20,8 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ColumnarRules, ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType,
-    LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY, ShardMeta,
-    encryption_state_from_shard_properties,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_state_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -2961,7 +2960,6 @@ impl PreprocessRef<'_> {
         independent: bool,
     ) -> PreprocessResult {
         cs.set_sequence(entry.get_index());
-        let columnar_rules = ColumnarRules::from_raft(&cs);
         let peer_id = self.peer_id();
         let region_id = self.region_id();
         let tag = self.tag();
@@ -2985,7 +2983,7 @@ impl PreprocessRef<'_> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
-        } else if shard_meta.is_duplicated_change_set(&mut cs, columnar_rules) {
+        } else if shard_meta.is_duplicated_change_set(&mut cs) {
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
@@ -3006,7 +3004,7 @@ impl PreprocessRef<'_> {
             // create a same-level WRITE_CF overlap while an ingest SST is
             // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_raft_ingest_overlap(ingest_files, columnar_rules)
+                shard_meta.check_raft_ingest_overlap(&cs)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -3120,7 +3118,7 @@ impl PreprocessRef<'_> {
         let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
-            shard_meta.apply_change_set_with_rules(&cs, columnar_rules);
+            shard_meta.apply_change_set(&cs);
             let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
@@ -3154,11 +3152,8 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            // A v1 diff cannot reproduce cleanup's new index/term or legacy
-            // columnar semantics. Checkpoint the resulting metadata instead.
-            if clear_keyspace
-                || (columnar_rules == ColumnarRules::Legacy && tracks_columnar_meta(&cs))
-            {
+            // Whole-keyspace cleanup also advances the persisted index and term.
+            if clear_keyspace {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             } else if let (true, PreprocessWriteTarget::Online(batch)) =
                 (independent, &mut ctx.writes.target)
@@ -6405,7 +6400,7 @@ fn tracks_columnar_meta(cs: &kvenginepb::ChangeSet) -> bool {
 }
 
 fn ordinary_maintenance_change_set(cs: &mut kvenginepb::ChangeSet, meta: &ShardMeta) -> bool {
-    if cs.columnar_version > rlog::COLUMNAR_VERSION {
+    if cs.columnar_version > kvengine::COLUMNAR_VERSION {
         return false;
     }
     let mut plain = kvengine::new_change_set(meta.id, meta.ver);
@@ -6542,11 +6537,11 @@ mod tests {
         c.mut_table_creates().push(table);
         for cs in [&flush, &compaction] {
             assert!(check(cs, &meta));
-            let mut stamped = cs.clone();
-            stamped.columnar_version = rlog::COLUMNAR_VERSION;
-            assert!(check(&stamped, &meta));
-            stamped.columnar_version += 1;
-            assert!(!check(&stamped, &meta));
+            let mut other_version = cs.clone();
+            other_version.columnar_version = 0;
+            assert!(check(&other_version, &meta));
+            other_version.columnar_version = kvengine::COLUMNAR_VERSION + 1;
+            assert!(!check(&other_version, &meta));
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;

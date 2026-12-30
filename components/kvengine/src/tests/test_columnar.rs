@@ -39,8 +39,8 @@ use tidb_query_datatype::{
 use tikv_util::mpsc::{Sender, bounded};
 
 use crate::{
-    ColumnarRules, DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler,
-    SnapAccess, WRITE_CF, WriteBatch,
+    DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, SnapAccess, WRITE_CF,
+    WriteBatch,
     compaction::CompactionPriority,
     context::{IaCtx, PrepareType, SnapCtx},
     dfs,
@@ -960,7 +960,7 @@ fn test_columnar_l2_tombstone_gc(#[case] ch: bool, #[case] live: i32, #[case] el
     meta.apply_change_set(&cs);
     let mut dup = cs.clone();
     dup.sequence = meta.seq + 1;
-    assert!(meta.is_duplicated_change_set(&mut dup, ColumnarRules::Incremental));
+    assert!(meta.is_duplicated_change_set(&mut dup));
     let prep = engine.prepare_change_set(cs, Default::default()).unwrap();
     engine.apply_change_set(&prep).unwrap();
     engine.apply_change_set(&prep).unwrap();
@@ -1357,11 +1357,8 @@ fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
     cs.sequence = write_data(WriteBatch::new(shard.id), &tx);
     shard.set_active(false);
     shard.set_outdated_schema_ver(0);
-    let opts = crate::PrepareOpts {
-        columnar_rules: ColumnarRules::from_raft(&cs),
-        ..Default::default()
-    };
-    let prepared = engine.prepare_change_set(cs, opts).unwrap();
+    cs.columnar_version = 0;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
     engine.apply_change_set(&prepared).unwrap();
     let priority = shard.get_compaction_priority();
     assert!(matches!(priority, Some(CompactionPriority::ColumnarClear)));
@@ -1939,7 +1936,7 @@ fn test_clear_keyspace_accepts_only_new_columnar_build() {
     let mut install = crate::new_change_set(shard.id, shard.ver);
     install.sequence = destroy.sequence + 1;
     install.set_update_schema_meta(old.get_input_schema().clone());
-    assert!(!meta.is_duplicated_change_set(&mut install, ColumnarRules::Incremental));
+    assert!(!meta.is_duplicated_change_set(&mut install));
     meta.apply_change_set(&apply_synchronously(&engine, &shard, install));
     let new = build();
     assert_eq!(new.input_columnar_revision, destroy.sequence);
@@ -2667,7 +2664,7 @@ fn test_legacy_ingest_preserves_existing_blob_mapping() {
         .build_ingest_files(shard.id, shard.ver, &mut *iter, operation, meta.clone())
         .unwrap();
     cs.sequence = meta.seq + 1;
-    assert!(!meta.is_duplicated_change_set(&mut cs, ColumnarRules::Incremental));
+    assert!(!meta.is_duplicated_change_set(&mut cs));
     let ingest = cs.get_ingest_files();
     assert_eq!(ingest.table_creates.len(), 1);
     assert!(ingest.blob_creates.is_empty());
@@ -2692,7 +2689,7 @@ fn test_legacy_ingest_preserves_existing_blob_mapping() {
     let id = ingest.table_creates[0].id;
     assert_eq!(restored.unconverted_ingest_files, [id]);
     cs.sequence += 1;
-    assert!(restored.is_duplicated_change_set(&mut cs, ColumnarRules::Incremental));
+    assert!(restored.is_duplicated_change_set(&mut cs));
 }
 
 #[rstest::rstest]

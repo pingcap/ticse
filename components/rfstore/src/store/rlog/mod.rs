@@ -70,7 +70,6 @@ impl From<u8> for CustomRaftLogType {
 }
 
 const HEADER_SIZE: usize = 2;
-pub(super) const COLUMNAR_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -839,7 +838,7 @@ impl CustomBuilder {
     /// Stamp only new proposals. Re-encoding an existing log must preserve its
     /// version.
     pub(crate) fn set_proposed_change_set(&mut self, cs: &mut kvenginepb::ChangeSet) {
-        cs.columnar_version = COLUMNAR_VERSION;
+        cs.columnar_version = kvengine::COLUMNAR_VERSION;
         self.set_change_set(cs);
     }
 
