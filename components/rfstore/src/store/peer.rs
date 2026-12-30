@@ -593,6 +593,11 @@ pub(crate) struct Peer {
     /// proposal.
     pub(crate) pending_encryption_meta_change: Option<u64>,
 
+    /// The last raft log index proposed by this peer that mutates columnar
+    /// metadata or schema (`UpdateSchemaMeta`, `ClearColumnar`, or
+    /// `ColumnarCompaction`).
+    pub(crate) last_columnar_meta_propose_index: u64,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -798,6 +803,7 @@ impl Peer {
             preprocessed_index: 0,
             apply_generation: 0,
             pending_encryption_meta_change: None,
+            last_columnar_meta_propose_index: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -2105,6 +2111,11 @@ impl Peer {
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
+                self.last_columnar_meta_propose_index = 0;
+            } else if leader_term_changed {
+                self.last_columnar_meta_propose_index = self
+                    .last_columnar_meta_propose_index
+                    .min(self.raft_group.raft.raft_log.last_index());
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -2978,7 +2989,9 @@ impl PreprocessRef<'_> {
             }
             rejected = Some(PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
-                report_err: None,
+                // Only the local proposal callback knows which GC to release.
+                report_err: kvengine::is_columnar_l2_gc(cs.get_columnar_compaction())
+                    .then(|| Error::Other(box_err!("duplicated columnar L2 GC"))),
             });
             warn!(
                 "shard meta is duplicated change set";
@@ -4240,7 +4253,21 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
-        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
+        let engine_meta_cs = Self::engine_meta_change_set(&req);
+        let is_encryption_meta_change = engine_meta_cs.as_ref().is_some_and(|cs| {
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        });
+        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(|cs| {
+            cs.has_update_schema_meta()
+                || cs.get_clear_columnar()
+                || cs.has_clear_columnar_with_restore_version()
+                || cs.has_columnar_compaction()
+                || cs.has_ingest_files()
+                || cs.has_destroy_range()
+                || cs.has_truncate_ts()
+                || cs.has_trim_over_bound()
+                || cs.has_restore_shard()
+        });
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -4291,6 +4318,10 @@ impl Peer {
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
                 }
+                if tracks_columnar_meta {
+                    self.last_columnar_meta_propose_index =
+                        self.last_columnar_meta_propose_index.max(idx);
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -4314,25 +4345,25 @@ impl Peer {
         }
     }
 
-    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+    fn engine_meta_change_set(req: &RaftCmdRequest) -> Option<kvenginepb::ChangeSet> {
         if !req.has_custom_request() {
-            return false;
+            return None;
         }
-        let custom_req = req.get_custom_request();
-        let data = custom_req.get_data();
+        let data = req.get_custom_request().get_data();
         if data.is_empty() || !rlog::is_engine_meta_log(data) {
-            return false;
+            return None;
         }
-
         let custom_log = CustomRaftLog::new_from_data(data);
         if custom_log.get_type() != CustomRaftLogType::EngineMeta {
-            return false;
+            return None;
         }
-        let cs = match custom_log.get_change_set() {
-            Ok(cs) => cs,
-            Err(_) => return false,
-        };
-        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        custom_log.get_change_set().ok()
+    }
+
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        Self::engine_meta_change_set(req).is_some_and(|cs| {
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        })
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {

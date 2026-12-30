@@ -616,6 +616,12 @@ impl TxnChunk {
         })
     }
 
+    /// Returns whether anyone else, such as a transaction file or an iterator,
+    /// holds this chunk and may still read its file.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     fn get_value(&self, key: InnerKey<'_>) -> Result<Option<TxnChunkIterator>> {
         let key_hash = farmhash::fingerprint64(key.deref());
         let hash_index = self.load_hash_index()?;

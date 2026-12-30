@@ -306,7 +306,7 @@ impl CredentialsState {
             None => true,
             Some(creds) => {
                 if let Some(expired_at) = creds.expires_at() {
-                    *expired_at < Utc::now()
+                    *expired_at <= Utc::now()
                 } else {
                     false
                 }
@@ -350,6 +350,10 @@ impl ProvideAwsCredentials for ActiveRefreshingProvider {
                 }
                 Err(err) => {
                     warn!("failed to refresh credentials {:?}", err);
+                    // The cached session may have expired while the refresh was in flight.
+                    if state.is_expired() {
+                        return Err(err);
+                    }
                     state.refresh_at = Some(Utc::now() + chrono::Duration::seconds(3));
                 }
             }
@@ -431,6 +435,80 @@ mod tests {
             None,
             Some(expire_at),
         )
+    }
+
+    #[tokio::test]
+    async fn test_failed_credential_refresh_recovers_before_expiry() {
+        let mock = MockProvider::new();
+        let provider = ActiveRefreshingProvider::new(Arc::new(mock.clone()));
+        let original = Utc::now() + chrono::Duration::hours(1);
+        mock.set_credentials(Some(new_mock_credential(original)));
+        provider.credentials().await.unwrap();
+
+        // Make early refresh due without waiting for half of the credential lifetime.
+        let past = Utc::now() - chrono::Duration::seconds(1);
+        provider.state.lock().await.refresh_at = Some(past);
+        mock.set_credentials(None);
+        let before = Utc::now();
+        let cached = provider.credentials().await.unwrap();
+        assert_eq!(*cached.expires_at(), Some(original));
+        let retry_at = provider.state.lock().await.refresh_at.unwrap();
+        let backoff = chrono::Duration::seconds(3);
+        assert!((before + backoff..=Utc::now() + backoff).contains(&retry_at));
+
+        let renewed = original + chrono::Duration::minutes(30);
+        mock.set_credentials(Some(new_mock_credential(renewed)));
+        provider.state.lock().await.refresh_at = Some(past);
+        let refreshed = provider.credentials().await.unwrap();
+        assert_eq!(*refreshed.expires_at(), Some(renewed));
+    }
+
+    #[tokio::test]
+    async fn test_failed_refresh_after_expiry_does_not_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rusoto_core::{Region, RusotoError, signature::SignedRequest};
+        use rusoto_credential::CredentialsError;
+        use rusoto_mock::MockRequestDispatcher;
+
+        struct FailingRefresh(DateTime<Utc>);
+
+        #[async_trait]
+        impl ProvideAwsCredentials for FailingRefresh {
+            async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+                let remaining = (self.0 - Utc::now())
+                    .to_std()
+                    .expect("refresh must start before expiry");
+                tokio::time::sleep(remaining + Duration::from_millis(10)).await;
+                Err(CredentialsError::new("OIDC refresh failed"))
+            }
+        }
+
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let seen = dispatches.clone();
+        let dispatcher = MockRequestDispatcher::with_status(200).with_request_checker(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let request = SignedRequest::new("GET", "s3", &Region::UsEast1, "/bucket/key");
+
+        // Start an early refresh with a still-valid session and let it expire in
+        // flight.
+        let expires_at = Utc::now() + chrono::Duration::seconds(1);
+        let provider = ActiveRefreshingProvider::new(Arc::new(FailingRefresh(expires_at)));
+        {
+            let mut state = provider.state.lock().await;
+            state.set_credentials(new_mock_credential(expires_at));
+            state.refresh_at = Some(Utc::now() - chrono::Duration::seconds(1));
+        }
+        let client = rusoto_core::Client::new_with(provider, dispatcher);
+        let result = client
+            .sign_and_dispatch(request)
+            .await
+            .map_err(RusotoError::<()>::from);
+        assert_eq!(dispatches.load(Ordering::Relaxed), 0);
+        assert!(
+            matches!(result, Err(RusotoError::Credentials(err)) if err.message == "OIDC refresh failed")
+        );
     }
 
     #[tokio::test]

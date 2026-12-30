@@ -45,6 +45,8 @@ enum FullTextAnalyzerType {
   FTS_ANALYZER_NGRAM_V1 = 4;  // "ngram"
   // Generates hierarchical prefix terms using a delimiter.
   FTS_ANALYZER_PATH_HIERARCHY_V1 = 5; // "prefix"
+  // Segments Japanese text with Lindera and IPADIC.
+  FTS_ANALYZER_JAPANESE_V1 = 6;
 }
 
 message FullTextIndexFieldOption {

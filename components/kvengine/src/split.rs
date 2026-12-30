@@ -262,7 +262,13 @@ impl Engine {
             builder.set_persisted_version(old_data.persisted_version);
             new_shard.set_data(builder.build());
         }
+        // New IDs appear before the old ID is replaced. During this window
+        // even two identical shard lists can count parent and child together.
+        store_bool(&old_shard.split_parent, true);
         for shard in new_shards.drain(..) {
+            // Publishing a child with empty statistics can permanently
+            // transfer its IA cache share even when the version matches.
+            shard.refresh_states();
             let id = shard.id;
             if id != old_shard.id {
                 self.insert_keyspace_shard(shard.keyspace_id, id);
@@ -274,7 +280,7 @@ impl Engine {
                 let shards = self.shards.pin();
                 shards.insert(id, shard.clone());
             }
-            self.refresh_shard_states(&shard);
+            self.schedule_shard_compactions(&shard);
             let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
             let all_vec_files = shard.get_all_vec_idx_files();
@@ -1157,6 +1163,50 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_split_rejects_overlapping_parent_and_child_sample() {
+        use std::{sync::Mutex, thread};
+
+        use crate::test_engine::new_test_engine;
+
+        let (engine, _tx) = new_test_engine();
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+        let split = cs.mut_split();
+        split.mut_keys().push(b"k50000".to_vec());
+        for id in [2, 1] {
+            let mut props = pb::Properties::new();
+            props.set_shard_id(id);
+            split.mut_new_shards().push(props);
+        }
+        // T1: Neither the untouched parent nor a completed split is invalid.
+        assert!(!engine.collect_store_usage_stats().incomplete_shard_sample);
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let observed = samples.clone();
+        let reader = engine.engine.clone();
+        let writer = thread::current().id();
+        // T2: Sample synchronously after each insertion, while split is paused.
+        fail::cfg_callback("before_engine_trigger_compact", move || {
+            if thread::current().id() == writer {
+                let sample = reader.collect_store_usage_stats();
+                let version = reader.get_shard(1).unwrap().ver;
+                observed.lock().unwrap().push((
+                    sample.num_shards,
+                    version,
+                    sample.incomplete_shard_sample,
+                ));
+            }
+        })
+        .unwrap();
+        tikv_util::defer!(fail::remove("before_engine_trigger_compact"));
+        engine.split(cs, 1, &[]).unwrap();
+        // T3: Only the first pair overlaps, even though both lists are stable.
+        assert_eq!(*samples.lock().unwrap(), vec![(2, 1, true), (2, 2, false)]);
     }
 
     #[test]

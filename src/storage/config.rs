@@ -1022,9 +1022,11 @@ impl Default for MaxTsConfig {
 
 impl MaxTsConfig {
     fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.max_drift <= self.cache_sync_interval {
+        // The concurrency manager stores drift in whole milliseconds.
+        let effective_drift = ReadableDuration::millis(self.max_drift.as_millis());
+        if effective_drift <= self.cache_sync_interval {
             let msg = format!(
-                "storage.max-ts.max-drift {:?} is smaller than or equal to storage.max-ts.cache-sync-interval {:?}",
+                "storage.max-ts.max-drift {:?} rounded down to milliseconds must exceed storage.max-ts.cache-sync-interval {:?}",
                 self.max_drift, self.cache_sync_interval,
             );
             error!("{}", msg);
@@ -1049,6 +1051,21 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_max_ts_effective_drift_exceeds_sync_interval() {
+        let mut cfg = MaxTsConfig {
+            max_drift: ReadableDuration::micros(15_000_200),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.max_drift = ReadableDuration::millis(15_001);
+        cfg.validate().unwrap();
+        cfg.cache_sync_interval = ReadableDuration::micros(15_000_999);
+        cfg.validate().unwrap();
+        cfg.max_drift = cfg.cache_sync_interval;
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn test_tenant_store_limiter_configuration_roundtrip() {
