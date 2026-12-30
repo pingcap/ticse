@@ -25,7 +25,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{NativeBrConfig, test_utils::NativeBrSvcClient};
 use futures::executor::block_on;
 use kvengine::{
-    dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
+    dfs::{DFSConfig, DFSConnOptions, new_dfs_from_config},
     ia::util::IaConfig,
     metrics::{
         ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL,
@@ -33,9 +33,7 @@ use kvengine::{
         ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
         ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
     },
-    table::{
-        ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
-    },
+    table::{ChecksumType, blobtable::builder::BlobTableBuildOptions},
 };
 use load_data::task::LoadDataConfig;
 use native_br::{backup, restore::RestoreConfig};
@@ -51,7 +49,6 @@ use test_cloud_server::{
     keyspace::make_row_key,
     oss::{ObjectStorageService, prepare_builtin_dfs, prepare_dfs},
     tidb::TidbCluster,
-    util::broadcast_schema_file_request_and_check,
 };
 use test_pd_client::{PdClientExt, PdWrapper, TestPdControlServer};
 use tikv::server::config::GrpcCompressionType;
@@ -66,7 +63,8 @@ use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::{
-    TikvConfig, test_drop_table::*, test_load_data::*, test_native_br::*, test_txn_file::*, *,
+    TikvConfig, test_drop_table::*, test_fts::FtsWorkload, test_load_data::*, test_native_br::*,
+    test_txn_file::*, *,
 };
 
 const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
@@ -143,6 +141,8 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+
+    let fts = FtsWorkload::prepare(&cluster, &runtime, switches.enable_cmek);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -300,6 +300,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     }
 
     // Write workloads:
+    async_handles.push(fts.spawn_writer(TIMEOUT));
     for idx in 0..WRITE_CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,
@@ -339,6 +340,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
             |_, _| {},
             switches.enable_oss_chaos,
         );
+        runtime.block_on(fts.verify(&cluster));
     }
 
     // Finish.
@@ -391,6 +393,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     // Statistics.
     let stats = WorkloadStats::collect();
     assert_eq!(stats.streaming_backward_reads, 0, "{:?}", stats);
+    assert!(
+        stats.fts_query_count > 1,
+        "no FTS checks after restart: {:?}",
+        stats
+    );
     if !use_builtin_dfs && !switches.enable_oss_chaos {
         assert!(
             stats.streamed_compactions > 0,
@@ -499,6 +506,8 @@ fn prepare_cluster(
             apply_serverless_tikv_config(conf);
         }
         conf.dfs = dfs.clone();
+        // Apply the same builtin DFS defaults as server startup, including IA.
+        conf.adjust_dfs_config();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
@@ -535,6 +544,9 @@ fn prepare_cluster(
             .to_string_lossy()
             .to_string();
 
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+        conf.kvengine.build_fts_index = true;
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
@@ -711,35 +723,18 @@ fn prepare_cluster(
 
     let all_keyspaces = cluster.keyspace_manager().get_all_keyspaces();
     let fs = cluster.get_dfs().unwrap();
-    let runtime = fs.get_runtime();
-    let stores = pd_client.get_all_stores(true).unwrap();
     for keyspace_id in all_keyspaces {
-        let keyspace_meta = cluster
+        let schemas = cluster
             .keyspace_manager()
             .get_keyspace_meta(keyspace_id)
-            .unwrap();
-        if !keyspace_meta.schemas().is_empty() {
-            let schema_version = 10;
-            let schema_data: Bytes =
-                build_schema_file(keyspace_id, schema_version, keyspace_meta.schemas(), 0).into();
-            let schema_file_id = pd_client.alloc_id().unwrap();
-            runtime
-                .block_on(fs.create(
-                    schema_file_id,
-                    schema_data.clone(),
-                    dfs::Options::default().with_type(FileType::Schema),
-                ))
-                .unwrap();
-            let schema_file =
-                SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
-            // Setup schema file to stores.
-            runtime.block_on(broadcast_schema_file_request_and_check(
-                &stores,
-                keyspace_id,
-                &schema_file,
-                Duration::from_secs(30),
-            ));
-        }
+            .unwrap()
+            .schemas();
+        fs.get_runtime().block_on(install_schemas(
+            &pd_client,
+            fs.as_ref(),
+            keyspace_id,
+            schemas,
+        ));
     }
 
     // Scatter regions.
@@ -861,6 +856,7 @@ impl Switches {
 #[derive(Debug)]
 struct WorkloadStats {
     write_count: usize,
+    fts_query_count: usize,
     txn_file_write_count: usize,
     keyspace_count: usize,
     table_count: usize,
@@ -929,6 +925,7 @@ impl WorkloadStats {
 
         Self {
             write_count,
+            fts_query_count: FTS_QUERY_COUNTER.load(Ordering::Relaxed),
             txn_file_write_count,
             keyspace_count,
             table_count,
