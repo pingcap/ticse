@@ -1085,7 +1085,15 @@ mod tests {
                 0,
                 Some(1.0),
             ),
+            // An adjacent swap costs two edits by default and one when enabled.
             ("reocvery", json!({"distance":1}), vec![], 0, None),
+            (
+                "reocvery",
+                json!({"distance":1,"transpositions":true}),
+                vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
             (
                 "reocvery",
                 json!({"distance":2}),
@@ -1093,10 +1101,17 @@ mod tests {
                 0,
                 Some(1.0),
             ),
-            // Swapping adjacent characters also costs two edits in a prefix.
+            // Apply the same edit rule to the final prefix and earlier words.
+            (
+                "dtaabase reocver",
+                json!({"operator":"AND","distance":1,"transpositions":true,"last_as_prefix":true}),
+                vec![0, 2],
+                0,
+                Some(2.0),
+            ),
             (
                 "reocver",
-                json!({"distance":1,"last_as_prefix":true}),
+                json!({"distance":1,"last_as_prefix":true,"transpositions":false}),
                 vec![],
                 0,
                 None,
@@ -1192,6 +1207,9 @@ mod tests {
             json!({"operator":"XOR"}),
             json!({"distance":3}),
             json!({"distance":-1}),
+            json!({"transpositions":true}),
+            json!({"distance":0,"transpositions":true,"last_as_prefix":true}),
+            json!({"distance":1,"transpositions":1}),
             json!({"last_as_prefix":1}),
             json!({"boost":1}),
         ] {

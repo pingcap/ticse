@@ -78,6 +78,11 @@ fn test_word_options_treat_exact_text_as_one_literal_token() -> Result<()> {
     for (text, options, expected) in [
         ("Data Base", json!({"operator":"AND"}), vec![0, 3]),
         (
+            "Dtaa Base",
+            json!({"operator":"AND","distance":1,"transpositions":true}),
+            vec![0, 3],
+        ),
+        (
             "Data B",
             json!({"operator":"AND","last_as_prefix":true}),
             vec![0, 3],

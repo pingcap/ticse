@@ -94,8 +94,10 @@ pub enum FtsWordOperator {
 pub struct FtsWordOptions {
     /// Use the field's default when omitted (AND for NGRAM, OR otherwise).
     pub operator: Option<FtsWordOperator>,
-    /// Maximum edit distance per token, excluding transpositions.
+    /// Maximum edit distance per token.
     pub distance: u8,
+    /// Count an adjacent character swap as one edit instead of two.
+    pub transpositions: bool,
     /// Match the last token as a prefix of an indexed term.
     pub last_as_prefix: bool,
 }
@@ -338,6 +340,9 @@ fn parse_match_predicate(
     let word_options = match_options.unwrap_or_default();
     if word_options.distance > 2 {
         bail!("FtsMatchWord distance must be 0, 1 or 2");
+    }
+    if word_options.transpositions && word_options.distance == 0 {
+        bail!("FtsMatchWord transpositions = true requires distance 1 or 2");
     }
     let query = query.ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
     let fields = fields.ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;

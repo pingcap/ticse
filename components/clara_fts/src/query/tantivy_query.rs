@@ -377,17 +377,25 @@ fn lower_term(
 
 fn lower_word_term(
     term: Term,
-    distance: u8,
-    prefix: bool,
+    options: FtsWordOptions,
+    is_last: bool,
     record_option: IndexRecordOption,
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> LoweredQuery {
     // Automaton queries have constant scores and never request BM25 statistics.
-    if prefix {
-        LoweredQuery::Query(Box::new(FuzzyTermQuery::new_prefix(term, distance, false)))
-    } else if distance > 0 {
-        LoweredQuery::Query(Box::new(FuzzyTermQuery::new(term, distance, false)))
+    if is_last && options.last_as_prefix {
+        LoweredQuery::Query(Box::new(FuzzyTermQuery::new_prefix(
+            term,
+            options.distance,
+            options.transpositions,
+        )))
+    } else if options.distance > 0 {
+        LoweredQuery::Query(Box::new(FuzzyTermQuery::new(
+            term,
+            options.distance,
+            options.transpositions,
+        )))
     } else {
         lower_term(term, record_option, score_contributes, metadata)
     }
@@ -414,8 +422,8 @@ fn lower_exact_field_match(
         let term = Term::from_field_text(field, text);
         return Ok(lower_word_term(
             term,
-            predicate.word_options.distance,
-            predicate.word_options.last_as_prefix,
+            predicate.word_options,
+            true,
             IndexRecordOption::Basic,
             score_contributes,
             metadata,
@@ -553,8 +561,8 @@ fn lower_non_path_field_match(
                 .map(|(i, term_text)| {
                     lower_word_term(
                         Term::from_field_text(field, term_text),
-                        options.distance,
-                        options.last_as_prefix && i + 1 == analyzed_terms.len(),
+                        options,
+                        i + 1 == analyzed_terms.len(),
                         record_option,
                         score_contributes,
                         metadata,
