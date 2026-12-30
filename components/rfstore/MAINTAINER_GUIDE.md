@@ -626,8 +626,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Only a successful publication CAS advances the backup revision. Keep ingest
   independent of backup progress so mixed-version replicas agree before export
   is enabled. Enable publication only after all replicas understand the command.
-  CAS checks the captured epoch and revision. Misses count per Peer. Repeated
-  misses on one Peer can stall its log GC.
+  CAS checks the captured epoch and revision. A missed CAS leaves the uploaded
+  archive usable for an ordinary capture. Forced refresh also needs the new
+  snapshot installed for future exports, so a miss leaves the range for retry.
 - An incremental export crossing any ingest rebuilds the snapshot from the same
   metadata view, even at an unchanged data sequence. This covers accepted ingests
   (including subsequent compaction) without reproducing admission decisions.

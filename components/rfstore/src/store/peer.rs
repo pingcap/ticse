@@ -2920,7 +2920,7 @@ impl PreprocessRef<'_> {
                     let update = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
                         .get_raft_log_backup_state_update()
                         .expect("valid export state command");
-                    self.update_raft_log_backup_region_state(ctx, update, entry.index);
+                    return self.update_raft_log_backup_region_state(ctx, update, entry.index);
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);

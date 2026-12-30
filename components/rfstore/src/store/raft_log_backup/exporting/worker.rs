@@ -470,8 +470,9 @@ impl Publication {
         self.updates.push(delta.into_proposal(store_id));
     }
 
-    /// Propose progress only after upload and return coverage after Raft apply.
-    async fn apply_updates(mut self, router: &RaftRouter) -> FlushResults {
+    /// An ordinary capture can use its uploaded archive after a CAS miss.
+    /// Forced refresh must also install the new snapshot for future exports.
+    async fn apply_updates(mut self, router: &RaftRouter, require_install: bool) -> FlushResults {
         let mut pending = Vec::with_capacity(self.updates.len());
         for (request, meta) in self.updates {
             let (callback, applied) = oneshot::channel();
@@ -487,7 +488,13 @@ impl Publication {
                 // A lost quorum can leave a proposal pending indefinitely.
                 let result = match tokio::time::timeout(Duration::from_secs(30), applied).await {
                     Ok(Ok(response)) if response.get_header().has_error() => {
-                        Err(format!("{:?}", response.get_header().get_error()))
+                        let error = response.get_header().get_error();
+                        // A generic stale command can also mean the leader changed.
+                        if !require_install && *error == crate::Error::ExportCasMiss.into() {
+                            Ok(meta)
+                        } else {
+                            Err(format!("{error:?}"))
+                        }
                     }
                     Ok(Ok(_)) => Ok(meta),
                     Ok(Err(_)) => Err("raft log publication proposal was dropped".to_owned()),
@@ -815,7 +822,9 @@ impl Runner {
             );
             return results;
         }
-        publication.apply_updates(&self.router).await
+        publication
+            .apply_updates(&self.router, force_generate_initial_snapshot)
+            .await
     }
 
     /// Publishes the data objects before the metadata that refers to them.
@@ -882,6 +891,36 @@ mod tests {
             testing::{history::History, worker::*},
         },
     };
+
+    #[test]
+    fn test_only_forced_refresh_requires_export_cas_success() {
+        use crate::store::{PeerMsg, cmd_resp};
+
+        let region = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&region)]);
+        let target = exporter.seed(&region, 30, 30, None, &[]);
+        for (force, error, accepted) in [
+            (false, crate::Error::ExportCasMiss, true),
+            (true, crate::Error::ExportCasMiss, false),
+            (false, crate::Error::StaleCommand, false),
+        ] {
+            let (completion, completed) = oneshot::channel();
+            exporter.scheduler.submit(Task {
+                regions: vec![target],
+                force_generate_initial_snapshot: force,
+                completion,
+            });
+            let (_, msg) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
+            let PeerMsg::RaftCommand(command) = *msg else {
+                panic!("expected export proposal");
+            };
+            command
+                .callback
+                .invoke_with_response(cmd_resp::new_error(error));
+            let results = exporter.dfs.get_runtime().block_on(completed).unwrap();
+            assert_eq!(results[&region.id].is_ok(), accepted);
+        }
+    }
 
     #[test]
     fn test_snapshot_only_publication_uses_distinct_ordinals() {

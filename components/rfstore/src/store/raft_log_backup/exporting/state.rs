@@ -23,7 +23,7 @@ use tikv_util::warn;
 use crate::store::{
     Peer,
     metrics::NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER,
-    peer::{PreprocessContext, PreprocessRef},
+    peer::{PreprocessContext, PreprocessRef, PreprocessResult, RejectedReason},
     peer_storage::{encode_snap_data, write_engine_meta, write_engine_meta_diff},
     raft_log_backup,
 };
@@ -95,7 +95,7 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         mut update: RaftLogBackupStateUpdate,
         entry_index: u64,
-    ) {
+    ) -> PreprocessResult {
         let meta = self.shard_meta.as_mut().unwrap();
         let mut state = update
             .state
@@ -129,7 +129,10 @@ impl PreprocessRef<'_> {
                 "prev_snapshot_index" => prev.map(|s| s.get_initial_snapshot().index),
                 "incoming_snapshot_index" => state.get_initial_snapshot().index,
             );
-            return;
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::PreprocessError,
+                report_err: Some(crate::Error::ExportCasMiss),
+            };
         }
         // A write can enter Raft between capture and proposal. Only the adjacent
         // progress entry extends the certified no-op suffix.
@@ -149,6 +152,7 @@ impl PreprocessRef<'_> {
         } else {
             write_engine_meta(&mut ctx.writes, self.peer.id, meta);
         }
+        PreprocessResult::Ok
     }
 }
 

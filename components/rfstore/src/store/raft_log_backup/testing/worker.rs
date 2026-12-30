@@ -48,7 +48,7 @@ pub struct Exporter {
     pd: Arc<dyn PdClient>,
     pub(crate) scheduler: Scheduler,
     worker: Worker,
-    peers: RaftRouterReceiver,
+    pub(crate) peers: RaftRouterReceiver,
     region_info: RegionInfoAccessor,
     _dir: tempfile::TempDir,
 }
