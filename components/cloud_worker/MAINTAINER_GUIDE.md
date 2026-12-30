@@ -891,7 +891,7 @@ Reasoning:
   [Their shared client](../replication_worker/src/kube.rs) limits idle reads
   and leaves retries to the workers so a server retry delay cannot block cleanup.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
-- Pod readiness deadlines include polling sleeps and in-flight API requests.
+- If a pod never becomes Ready, the task is rejected.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
