@@ -322,9 +322,9 @@ IO batching.
   turns a changed attribution into a global barrier while older units remain.
   Selection retires this tracking; the selected batch finishes before more
   input is received, so drained peers need no ownership history.
-- With fairness enabled, the IO worker persists the current batch when the
-  next selected unit would exceed the size target. An oversized unit persists
-  alone, with its full scheduling charge.
+- FIFO and fair IO check the accumulated size before taking another unit.
+  The last whole unit may cross the target and incurs its full fair charge.
+  A global barrier may share a persist with predecessors and always ends it.
 - Live write eligibility is operation-bound: `PersistBatch` encapsulates
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain

@@ -172,7 +172,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
             // This history is outside the seven operations being refined.
             if fairness {
                 queue.push(production_unit(0, true));
-                queue.pop(None).unwrap();
+                queue.pop().unwrap();
             }
             let mut state = State::initial();
             let mut pushed = 0;
@@ -192,7 +192,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
                     // Production must select one of them, without copying its
                     // ledger algorithm into the independent specification.
                     let permitted = state.heads(mode);
-                    let (unit, barrier, ..) = queue.pop(None).unwrap();
+                    let (unit, barrier, ..) = queue.pop().unwrap();
                     let index = unit.readies[0].ready_number as usize - 1;
                     assert!(
                         permitted.contains(&index),
@@ -235,7 +235,7 @@ fn test_production_builder_and_queue_refine_crash_model() {
                 );
                 assert_eq!(state.notified, (1 << WORK.len()) - 1);
                 assert_eq!(queue.len(), 0);
-                assert!(queue.pop(None).is_none());
+                assert!(queue.pop().is_none());
                 traces += 1;
             }
         }
@@ -369,18 +369,6 @@ impl State {
         next: &mut Vec<Self>,
     ) {
         for index in self.heads(mode) {
-            // Model a chosen head that cannot join the current batch. Its
-            // pending state stays intact until a later selection round.
-            if let BatchLimit::Bytes(max_bytes) = limit {
-                if !batch.is_empty()
-                    && batch_bytes(&batch) + WORK[index].estimated_bytes > max_bytes
-                {
-                    let mut full = self.clone();
-                    full.phase = Phase::Selected(batch.clone());
-                    next.push(full);
-                    continue;
-                }
-            }
             let mut selected = self.clone();
             selected.pending &= !unit_bit(index);
             let mut batch = batch.clone();
@@ -528,8 +516,9 @@ fn check(state: &State, mode: Mode) -> Result<(), &'static str> {
 
 fn check_byte_limit(state: &State, max_bytes: usize) -> Result<(), &'static str> {
     if let Phase::Selected(batch) | Phase::Writing(batch) = &state.phase {
-        if batch_bytes(batch) > max_bytes && batch.len() != 1 {
-            return Err("oversized unit shares a physical batch");
+        // Only the last unit may reach or cross the byte target.
+        if batch.len() > 1 && batch_bytes(&batch[..batch.len() - 1]) >= max_bytes {
+            return Err("batch continues after reaching the byte target");
         }
     }
     Ok(())
@@ -545,9 +534,9 @@ fn test_store_local_persistence_fault_model() {
         (Mode::Fair, BatchLimit::Units(1), 1970),
         (Mode::Fair, BatchLimit::Units(3), 1553),
         (Mode::Fair, BatchLimit::Bytes(0), 1970),
-        (Mode::Fair, BatchLimit::Bytes(1), 1970),
-        (Mode::Fair, BatchLimit::Bytes(3), 1759),
-        (Mode::Fair, BatchLimit::Bytes(4), 1726),
+        (Mode::Fair, BatchLimit::Bytes(1), 1938),
+        (Mode::Fair, BatchLimit::Bytes(3), 1751),
+        (Mode::Fair, BatchLimit::Bytes(4), 1565),
         (Mode::Fair, BatchLimit::Bytes(8), 1553),
     ] {
         let mut pending = VecDeque::from([State::initial()]);
@@ -589,7 +578,7 @@ fn test_store_local_persistence_fault_model() {
         assert_eq!(independent_reordering, matches!(mode, Mode::Fair));
         let allows_multiple = match limit {
             BatchLimit::Units(max_units) => max_units > 1,
-            BatchLimit::Bytes(max_bytes) => max_bytes > 1,
+            BatchLimit::Bytes(max_bytes) => max_bytes > 0,
         };
         assert_eq!(multiple_units, allows_multiple);
         assert_eq!(cases, expected_cases, "{mode:?} {limit:?}");
@@ -632,9 +621,11 @@ fn test_store_local_persistence_fault_oracle_rejects_invalid_recovery() {
     );
 
     state.phase = Phase::Selected(vec![0, 1]);
+    assert_eq!(check_byte_limit(&state, 1), Ok(()));
+    state.phase = Phase::Selected(vec![0, 1, 2]);
     assert_eq!(
         check_byte_limit(&state, 1),
-        Err("oversized unit shares a physical batch")
+        Err("batch continues after reaching the byte target")
     );
     state.phase = Phase::Selected(vec![1]);
     assert_eq!(check_byte_limit(&state, 1), Ok(()));

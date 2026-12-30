@@ -74,18 +74,8 @@ fn test_random_eligible_heads_obey_parametric_no_starvation_oracle() {
                     .map(|(&id, q)| ((q.throughput, q.tasks.front().unwrap().sequence, id), id))
                     .min()
                     .unwrap();
-                let before_len = queue.len;
-                let before_charge = queue.keyspaces[&winner].throughput;
-                if rng.gen_bool(0.5) {
-                    assert!(queue.pop(Some(0)).is_none());
-                    assert_eq!(queue.len, before_len);
-                    assert_eq!(queue.keyspaces[&winner].throughput, before_charge);
-                    assert_eq!(
-                        queue.keyspaces[&winner].tasks.front().unwrap().sequence,
-                        expected.1
-                    );
-                }
-                let (id, barrier, ..) = queue.pop(None).unwrap();
+                let (id, barrier, charged, _) = queue.pop().unwrap();
+                assert_eq!(queue.keyspaces[&winner].throughput, expected.0 + charged);
                 assert_eq!(
                     id, winner,
                     "tie-break must be (throughput, sequence, keyspace)"
@@ -143,7 +133,7 @@ fn test_continuously_eligible_tenant_is_served_within_derived_bound() {
                     .sum::<u64>();
                 let mut served = false;
                 for _ in 0..bound {
-                    let (id, barrier, charged, _) = queue.pop(None).unwrap();
+                    let (id, barrier, charged, _) = queue.pop().unwrap();
                     assert!(!barrier);
                     assert_eq!(charged, (cost as u64).max(minimum));
                     if id == target {
@@ -179,12 +169,12 @@ fn test_saturated_charges_and_idle_reentry_cannot_starve_existing_heads() {
         }
         let mut seen = HashSet::new();
         for _ in 0..65 {
-            let id = queue.pop(None).unwrap().0;
+            let id = queue.pop().unwrap().0;
             assert!(seen.insert(id), "a younger task overtook an eligible head");
             queue.push(Some((u64::from(id) + 1, id)), 0, id);
         }
         assert_eq!(seen.len(), 65);
-        while queue.pop(None).is_some() {}
+        while queue.pop().is_some() {}
         let expired = StdInstant::now() - IO_FAIR_LEDGER_TTL - Duration::from_secs(1);
         for q in queue.keyspaces.values_mut() {
             q.last_active = expired;
@@ -199,27 +189,24 @@ fn test_saturated_charges_and_idle_reentry_cannot_starve_existing_heads() {
                     .max_throughput
                     .saturating_sub(IO_FAIR_MAX_REJOIN_LAG as u64)
         );
-        assert_eq!(queue.pop(None).unwrap().0, 100);
-        assert_eq!(queue.pop(None).unwrap().0, 0);
+        assert_eq!(queue.pop().unwrap().0, 100);
+        assert_eq!(queue.pop().unwrap().0, 0);
     }
 }
 
 #[test]
-fn test_nonfitting_oversize_head_and_barrier_eventually_drain() {
+fn test_oversize_head_and_barrier_eventually_drain() {
     let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
     queue.push(Some((1, 1)), 2 * 1024 * 1024, 1);
     queue.push(None, 0, 2);
     queue.push(Some((2, 2)), 0, 3);
-    let initial_charge = queue.keyspaces[&1].throughput;
-    assert!(queue.pop(Some(256 * 1024)).is_none());
-    assert_eq!(queue.keyspaces[&1].throughput, initial_charge);
-    assert_eq!(queue.len, 3);
-    assert_eq!(queue.pop(None).unwrap().0, 1);
-    let (id, barrier, ..) = queue.pop(None).unwrap();
+    assert_eq!(queue.pop().unwrap(), (1, false, 2 * 1024 * 1024, None));
+    assert_eq!(queue.keyspaces[&1].throughput, 2 * 1024 * 1024);
+    let (id, barrier, ..) = queue.pop().unwrap();
     assert_eq!(id, 2);
     assert!(barrier);
     queue.finish_barrier(StdInstant::now());
-    assert_eq!(queue.pop(None).unwrap().0, 3);
-    assert!(queue.pop(None).is_none());
+    assert_eq!(queue.pop().unwrap().0, 3);
+    assert!(queue.pop().is_none());
     assert!(queue.pending_peers.is_empty());
 }
