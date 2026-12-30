@@ -378,8 +378,25 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        drop(pools);
-        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
+        // Drop joins the relay thread. Keep the test runtime free to enforce the
+        // deadline even if shutdown waits for the idle sockets to close.
+        let (done, shutdown) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            drop(pools);
+            let _ = done.send(());
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            shutdown
+                .await
+                .expect("worker pool shutdown thread panicked");
+            assert_eq!(
+                idle.read(&mut [0]).await.unwrap(),
+                0,
+                "expected EOF on idle relay"
+            );
+        })
+        .await
+        .expect("worker pool shutdown or idle relay EOF timed out");
     }
 
     #[test]
