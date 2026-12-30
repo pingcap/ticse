@@ -1837,7 +1837,7 @@ impl Shard {
     fn ready_to_manual_major_compaction(comp: MajorCompactionType, shard_data: &ShardData) -> bool {
         match comp {
             MajorCompactionType::Disable => false,
-            MajorCompactionType::Enable => !shard_data.has_pending_columnar_inputs(),
+            MajorCompactionType::Enable => !shard_data.col_levels.has_pending_inputs(),
             MajorCompactionType::EnableColumnar => {
                 shard_data
                     .schema_file
@@ -1863,7 +1863,7 @@ impl Shard {
         // An outdated schema can temporarily suspend conversion. Keep both
         // SSTs and their blobs pinned until schema refresh or columnar clear,
         // unless an eligible whole-keyspace deletion covers the entire shard.
-        if !data.col_levels.unconverted_ingest_files.is_empty() {
+        if data.col_levels.has_pending_ingests() {
             let pending_ops = self.pending_ops.read().unwrap();
             let priority = (pending_ops.del_prefixes.covers_keyspace_shard(&self.range)
                 && Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
@@ -2015,7 +2015,7 @@ impl Shard {
             return None;
         }
 
-        if data.has_pending_columnar_inputs() {
+        if data.col_levels.has_pending_inputs() {
             // A legacy ingest can invalidate the last built table while L0s
             // are pending. Clear the queue before rebuilding from row data.
             if data.columnar_table_ids.is_empty() {
@@ -2027,31 +2027,23 @@ impl Shard {
             // Release pinned inputs on overflow. Keep the schema so readers
             // can identify tables that need a new baseline.
             if self.get_outdated_schema_ver() == schema_file.get_version() {
-                if data.has_too_many_pending_inputs() {
+                let count = data.col_levels.pending_input_count();
+                if count > MAX_UNCONVERTED_FILE_COUNT {
                     ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
-                        "{} schema is outdated and has {} pending files, clear columnar files.",
-                        self.tag(),
-                        data.col_levels.unconverted_l0s.len()
-                            + data.col_levels.unconverted_ingest_files.len()
+                        "{} schema is outdated and has {count} pending files, clear columnar files.",
+                        self.tag()
                     );
                     return Some(CompactionPriority::ColumnarClear);
-                } else {
-                    warn!(
-                        "{} schema is outdated and has {} pending files, wait for schema update.",
-                        self.tag(),
-                        data.col_levels.unconverted_l0s.len()
-                            + data.col_levels.unconverted_ingest_files.len()
-                    );
-                    // Do nothing, give it a chance to update schema file.
-                    return None;
                 }
+                warn!(
+                    "{} schema is outdated and has {count} pending files, wait for schema update.",
+                    self.tag()
+                );
+                return None;
             }
-            if !data.col_levels.unconverted_ingest_files.is_empty()
-                && data
-                    .columnar_table_ids
-                    .iter()
-                    .any(|&id| !schema_file.contains_columnar_table(id))
+            if data.col_levels.has_pending_ingests()
+                && !data.schema_covers_columnar_tables(schema_file)
             {
                 // A file is consumed for all built tables or none. Rebuild
                 // derived data when a DDL removes part of that coverage.
@@ -2710,7 +2702,7 @@ impl Shard {
     /// `Options::blob_gc_garbage_ratio`. The score is the garbage ratio, so
     /// blob GC never outranks a size-triggered compaction.
     fn get_blob_gc_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if data.blob_tbl_map.files.is_empty() || data.has_pending_columnar_inputs() {
+        if data.blob_tbl_map.files.is_empty() || data.col_levels.has_pending_inputs() {
             return None;
         }
         // After a split, the sibling shard shares the SSTs and blob tables
@@ -2810,7 +2802,7 @@ impl Shard {
         let data = self.get_data();
         let stats = data.lv2plus_gc_stats();
         let lv2plus_max_ts = stats.max_ts;
-        if lv2plus_max_ts > gc_safe_point || data.has_pending_columnar_inputs() {
+        if lv2plus_max_ts > gc_safe_point || data.col_levels.has_pending_inputs() {
             return false;
         }
 
@@ -2933,7 +2925,7 @@ impl Shard {
 
     pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
         self.opt.enable_columnar_gc()
-            && !data.has_pending_columnar_inputs()
+            && !data.col_levels.has_pending_inputs()
             && self
                 .can_gc_columnar_l2_files(data, gc_safe_point)
                 .is_some_and(|(rows, reclaimable)| {
@@ -3036,7 +3028,7 @@ impl Shard {
         let data = self.get_data();
         let l2_ver = data.col_levels.l2_snap_version;
         if l2_ver.is_zero()
-            || data.has_pending_columnar_inputs()
+            || data.col_levels.has_pending_inputs()
             || data.mem_tbls.iter().any(|t| t.get_cf(WRITE_CF).size() > 0)
             || data.columnar_table_ids.is_empty()
             || data
@@ -5060,26 +5052,32 @@ impl ShardDataCore {
         );
     }
 
-    pub(crate) fn has_pending_columnar_inputs(&self) -> bool {
-        self.has_unconverted_l0s() || !self.col_levels.unconverted_ingest_files.is_empty()
+    pub(crate) fn schema_covers_columnar_tables(&self, schema: &SchemaFile) -> bool {
+        self.columnar_table_ids
+            .iter()
+            .all(|&id| schema.contains_columnar_table(id))
     }
 
-    /// Resolve IDs against this snapshot, including files reopened on a tier
-    /// transition. A missing input must never turn into a successful short
-    /// read.
-    pub(crate) fn pending_ingest_tables(&self, ids: &[u64]) -> Result<Vec<(usize, SsTable)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut missing: HashSet<_> = ids.iter().copied().collect();
+    /// Resolve pending IDs in level order against this snapshot's loaded
+    /// tables.
+    pub(crate) fn loaded_ingest_tables(
+        &self,
+        ids: &[u64],
+    ) -> impl std::iter::Iterator<Item = (usize, &SsTable)> {
+        let mut remaining: HashSet<_> = ids.iter().copied().collect();
+        self.get_cf(WRITE_CF)
+            .levels
+            .iter()
+            .flat_map(|level| level.tables.iter().map(move |table| (level.level, table)))
+            .filter(move |(_, table)| remaining.remove(&table.id()))
+            .take(ids.len())
+    }
+
+    /// Reads and conversions require every input, including after a tier
+    /// transition.
+    pub(crate) fn pending_ingest_tables(&self, ids: &[u64]) -> Result<Vec<(usize, &SsTable)>> {
         let mut inputs = Vec::with_capacity(ids.len());
-        for level in &self.get_cf(WRITE_CF).levels {
-            for table in level.tables.iter() {
-                if missing.remove(&table.id()) {
-                    inputs.push((level.level, table.clone()));
-                }
-            }
-        }
+        inputs.extend(self.loaded_ingest_tables(ids));
         if inputs.len() != ids.len() {
             return Err(box_err!("missing or duplicate pending SSTs {:?}", ids));
         }
@@ -5096,11 +5094,6 @@ impl ShardDataCore {
 
     pub fn has_unconverted_l0s(&self) -> bool {
         !self.col_levels.unconverted_l0s.is_empty()
-    }
-
-    pub(crate) fn has_too_many_pending_inputs(&self) -> bool {
-        self.col_levels.unconverted_l0s.len() + self.col_levels.unconverted_ingest_files.len()
-            > MAX_UNCONVERTED_FILE_COUNT
     }
 
     pub(crate) fn is_sync(&self) -> bool {

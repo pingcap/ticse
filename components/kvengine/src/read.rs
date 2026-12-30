@@ -2281,7 +2281,7 @@ impl SnapAccessCore {
 
     /// Whether this snapshot has ingested SSTs awaiting columnar conversion.
     pub fn has_unconverted_ingest_files(&self) -> bool {
-        !self.data.col_levels.unconverted_ingest_files.is_empty()
+        self.data.col_levels.has_pending_ingests()
     }
 
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
@@ -3194,14 +3194,13 @@ impl SnapAccessCore {
             .map_err(|err| table::Error::Other(err.to_string()))?;
         let mut iter = self.new_memtable_unconverted_l0_iterator();
         let mut delta_data_table_id = table_ids[0];
+        let shard = self.data.data_bound();
         for &table_id in table_ids {
-            let shard = self.data.data_bound();
-            if !columnar_table_ids.contains(&table_id)
-                && !overlaps_records(shard, shard, &[table_id])
-            {
+            let built = columnar_table_ids.contains(&table_id);
+            if !built && !overlaps_records(shard, shard, &[table_id]) {
                 continue;
             }
-            if !columnar_table_ids.contains(&table_id)
+            if !built
                 || !self.read_columnar
                 || !self
                     .data

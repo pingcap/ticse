@@ -2520,6 +2520,18 @@ pub(crate) struct ColumnarLevels {
 }
 
 impl ColumnarLevels {
+    pub(crate) fn has_pending_ingests(&self) -> bool {
+        !self.unconverted_ingest_files.is_empty()
+    }
+
+    pub(crate) fn pending_input_count(&self) -> usize {
+        self.unconverted_l0s.len() + self.unconverted_ingest_files.len()
+    }
+
+    pub(crate) fn has_pending_inputs(&self) -> bool {
+        self.pending_input_count() != 0
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             unconverted_l0s: vec![],

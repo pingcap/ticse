@@ -1105,6 +1105,19 @@ fn read_ingest_rows(snap: &SnapAccess, schema: &Schema, read_ts: u64, end: Optio
     block_on(reader.read_all())
 }
 
+fn restore_ingest_snapshot(
+    engine: &TestEngine,
+    cs: ChangeSet,
+    prepare_type: PrepareType,
+) -> crate::Result<SnapAccess> {
+    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
+    ctx.prepare_type = prepare_type;
+    engine
+        .fs
+        .get_runtime()
+        .block_on(SnapAccess::from_change_set("pending", &ctx, cs, true))
+}
+
 fn run_compaction(
     engine: &TestEngine,
     task: impl std::future::Future<Output = Option<crate::Result<ChangeSet>>>,
@@ -1184,7 +1197,8 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
     }
 
     // Compare merged columnar reads with point reads and the row iterator.
-    let check_rows = |snap: &SnapAccess, ts, block: Block| {
+    let check_rows = |snap: &SnapAccess, columnar: &SnapAccess, ts| {
+        let block = read_ingest_rows(columnar, &schema, ts, Some(30));
         let changed = flush && ts >= 120;
         assert_eq!(block.length(), 30 - usize::from(changed));
         let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(ts), false);
@@ -1208,20 +1222,21 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
         }
         assert!(!iter.valid());
     };
-    let check = |snap: &SnapAccess, ts| {
-        check_rows(snap, ts, read_ingest_rows(snap, &schema, ts, Some(30)));
-    };
     let before = shard.new_snap_access();
     let visible = before.filter_columnar_table_ids_not_empty(&[30]);
     assert_eq!(visible.is_ok(), built);
     if built {
-        check(&before, 150);
+        check_rows(&before, &before, 150);
     }
     let mut meta = crate::ShardMeta::new(1, &before.display());
     let clear = run_compaction(&engine, engine.trigger_remove_columnar_compaction(&shard));
     let clear = clear.get_columnar_compaction();
-    assert!(!meta.is_duplicated_columnar_compaction(result));
-    assert!(!meta.is_duplicated_columnar_compaction(clear));
+    for comp in [result, clear] {
+        assert!(!meta.is_duplicated_columnar_compaction(comp));
+        let mut missing_schema = comp.clone();
+        missing_schema.clear_input_schema();
+        assert!(meta.is_duplicated_columnar_compaction(&missing_schema));
+    }
     let mut stale = meta.clone();
     stale.schema.update_by_restore(meta.schema.file_id(), 10, 1);
     assert!(stale.is_duplicated_columnar_compaction(result));
@@ -1239,35 +1254,26 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
         assert_eq!(state.columnar_revision, frozen.sequence);
         assert!(state.is_duplicated_columnar_compaction(frozen.get_columnar_compaction()));
     }
-    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
-    let runtime = engine.fs.get_runtime();
-    let restore =
-        |ctx: &SnapCtx, cs| runtime.block_on(SnapAccess::from_change_set("pending", ctx, cs, true));
-    ctx.prepare_type = PrepareType::ColumnarOnly;
-    let columnar = restore(&ctx, saved.clone()).unwrap();
+    let restore = |cs| restore_ingest_snapshot(&engine, cs, PrepareType::ColumnarOnly);
+    let columnar = restore(saved.clone()).unwrap();
     let files = columnar.get_all_sst_files();
     assert_eq!(files.len(), pending.len() + usize::from(flush));
     assert!(!files.contains(&first.id()));
-    check_rows(
-        &after,
-        150,
-        read_ingest_rows(&columnar, &schema, 150, Some(30)),
-    );
+    check_rows(&after, &columnar, 150);
     if built && !flush {
-        ctx.prepare_type = PrepareType::All;
-        check(&restore(&ctx, saved.clone()).unwrap(), 150);
-        ctx.prepare_type = PrepareType::ColumnarOnly;
+        let full = restore_ingest_snapshot(&engine, saved.clone(), PrepareType::All).unwrap();
+        check_rows(&full, &full, 150);
         // A split inside the pending SST must bound a full-table read.
         let mut child = before.display();
         let snap = child.mut_snapshot();
         (snap.outer_start, snap.outer_end) = (key(12), key(18));
-        let block = read_ingest_rows(&restore(&ctx, child).unwrap(), &schema, 150, None);
+        let block = read_ingest_rows(&restore(child).unwrap(), &schema, 150, None);
         assert_eq!(block.length(), 6);
         assert_eq!(block.handles.get_int_handle_value(0), 12);
         assert_eq!(block.handles.get_int_handle_value(5), 17);
         let mut broken = saved;
         broken.mut_snapshot().unconverted_ingest_files[0] = u64::MAX;
-        restore(&ctx, broken).unwrap_err();
+        restore(broken).unwrap_err();
     }
     let next = compact();
     let result = next.get_columnar_compaction();
@@ -1279,16 +1285,12 @@ fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bo
         assert_eq!(result.converted_kv_bytes, late.kv_size + last.kv_size);
     }
     apply(next);
-    assert!(!shard.get_data().has_pending_columnar_inputs());
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
     let drained = shard.new_snap_access();
     for ts in [110, 150] {
-        check(&after, ts);
-        check(&drained, ts);
-        check_rows(
-            &after,
-            ts,
-            read_ingest_rows(&columnar, &schema, ts, Some(30)),
-        );
+        check_rows(&after, &after, ts);
+        check_rows(&drained, &drained, ts);
+        check_rows(&after, &columnar, ts);
     }
 }
 
@@ -1366,7 +1368,7 @@ fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
 
     engine.set_shard_active(shard.id, true);
     assert!(wait_columnar_compaction_idle(&engine, &shard));
-    assert!(!shard.get_data().has_pending_columnar_inputs());
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
     assert_eq!(shard.get_data().columnar_table_ids, [30]);
     let rows = read_ingest_rows(&shard.new_snap_access(), &schema, 150, None);
     assert_eq!(rows.length(), 10);
@@ -2668,20 +2670,22 @@ fn test_legacy_ingest_preserves_existing_blob_mapping() {
     let ingest = cs.get_ingest_files();
     assert_eq!(ingest.table_creates.len(), 1);
     assert!(ingest.blob_creates.is_empty());
-    let overlap = |files: &kvenginepb::IngestFiles| meta.check_overlap_for_ingest(files);
-    assert_eq!(overlap(ingest), None);
+    assert_eq!(meta.check_raft_ingest_overlap(&cs), None);
 
     // Older builders copied the destination blob into the Raft entry.
-    let mut old = ingest.clone();
-    old.blob_creates.push(blob.clone());
-    assert_eq!(overlap(&old), None);
-    old.blob_creates[0].meta_offset += 1;
-    assert_eq!(overlap(&old), Some((blob.id, blob.id)));
-    old.blob_creates = vec![blob.clone(), blob.clone()].into();
-    assert!(overlap(&old).is_some());
-    old.blob_creates.clear();
-    old.table_creates[0].id = blob.id;
-    assert!(overlap(&old).is_some());
+    let mut old = cs.clone();
+    old.mut_ingest_files().blob_creates.push(blob.clone());
+    assert_eq!(meta.check_raft_ingest_overlap(&old), None);
+    old.mut_ingest_files().blob_creates[0].meta_offset += 1;
+    assert_eq!(
+        meta.check_raft_ingest_overlap(&old),
+        Some((blob.id, blob.id))
+    );
+    old.mut_ingest_files().blob_creates = vec![blob.clone(), blob.clone()].into();
+    assert!(meta.check_raft_ingest_overlap(&old).is_some());
+    old.mut_ingest_files().blob_creates.clear();
+    old.mut_ingest_files().table_creates[0].id = blob.id;
+    assert!(meta.check_raft_ingest_overlap(&old).is_some());
 
     meta.apply_change_set(&cs);
     let restored = crate::ShardMeta::new(1, &meta.to_change_set());
@@ -2697,18 +2701,8 @@ fn test_legacy_ingest_preserves_existing_blob_mapping() {
 #[case::missing(false)]
 fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
     let (engine, shard, schema) = setup_blob_ingest(2, with_blob);
-    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
-    ctx.prepare_type = PrepareType::ColumnarOnly;
-    let snap = engine
-        .fs
-        .get_runtime()
-        .block_on(SnapAccess::from_change_set(
-            "blob ingest",
-            &ctx,
-            shard.new_snap_access().display(),
-            true,
-        ))
-        .unwrap();
+    let saved = shard.new_snap_access().display();
+    let snap = restore_ingest_snapshot(&engine, saved, PrepareType::ColumnarOnly).unwrap();
     if !with_blob {
         let mut reader = snap
             .new_columnar_mvcc_reader(30, &schema.columns, None, 150, None)
@@ -2734,7 +2728,7 @@ fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
     check(&snap);
     engine.set_shard_active(shard.id, true);
     assert!(wait_columnar_compaction_idle(&engine, &shard));
-    assert!(!shard.get_data().has_pending_columnar_inputs());
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
     assert!(!shard.get_data().col_levels.levels[0].files.is_empty());
     check(&shard.new_snap_access());
     check(&snap);

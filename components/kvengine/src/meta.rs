@@ -288,7 +288,8 @@ impl ShardMeta {
             meta.add_file(col.get_id(), FileMeta::from_columnar_table(col));
         }
         if cs.has_parent() {
-            meta.parent = Some(Box::new(Self::new(engine_id, cs.get_parent())));
+            let parent_meta = Box::new(Self::new(engine_id, cs.get_parent()));
+            meta.parent = Some(parent_meta);
         }
         if snap.has_schema_meta() {
             meta.schema = SchemaFileMeta::from_snapshot(snap);
@@ -585,15 +586,15 @@ impl ShardMeta {
             return;
         }
         if cs.has_destroy_range() {
-            self.apply_destroy_range(cs, rules);
+            self.apply_destroy_range(cs);
             return;
         }
         if cs.has_truncate_ts() {
-            self.apply_truncate_ts(cs, rules);
+            self.apply_truncate_ts(cs);
             return;
         }
         if cs.has_trim_over_bound() {
-            self.apply_trim_over_bound(cs, rules);
+            self.apply_trim_over_bound(cs);
             return;
         }
         if cs.has_ingest_files() {
@@ -625,7 +626,7 @@ impl ShardMeta {
             return;
         }
         if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
-            self.clear_columnar(cs, rules);
+            self.clear_columnar(cs);
             return;
         }
         // NOTE: Used for shard meta persist by diff.
@@ -742,73 +743,69 @@ impl ShardMeta {
         ids.all(|id| seen.insert(id) && self.has_file_at_level(id, 2, FileType::Columnar))
     }
 
+    /// Reject stale or incomplete columnar results under incremental ingest
+    /// rules.
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
+        if self.columnar_inputs_missing(comp) {
+            return true;
+        }
+        let has_row_inputs = !comp.row_l0s.is_empty() || !comp.row_ssts.is_empty();
+        let changes_tables =
+            !comp.columnar_table_ids.is_empty() || !comp.columnar_table_ids_to_clear.is_empty();
+        // Only a merge of existing columnar files can omit the input schema.
+        // Such a merge could discard tombstones needed by pending SSTs.
+        if !comp.has_input_schema() {
+            return !matches!(comp.target_level, 1 | 2)
+                || comp.snap_version == 0
+                || has_row_inputs
+                || changes_tables
+                || !self.unconverted_ingest_files.is_empty();
+        }
+        let schema = comp.get_input_schema();
+        if schema.file_id != self.schema.file_id()
+            || (schema.file_id != 0 && schema.version != self.schema.file_ver())
+            || schema.restore_version != self.schema.restore_ver()
+            || comp.input_columnar_revision != self.columnar_revision
+        {
+            return true;
+        }
         let change = comp.get_columnar_change();
-        // New ingests and flushes do not advance the revision. A competing
-        // conversion, schema replacement, or a clear invalidates the result.
-        if comp.has_input_schema() {
-            let schema = comp.get_input_schema();
-            if schema.file_id != self.schema.file_id()
-                || (schema.file_id != 0 && schema.version != self.schema.file_ver())
-                || schema.restore_version != self.schema.restore_ver()
-                || comp.input_columnar_revision != self.columnar_revision
-            {
-                return true;
-            }
-            if comp.snap_version == 0 {
-                if comp.target_level != 2
-                    || !change.get_columnar_creates().is_empty()
-                    || change.get_columnar_deletes().len()
-                        != self.files.values().filter(|f| f.is_columnar_file()).count()
-                {
-                    return true;
-                }
-            } else if comp.target_level == 0 {
-                if self.columnar_table_ids.is_empty()
-                    || (comp.row_ssts.is_empty() && comp.row_l0s.is_empty())
-                    || !change.get_columnar_deletes().is_empty()
-                    || !comp.columnar_table_ids.is_empty()
-                    || !comp.columnar_table_ids_to_clear.is_empty()
-                    || !self.unconverted_ingest_files.starts_with(&comp.row_ssts)
-                    || comp.snap_version <= self.fts_l0_snap_version.into_inner()
-                    || comp.snap_version <= self.columnar_l2_snap_version.into_inner()
-                    || change
-                        .get_columnar_creates()
-                        .iter()
-                        .any(|c| c.level != 0 || c.snap_version != comp.snap_version)
-                {
-                    return true;
-                }
-            } else if comp.row_ssts.iter().any(|id| {
+        if comp.snap_version == 0 {
+            return comp.target_level != 2
+                || !change.get_columnar_creates().is_empty()
+                || change.get_columnar_deletes().len()
+                    != self.files.values().filter(|f| f.is_columnar_file()).count();
+        }
+        if comp.target_level == 0 {
+            return self.columnar_table_ids.is_empty()
+                || !has_row_inputs
+                || changes_tables
+                || !change.get_columnar_deletes().is_empty()
+                || !self.unconverted_ingest_files.starts_with(&comp.row_ssts)
+                || comp.snap_version <= self.fts_l0_snap_version.into_inner()
+                || comp.snap_version <= self.columnar_l2_snap_version.into_inner()
+                || change
+                    .get_columnar_creates()
+                    .iter()
+                    .any(|c| c.level != 0 || c.snap_version != comp.snap_version);
+        }
+        // Only a first build can enqueue late ingests by comparing its frozen
+        // inputs with the current row files.
+        (comp.columnar_table_ids.is_empty() && !self.unconverted_ingest_files.is_empty())
+            || comp.row_ssts.iter().any(|id| {
                 !self
                     .files
                     .get(id)
                     .is_some_and(|f| f.is_sst_file() && f.cf == WRITE_CF as i8 && f.level > 0)
-            }) || comp
+            })
+            || comp
                 .row_l0s
                 .iter()
                 .any(|&id| !self.has_file_at_level(id, 0, FileType::Sst))
-                || comp
-                    .columnar_table_ids
-                    .iter()
-                    .any(|id| self.columnar_table_ids.contains(id))
-            {
-                return true;
-            }
-        } else if !comp.row_ssts.is_empty() || !comp.columnar_table_ids.is_empty() {
-            // A legacy first build has no frozen set to distinguish late SSTs.
-            return true;
-        }
-        // An older columnar merge must not discard a tombstone while new
-        // ordinary SSTs are still missing from its input.
-        if !self.unconverted_ingest_files.is_empty()
-            && comp.target_level != 0
-            && comp.snap_version != 0
-            && comp.columnar_table_ids.is_empty()
-        {
-            return true;
-        }
-        self.columnar_inputs_missing(comp)
+            || comp
+                .columnar_table_ids
+                .iter()
+                .any(|id| self.columnar_table_ids.contains(id))
     }
 
     fn columnar_inputs_missing(&self, comp: &pb::ColumnarCompaction) -> bool {
@@ -1046,34 +1043,22 @@ impl ShardMeta {
             && ingest_files.get_blob_creates().is_empty()
     }
 
-    /// Historical proposals checked existing files only, before batch
-    /// validation was added.
+    /// Check the incoming batch and its overlap with existing files. Historical
+    /// proposals only checked the latter.
     pub fn check_raft_ingest_overlap(&self, cs: &pb::ChangeSet) -> Option<(u64, u64)> {
-        let ingest = cs.get_ingest_files();
-        match ColumnarRules::from_change_set(cs) {
-            ColumnarRules::Legacy => self.check_existing_ingest_overlap(ingest),
-            ColumnarRules::Incremental => self.check_overlap_for_ingest(ingest),
+        let ingest_files = cs.get_ingest_files();
+        if ColumnarRules::from_change_set(cs) == ColumnarRules::Legacy {
+            return self.check_overlap_for_ingest(ingest_files);
         }
-    }
-
-    /// Returns an existing and incoming file ID when an ingest would create
-    /// overlapping WRITE_CF files at the same L1+ level.
-    pub fn check_overlap_for_ingest(
-        &self,
-        ingest_files: &pb::IngestFiles,
-    ) -> Option<(
-        u64, // existed file id
-        u64, // ingest file id
-    )> {
         let ingest_tables = ingest_files.get_table_creates();
-        let legacy = is_legacy_ingest(ingest_files).is_some();
+        let from_br = is_legacy_ingest(ingest_files).is_some();
         let mut ids = HashSet::new();
         for id in ingest_tables
             .iter()
             .map(|t| t.id)
             .chain(ingest_files.get_l0_creates().iter().map(|t| t.id))
         {
-            if !ids.insert(id) || (legacy && self.files.contains_key(&id)) {
+            if !ids.insert(id) || (from_br && self.files.contains_key(&id)) {
                 return Some((id, id));
             }
         }
@@ -1084,7 +1069,7 @@ impl ShardMeta {
             }
             // Older BR log entries included the destination's existing blobs.
             // Accept only an exact reference to the same physical file.
-            if legacy
+            if from_br
                 && self.files.get(&id).is_some_and(|file| {
                     file.file_type != FileType::Blob || file.to_blob_create(id) != *blob
                 })
@@ -1100,18 +1085,24 @@ impl ShardMeta {
             }
         }
         for ingest_file in ingest_tables {
-            if ingest_file.cf != WRITE_CF as i32
-                || !(1..=WRITE_CF_BOTTOM_LEVEL).contains(&ingest_file.level)
-                || ingest_file.smallest > ingest_file.biggest
-            {
+            if !is_ingest_sst(ingest_file) || ingest_file.smallest > ingest_file.biggest {
                 return Some((ingest_file.id, ingest_file.id));
             }
         }
-        self.check_existing_ingest_overlap(ingest_files)
+        self.check_overlap_for_ingest(ingest_files)
     }
 
-    fn check_existing_ingest_overlap(&self, ingest_files: &pb::IngestFiles) -> Option<(u64, u64)> {
-        for ingest_file in ingest_files.get_table_creates() {
+    /// Returns an existing and incoming file ID when an ingest would create
+    /// overlapping WRITE_CF files at the same L1+ level.
+    pub fn check_overlap_for_ingest(
+        &self,
+        ingest_files: &pb::IngestFiles,
+    ) -> Option<(
+        u64, // existed file id
+        u64, // ingest file id
+    )> {
+        let ingest_tables = ingest_files.get_table_creates();
+        for ingest_file in ingest_tables {
             for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
                 file.get_cf() == WRITE_CF as i32
                     && file.get_level() == ingest_file.get_level()
@@ -1305,7 +1296,7 @@ impl ShardMeta {
             && tc.get_columnar_creates().is_empty()
     }
 
-    fn apply_table_change(&mut self, tc: &pb::TableChange, rules: ColumnarRules) {
+    fn apply_table_change(&mut self, cs: &pb::ChangeSet, tc: &pb::TableChange) {
         for deleted in tc.get_table_deletes() {
             self.delete_file(deleted.get_id(), deleted.get_level(), FileType::Sst);
         }
@@ -1318,8 +1309,8 @@ impl ShardMeta {
         for created in tc.get_columnar_creates() {
             self.add_file(created.get_id(), FileMeta::from_columnar_table(created));
         }
-        rules.apply_table_change(
-            self.seq,
+        ColumnarRules::from_change_set(cs).apply_table_change(
+            cs.sequence,
             tc,
             &mut self.columnar_revision,
             &mut self.unconverted_ingest_files,
@@ -1394,9 +1385,9 @@ impl ShardMeta {
         true
     }
 
-    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet, rules: ColumnarRules) {
+    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_destroy_range());
-        self.apply_table_change(cs.get_destroy_range(), rules);
+        self.apply_table_change(cs, cs.get_destroy_range());
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
@@ -1415,19 +1406,19 @@ impl ShardMeta {
         }
     }
 
-    fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet, rules: ColumnarRules) {
+    fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
         debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
-        self.apply_table_change(cs.get_truncate_ts(), rules);
+        self.apply_table_change(cs, cs.get_truncate_ts());
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
     }
 
-    fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet, rules: ColumnarRules) {
+    fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet) {
         debug!("apply changeset.trim_over_bound in meta {:?}", self.id);
         assert!(cs.has_trim_over_bound());
-        self.apply_table_change(cs.get_trim_over_bound(), rules);
+        self.apply_table_change(cs, cs.get_trim_over_bound());
         if cs.has_fts_update() {
             self.apply_fts_update(cs.get_fts_update());
         }
@@ -1509,7 +1500,9 @@ impl ShardMeta {
         let mut parent = old.clone();
         // Parent replay only needs lock data. Children inherit pending
         // WRITE_CF SSTs from the original shard within their own bounds.
-        parent.files.retain(|_, fm| fm.is_split_parent_file());
+        parent
+            .files
+            .retain(|_, fm| fm.is_sst_file() && fm.has_locks());
         parent.discard_columnar_state();
         parent.blob_id_map.clear();
 
@@ -1906,7 +1899,7 @@ impl ShardMeta {
         }
     }
 
-    fn clear_columnar(&mut self, cs: &pb::ChangeSet, rules: ColumnarRules) {
+    pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
             cs.get_clear_columnar_with_restore_version()
                 .get_restore_version()
@@ -1919,7 +1912,8 @@ impl ShardMeta {
             restore_version
         );
         self.schema.clear(restore_version);
-        self.columnar_revision = rules.revision_after_clear(self.columnar_revision, cs.sequence);
+        self.columnar_revision = ColumnarRules::from_change_set(cs)
+            .revision_after_clear(self.columnar_revision, cs.sequence);
         self.columnar_table_ids.clear();
         self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
@@ -2570,6 +2564,10 @@ impl ShardMeta {
     }
 }
 
+fn is_ingest_sst(file: &pb::TableCreate) -> bool {
+    file.cf == WRITE_CF as i32 && (1..=WRITE_CF_BOTTOM_LEVEL).contains(&file.level)
+}
+
 /// Validate references before accepting a partial or restored snapshot.
 pub fn validate_pending_ingests(snap: &pb::Snapshot) -> Result<()> {
     if snap.unconverted_ingest_files.is_empty() {
@@ -2588,10 +2586,7 @@ pub fn validate_pending_ingests(snap: &pb::Snapshot) -> Result<()> {
     }
     for file in snap.get_table_creates() {
         if let Some(found) = pending.get_mut(&file.id) {
-            if *found
-                || file.cf != WRITE_CF as i32
-                || !(1..=WRITE_CF_BOTTOM_LEVEL).contains(&file.level)
-            {
+            if *found || !is_ingest_sst(file) {
                 return Err(box_err!("invalid pending ingest SST {}", file.id));
             }
             *found = true;
@@ -2657,11 +2652,7 @@ impl ColumnarRules {
             ingest
                 .get_table_creates()
                 .iter()
-                .filter(|t| {
-                    t.cf == WRITE_CF as i32
-                        && t.level > 0
-                        && overlaps_records(t.data_bound(), shard, tables)
-                })
+                .filter(|t| is_ingest_sst(t) && overlaps_records(t.data_bound(), shard, tables))
                 .map(|t| t.id),
         );
         pending_l0s.extend(ingest.get_l0_creates().iter().map(|t| resolve_l0(t.id)));
@@ -2686,7 +2677,7 @@ impl ColumnarRules {
             pending.retain(|id| !comp.row_ssts.contains(id));
             return;
         }
-        if !comp.has_input_schema() || comp.columnar_table_ids.is_empty() {
+        if comp.columnar_table_ids.is_empty() {
             return;
         }
         let known: HashSet<_> = comp
@@ -2741,7 +2732,7 @@ impl ColumnarRules {
     /// A validated clear retains the schema to identify ranges awaiting
     /// rebuild.
     pub(crate) fn compaction_clears_schema(self, comp: &pb::ColumnarCompaction) -> bool {
-        comp.snap_version == 0 && (self == Self::Legacy || !comp.has_input_schema())
+        self == Self::Legacy && comp.snap_version == 0
     }
 
     pub(crate) fn revision_after_clear(self, previous: u64, sequence: u64) -> u64 {
@@ -2811,10 +2802,6 @@ impl FileMeta {
 
     pub fn has_locks(&self) -> bool {
         self.level == 0 || self.cf == LOCK_CF as i8
-    }
-
-    fn is_split_parent_file(&self) -> bool {
-        self.is_sst_file() && self.has_locks()
     }
 
     pub fn is_schema_file(&self) -> bool {
@@ -4063,11 +4050,11 @@ mod tests {
         let mut meta = new_shard_meta_for_range(1, 70, 0, 100, 20);
         let mut cs = new_change_set(meta.id, meta.ver);
         cs.sequence = 2;
-        let ingest = cs.mut_ingest_files();
-        ingest.table_creates = vec![ingest_table(10, 10, 50), ingest_table(11, 50, 99)].into();
-        assert_eq!(meta.check_overlap_for_ingest(ingest), Some((10, 11)));
-        ingest.table_creates[1].smallest = ingest_key(51);
-        assert_eq!(meta.check_overlap_for_ingest(ingest), None);
+        cs.mut_ingest_files().table_creates =
+            vec![ingest_table(10, 10, 50), ingest_table(11, 50, 99)].into();
+        assert_eq!(meta.check_raft_ingest_overlap(&cs), Some((10, 11)));
+        cs.mut_ingest_files().table_creates[1].smallest = ingest_key(51);
+        assert_eq!(meta.check_raft_ingest_overlap(&cs), None);
         meta.apply_change_set(&cs);
         cs.sequence += 1;
         assert!(meta.is_duplicated_change_set(&mut cs));

@@ -98,9 +98,9 @@ message ColumnarCompaction {
   uint64 converted_kv_bytes = 8;
   // L1+ inputs in pending queue order for L0, or the frozen set for a first build.
   repeated uint64 row_ssts = 9;
-  reserved 10;
-  SchemaMeta input_schema = 11;
-  uint64 input_columnar_revision = 12;
+  // Row conversions, table changes and full clears carry both input fences.
+  SchemaMeta input_schema = 10;
+  uint64 input_columnar_revision = 11;
 }
 
 message UpdateVectorIndex {

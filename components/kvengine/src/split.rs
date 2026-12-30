@@ -31,7 +31,7 @@ use crate::{
     },
     table_id::{
         get_table_id_from_data_bound, has_consistent_tracked_fts_indexes,
-        keys_belong_to_same_table, merge_columnar_table_ids,
+        keys_belong_to_same_table, merge_columnar_table_ids, overlaps_records,
     },
     *,
 };
@@ -149,6 +149,12 @@ impl Engine {
             .iter()
             .map(|l0| l0.id())
             .collect();
+        // Resolve files once and preserve the parent's FIFO order in each child.
+        let pending_ids = &old_data.col_levels.unconverted_ingest_files;
+        let pending_bounds: HashMap<_, _> = old_data
+            .loaded_ingest_tables(pending_ids)
+            .map(|(_, table)| (table.id(), table.data_bound()))
+            .collect();
         for new_shard in &new_shards {
             if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
@@ -205,19 +211,16 @@ impl Engine {
             let schema_file = old_data.schema_file.clone();
             let mut new_col_levels = ColumnarLevels::new();
             new_col_levels.unconverted_l0s = new_unconverted_l0s;
-            for &id in &old_data.col_levels.unconverted_ingest_files {
-                if new_cfs[WRITE_CF].levels.iter().any(|level| {
-                    level.get_table_by_id(id).is_some_and(|t| {
-                        crate::table_id::overlaps_records(
-                            t.data_bound(),
-                            new_shard.data_bound(),
-                            &columnar_table_ids,
-                        )
+            let shard_bound = new_shard.data_bound();
+            new_col_levels.unconverted_ingest_files = pending_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    pending_bounds.get(id).is_some_and(|&bound| {
+                        overlaps_records(bound, shard_bound, &columnar_table_ids)
                     })
-                }) {
-                    new_col_levels.unconverted_ingest_files.push(id);
-                }
-            }
+                })
+                .collect();
             for col_level in &old_data.col_levels.levels {
                 let new_col_level = &mut new_col_levels.levels[col_level.level];
                 for col_file in &col_level.files {
@@ -247,7 +250,6 @@ impl Engine {
                     vec_index.snap_version,
                 );
             }
-            let shard_bound = new_shard.data_bound();
             let columnar_l0_file_ids: Vec<u64> = new_col_levels.levels[0]
                 .files
                 .iter()
@@ -456,16 +458,11 @@ impl Engine {
             ));
         }
 
-        if old_data.has_pending_columnar_inputs() {
+        if old_data.col_levels.has_pending_inputs() {
             warn!(
-                "{} prepare_merge denied, unconverted l0s : {:?}",
+                "{} prepare_merge denied, {} pending columnar inputs",
                 old_shard.tag(),
-                old_data
-                    .col_levels
-                    .unconverted_l0s
-                    .iter()
-                    .map(|l0| l0.id())
-                    .collect::<Vec<_>>()
+                old_data.col_levels.pending_input_count()
             );
             return Err(Error::Other(
                 MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG.into(),

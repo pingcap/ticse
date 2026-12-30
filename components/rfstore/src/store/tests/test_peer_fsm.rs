@@ -5985,7 +5985,7 @@ fn test_columnar_l2_gc_and_empty_manual_peer_ordering() {
 
     // Pending manual request without apply-side refresh must not call
     // `refresh_shard_states` inline on leader maintenance ticks.
-    env.apply_col_files(0, 30, &[(2010, 0, 30, 1, false)], vec![]);
+    env.apply_col_files(1, 30, &[(2010, 1, 30, 1, false)], vec![]);
     assert!(!env.shard.has_compaction_priority());
     env.set_mm(MMC_COL);
     let before = env.last_idx();

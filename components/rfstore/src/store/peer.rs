@@ -4256,7 +4256,17 @@ impl Peer {
         let is_encryption_meta_change = engine_meta_cs.as_ref().is_some_and(|cs| {
             !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
         });
-        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(tracks_columnar_meta);
+        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(|cs| {
+            cs.has_update_schema_meta()
+                || cs.get_clear_columnar()
+                || cs.has_clear_columnar_with_restore_version()
+                || cs.has_columnar_compaction()
+                || cs.has_ingest_files()
+                || cs.has_destroy_range()
+                || cs.has_truncate_ts()
+                || cs.has_trim_over_bound()
+                || cs.has_restore_shard()
+        });
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -6385,18 +6395,6 @@ fn ordinary_maintenance_envelope(req: &RaftCmdRequest, region: &Region) -> bool 
         && unknown_fields.iter().next().is_none()
         && custom.get_unknown_fields().iter().next().is_none()
         && matches!(custom.get_data(), [ty, 0, ..] if *ty == CustomRaftLogType::EngineMeta as u8)
-}
-
-fn tracks_columnar_meta(cs: &kvenginepb::ChangeSet) -> bool {
-    cs.has_update_schema_meta()
-        || cs.get_clear_columnar()
-        || cs.has_clear_columnar_with_restore_version()
-        || cs.has_columnar_compaction()
-        || cs.has_ingest_files()
-        || cs.has_destroy_range()
-        || cs.has_truncate_ts()
-        || cs.has_trim_over_bound()
-        || cs.has_restore_shard()
 }
 
 fn ordinary_maintenance_change_set(cs: &mut kvenginepb::ChangeSet, meta: &ShardMeta) -> bool {
