@@ -293,9 +293,7 @@ fn test_kvengine_online_config_via_http() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);
     let node_id = node_ids[0];
-    let cluster = ServerCluster::new(node_ids, |_, cfg| {
-        cfg.storage.io_rate_limit.compaction_priority = IoPriority::Low;
-    });
+    let cluster = ServerCluster::new(node_ids, |_, _| {});
     let status_addr = cluster.status_addr(node_id);
 
     // Verify initial defaults.
@@ -305,13 +303,13 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.3);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "64MiB");
 
-    // The engine's limiter starts with the configured I/O priority, keeps the
-    // others high, and follows an online update.
+    // The engine's limiter starts with the default I/O priorities and follows an
+    // online update.
     let kvengine = cluster.get_kvengine(node_id);
     let io_priority = |io_type| kvengine.io_rate_limiter().io_priority(io_type);
     assert_eq!(io_priority(IoType::Compaction), IoPriority::Low);
     for io_type in [IoType::LevelZeroCompaction, IoType::Import, IoType::Export] {
-        assert_eq!(io_priority(io_type), IoPriority::High);
+        assert_eq!(io_priority(io_type), IoPriority::Medium);
     }
     update_config(
         status_addr.clone(),
@@ -319,12 +317,6 @@ fn test_kvengine_online_config_via_http() {
         "medium",
     );
     assert_eq!(io_priority(IoType::Compaction), IoPriority::Medium);
-    // A server that does not set the priority keeps running with high.
-    let default_priority = TikvConfig::default()
-        .storage
-        .io_rate_limit
-        .compaction_priority;
-    assert_eq!(default_priority, IoPriority::High);
 
     // Apply a percentage through the real storage config manager and verify
     // that the running KVEngine cache shrinks, not only the persisted config.

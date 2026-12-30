@@ -4772,7 +4772,7 @@ mod tests {
         incoming.coprocessor.region_split_keys = Some(10000);
         incoming.gc.max_write_bytes_per_sec = ReadableSize::mb(100);
         incoming.rocksdb.defaultcf.block_cache_size = ReadableSize::mb(500);
-        incoming.storage.io_rate_limit.import_priority = file_system::IoPriority::Low;
+        incoming.storage.io_rate_limit.import_priority = file_system::IoPriority::High;
         let diff = old.diff(&incoming);
         let mut change = HashMap::new();
         change.insert(
@@ -4786,7 +4786,7 @@ mod tests {
         );
         change.insert(
             "storage.io-rate-limit.import-priority".to_owned(),
-            "low".to_owned(),
+            "high".to_owned(),
         );
         let res = to_config_change(change).unwrap();
         assert_eq!(diff, res);

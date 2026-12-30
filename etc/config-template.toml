@@ -531,7 +531,8 @@
 ## Set the limit to the disk's optimal I/O bandwidth, e.g. the maximum bandwidth
 ## specified by the cloud disk vendor.
 ##
-## All I/O types default to high priority. The KV engine counts the local writes it makes
+## I/O priorities default to low for compaction, medium for level-zero compaction, import
+## and export, and high for all other types. The KV engine counts the local writes it makes
 ## during file preparation, including for flush, import and replication, as compaction
 ## I/O, so only `compaction-priority` has an effect. Transaction chunk files, IA cache
 ## segments, metadata packs and Raft logs are not covered.
