@@ -143,7 +143,6 @@ impl PreprocessRef<'_> {
     }
 }
 
-/// Combines published coverage with the Region identity frozen for export.
 pub(crate) fn into_region_meta(state: RaftLogBackupRegionState, region: Region) -> RegionMeta {
     RegionMeta {
         region_id: region.id,
