@@ -48,7 +48,7 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
-    deadline::{Deadline, timeout_at},
+    deadline::{Deadline, is_deadline_exceeded_busy_error, timeout_at},
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
@@ -135,6 +135,29 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
         Error::RemoteNetwork(_) => "remote_network",
         _ => "unknown",
     }
+}
+
+/// Record one outcome even if the endpoint drops the dispatcher at expiry.
+async fn track_fast_retry<T>(
+    request: impl std::future::Future<Output = Result<T>>,
+    retries: &prometheus::IntCounterVec,
+) -> Result<T> {
+    struct Outcome<'a>(&'a prometheus::IntCounterVec, &'static str);
+    impl Drop for Outcome<'_> {
+        fn drop(&mut self) {
+            self.0.with_label_values(&[self.1]).inc();
+        }
+    }
+
+    retries.with_label_values(&["attempt"]).inc();
+    let mut outcome = Outcome(retries, "cancelled");
+    let result = request.await;
+    outcome.1 = match &result {
+        Ok(_) => "response",
+        Err(Error::RemotePermitExhausted) => "busy",
+        Err(_) => "error",
+    };
+    result
 }
 
 #[derive(Default)]
@@ -315,12 +338,17 @@ pub async fn remote_handle_request(
     )
     .await?
     .body;
-    let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
+    decode_remote_response_with_tag(&resp_body, tag)
+}
+
+fn decode_remote_response_with_tag(resp_body: &[u8], tag: &str) -> Result<Response> {
+    let resp = decode_remote_response(resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
-        !resp.has_region_error() && !resp.has_locked(),
+        // The worker reports deadline expiry as a retryable region error.
+        (!resp.has_region_error() || is_deadline_exceeded_busy_error(resp.get_region_error()))
+            && !resp.has_locked(),
         "unexpected error in remote cop resp: {:?}",
         resp
     );
@@ -1437,16 +1465,7 @@ impl RemoteDagDispatcher {
                 deadline_ms,
             );
             let result = if fast_attempt {
-                let retries = &super::metrics::COPR_FAST_RETRY;
-                retries.with_label_values(&["attempt"]).inc();
-                let result = request.await;
-                let outcome = match &result {
-                    Ok(_) => "response",
-                    Err(Error::RemotePermitExhausted) => "busy",
-                    Err(_) => "error",
-                };
-                retries.with_label_values(&[outcome]).inc();
-                result
+                track_fast_retry(request, &super::metrics::COPR_FAST_RETRY).await
             } else {
                 request.await
             };
@@ -2670,6 +2689,44 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_checksum_forwards_worker_deadline() {
+        let response = crate::coprocessor::make_error_response(Error::DeadlineExceeded);
+        let body = response.write_to_bytes().unwrap();
+        let decoded = decode_remote_response_with_tag(&body, "checksum").unwrap();
+        assert!(is_deadline_exceeded_busy_error(decoded.get_region_error()));
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn test_fast_retry_records_one_outcome_even_on_drop() {
+        use futures::{FutureExt, executor::block_on, future};
+
+        let counters = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("retry", "retry events"),
+            &["event"],
+        )
+        .unwrap();
+        let count = |event| counters.with_label_values(&[event]).get();
+        assert!(
+            track_fast_retry(future::pending::<Result<()>>(), &counters)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(count("cancelled"), 1);
+        for result in [
+            Ok(()),
+            Err(Error::RemotePermitExhausted),
+            Err(Error::DeadlineExceeded),
+        ] {
+            let _ = block_on(track_fast_retry(future::ready(result), &counters));
+        }
+        assert_eq!(count("attempt"), 4);
+        for event in ["cancelled", "busy", "response", "error"] {
+            assert_eq!(count(event), 1);
+        }
+    }
+
+    #[test]
     fn test_only_marked_permit_rejections_consume_fast_retries() {
         let mut state = RemoteDispatchRetryState::default();
         let mut headers = HeaderMap::new();
@@ -3422,7 +3479,7 @@ mod tests {
             let req = ReqContext::new(
                 Default::default(),
                 ranges.clone(),
-                Duration::from_secs(1),
+                Deadline::from_now(Duration::from_secs(1)),
                 None,
                 None,
                 TimeStamp::max(),
@@ -3461,7 +3518,7 @@ mod tests {
         let req = ReqContext::new(
             Default::default(),
             vec![range; 2],
-            Duration::from_secs(1),
+            Deadline::from_now(Duration::from_secs(1)),
             None,
             None,
             TimeStamp::max(),
@@ -3521,7 +3578,7 @@ mod tests {
         let req_ctx = ReqContext::new(
             Default::default(),
             Vec::new(),
-            Duration::from_secs(100),
+            Deadline::from_now(Duration::from_secs(100)),
             None,
             None,
             TimeStamp::max(),

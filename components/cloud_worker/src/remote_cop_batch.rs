@@ -550,19 +550,19 @@ async fn execute_remote_coprocessor_batch_item(
     // stage the unary route reports as `snapshot_timeout`. Like a handler that
     // runs out of time, this is the item's own outcome: rejecting the batch
     // here would discard the items that already finished.
-    let Ok(remaining) = deadline.check() else {
+    if deadline.check().is_err() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
             .snapshot_timeout
             .inc();
         return Ok(Err(tikv::coprocessor::Error::DeadlineExceeded));
-    };
+    }
     let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
     fail::fail_point!("worker_cop_batch_before_execute");
     let output = parse_request_and_handle_remote_cop_for_batch(
         request,
         None,
-        remaining,
+        deadline,
         ctx.config.cop_max_resp_size.0,
         snap,
     )

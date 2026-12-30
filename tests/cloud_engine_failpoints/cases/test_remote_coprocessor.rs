@@ -326,6 +326,15 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
             assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
         }
     }
+    // Expiry during pool submission takes precedence over a capacity retry.
+    {
+        let _guard = FailpointGuard::new().cfg("worker_cop_pool_full", "sleep(150)");
+        let before = remote_cop_failures("queue_full");
+        let (parts, _) = runtime.block_on(send(100));
+        assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
+        assert_eq!(remote_cop_failures("queue_full"), before);
+    }
     // A full keyspace returns retryable HTTP 503 without entering execution.
     let (parts, body) = runtime.block_on(send(30_000));
     assert_eq!(
@@ -770,9 +779,28 @@ impl WorkerHttpFixture {
         body: hyper::Body,
         accept_pb: bool,
     ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
+        self.send_body_with_deadline(body, accept_pb, None)
+    }
+
+    fn send_body_with_deadline(
+        &self,
+        body: hyper::Body,
+        accept_pb: bool,
+        budget: Option<Duration>,
+    ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
         let url = format!("http://{}/coprocessor", self.worker_config().addr);
         self.runtime.spawn(async move {
             let mut request = http::Request::post(url);
+            if let Some(budget) = budget {
+                let expires = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    + budget;
+                request = request.header(
+                    tikv::coprocessor::remote_dispatcher::COP_DEADLINE_HEADER,
+                    expires.as_millis() as u64,
+                );
+            }
             if accept_pb {
                 request =
                     request.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
@@ -2042,16 +2070,57 @@ fn test_http_worker_permits_cover_response_encoding() {
 }
 
 #[test]
-fn test_http_worker_deadline_at_preparation_boundaries_preserves_off_responses() {
-    use std::sync::mpsc;
-
+fn test_http_worker_expired_permit_skips_snapshot() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
         fixture.requests[0]
             .0
             .mut_context()
-            .set_max_execution_duration_ms(500);
-        for phase in ["worker_cop_before_snapshot", "worker_cop_before_process"] {
+            .set_max_execution_duration_ms(100);
+        let guard = FailpointGuard::new()
+            .cfg("worker_cop_after_permit", "sleep(150)")
+            .cfg("worker_cop_before_snapshot", "panic");
+        let failures = remote_cop_failures("process_timeout");
+        let (status, body) = fixture
+            .runtime
+            .block_on(fixture.send_with_accept(1, true))
+            .unwrap();
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        let mut response = kvproto::coprocessor::Response::default();
+        response.merge_from_bytes(&body).unwrap();
+        assert!(response.get_region_error().has_server_is_busy());
+        assert_eq!(remote_cop_failures("process_timeout"), failures + 1.0);
+        drop(guard);
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(30_000);
+        fixture.finish(fixture.send(1));
+    }
+}
+
+#[test]
+fn test_http_worker_deadline_at_preparation_boundaries() {
+    use std::sync::mpsc;
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        // A retry carries the original 30 s context with only 500 ms left.
+        for (phase, tp) in [
+            ("worker_cop_before_snapshot", REQ_TYPE_DAG),
+            ("worker_cop_before_process", REQ_TYPE_DAG),
+            (
+                "worker_cop_before_process",
+                tikv::coprocessor::REQ_TYPE_CHECKSUM,
+            ),
+            (
+                "worker_cop_before_process",
+                tikv::coprocessor::REQ_TYPE_ANALYZE,
+            ),
+            ("worker_cop_before_execute", REQ_TYPE_DAG),
+        ] {
+            // The worker checks expiry before decoding the nested payload.
+            fixture.requests[0].0.set_tp(tp);
             for accept_pb in [false, true] {
                 let gate = OperationGate::new();
                 let paused = gate.0.clone();
@@ -2069,7 +2138,11 @@ fn test_http_worker_deadline_at_preparation_boundaries_preserves_off_responses()
                     "process_timeout"
                 };
                 let timeouts = remote_cop_failures(reason);
-                let request = fixture.send_with_accept(1, accept_pb);
+                let request = fixture.send_body_with_deadline(
+                    fixture.body(1).into(),
+                    accept_pb,
+                    Some(Duration::from_millis(500)),
+                );
                 entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 sleep(Duration::from_millis(600));
                 gate.release();
@@ -2079,7 +2152,7 @@ fn test_http_worker_deadline_at_preparation_boundaries_preserves_off_responses()
                         .unwrap()
                         .unwrap()
                 });
-                if fairness {
+                if fairness || phase != "worker_cop_before_snapshot" {
                     assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
                     if accept_pb {
                         let mut response = kvproto::coprocessor::Response::default();
@@ -2094,12 +2167,7 @@ fn test_http_worker_deadline_at_preparation_boundaries_preserves_off_responses()
                     }
                 } else {
                     assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-                    let expected = if phase == "worker_cop_before_snapshot" {
-                        "construct snapshot timeout"
-                    } else {
-                        "before process timeout"
-                    };
-                    assert_eq!(body.as_ref(), expected.as_bytes());
+                    assert_eq!(body.as_ref(), b"construct snapshot timeout");
                 }
                 assert_eq!(remote_cop_failures(reason), timeouts + 1.0);
                 assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);

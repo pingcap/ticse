@@ -3412,46 +3412,47 @@ impl<'a> DagTest<'a> {
                 req.start_ts,
             )));
             set_tls_tracker_token(tracker);
-            let res =
-                TrackedFuture::new(async move {
-                    let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
+            let res = TrackedFuture::new(async move {
+                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
+                    &tag,
+                    &self.snap_ctx,
+                    &snapshot.memtable_rows,
+                    &snapshot.cs,
+                    self.mem_limiter.clone(),
+                )
+                .await
+                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
+
+                let mut prefetched_segments = Vec::new();
+                if self.snap_ctx.ia_ctx.is_enabled() {
+                    prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
                         &tag,
                         &self.snap_ctx,
-                        &snapshot.memtable_rows,
-                        &snapshot.cs,
-                        self.mem_limiter.clone(),
+                        &snap_access,
+                        req.get_ranges(),
+                        Deadline::from_now(Duration::from_secs(60)),
                     )
                     .await
-                    .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
+                    .unwrap()
+                    .1;
+                }
 
-                    let mut prefetched_segments = Vec::new();
-                    if self.snap_ctx.ia_ctx.is_enabled() {
-                        prefetched_segments = tikv::coprocessor::prefetch_ia_remote_segments(
-                            &tag,
-                            &self.snap_ctx,
-                            &snap_access,
-                            req.get_ranges(),
-                            Deadline::from_now(Duration::from_secs(60)),
-                        )
-                        .await
-                        .unwrap()
-                        .1;
-                    }
+                assert!(snap_access.value_cache().is_none());
+                let snap = RegionSnapshot::from_snapshot(snap_access, None);
 
-                    assert!(snap_access.value_cache().is_none());
-                    let snap = RegionSnapshot::from_snapshot(snap_access, None);
-
-                    let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
-                        RegionSnapshot,
-                    >(
-                        req, None, self.max_handle_duration, u64::MAX, snap
-                    )
-                    .await;
-                    drop(prefetched_segments);
-                    drop(mem_limiter_guard);
-                    res.map(|mut result| result.response.consume())
-                })
+                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                    req,
+                    None,
+                    Deadline::from_now(self.max_handle_duration),
+                    u64::MAX,
+                    snap,
+                )
                 .await;
+                drop(prefetched_segments);
+                drop(mem_limiter_guard);
+                res.map(|mut result| result.response.consume())
+            })
+            .await;
             GLOBAL_TRACKERS.remove(tracker);
             res
         });

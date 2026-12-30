@@ -472,8 +472,9 @@ Only DAG permit exhaustion and fair-pool saturation before execution return
 HTTP 503 with `x-tikv-coprocessor-busy: permits`. Keep drain, memory pressure
 and execution failures unmarked. After admission, ON deadline failures use
 `process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
-OFF retains its existing stage-specific timeout responses and starts tracker
-accounting after snapshot construction. ON includes caller-polled snapshot work
+OFF uses the same response for all unary requests that expire immediately before execution. It
+keeps stage-specific snapshot and prefetch errors and starts tracking after
+snapshot construction. ON includes caller-polled snapshot work
 in request accounting.
 
 Normal worker shutdown drains common execution ownership before dropping the

@@ -1019,6 +1019,7 @@ impl<E: Engine> Endpoint<E> {
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);
 
+        let deadline = request_deadline(&context, self.max_handle_duration);
         let req_ctx: ReqContext;
         let req_tag: ReqTag;
         let builder: RequestExecutionBuilder<E::Snap>;
@@ -1069,7 +1070,7 @@ impl<E: Engine> Endpoint<E> {
                 let mut dag_ctx = ReqContextInner::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
@@ -1217,7 +1218,7 @@ impl<E: Engine> Endpoint<E> {
                     ReqContextInner::new(
                         context,
                         ranges,
-                        self.max_handle_duration,
+                        deadline,
                         peer,
                         Some(db9.get_scan().get_desc()),
                         start_ts.into(),
@@ -1284,7 +1285,7 @@ impl<E: Engine> Endpoint<E> {
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     None,
                     start_ts.into(),
@@ -1342,7 +1343,7 @@ impl<E: Engine> Endpoint<E> {
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     None,
                     start_ts.into(),
@@ -1748,10 +1749,11 @@ impl<E: Engine> Endpoint<E> {
             );
             ranges.push(kv_range)
         }
+        let deadline = request_deadline(req.get_context(), self.max_handle_duration);
         let req_ctx = ReqContext::new(
             req.take_context(),
             key_ranges,
-            self.max_handle_duration,
+            deadline,
             None,
             None,
             req.start_ts.into(),
@@ -1955,7 +1957,7 @@ pub struct RemoteCopBatchOutput {
 pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopResult> {
@@ -1964,14 +1966,9 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     dispatch_api_version!(
         api_version,
         {
-            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                snap,
-            )?;
-            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, false)
+            let (mut handler, request_kind) =
+                build_remote_cop_handler::<S, API>(req, peer, deadline, max_resp_size, snap)?;
+            handle_remote_cop_handler(handler.as_mut(), request_kind, deadline, false)
                 .await
                 .map(|output| RemoteCopResult {
                     response: output.output.response,
@@ -1995,7 +1992,7 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopBatchOutput> {
@@ -2005,15 +2002,9 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
     dispatch_api_version!(
         api_version,
         {
-            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                snap,
-            )?;
-            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, true)
-                .await
+            let (mut handler, request_kind) =
+                build_remote_cop_handler::<S, API>(req, peer, deadline, max_resp_size, snap)?;
+            handle_remote_cop_handler(handler.as_mut(), request_kind, deadline, true).await
         },
         Err(box_err!(
             "API V3 is not supported on the cloud-engine branch"
@@ -2024,7 +2015,7 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
 fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<(Box<dyn RequestHandler>, RemoteCopRequestKind)> {
@@ -2064,7 +2055,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                 let mut inner = ReqContextInner::new(
                     context,
                     ranges,
-                    max_handle_duration,
+                    deadline,
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
@@ -2149,7 +2140,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             let mut req_ctx_inner = ReqContextInner::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 Some(db9.get_scan().get_desc()),
                 start_ts.into(),
@@ -2200,7 +2191,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             req_ctx = ReqContext::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 None,
                 start_ts.into(),
@@ -2242,7 +2233,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             req_ctx = ReqContext::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 None,
                 start_ts.into(),
@@ -2298,10 +2289,9 @@ pub async fn finalize_remote_cop_batch(
 async fn handle_remote_cop_handler(
     handler: &mut dyn RequestHandler,
     request_kind: RemoteCopRequestKind,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     for_batch: bool,
 ) -> Result<RemoteCopBatchOutput> {
-    let deadline = Deadline::from_now(max_handle_duration);
     let mut output = kvengine::ia::abort_on_memory_limit(async {
         check_deadline(
             async {
@@ -3029,7 +3019,7 @@ mod tests {
         ReqContext::new(
             context,
             Vec::new(),
-            deadline,
+            Deadline::from_now(deadline),
             None,
             None,
             txn_types::TimeStamp::max(),
@@ -3540,7 +3530,7 @@ mod tests {
         let outdated_req_ctx = ReqContext::new(
             Default::default(),
             Vec::new(),
-            Duration::from_secs(0),
+            Deadline::from_now(Duration::ZERO),
             None,
             None,
             TimeStamp::max(),
@@ -3788,7 +3778,7 @@ mod tests {
         let output = block_on(parse_request_and_handle_remote_cop_for_batch(
             remote_req,
             None,
-            Duration::from_secs(60),
+            Deadline::from_now(Duration::from_secs(60)),
             1024,
             snap,
         ))
@@ -4033,7 +4023,7 @@ mod tests {
         let result = block_on(parse_request_and_handle_remote_cop(
             req,
             None,
-            Duration::from_secs(60),
+            Deadline::from_now(Duration::from_secs(60)),
             1024,
             snap,
         ));

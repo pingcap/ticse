@@ -1226,6 +1226,15 @@ async fn handle_remote_coprocessor(
     };
     match res {
         Ok(Ok(permit)) => {
+            // Acquisition can win the expiry poll even after the request deadline.
+            fail::fail_point!("worker_cop_after_permit");
+            if deadline.check().is_err() {
+                return coprocessor_execution_error_response(
+                    ExecutionError::Deadline,
+                    &outcome,
+                    accept_pb,
+                );
+            }
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1285,6 +1294,19 @@ async fn handle_remote_coprocessor(
                 };
                 match result.and_then(std::convert::identity) {
                     Ok(response) => Ok(response),
+                    Err(
+                        err @ ExecutionError::Pool(
+                            tikv::read_pool::ReadPoolError::UnifiedReadPoolFull,
+                        ),
+                    ) if dag => {
+                        fail::fail_point!("worker_cop_pool_full");
+                        let err = if deadline.check().is_err() {
+                            ExecutionError::Deadline
+                        } else {
+                            err
+                        };
+                        coprocessor_execution_error_response(err, &outcome, accept_pb)
+                    }
                     Err(err) => coprocessor_execution_error_response(err, &outcome, accept_pb),
                 }
             } else {
@@ -1556,28 +1578,12 @@ async fn handle_remote_coprocessor_internal(
         fail::fail_point!("worker_cop_before_process");
         let snap = RegionSnapshot::from_snapshot(snap_access, None);
         let process_start = Instant::now_coarse();
-        // Calculate the remaining duration of the request timeout for cop processing
-        let remaining_duration = if on_fair_pool {
-            deadline.check().map_err(|_| ExecutionError::Deadline)?
-        } else {
-            match deadline.check() {
-                Ok(dur) => dur,
-                Err(_) => {
-                    info!("before process timeout"; "tag" => tag);
-                    outcome.record_failure(RemoteCopFailureType::process_timeout);
-                    let body = hyper::Body::from("before process timeout");
-                    return Ok(hyper::Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(body)
-                        .unwrap());
-                }
-            }
-        };
+        deadline.check().map_err(|_| ExecutionError::Deadline)?;
         fail::fail_point!("worker_cop_before_execute");
         let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
             cop_req,
             None,
-            remaining_duration,
+            deadline,
             ctx.config.cop_max_resp_size.0,
             snap,
         )

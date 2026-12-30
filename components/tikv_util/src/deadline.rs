@@ -109,6 +109,11 @@ pub fn set_deadline_exceeded_busy_error(e: &mut errorpb::Error) {
     ));
 }
 
+/// Recognizes the busy response emitted by `set_deadline_exceeded_busy_error`.
+pub fn is_deadline_exceeded_busy_error(e: &errorpb::Error) -> bool {
+    e.has_server_is_busy() && e.get_server_is_busy().get_reason() == DEADLINE_EXCEEDED
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{

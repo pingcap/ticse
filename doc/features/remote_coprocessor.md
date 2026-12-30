@@ -258,8 +258,8 @@ until scan finishes. Prefetch and scan IO waits are cancellable. Started snapsho
 construction must drain non-abortable blocking file work before releasing those
 owners. This also applies during shutdown, which has no hard drain deadline.
 See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.md#optional-keyspace-fair-execution).
-OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
-responses and the tracker boundary after snapshot construction.
+OFF retains eager DFS task spawning, prefetch JoinError handling and the
+tracker boundary after snapshot construction.
 
 TiKV sends the same absolute Unix deadline in milliseconds in
 `x-tikv-coprocessor-deadline-ms` on every remote HTTP coprocessor attempt, including Analyze batches. Serial batches reserve merge time from the capped budget. Workers
@@ -281,15 +281,16 @@ HTTP 503 with `x-tikv-coprocessor-busy: permits` before execution. Only this
 response allows TiKV to retry a DAG twice with 0–10 ms jitter against the
 configured service. Backend selection depends on the load balancer. Further
 rejections use the service backoff. All attempts share the dispatch deadline.
+The `cancelled` event counts fast attempts the dispatcher stopped awaiting.
 The `response` event of `tikv_coprocessor_permit_retry_total` counts completed
 HTTP exchanges accepted for decoding, including protobuf error responses.
 
 Both modes anchor the deadline to the handler start before admission.
 ON uses the remaining budget through encoding. Queued request types
 return HTTP 503 with `wait_timeout` when the permit wait expires.
-After admission, ON reports deadline
-failures, including prefetch timeouts, as HTTP 500 with `process_timeout` and
-protobuf `server_is_busy` when requested. ON request statistics include snapshot
+Both modes report unary request expiry immediately before execution as HTTP 500 with
+`process_timeout` and protobuf `server_is_busy` when requested. ON also uses
+this response for queued execution and prefetch expiry. ON request statistics include snapshot
 IA reads, while OFF starts tracking after snapshot construction.
 
 Validation requires a time slice of 100-100000 microseconds, precharge at most
