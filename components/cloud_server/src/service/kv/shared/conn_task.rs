@@ -30,7 +30,7 @@ use std::{
 };
 
 use futures::{Stream, future::BoxFuture, stream::FuturesUnordered, task::AtomicWaker};
-use hyper::rt::Executor;
+use hyper1::rt::Executor;
 use tikv_util::init_task_local;
 
 /// How often one poll looks again for work that it made itself, before the

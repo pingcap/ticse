@@ -227,7 +227,8 @@
 # grpc-compression-type = "none"
 
 ## How many threads serve requests all the way: connections, reads, commands, the
-## Raft loop and apply. 0 gives each of these threads of its own.
+## Raft loop and apply. 0 gives each of these threads of its own. The store lowers it to the
+## number of its CPU cores.
 ## With shared workers, grpc-concurrency and rpc-worker have no effect on TiDB's requests.
 # shared-worker-count = 0
 

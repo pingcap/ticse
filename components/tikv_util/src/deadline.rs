@@ -4,13 +4,13 @@
 use std::future::Future;
 
 use fail::fail_point;
-use futures::{compat::Future01CompatExt, future::FutureExt};
+use futures::future::FutureExt;
 use kvproto::errorpb;
 
 use super::{
     metrics::{ServerIsBusyType, new_server_is_busy},
+    task_timer::wait_until,
     time::{Duration, Instant},
-    timer::GLOBAL_TIMER_HANDLE,
 };
 
 #[derive(Debug, Copy, Clone)]
@@ -85,18 +85,12 @@ where
     F: Future,
 {
     let future = future.fuse();
-    let delay = GLOBAL_TIMER_HANDLE
-        .delay(deadline.to_std_instant())
-        .compat()
-        .fuse();
+    let delay = wait_until(deadline.to_std_instant()).fuse();
     futures::pin_mut!(future, delay);
 
     futures::select_biased! {
         output = future => Ok(output),
-        timer_result = delay => {
-            timer_result.expect("global timer unexpectedly failed");
-            Err(DeadlineError)
-        },
+        () = delay => Err(DeadlineError),
     }
 }
 

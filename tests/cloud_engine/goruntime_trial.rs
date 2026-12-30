@@ -75,7 +75,7 @@ impl TrialCluster {
 
     /// The test's logger blocks the store's threads while others write to it.
     fn without_log(update_conf: impl Fn(&mut TikvConfig)) -> Self {
-        let port = free_port_pair();
+        let port = free_ports(1)[0];
         std::env::set_var("CSE_READ_TRIAL_PORT", port.to_string());
         let node_id = alloc_node_id();
         let cluster = ServerCluster::new(vec![node_id], |_, conf| update_conf(conf));
@@ -91,12 +91,12 @@ impl TrialCluster {
         connect(&self.cluster.get_node_config(self.node_id).server.addr)
     }
 
-    fn tokio(&self) -> Channel {
-        connect(&format!("127.0.0.1:{}", self.port))
+    fn addr(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 
-    fn goruntime(&self) -> Channel {
-        connect(&format!("127.0.0.1:{}", self.port + 1))
+    fn shared(&self) -> Channel {
+        connect(&self.addr())
     }
 }
 
@@ -104,29 +104,22 @@ fn connect(addr: &str) -> Channel {
     ChannelBuilder::new(Arc::new(EnvBuilder::new().cq_count(1).build())).connect(addr)
 }
 
-fn free_port_pair() -> u16 {
-    free_port_pairs(1)[0]
+fn free_ports(n: usize) -> Vec<u16> {
+    let held: Vec<_> = (0..n)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    held.iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect()
 }
 
-/// The first ports of `n` pairs that don't overlap.
-fn free_port_pairs(n: usize) -> Vec<u16> {
-    let mut held = vec![];
-    while held.len() < n {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = first.local_addr().unwrap().port();
-        if port < 65535 {
-            if let Ok(second) = TcpListener::bind(("127.0.0.1", port + 1)) {
-                held.push((port, first, second));
-            }
-        }
-    }
-    held.iter().map(|(port, ..)| *port).collect()
-}
+/// The label of the shared workers in the trial's counters.
+const SHARED: &str = "goruntime";
 
 #[test]
 fn test_trial_health_check() {
     let mut trial = TrialCluster::new(|_| {});
-    let clients = [trial.native(), trial.tokio(), trial.goruntime()].map(HealthClient::new);
+    let clients = [trial.native(), trial.shared()].map(HealthClient::new);
     let assert_status = |expected: ServingStatus| {
         for client in &clients {
             let resp = client.check(&HealthCheckRequest::default()).unwrap();
@@ -156,93 +149,302 @@ fn test_trial_health_check() {
 }
 
 #[test]
-fn test_trial_pool_selection() {
-    for (pool, use_tokio, use_go) in [
-        ("both", true, true),
-        ("tokio", true, false),
-        ("goruntime", false, true),
-    ] {
-        std::env::set_var("CSE_READ_TRIAL_POOL", pool);
-        let mut trial = TrialCluster::new(|_| {});
-        std::env::remove_var("CSE_READ_TRIAL_POOL");
-        for (channel, port, expected) in [
-            (trial.tokio(), trial.port, use_tokio),
-            (trial.goruntime(), trial.port + 1, use_go),
-        ] {
-            let listening = TcpStream::connect(("127.0.0.1", port)).is_ok();
-            assert_eq!(listening, expected, "pool {} port {}", pool, port);
-            if expected {
-                let resp = HealthClient::new(channel)
-                    .check(&HealthCheckRequest::default())
-                    .unwrap();
-                assert_eq!(resp.get_status(), ServingStatus::Serving);
-            }
-        }
-        trial.cluster.stop();
-    }
-}
-
-#[test]
 fn test_trial_receive_windows() {
     let window = 3 * 1024 * 1024;
     let mut trial = TrialCluster::new(|conf| {
         conf.server.grpc_stream_initial_window_size = ReadableSize(window);
     });
-    for port in [trial.port, trial.port + 1] {
-        let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        // The client preface and an empty SETTINGS frame.
-        conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
-            .unwrap();
-        let (mut stream_window, mut connection_window) = (None, None);
-        while stream_window.is_none() || connection_window.is_none() {
-            let mut head = [0; 9];
-            conn.read_exact(&mut head).unwrap();
-            let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
-            conn.read_exact(&mut body).unwrap();
-            let value = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as u64;
-            match head[3] {
-                // SETTINGS: find SETTINGS_INITIAL_WINDOW_SIZE.
-                4 => {
-                    if let Some(entry) = body.chunks(6).find(|entry| entry[..2] == [0, 4]) {
-                        stream_window = Some(value(&entry[2..]));
-                    }
+    let mut conn = TcpStream::connect(("127.0.0.1", trial.port)).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // The client preface and an empty SETTINGS frame.
+    conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .unwrap();
+    let (mut stream_window, mut connection_window) = (None, None);
+    while stream_window.is_none() || connection_window.is_none() {
+        let mut head = [0; 9];
+        conn.read_exact(&mut head).unwrap();
+        let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        conn.read_exact(&mut body).unwrap();
+        let value = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as u64;
+        match head[3] {
+            // SETTINGS: find SETTINGS_INITIAL_WINDOW_SIZE.
+            4 => {
+                if let Some(entry) = body.chunks(6).find(|entry| entry[..2] == [0, 4]) {
+                    stream_window = Some(value(&entry[2..]));
                 }
-                // WINDOW_UPDATE raises the connection window from 65,535.
-                8 => connection_window = Some(value(&body) + 65_535),
-                _ => {}
             }
+            // WINDOW_UPDATE raises the connection window from 65,535.
+            8 => connection_window = Some(value(&body) + 65_535),
+            _ => {}
         }
-        assert_eq!(stream_window, Some(window));
-        assert_eq!(connection_window, Some(window));
+    }
+    assert_eq!(stream_window, Some(window));
+    assert_eq!(connection_window, Some(window));
+    trial.cluster.stop();
+}
+
+/// What a client sees of a listener's HTTP/2: the first SETTINGS frame, how far
+/// the connection's window opens, and the parts of three answers.
+struct Wire {
+    settings: Vec<(u16, u32)>,
+    window: u32,
+    answers: Vec<Vec<String>>,
+}
+
+fn record_wire(addr: &str) -> Wire {
+    let mut conn = TcpStream::connect(addr).unwrap();
+    // The listener has said what it has to say if nothing comes for this long.
+    conn.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    // The client preface and an empty SETTINGS frame.
+    conn.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .unwrap();
+    let (mut settings, mut window) = (Vec::new(), 65_535);
+    let mut head = [0; 9];
+    while conn.read_exact(&mut head).is_ok() {
+        let mut body = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        conn.read_exact(&mut body).unwrap();
+        let value = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
+        match (head[3], head[4]) {
+            (4, 0) => settings.extend(
+                body.chunks(6)
+                    .map(|entry| (u16::from_be_bytes([entry[0], entry[1]]), value(&entry[2..]))),
+            ),
+            (8, _) => window += value(&body),
+            _ => {}
+        }
+    }
+    settings.sort_unstable();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let answers = runtime.block_on(async {
+        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, connection) = hyper::client::conn::Builder::new()
+            .http2_only(true)
+            .handshake::<_, hyper::Body>(socket)
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut answers = Vec::new();
+        // One that succeeds, one that this store doesn't have, and no method at all.
+        for path in [
+            "/tikvpb.Tikv/GetStoreSafeTS",
+            "/tikvpb.Tikv/RawGet",
+            "/tikvpb.Tikv/Nothing",
+        ] {
+            let request = http::Request::post(format!("http://{addr}{path}"))
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(hyper::Body::from(vec![0; 5]))
+                .unwrap();
+            let answer = client.send_request(request).await.unwrap();
+            let fields = |part: &str, fields: &http::HeaderMap| {
+                let mut lines: Vec<_> = fields
+                    .iter()
+                    .map(|(name, value)| format!("{part} {name}: {value:?}"))
+                    .collect();
+                lines.sort_unstable();
+                lines
+            };
+            let (head, mut body) = answer.into_parts();
+            let mut lines = vec![format!("status {}", head.status.as_u16())];
+            lines.extend(fields("header", &head.headers));
+            let mut size = 0;
+            while let Some(data) = hyper::body::HttpBody::data(&mut body).await {
+                size += data.unwrap().len();
+            }
+            lines.push(format!("body {size}"));
+            let trailers = hyper::body::HttpBody::trailers(&mut body).await.unwrap();
+            lines.extend(fields("trailer", &trailers.unwrap_or_default()));
+            answers.push(lines);
+        }
+        answers
+    });
+    Wire {
+        settings,
+        window,
+        answers,
+    }
+}
+
+/// A new version of an HTTP/2 library may bring other defaults. A client would
+/// see them here.
+#[test]
+fn test_trial_wire() {
+    let mut trial = TrialCluster::new(|_| {});
+    let native = &trial.cluster.get_node_config(trial.node_id).server;
+    let wires = [native.addr.clone(), trial.addr()].map(|addr| record_wire(&addr));
+    for (name, wire) in ["grpcio", SHARED].iter().zip(&wires) {
+        println!(
+            "wire {name} settings {:?} window {}",
+            wire.settings, wire.window
+        );
+        for answer in &wire.answers {
+            println!("wire {name} {}", answer.join(" | "));
+        }
+    }
+    let [grpcio, shared] = wires;
+    assert_eq!(shared.answers, grpcio.answers);
+    let window = native.grpc_stream_initial_window_size.0 as u32;
+    let settings = [
+        (3, native.grpc_concurrent_stream as u32), // MAX_CONCURRENT_STREAMS
+        (4, window),                               // INITIAL_WINDOW_SIZE
+        (5, (4 << 20) - 1),                        // MAX_FRAME_SIZE
+        (6, 8 << 10),                              // MAX_HEADER_LIST_SIZE
+    ];
+    assert_eq!(shared.settings, settings);
+    // grpcio raises its stream window as it measures the connection, and has an
+    // extension that only its own clients know.
+    let fixed = |wire: &Wire| {
+        let same = |(id, _): &&(u16, u32)| ![4, 65027].contains(id);
+        wire.settings
+            .iter()
+            .filter(same)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fixed(&shared), fixed(&grpcio));
+    assert_eq!(shared.window, window);
+    trial.cluster.stop();
+}
+
+/// More calls than the connection may have streams wait for their turn.
+/// Clients that give up on many calls keep their connection.
+#[test]
+fn test_trial_many_streams() {
+    let mut trial = TrialCluster::new(|conf| conf.server.grpc_concurrent_stream = 4);
+    let tikv = TikvClient::new(trial.shared());
+    let option = || grpcio::CallOption::default().timeout(Duration::from_secs(60));
+    let call = || {
+        tikv.get_store_safe_ts_async_opt(&Default::default(), option())
+            .unwrap()
+    };
+    let calls: Vec<_> = (0..200).map(|_| call()).collect();
+    for answer in block_on(futures::future::join_all(calls)) {
+        answer.unwrap();
     }
     trial.cluster.stop();
+
+    // A client may cancel as many calls at once as it may have.
+    let limit = 500;
+    let mut trial = TrialCluster::new(|conf| conf.server.grpc_concurrent_stream = limit);
+    for (name, channel) in [("grpcio", trial.native()), (SHARED, trial.shared())] {
+        let tikv = TikvClient::new(channel);
+        // The stream ends with an error if the server closes the connection.
+        let (_sender, mut receiver) = tikv.batch_commands_opt(option()).unwrap();
+        for _ in 0..20 {
+            // Dropping a call cancels it. The others must get their answers.
+            let mut others = vec![];
+            for i in 0..limit {
+                let call = tikv
+                    .get_store_safe_ts_async_opt(&Default::default(), option())
+                    .unwrap();
+                if i % 50 == 0 {
+                    others.push(call);
+                }
+            }
+            for answer in block_on(futures::future::join_all(others)) {
+                answer.unwrap_or_else(|err| panic!("{} {:?}", name, err));
+            }
+        }
+        let ended = futures::FutureExt::now_or_never(receiver.next());
+        assert!(ended.is_none(), "{} {:?}", name, ended);
+    }
+    trial.cluster.stop();
+}
+
+/// As in grpcio, a request has no size limit. Tonic's default is 4 MiB.
+#[test]
+fn test_trial_large_request() {
+    let mut trial = TrialCluster::new(|_| {});
+    let mut get = GetRequest::default();
+    get.set_key(vec![b'x'; 16 << 20]);
+    let native = &trial.cluster.get_node_config(trial.node_id).server.addr;
+    for addr in [native.clone(), trial.addr()] {
+        // The answer repeats the key.
+        let channel = ChannelBuilder::new(Arc::new(EnvBuilder::new().cq_count(1).build()))
+            .max_receive_message_len(-1)
+            .connect(&addr);
+        let tikv = TikvClient::new(channel);
+        let option = grpcio::CallOption::default().timeout(Duration::from_secs(20));
+        tikv.kv_get_opt(&get, option).unwrap();
+    }
+    trial.cluster.stop();
+}
+
+/// A store that stops answers its clients as grpcio's listener does: no call
+/// waits for its timeout.
+#[test]
+fn test_trial_stop_with_calls() {
+    let answers = [false, true].map(|shared| {
+        let mut trial = TrialCluster::new(|_| {});
+        let tikv = TikvClient::new(if shared {
+            trial.shared()
+        } else {
+            trial.native()
+        });
+        let option = || grpcio::CallOption::default().timeout(Duration::from_secs(120));
+        let (_sender, mut receiver) = tikv.batch_commands_opt(option()).unwrap();
+        let callers: Vec<_> = (0..4)
+            .map(|_| {
+                let tikv = tikv.clone();
+                std::thread::spawn(move || {
+                    let mut answered = 0;
+                    loop {
+                        match tikv.get_store_safe_ts_opt(&Default::default(), option()) {
+                            Ok(_) => answered += 1,
+                            Err(grpcio::Error::RpcFailure(status)) => {
+                                assert!(answered > 0);
+                                return status;
+                            }
+                            Err(err) => panic!("{:?}", err),
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let stopped = std::time::Instant::now();
+        trial.cluster.stop();
+        let mut codes: Vec<_> = callers
+            .into_iter()
+            .map(|caller| caller.join().unwrap().code())
+            .collect();
+        match block_on(receiver.next()) {
+            Some(Err(grpcio::Error::RpcFailure(status))) => codes.push(status.code()),
+            end => panic!("{:?}", end),
+        }
+        assert!(stopped.elapsed() < Duration::from_secs(60));
+        println!("wire stop shared {} {:?}", shared, codes);
+        codes
+    });
+    assert_eq!(answers[1], [RpcStatusCode::UNAVAILABLE; 5]);
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[test]
 fn test_trial_split_region() {
     let mut trial = TrialCluster::new(|_| {});
-    for (channel, i) in [(trial.tokio(), 200), (trial.goruntime(), 300)] {
-        let tikv = TikvClient::new(channel);
-        let key = trial_key(i);
-        let mut client = trial.cluster.new_client();
-        let region_id = client.get_region_id(&key);
-        let mut req = SplitRegionRequest::default();
-        req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
-        req.mut_split_keys().push(key.clone());
+    let i = 200;
+    let tikv = TikvClient::new(trial.shared());
+    let key = trial_key(i);
+    let mut client = trial.cluster.new_client();
+    let region_id = client.get_region_id(&key);
+    let mut req = SplitRegionRequest::default();
+    req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
+    req.mut_split_keys().push(key.clone());
 
-        let resp = tikv.split_region(&req).unwrap();
-        assert!(!resp.has_region_error(), "{:?}", resp);
-        assert_eq!(resp.get_regions().len(), 2);
-        let encoded = encode_bytes(&key);
-        assert_eq!(resp.get_regions()[0].get_end_key(), encoded);
-        assert_eq!(resp.get_regions()[1].get_start_key(), encoded);
+    let resp = tikv.split_region(&req).unwrap();
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert_eq!(resp.get_regions().len(), 2);
+    let encoded = encode_bytes(&key);
+    assert_eq!(resp.get_regions()[0].get_end_key(), encoded);
+    assert_eq!(resp.get_regions()[1].get_start_key(), encoded);
 
-        // The epoch is now stale, so a repeat must report a region error.
-        assert!(tikv.split_region(&req).unwrap().has_region_error());
-        trial.cluster.wait_keys_split(&trial_key(i - 1), &key);
-    }
+    // The epoch is now stale, so a repeat must report a region error.
+    assert!(tikv.split_region(&req).unwrap().has_region_error());
+    trial.cluster.wait_keys_split(&trial_key(i - 1), &key);
     trial.cluster.stop();
 }
 
@@ -257,37 +459,33 @@ fn test_trial_unsafe_destroy_range() {
         snap.has_data_in_prefix(prefix.as_bytes()).unwrap()
     };
 
-    for (channel, prefix) in [
-        (trial.tokio(), "x123key_20"),
-        (trial.goruntime(), "x123key_30"),
-    ] {
-        let tikv = TikvClient::new(channel);
-        let good = new_destroy_range_req(prefix.as_bytes());
-        let refused = [
-            (&b""[..], good.get_end_key()),
-            (good.get_start_key(), &b""[..]),
-            // Not the next prefix, so not a prefix range.
-            (good.get_start_key(), &b"x123key_49"[..]),
-        ];
-        for (start, end) in refused {
-            let mut req = UnsafeDestroyRangeRequest::default();
-            req.set_start_key(start.to_vec());
-            req.set_end_key(end.to_vec());
-            match tikv.unsafe_destroy_range(&req).unwrap_err() {
-                grpcio::Error::RpcFailure(status) => {
-                    assert_eq!(status.code(), RpcStatusCode::INVALID_ARGUMENT)
-                }
-                err => panic!("unexpected error {:?}", err),
+    let prefix = "x123key_20";
+    let tikv = TikvClient::new(trial.shared());
+    let good = new_destroy_range_req(prefix.as_bytes());
+    let refused = [
+        (&b""[..], good.get_end_key()),
+        (good.get_start_key(), &b""[..]),
+        // Not the next prefix, so not a prefix range.
+        (good.get_start_key(), &b"x123key_49"[..]),
+    ];
+    for (start, end) in refused {
+        let mut req = UnsafeDestroyRangeRequest::default();
+        req.set_start_key(start.to_vec());
+        req.set_end_key(end.to_vec());
+        match tikv.unsafe_destroy_range(&req).unwrap_err() {
+            grpcio::Error::RpcFailure(status) => {
+                assert_eq!(status.code(), RpcStatusCode::INVALID_ARGUMENT)
             }
+            err => panic!("unexpected error {:?}", err),
         }
-        assert!(has_data(prefix));
-
-        let resp = tikv.unsafe_destroy_range(&good).unwrap();
-        assert!(resp.get_error().is_empty(), "{:?}", resp);
-        assert!(!resp.has_region_error(), "{:?}", resp);
-        assert!(!has_data(prefix));
-        assert!(has_data("x123key_40"));
     }
+    assert!(has_data(prefix));
+
+    let resp = tikv.unsafe_destroy_range(&good).unwrap();
+    assert!(resp.get_error().is_empty(), "{:?}", resp);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(!has_data(prefix));
+    assert!(has_data("x123key_40"));
     trial.cluster.stop();
 }
 
@@ -327,8 +525,7 @@ fn check_forwarding(trial: &TrialCluster, connect: fn(&str) -> Channel) {
                 .addr
                 .clone(),
         ),
-        ("tokio", format!("127.0.0.1:{}", trial.port)),
-        ("goruntime", format!("127.0.0.1:{}", trial.port + 1)),
+        (SHARED, trial.addr()),
     ];
     for (from, from_addr) in &listeners {
         let tikv = TikvClient::new(connect(from_addr));
@@ -388,7 +585,7 @@ fn check_forwarding(trial: &TrialCluster, connect: fn(&str) -> Channel) {
             continue;
         }
         // Nobody listens at the target.
-        let closed = format!("127.0.0.1:{}", free_port_pair());
+        let closed = format!("127.0.0.1:{}", free_ports(1)[0]);
         match tikv.kv_get_opt(&get, build_forward_option(&closed)) {
             Err(grpcio::Error::RpcFailure(status)) => {
                 assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE, "{:?}", status)
@@ -403,20 +600,18 @@ fn check_forwarding(trial: &TrialCluster, connect: fn(&str) -> Channel) {
 
 /// Methods that only the grpcio listener has.
 fn check_other_methods(trial: &TrialCluster, connect: fn(&str) -> Channel) {
-    let closed = format!("127.0.0.1:{}", free_port_pair());
-    for port in [trial.port, trial.port + 1] {
-        let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", port)));
-        let resp = tikv.get_health_feedback(&Default::default()).unwrap();
-        assert_ne!(resp.get_health_feedback().get_store_id(), 0);
-        // The grpcio listener doesn't forward this method either.
-        tikv.get_health_feedback_opt(&Default::default(), build_forward_option(&closed))
-            .unwrap();
-        match tikv.raw_get(&Default::default()).unwrap_err() {
-            grpcio::Error::RpcFailure(status) => {
-                assert_eq!(status.code(), RpcStatusCode::UNIMPLEMENTED)
-            }
-            err => panic!("unexpected error {:?}", err),
+    let closed = format!("127.0.0.1:{}", free_ports(1)[0]);
+    let tikv = TikvClient::new(connect(&trial.addr()));
+    let resp = tikv.get_health_feedback(&Default::default()).unwrap();
+    assert_ne!(resp.get_health_feedback().get_store_id(), 0);
+    // The grpcio listener doesn't forward this method either.
+    tikv.get_health_feedback_opt(&Default::default(), build_forward_option(&closed))
+        .unwrap();
+    match tikv.raw_get(&Default::default()).unwrap_err() {
+        grpcio::Error::RpcFailure(status) => {
+            assert_eq!(status.code(), RpcStatusCode::UNIMPLEMENTED)
         }
+        err => panic!("unexpected error {:?}", err),
     }
 }
 
@@ -457,8 +652,7 @@ fn test_trial_tls() {
                 .server
                 .addr
                 .clone(),
-            format!("127.0.0.1:{}", trial.port),
-            format!("127.0.0.1:{}", trial.port + 1),
+            trial.addr(),
         ]
     };
     let check = |channel| {
@@ -492,21 +686,16 @@ fn test_trial_tls() {
 #[test]
 fn test_trial_raft_messages() {
     test_util::init_log_for_test();
-    for (pool, extra) in [
-        ("tokio", false),
-        ("goruntime", false),
-        ("tokio", true),
-        ("goruntime", true),
-    ] {
+    for extra in [false, true] {
         let nodes = alloc_node_id_vec(3);
-        let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_port_pairs(3)).collect();
+        let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_ports(3)).collect();
         // `ServerCluster` gives node N the port 21000 + N.
         let peers: Vec<_> = ports
             .iter()
             .map(|(id, port)| format!("{}:{}", id + 21000, port))
             .collect();
         std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
-        std::env::set_var("CSE_RAFT_TRIAL", pool);
+        std::env::set_var("CSE_RAFT_TRIAL", "on");
         let start = |id: u16, conf: &mut TikvConfig| {
             std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string());
             if extra {
@@ -526,20 +715,20 @@ fn test_trial_raft_messages() {
                     snap.has_data_in_prefix(&trial_key(i)).unwrap()
                 })
             };
-            assert!(try_wait(everywhere, 20), "{} {}", pool, i);
+            assert!(try_wait(everywhere, 20), "extra {} key {}", extra, i);
         };
         client.put_kv(100..200, trial_key, i_to_val);
         replicated(&cluster, 199);
         // The leader sends to two followers, and each of them answers it.
-        let streams = trial_count(pool, "raft_stream");
-        assert!(streams >= 4, "{} {}", pool, streams);
+        let streams = trial_count(SHARED, "raft_stream");
+        assert!(streams >= 4, "extra {}: {}", extra, streams);
 
         // A store that comes back has a stream in each direction again.
         cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
         client.put_kv(200..300, trial_key, i_to_val);
         replicated(&cluster, 299);
-        let streams = trial_count(pool, "raft_stream") - streams;
-        assert!(streams >= 2, "{} {}", pool, streams);
+        let streams = trial_count(SHARED, "raft_stream") - streams;
+        assert!(streams >= 2, "extra {}: {}", extra, streams);
         cluster.stop();
     }
     for name in [
@@ -553,20 +742,18 @@ fn test_trial_raft_messages() {
 
 #[test]
 fn test_trial_scheduler_commands() {
-    for pool in ["tokio", "goruntime"] {
-        std::env::set_var("CSE_SCHED_TRIAL", pool);
-        let mut trial = TrialCluster::new(|_| {});
-        std::env::remove_var("CSE_SCHED_TRIAL");
-        let mut client = trial.cluster.new_client();
-        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
-        let before = trial_count(pool, "scheduler_command");
-        client.put_kv(100..200, trial_key, i_to_val);
-        // At least one prewrite and one commit.
-        let commands = trial_count(pool, "scheduler_command") - before;
-        assert!(commands >= 2, "{} {}", pool, commands);
-        assert_eq!(client.verify_data_with_ref_store(), (100, 0));
-        trial.cluster.stop();
-    }
+    std::env::set_var("CSE_SCHED_TRIAL", "on");
+    let mut trial = TrialCluster::new(|_| {});
+    std::env::remove_var("CSE_SCHED_TRIAL");
+    let mut client = trial.cluster.new_client();
+    client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+    let before = trial_count(SHARED, "scheduler_command");
+    client.put_kv(100..200, trial_key, i_to_val);
+    // At least one prewrite and one commit.
+    let commands = trial_count(SHARED, "scheduler_command") - before;
+    assert!(commands >= 2, "{}", commands);
+    assert_eq!(client.verify_data_with_ref_store(), (100, 0));
+    trial.cluster.stop();
 }
 
 /// Every step of a request runs on the trial's workers: Raft messages,
@@ -575,68 +762,66 @@ fn test_trial_scheduler_commands() {
 #[test]
 fn test_trial_whole_path() {
     test_util::init_log_for_test();
-    for (pool, offset) in [("tokio", 0), ("goruntime", 1)] {
-        let nodes = alloc_node_id_vec(3);
-        let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_port_pairs(3)).collect();
-        let peers: Vec<_> = ports
-            .iter()
-            .map(|(id, port)| format!("{}:{}", id + 21000, port))
-            .collect();
-        std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
-        std::env::set_var("CSE_PATH_TRIAL", pool);
-        let start = |id: u16, conf: &mut TikvConfig| {
-            std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string());
-            // Helpers join a loop that is hardly busy.
-            conf.raft_store.aux_worker_count = 2;
-            conf.raft_store.main_worker_max_util = 0;
-            conf.raft_store.aux_worker_max_util = 1;
-        };
-        let kinds = ["raft_loop", "apply", "scheduler_command", "pool_read"];
-        let counts = || kinds.map(|kind| trial_count(pool, kind));
-        let before = counts();
-        let mut cluster = ServerCluster::new(nodes.clone(), start);
-        cluster.wait_region_replicated(&[], 3);
-        let mut client = cluster.new_client();
-        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
-        client.put_kv(100..200, trial_key, i_to_val);
-        cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
+    let nodes = alloc_node_id_vec(3);
+    let ports: HashMap<u16, u16> = nodes.iter().copied().zip(free_ports(3)).collect();
+    let peers: Vec<_> = ports
+        .iter()
+        .map(|(id, port)| format!("{}:{}", id + 21000, port))
+        .collect();
+    std::env::set_var("CSE_RAFT_TRIAL_PEERS", peers.join(","));
+    std::env::set_var("CSE_PATH_TRIAL", "on");
+    let start = |id: u16, conf: &mut TikvConfig| {
+        std::env::set_var("CSE_READ_TRIAL_PORT", ports[&id].to_string());
+        // Helpers join a loop that is hardly busy.
+        conf.raft_store.aux_worker_count = 2;
+        conf.raft_store.main_worker_max_util = 0;
+        conf.raft_store.aux_worker_max_util = 1;
+    };
+    let kinds = ["raft_loop", "apply", "scheduler_command", "pool_read"];
+    let counts = || kinds.map(|kind| trial_count(SHARED, kind));
+    let before = counts();
+    let mut cluster = ServerCluster::new(nodes.clone(), start);
+    cluster.wait_region_replicated(&[], 3);
+    let mut client = cluster.new_client();
+    client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+    client.put_kv(100..200, trial_key, i_to_val);
+    cluster.restart_node(nodes[0], Duration::from_secs(1), false, start);
+    client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
+    // Three loops, and one of them twice. More tasks are helpers.
+    let mut rounds = 0;
+    while trial_count(SHARED, "raft_loop") - before[0] <= 4 {
+        assert!(rounds < 50, "no helper ran");
+        rounds += 1;
         client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
-        // Three loops, and one of them twice. More tasks are helpers.
-        let mut rounds = 0;
-        while trial_count(pool, "raft_loop") - before[0] <= 4 {
-            assert!(rounds < 50, "{} no helper ran", pool);
-            rounds += 1;
-            client.put_kv(150..300, trial_key, |i| i_to_val(i + 1));
-        }
-        assert_eq!(client.verify_data_with_ref_store(), (200, 0));
-
-        // The read pool serves a batch get.
-        let keys: Vec<_> = (150..300).map(trial_key).collect();
-        let region_id = client.get_region_id(&keys[0]);
-        let ctx = client.new_rpc_ctx(region_id, &keys[0]).unwrap();
-        let mut req = BatchGetRequest::default();
-        req.set_context(ctx);
-        req.set_keys(keys.into());
-        req.set_version(client.get_ts().into_inner());
-        // Only the region's leader answers.
-        let resp = ports
-            .values()
-            .map(|port| {
-                let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", port + offset)));
-                tikv.kv_batch_get(&req).unwrap()
-            })
-            .find(|resp| !resp.has_region_error())
-            .unwrap();
-        assert_eq!(resp.get_pairs().len(), 150);
-        for (i, pair) in (150..300).zip(resp.get_pairs()) {
-            assert_eq!(pair.get_value(), i_to_val(i + 1));
-        }
-
-        for (kind, (before, after)) in kinds.iter().zip(before.iter().zip(counts())) {
-            assert!(after > *before, "{} {} {} {}", pool, kind, before, after);
-        }
-        cluster.stop();
     }
+    assert_eq!(client.verify_data_with_ref_store(), (200, 0));
+
+    // The read pool serves a batch get.
+    let keys: Vec<_> = (150..300).map(trial_key).collect();
+    let region_id = client.get_region_id(&keys[0]);
+    let ctx = client.new_rpc_ctx(region_id, &keys[0]).unwrap();
+    let mut req = BatchGetRequest::default();
+    req.set_context(ctx);
+    req.set_keys(keys.into());
+    req.set_version(client.get_ts().into_inner());
+    // Only the region's leader answers.
+    let resp = ports
+        .values()
+        .map(|port| {
+            let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", port)));
+            tikv.kv_batch_get(&req).unwrap()
+        })
+        .find(|resp| !resp.has_region_error())
+        .unwrap();
+    assert_eq!(resp.get_pairs().len(), 150);
+    for (i, pair) in (150..300).zip(resp.get_pairs()) {
+        assert_eq!(pair.get_value(), i_to_val(i + 1));
+    }
+
+    for (kind, (before, after)) in kinds.iter().zip(before.iter().zip(counts())) {
+        assert!(after > *before, "{} {} {}", kind, before, after);
+    }
+    cluster.stop();
     for name in [
         "CSE_READ_TRIAL_PORT",
         "CSE_PATH_TRIAL",
@@ -656,49 +841,47 @@ fn misses() -> u64 {
 /// a local file is read, and still see the right data.
 #[test]
 fn test_trial_deferred_reads() {
-    for (pool, offset) in [("tokio", 0), ("goruntime", 1)] {
-        std::env::set_var("CSE_SCHED_TRIAL", pool);
-        std::env::set_var("CSE_DEFER_READS_TRIAL", "1");
-        let mut trial = TrialCluster::new(|conf| {
-            conf.kvengine.block_cache_type = BlockCacheType::None;
-        });
-        std::env::remove_var("CSE_SCHED_TRIAL");
-        std::env::remove_var("CSE_DEFER_READS_TRIAL");
-        let mut client = trial.cluster.new_client();
-        client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
-        client.put_kv(100..200, trial_key, i_to_val);
-        let region_id = client.get_region_id(&trial_key(100));
-        trial.cluster.flush_memtable(region_id).unwrap();
-        assert!(
-            trial
-                .cluster
-                .wait_for_memtable_flushed(region_id, Duration::from_secs(20))
-        );
+    std::env::set_var("CSE_SCHED_TRIAL", "on");
+    std::env::set_var("CSE_DEFER_READS_TRIAL", "1");
+    let mut trial = TrialCluster::new(|conf| {
+        conf.kvengine.block_cache_type = BlockCacheType::None;
+    });
+    std::env::remove_var("CSE_SCHED_TRIAL");
+    std::env::remove_var("CSE_DEFER_READS_TRIAL");
+    let mut client = trial.cluster.new_client();
+    client.split_keyspace(ApiV2::get_u32_keyspace_id_by_key(b"x123").unwrap_or_default());
+    client.put_kv(100..200, trial_key, i_to_val);
+    let region_id = client.get_region_id(&trial_key(100));
+    trial.cluster.flush_memtable(region_id).unwrap();
+    assert!(
+        trial
+            .cluster
+            .wait_for_memtable_flushed(region_id, Duration::from_secs(20))
+    );
 
-        fail::cfg("local_file_page_cache_miss", "return").unwrap();
-        let before = misses();
-        let flushed_ts = client.get_ts().into_inner();
-        // Prewrites look for newer versions in the flushed file.
-        client.put_kv(100..200, trial_key, |i| i_to_val(i + 1));
-        let written = misses();
-        assert!(written > before, "{} {}", pool, before);
-        let tikv = TikvClient::new(connect(&format!("127.0.0.1:{}", trial.port + offset)));
-        // The older version is only in the file.
-        for i in 100..200 {
-            let key = trial_key(i);
-            let mut req = GetRequest::default();
-            req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
-            req.set_key(key);
-            req.set_version(flushed_ts);
-            let resp = tikv.kv_get(&req).unwrap();
-            assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
-            assert_eq!(resp.get_value(), i_to_val(i));
-        }
-        assert!(misses() >= written + 100, "{}", pool);
-        assert_eq!(client.verify_data_with_ref_store(), (100, 0));
-        fail::remove("local_file_page_cache_miss");
-        trial.cluster.stop();
+    fail::cfg("local_file_page_cache_miss", "return").unwrap();
+    let before = misses();
+    let flushed_ts = client.get_ts().into_inner();
+    // Prewrites look for newer versions in the flushed file.
+    client.put_kv(100..200, trial_key, |i| i_to_val(i + 1));
+    let written = misses();
+    assert!(written > before, "{}", before);
+    let tikv = TikvClient::new(trial.shared());
+    // The older version is only in the file.
+    for i in 100..200 {
+        let key = trial_key(i);
+        let mut req = GetRequest::default();
+        req.set_context(client.new_rpc_ctx(region_id, &key).unwrap());
+        req.set_key(key);
+        req.set_version(flushed_ts);
+        let resp = tikv.kv_get(&req).unwrap();
+        assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
+        assert_eq!(resp.get_value(), i_to_val(i));
     }
+    assert!(misses() >= written + 100);
+    assert_eq!(client.verify_data_with_ref_store(), (100, 0));
+    fail::remove("local_file_page_cache_miss");
+    trial.cluster.stop();
 }
 
 /// What one run of the load of [`metered_load`] was charged with, by build.
@@ -742,13 +925,13 @@ fn read_pool_cpu(keyspace: u32) -> f64 {
 
 /// Reads two regions three to one and writes to a third, each under its own
 /// resource group tag, and returns what the store reported about it.
-fn metered_load(pool: Option<&str>) -> Metered {
+fn metered_load(shared_workers: bool) -> Metered {
     const KEYS: usize = 200;
     const READS: [usize; 2] = [1500, 500];
     const WRITES: usize = 400;
     std::env::set_var("CSE_READ_TRIAL_THREADS", "3");
-    if let Some(pool) = pool {
-        std::env::set_var("CSE_PATH_TRIAL", pool);
+    if shared_workers {
+        std::env::set_var("CSE_PATH_TRIAL", "on");
     }
     let mut trial = TrialCluster::without_log(|conf| {
         conf.resource_metering.precision = ReadableDuration::millis(100);
@@ -769,15 +952,11 @@ fn metered_load(pool: Option<&str>) -> Metered {
     }
     let ids = [0, 1, 2].map(|keyspace| client.get_region_id(&metered_key(keyspace, 0)));
     let pd = trial.cluster.get_pd_client();
-    let addr = match pool {
-        None => trial
-            .cluster
-            .get_node_config(trial.node_id)
-            .server
-            .addr
-            .clone(),
-        Some("tokio") => format!("127.0.0.1:{}", trial.port),
-        Some(_) => format!("127.0.0.1:{}", trial.port + 1),
+    let addr = if shared_workers {
+        trial.addr()
+    } else {
+        let config = trial.cluster.get_node_config(trial.node_id);
+        config.server.addr.clone()
     };
 
     let metering = ResourceMeteringPubSubClient::new(trial.native());
@@ -898,9 +1077,9 @@ fn metered_load(pool: Option<&str>) -> Metered {
         (Work::Read, used_before[0]),
         (Work::Command, used_before[1]),
     ]
-    .map(|(work, before)| match pool {
-        None => own_cpu(work) - before,
-        Some(_) => shared.seconds(work),
+    .map(|(work, before)| match shared_workers {
+        false => own_cpu(work) - before,
+        true => shared.seconds(work),
     });
     // The last reports.
     for _ in 0..25 {
@@ -942,7 +1121,8 @@ fn own_cpu(work: Work) -> f64 {
 #[test]
 #[ignore = "CPU load; run manually with --ignored --nocapture"]
 fn test_trial_cpu_accounting() {
-    let runs = [None, Some("tokio"), Some("goruntime")].map(|pool| (pool, metered_load(pool)));
+    let runs =
+        [("own", false), ("shared", true)].map(|(pool, shared)| (pool, metered_load(shared)));
     println!(
         "{:<10} {:<9} {:>9} {:>9} {:>9} {:>8} {:>8}",
         "pool", "load", "tag ms", "region ms", "keysp ms", "pd read", "pd sched"
@@ -965,7 +1145,7 @@ fn test_trial_cpu_accounting() {
             let [tag, region, keyspace, pd_read, pd_sched] = row(run, i);
             println!(
                 "{:<10} {:<9} {:>9} {:>9} {:>9.0} {:>8} {:>8}",
-                pool.unwrap_or("own"),
+                pool,
                 ["read-0", "read-1", "write"][i],
                 tag,
                 region,
@@ -976,7 +1156,7 @@ fn test_trial_cpu_accounting() {
         }
         println!(
             "{:<10} used by reads and commands {:.0?}",
-            pool.unwrap_or("own"),
+            pool,
             run.used.map(|used| used * 1000.0)
         );
     }

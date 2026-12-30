@@ -2830,6 +2830,17 @@ impl TikvConfig {
                     .into(),
             );
         }
+        // A worker without a core of its own keeps its connections and its queue
+        // waiting while another one runs.
+        let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
+        if self.server.shared_worker_count > cores {
+            warn!(
+                "server.shared-worker-count is more than the store's CPU cores and is lowered";
+                "configured" => self.server.shared_worker_count,
+                "cores" => cores,
+            );
+            self.server.shared_worker_count = cores;
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -6389,9 +6400,15 @@ mod tests {
     fn test_validate_shared_workers() {
         let mut cfg = TikvConfig::default();
         assert_eq!(cfg.server.grpcio_threads(), cfg.server.grpc_concurrency);
-        cfg.server.shared_worker_count = 4;
+        cfg.server.shared_worker_count = 1;
         cfg.validate().unwrap();
+        assert_eq!(cfg.server.shared_worker_count, 1);
         assert_eq!(cfg.server.grpcio_threads(), 1);
+        // No more workers than cores.
+        cfg.server.shared_worker_count = usize::MAX;
+        cfg.validate().unwrap();
+        let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
+        assert_eq!(cfg.server.shared_worker_count, cores);
         cfg.storage.scheduler_use_tokio = false;
         cfg.validate().unwrap_err();
     }

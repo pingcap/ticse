@@ -23,7 +23,8 @@ use std::{
     collections::HashMap,
     future::poll_fn,
     io,
-    os::{fd::IntoRawFd, unix::net::UnixStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    os::fd::IntoRawFd,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -31,12 +32,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use hyper::{
-    Body, HeaderMap, Request, Response, Uri,
-    body::{HttpBody, SizeHint},
-    client::conn::SendRequest,
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use http1::{
+    Request, Response, Uri,
     header::{CONTENT_TYPE, HeaderName, HeaderValue, TE},
 };
+use hyper1::client::conn::http2::SendRequest;
 use prometheus::{IntCounter, IntCounterVec, register_int_counter_vec};
 use tikv::server::{
     Config, FORWARD_METADATA_KEY, KEYSPACE_ID_METADATA_KEY, metrics::GRPC_PROXY_MSG_COUNTER_VEC,
@@ -44,7 +46,7 @@ use tikv::server::{
 use tikv_util::{rpc_peer::CLIENT_PEER_METADATA_KEY, task_timer::timeout};
 use tonic::{Status, body::BoxBody};
 
-use super::dial::Dialer;
+use super::{compress::RequestBody, dial::Dialer};
 
 lazy_static::lazy_static! {
     static ref REQUESTS: IntCounterVec = register_int_counter_vec!(
@@ -119,13 +121,12 @@ pub(crate) enum Home {
 }
 
 impl Home {
-    async fn connect(&self, dialer: &Dialer) -> io::Result<SendRequest<Counted>> {
+    async fn connect(&self, dialer: &Dialer) -> io::Result<SendRequest<Counted<RequestBody>>> {
         let server = match self {
             Home::Address(addr) => return dialer.connect(addr).await,
             Home::Inside(server) => server,
         };
-        let (here, there) = UnixStream::pair()?;
-        here.set_nonblocking(true)?;
+        let (here, there) = socket_pair()?;
         there.set_nonblocking(true)?;
         {
             let server = server.lock().unwrap();
@@ -134,6 +135,21 @@ impl Home {
             unsafe { server.add_insecure_channel_from_fd(there.into_raw_fd()) };
         }
         dialer.connect_inside(here).await
+    }
+}
+
+/// Connects two sockets of this process. They are TCP because the scheduler
+/// has no other ones.
+fn socket_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let here = TcpStream::connect(listener.local_addr()?)?;
+    loop {
+        // Another process may have connected first.
+        let (there, peer) = listener.accept()?;
+        if peer == here.local_addr()? {
+            there.set_nodelay(true)?;
+            return Ok((here, there));
+        }
     }
 }
 
@@ -147,7 +163,7 @@ fn passes(name: &HeaderName) -> bool {
 }
 
 /// Holds a connection, or the turn to open it.
-type Link = Arc<tokio::sync::Mutex<Option<SendRequest<Counted>>>>;
+type Link = Arc<tokio::sync::Mutex<Option<SendRequest<Counted<RequestBody>>>>>;
 
 #[derive(Default)]
 struct Links {
@@ -170,36 +186,34 @@ impl Links {
 
 /// A body that counts its bytes.
 #[pin_project::pin_project]
-pub(crate) struct Counted {
+pub(crate) struct Counted<B> {
     #[pin]
-    body: Body,
+    body: B,
     bytes: IntCounter,
 }
 
-impl Counted {
-    fn new(body: Body, bytes: IntCounter) -> Self {
+impl<B> Counted<B> {
+    fn new(body: B, bytes: IntCounter) -> Self {
         Self { body, bytes }
     }
 }
 
-impl HttpBody for Counted {
+impl<B: Body<Data = Bytes>> Body for Counted<B> {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = B::Error;
 
-    fn poll_data(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<hyper::Result<Bytes>>> {
-        let this = self.project();
-        let data = this.body.poll_data(cx);
-        if let Poll::Ready(Some(Ok(data))) = &data {
-            this.bytes.inc_by(data.len() as u64);
-        }
-        data
-    }
-
-    fn poll_trailers(
+    fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<hyper::Result<Option<HeaderMap>>> {
-        self.project().body.poll_trailers(cx)
+    ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
+        let this = self.project();
+        let frame = this.body.poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &frame {
+            if let Some(data) = frame.data_ref() {
+                this.bytes.inc_by(data.len() as u64);
+            }
+        }
+        frame
     }
 
     fn is_end_stream(&self) -> bool {
@@ -234,8 +248,8 @@ impl Forwarder {
     /// this store is to answer it.
     pub(super) async fn forward(
         &self,
-        mut req: Request<Body>,
-    ) -> Result<Response<BoxBody>, Request<Body>> {
+        mut req: Request<RequestBody>,
+    ) -> Result<Response<BoxBody>, Request<RequestBody>> {
         let target = match req.headers().get(FORWARD_METADATA_KEY).map(|v| v.to_str()) {
             Some(Ok(target)) if !target.is_empty() => target.to_owned(),
             _ => return Err(req),
@@ -260,7 +274,11 @@ impl Forwarder {
     }
 
     /// Lets the store's grpcio server answer a request of this client.
-    pub(super) async fn send_home(&self, mut req: Request<Body>, peer: &str) -> Response<BoxBody> {
+    pub(super) async fn send_home(
+        &self,
+        mut req: Request<RequestBody>,
+        peer: &str,
+    ) -> Response<BoxBody> {
         let headers = req.headers_mut();
         headers.remove(FORWARD_METADATA_KEY);
         // Replaces what the client may claim.
@@ -277,7 +295,7 @@ impl Forwarder {
     async fn send(
         &self,
         target: Option<&str>,
-        req: Request<Body>,
+        req: Request<RequestBody>,
     ) -> io::Result<Response<BoxBody>> {
         let to = if target.is_some() { "store" } else { "home" };
         let kind = type_name(req.uri().path());
@@ -333,7 +351,7 @@ impl Forwarder {
 }
 
 fn unavailable(target: &str, err: io::Error) -> Response<BoxBody> {
-    Status::unavailable(format!("can't forward to {target}: {err}")).to_http()
+    Status::unavailable(format!("can't forward to {target}: {err}")).into_http()
 }
 
 #[cfg(test)]
@@ -345,7 +363,8 @@ mod tests {
         CallOption, ChannelBuilder, DuplexSink, EnvBuilder, MetadataBuilder, RequestStream,
         RpcContext, RpcStatusCode, ServerBuilder, UnarySink, WriteFlags,
     };
-    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper1::{server::conn::http2, service::service_fn};
     use kvproto::{
         kvrpcpb::{RawGetRequest, RawGetResponse},
         tikvpb::{BatchCommandsRequest, BatchCommandsResponse, Tikv, TikvClient, create_tikv},
@@ -449,9 +468,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_stop, stopped) = watch::channel(false);
         let worker = Worker {
-            go: false,
             store: None,
-            handle: rt.handle().clone(),
             stop: stopped,
         };
         let cfg = Config::default();
@@ -466,14 +483,14 @@ mod tests {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let forwarder = forwarder.clone();
-                let service = service_fn(move |req| {
+                let service = service_fn(move |req: Request<_>| {
                     let forwarder = forwarder.clone();
+                    let req = req.map(RequestBody::Plain);
                     async move { Ok::<_, Infallible>(forwarder.send_home(req, PEER).await) }
                 });
                 tokio::spawn(
-                    hyper::server::conn::Http::new()
-                        .http2_only(true)
-                        .serve_connection(socket, service),
+                    http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(socket), service),
                 );
             }
         });

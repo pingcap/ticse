@@ -20,20 +20,25 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io,
+    io::{
+        self,
+        ErrorKind::{Interrupted, WouldBlock},
+    },
     marker::PhantomData,
     net::SocketAddr,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     pin::Pin,
-    sync::{Arc, Mutex, mpsc::RecvTimeoutError},
+    sync::{Arc, Mutex, mpsc},
     task::Poll,
     thread,
 };
 
 use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use bytes::{Buf, BufMut};
-use futures::{Stream, future::BoxFuture};
+use futures::{Stream, executor::block_on, future::BoxFuture};
 use grpcio_health::proto::{HealthCheckRequest, HealthCheckResponse};
-use hyper::{Body, Request, Response, server::conn::Http, service::service_fn};
+use hyper_util::rt::TokioIo;
+use hyper1::{Request, Response, body::Incoming, server::conn::http2, service::service_fn};
 use kvengine::table::file::defer_local_reads;
 use kvproto::{
     kvrpcpb::{
@@ -46,7 +51,6 @@ use kvproto::{
 };
 use protobuf::Message;
 use security::{RpcAcceptor, SecurityManager};
-#[cfg(feature = "goruntime-trial")]
 use tidb_goruntime::proc;
 use tikv::{
     server::{
@@ -60,20 +64,16 @@ use tikv::{
         txn::{SchedulerPool, sched_pool::TaskSpawner},
     },
 };
-#[cfg(feature = "goruntime-trial")]
-use tikv_util::task_timer::set_thread_timers;
 use tikv_util::{
     future::poll_future_notify,
     poll_watch::{Work, watch, watch_timers},
-    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
-    task_timer::timeout,
+    sys::thread::StdThreadBuildWrapper,
+    task_timer::{set_thread_timers, timeout},
     thread_group::{self, GroupProperties},
     time::Instant,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
-    runtime::{Builder, Handle},
     sync::{oneshot, watch},
 };
 use tonic::{
@@ -84,9 +84,11 @@ use tonic::{
 };
 
 use self::{
-    compress::{pack_response, packing_for, unpack_request},
+    compress::{RequestBody, name_encodings, pack_response, packing_for, unpack_request},
     conn_task::{ConnTask, Streams},
+    early_reset::SkipEarlyResets,
     forward::Forwarder,
+    timer::Timer,
 };
 #[cfg(feature = "goruntime-trial")]
 use super::batch_commands_request;
@@ -104,9 +106,10 @@ use crate::{RaftKv, raft_client::shared::RaftRoute};
 mod compress;
 mod conn_task;
 mod dial;
+mod early_reset;
 mod forward;
-#[cfg(feature = "goruntime-trial")]
 mod goroutine;
+mod timer;
 
 pub(crate) use self::{
     compress::{PackedRequests, Packing},
@@ -121,53 +124,28 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
+lazy_static::lazy_static! {
+    static ref CLOSED_CONNECTIONS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
+        "tikv_shared_worker_closed_connections_total",
+        "Clients' connections that the shared workers closed because of what the client did",
+        &["reason"]
+    )
+    .unwrap();
+}
+
+/// What grpcio allows and tells its peers, so that no request depends on which
+/// store of a cluster has shared workers.
+pub(super) const MAX_HEADERS_SIZE: u32 = 8 << 10;
+pub(super) const MAX_FRAME_SIZE: u32 = (4 << 20) - 1;
+
+/// Names the shared workers in the trial's counters.
+const LISTENER: &str = "goruntime";
+
 /// How long a client may take to finish its TLS handshake, as in grpcio.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The same as the apply pool's threads and the read pool's by default.
 const STACK_SIZE: usize = 10 << 20;
-
-/// After so many tasks, a worker that still has work looks for network messages
-/// and timers. Idle workers wait for them, but reads can keep all workers busy.
-/// As a read gives up its thread after about 0.3 ms, a message is noticed
-/// within about 5 ms. With Tokio's 61, the few messages that a snapshot can
-/// need took up to 50 ms in all. See `tikv_shared_worker_timer_delay_seconds`.
-const EVENT_INTERVAL: u32 = 16;
-
-fn worker_threads(count: usize) -> Builder {
-    let mut threads = Builder::new_multi_thread();
-    threads
-        .worker_threads(count)
-        .thread_name("shared-worker")
-        .thread_stack_size(STACK_SIZE)
-        .event_interval(EVENT_INTERVAL);
-    threads
-}
-
-/// How often [`keep_watching`] wakes a worker: the longest that a message waits
-/// for a held worker if another one is idle.
-const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// Makes sure that a worker waits for network messages and timers while another
-/// one is held, until the result is dropped.
-///
-/// One idle worker waits for them, and the others sleep. If a single task
-/// becomes ready, that worker runs it and wakes no other. Should the task hold
-/// its thread, then nobody waits for messages, however many workers are idle,
-/// and clients give up their connections. An idle worker that is woken takes
-/// over the waiting.
-fn keep_watching(workers: Handle) -> std::sync::mpsc::Sender<()> {
-    let (stop, stopped) = std::sync::mpsc::channel();
-    thread::Builder::new()
-        .name("shared-watch".into())
-        .spawn_wrapper(move || {
-            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(WATCH_INTERVAL) {
-                workers.spawn(async {});
-            }
-        })
-        .unwrap();
-    stop
-}
 
 /// Counts what a listener or pool got, for comparisons.
 #[cfg_attr(not(feature = "goruntime-trial"), allow(unused_variables))]
@@ -225,8 +203,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
         let storage = self.0.storage.lock().unwrap().clone();
         let extra = self.0.extra.lock().unwrap().clone();
-        #[cfg(feature = "goruntime-trial")]
-        let listener = self.0.listener;
         let peer = self.0.peer.clone();
         let admission = self.0.admission.clone();
         let builder = BatcherBuilder::new(extra.enable, storage.get_normal_pool_size());
@@ -265,7 +241,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>
                             ))));
                         }
                         #[cfg(feature = "goruntime-trial")]
-                        count(listener, &requests);
+                        count(LISTENER, &requests);
                         GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
                         let mut batcher =
                             builder.build(storage.get_readpool_queue_per_worker(), ids.len());
@@ -374,7 +350,6 @@ struct Reads<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> {
     admission: TxnProtocolAdmissionConfig,
     peer: String,
     extra: Mutex<Extras<T>>,
-    listener: &'static str,
     cfg: Arc<Config>,
     forwarder: Arc<Forwarder>,
     /// Why the client may not use the store, if it may not.
@@ -529,12 +504,13 @@ read_method!(
 );
 
 async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
-    req: Request<Body>,
+    req: Request<Incoming>,
     reads: Arc<Reads<T, L, F>>,
 ) -> Result<Response<BoxBody>, Infallible> {
     if let Some(reason) = &reads.refused {
-        return Ok(Status::unauthenticated(reason).to_http());
+        return Ok(Status::unauthenticated(reason).into_http());
     }
+    let req = req.map(RequestBody::Plain);
     let req = match reads.forwarder.forward(req).await {
         Ok(reply) => return Ok(reply),
         Err(req) => req,
@@ -542,11 +518,11 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     let packing = packing_for(Packing::of_responses(&reads.cfg), req.headers());
     let req = match unpack_request(req) {
         Ok(req) => req,
-        Err(status) => return Ok(status.to_http()),
+        Err(status) => return Ok(status.into_http()),
     };
     let reply = match req.uri().path() {
         "/tikvpb.Tikv/MvccGetByKey" => {
-            count_one(reads.listener, "mvcc");
+            count_one(LISTENER, "mvcc");
             Grpc::new(Wire::<MvccGetByKeyRequest, MvccGetByKeyResponse>(
                 PhantomData,
             ))
@@ -555,28 +531,28 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             .await
         }
         "/tikvpb.Tikv/GetStoreSafeTS" => {
-            count_one(reads.listener, "safe_ts");
+            count_one(LISTENER, "safe_ts");
             Grpc::new(Wire::<StoreSafeTsRequest, StoreSafeTsResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/grpc.health.v1.Health/Check" => {
-            count_one(reads.listener, "health");
+            count_one(LISTENER, "health");
             Grpc::new(Wire::<HealthCheckRequest, HealthCheckResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/SplitRegion" => {
-            count_one(reads.listener, "split_region");
+            count_one(LISTENER, "split_region");
             Grpc::new(Wire::<SplitRegionRequest, SplitRegionResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/UnsafeDestroyRange" => {
-            count_one(reads.listener, "destroy_range");
+            count_one(LISTENER, "destroy_range");
             Grpc::new(Wire::<UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
@@ -591,45 +567,43 @@ async fn dispatch<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             .await
         }
         "/tikvpb.Tikv/BatchRaft" => {
-            count_one(reads.listener, "raft_stream");
+            count_one(LISTENER, "raft_stream");
             Grpc::new(Wire::<BatchRaftMessage, Done>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .client_streaming(Raft(reads), req)
                 .await
         }
         "/tikvpb.Tikv/KvGet" => {
-            count_one(reads.listener, "unary_get");
+            count_one(LISTENER, "unary_get");
             Grpc::new(Wire::<GetRequest, GetResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         "/tikvpb.Tikv/KvBatchGet" => {
-            count_one(reads.listener, "unary_batch");
+            count_one(LISTENER, "unary_batch");
             Grpc::new(Wire::<BatchGetRequest, BatchGetResponse>(PhantomData))
                 .max_decoding_message_size(usize::MAX)
                 .unary(Unary(reads), req)
                 .await
         }
         _ => {
-            count_one(reads.listener, "sent_home");
+            count_one(LISTENER, "sent_home");
             reads.forwarder.send_home(req, &reads.peer).await
         }
     };
-    Ok(match packing {
+    let reply = match packing {
         Some(packing) => pack_response(reply, packing),
         None => reply,
-    })
+    };
+    Ok(name_encodings(reply))
 }
 
 /// Starts tasks on the shared threads.
 #[derive(Clone)]
 pub(crate) struct Worker {
-    go: bool,
     /// Tells tasks whether the store is shutting down.
-    #[cfg_attr(not(feature = "goruntime-trial"), allow(dead_code))]
     store: Option<GroupProperties>,
-    handle: Handle,
     stop: watch::Receiver<bool>,
 }
 
@@ -639,9 +613,8 @@ impl Worker {
     fn spawner(&self, work: Work) -> impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static {
         let worker = self.clone();
         move |task| {
-            count_one(worker.name(), work.name());
-            #[cfg(feature = "goruntime-trial")]
-            if worker.go && matches!(work, Work::Command | Work::Read) && goroutine::wanted() {
+            count_one(LISTENER, work.name());
+            if matches!(work, Work::Command | Work::Read) && goroutine::wanted() {
                 count_one("goroutine", work.name());
                 goroutine::start_request(on_worker(worker.store.clone(), watch(work, task)));
                 return;
@@ -652,19 +625,13 @@ impl Worker {
         }
     }
 
-    #[cfg_attr(not(feature = "goruntime-trial"), allow(unused_variables))]
     fn start(&self, anywhere: bool, task: impl Future<Output = ()> + Send + 'static) {
-        #[cfg(feature = "goruntime-trial")]
-        if self.go {
-            let task = on_worker(self.store.clone(), task);
-            if anywhere {
-                proc::spawn_io_shared(task);
-            } else {
-                proc::spawn_io(task);
-            }
-            return;
+        let task = on_worker(self.store.clone(), task);
+        if anywhere {
+            proc::spawn_io_shared(task);
+        } else {
+            proc::spawn_io(task);
         }
-        self.handle.spawn(task);
     }
 
     /// Starts a task that ends when the workers stop.
@@ -679,8 +646,7 @@ impl Worker {
     /// The same for a client's connection. Its requests start beside it.
     fn start_client(&self, task: impl Future<Output = ()> + Send + 'static) {
         let task = self.connection(Work::Network, task);
-        #[cfg(feature = "goruntime-trial")]
-        if self.go && goroutine::wanted() {
+        if goroutine::wanted() {
             count_one("goroutine", "connection");
             goroutine::start_connection(on_worker(self.store.clone(), task));
             return;
@@ -704,37 +670,19 @@ impl Worker {
                 () = task => {},
             }
         };
-        // The HTTP/2 library sets Tokio timers for its keepalive.
-        #[cfg(feature = "goruntime-trial")]
-        let task = {
-            let context = self.go.then(|| self.handle.clone());
-            let mut task = Box::pin(task);
-            std::future::poll_fn(move |cx| {
-                let _context = context.as_ref().map(Handle::enter);
-                task.as_mut().poll(cx)
-            })
-        };
         watch(work, tikv_util::init_task_local(task))
-    }
-
-    pub(crate) fn is_goruntime(&self) -> bool {
-        self.go
-    }
-
-    fn name(&self) -> &'static str {
-        if self.go { "goruntime" } else { "tokio" }
     }
 }
 
-/// Readies a thread of the goroutine pool before each poll. They belong to no
-/// store and to no Tokio runtime.
-#[cfg(feature = "goruntime-trial")]
+/// Readies a thread of the pool before each poll. They belong to no store.
 fn on_worker(
     store: Option<GroupProperties>,
     task: impl Future<Output = ()> + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     let mut task = Box::pin(task);
     std::future::poll_fn(move |cx| {
+        // A timer or socket of Tokio's that hides in a library then fails.
+        debug_assert!(tokio::runtime::Handle::try_current().is_err());
         thread_group::change_properties(&store);
         set_thread_timers(|due| Box::pin(proc::WorkerSleep::until(due)));
         task.as_mut().poll(cx)
@@ -744,7 +692,6 @@ fn on_worker(
 /// Runs a read of a client's batch: beside its connection if that is a
 /// goroutine, and else at once.
 pub(crate) fn start_read(read: impl Future<Output = ()> + Send + 'static) {
-    #[cfg(feature = "goruntime-trial")]
     if goroutine::is_current() {
         count_one("goroutine", "batched_read");
         let read = watch(Work::Network, tikv_util::init_task_local(read));
@@ -752,6 +699,12 @@ pub(crate) fn start_read(read: impl Future<Output = ()> + Send + 'static) {
         return;
     }
     poll_future_notify(read);
+}
+
+fn closed_for_cancelled_calls(err: &hyper1::Error) -> bool {
+    std::error::Error::source(err)
+        .and_then(|err| err.downcast_ref::<h2::Error>())
+        .is_some_and(|err| !err.is_remote() && err.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM))
 }
 
 async fn serve<
@@ -764,23 +717,37 @@ async fn serve<
     reads: Arc<Reads<T, L, F>>,
 ) {
     let streams = Streams::default();
-    let mut server = Http::new().with_executor(streams.clone());
+    let mut server = http2::Builder::new(streams.clone());
     let cfg = &reads.cfg;
     let window = cfg.grpc_stream_initial_window_size.0 as u32;
     // grpcio also takes its receive window from this setting. Hyper's default is
     // 1 MiB for both.
     server
-        .http2_only(true)
-        .http2_initial_stream_window_size(window)
-        .http2_initial_connection_window_size(window)
-        .http2_max_concurrent_streams(cfg.grpc_concurrent_stream as u32)
-        .http2_keep_alive_interval(cfg.grpc_keepalive_time.0)
-        .http2_keep_alive_timeout(cfg.grpc_keepalive_timeout.0);
+        .timer(Timer)
+        .initial_stream_window_size(window)
+        .initial_connection_window_size(window)
+        .max_concurrent_streams(cfg.grpc_concurrent_stream as u32)
+        .max_header_list_size(MAX_HEADERS_SIZE)
+        .max_frame_size(MAX_FRAME_SIZE)
+        // How many calls that the client already gave up may wait here. Hyper
+        // closes the connection at 20, and its other requests fail with it.
+        .max_pending_accept_reset_streams(cfg.grpc_concurrent_stream as usize)
+        .auto_date_header(false)
+        .keep_alive_interval(cfg.grpc_keepalive_time.0)
+        .keep_alive_timeout(cfg.grpc_keepalive_timeout.0);
+    let peer = reads.peer.clone();
     let service = service_fn(move |req| dispatch(req, Arc::clone(&reads)));
-    let connection = server.serve_connection(stream, service);
+    let connection = server.serve_connection(TokioIo::new(SkipEarlyResets::new(stream)), service);
     let connection = async move {
         if let Err(e) = connection.await {
-            debug!("connection closed"; "err" => %e);
+            if closed_for_cancelled_calls(&e) {
+                CLOSED_CONNECTIONS
+                    .with_label_values(&["cancelled_calls"])
+                    .inc();
+                warn!("closed a connection with too many cancelled calls"; "peer" => peer, "err" => %e);
+            } else {
+                debug!("connection closed"; "peer" => peer, "err" => %e);
+            }
         }
     };
     ConnTask::new(connection, streams).await;
@@ -819,7 +786,9 @@ fn peer_name(peer: SocketAddr) -> String {
 }
 
 struct Listener {
-    socket: TcpListener,
+    socket: std::net::TcpListener,
+    /// Closed to end the listener.
+    stop: UnixStream,
     worker: Worker,
     tls: Option<Arc<RpcAcceptor>>,
     forwarder: Arc<Forwarder>,
@@ -827,58 +796,70 @@ struct Listener {
     cfg: Arc<Config>,
 }
 
-async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
+impl Listener {
+    /// Waits for a client. Returns `None` if the listener is to end.
+    fn accept(&self) -> io::Result<Option<(std::net::TcpStream, SocketAddr)>> {
+        let mut ready = [self.stop.as_raw_fd(), self.socket.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: both descriptors are open, and the array has two entries.
+        if unsafe { libc::poll(ready.as_mut_ptr(), 2, -1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if ready[0].revents != 0 {
+            return Ok(None);
+        }
+        self.socket.accept().map(Some)
+    }
+}
+
+/// Accepts clients until the listener is to end. This has a thread of its own:
+/// the scheduler spreads the sockets that come from outside over its workers.
+fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
     listener: Listener,
     storage: Storage<RaftKv, L, F>,
     extra: Extras<T>,
 ) {
-    let pool = &listener.worker;
     loop {
-        let (socket, peer) = match listener.socket.accept().await {
-            Ok(pair) => pair,
+        let (socket, peer) = match listener.accept() {
+            Ok(Some(client)) => client,
+            Ok(None) => return,
+            // The client is already gone, or a signal came.
+            Err(err) if matches!(err.kind(), WouldBlock | Interrupted) => continue,
             Err(err) => {
                 error!("accept failed"; "err" => %err);
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
         };
-        if let Err(err) = socket.set_nodelay(true) {
-            warn!("can't set TCP_NODELAY"; "peer" => %peer, "err" => %err);
-            continue;
-        }
         let tls = listener.tls.clone();
         let reads = Reads {
             storage: Mutex::new(storage.clone()),
             admission: listener.admission.clone(),
             peer: peer_name(peer),
             extra: Mutex::new(extra.clone()),
-            listener: pool.name(),
             cfg: listener.cfg.clone(),
             forwarder: listener.forwarder.clone(),
             refused: None,
         };
-        #[cfg(feature = "goruntime-trial")]
-        if pool.go {
-            pool.start_client(async move {
-                match socket.into_std().and_then(proc::TcpStream::from_std) {
-                    Ok(socket) => admit(socket, tls, reads).await,
-                    Err(err) => error!("socket registration failed"; "err" => %err),
-                }
-            });
-            continue;
-        }
-        pool.start_client(admit(socket, tls, reads));
+        listener.worker.start_client(async move {
+            match proc::TcpStream::from_std(socket) {
+                Ok(socket) => admit(socket, tls, reads).await,
+                Err(err) => warn!("can't use a client's socket"; "peer" => %peer, "err" => %err),
+            }
+        });
     }
 }
 
 /// What runs on the shared threads.
 struct Plan {
     workers: usize,
-    /// Sockets, and whether the goroutine pool serves them.
-    listeners: Vec<(std::net::TcpListener, bool)>,
-    /// Where each part of a request's path runs. `None` is a pool of its own.
-    /// In the order they start; they return in the opposite order.
-    parts: [(&'static str, Option<bool>); 5],
+    socket: std::net::TcpListener,
+    /// The parts of a request's path, and whether they move to the shared
+    /// threads. In the order they start; they return in the opposite order.
+    parts: [(&'static str, bool); 5],
     defer_reads: bool,
 }
 
@@ -904,15 +885,11 @@ const PARTS: [(&str, &str); 5] = [
 impl Plan {
     fn new(cfg: &Config) -> io::Result<Option<Self>> {
         if cfg.shared_worker_count > 0 {
-            #[cfg(feature = "goruntime-trial")]
-            let go = std::env::var("CSE_SHARED_RUNTIME").is_ok_and(|name| name == "goruntime");
-            #[cfg(not(feature = "goruntime-trial"))]
-            let go = false;
             let addr = cfg.addr.parse().map_err(io::Error::other)?;
             return Ok(Some(Self {
                 workers: cfg.shared_worker_count,
-                listeners: vec![(bind(addr)?, go)],
-                parts: PARTS.map(|(part, _)| (part, Some(go))),
+                socket: bind(addr)?,
+                parts: PARTS.map(|(part, _)| (part, true)),
                 defer_reads: true,
             }));
         }
@@ -932,49 +909,28 @@ impl Plan {
         };
         let port = port.parse::<u16>().ok();
         let port = port
-            .filter(|v| (1024..65535).contains(v))
-            .ok_or_else(|| invalid("CSE_READ_TRIAL_PORT must be 1024..=65534"))?;
+            .filter(|v| *v >= 1024)
+            .ok_or_else(|| invalid("CSE_READ_TRIAL_PORT must be 1024..=65535"))?;
         let workers = var("CSE_READ_TRIAL_THREADS").unwrap_or_else(|_| "2".into());
         let workers = workers.parse().ok().filter(|v| *v > 0);
         let workers = workers.ok_or_else(|| invalid("CSE_READ_TRIAL_THREADS must be positive"))?;
-        let pool = var("CSE_READ_TRIAL_POOL").unwrap_or_else(|_| "both".into());
-        let (use_tokio, use_go) = match pool.as_str() {
-            "both" => (true, true),
-            "tokio" => (true, false),
-            "goruntime" => (false, true),
-            _ => {
-                return Err(invalid(
-                    "CSE_READ_TRIAL_POOL must be both, tokio or goruntime",
-                ));
-            }
-        };
-        // Which pool takes the rest of a request's path, if any. The other
-        // switches move a single part, or keep it on its own threads.
+        // Whether the rest of a request's path moves too. The other switches
+        // move a single part, or keep it on its own threads.
         let path = var("CSE_PATH_TRIAL");
-        let mover = |name: &str| match var(name).or(path.clone()).as_deref() {
-            Err(_) | Ok("off") => Ok(None),
-            Ok("tokio") if use_tokio => Ok(Some(false)),
-            Ok("goruntime") if use_go => Ok(Some(true)),
-            Ok(_) => Err(invalid(format!(
-                "{name} must name a running pool, tokio or goruntime, or be off"
-            ))),
+        let moves = |name: &str| match var(name).or(path.clone()).as_deref() {
+            Err(_) | Ok("off") => Ok(false),
+            Ok("on") => Ok(true),
+            Ok(_) => Err(invalid(format!("{name} must be on or off"))),
         };
-        let mut parts = PARTS.map(|(part, _)| (part, None));
-        for ((_, to), (_, name)) in parts.iter_mut().zip(PARTS) {
-            *to = mover(name)?;
-        }
-        let mut listeners = vec![];
-        for (wanted, port, go) in [(use_tokio, port, false), (use_go, port + 1, true)] {
-            if wanted {
-                listeners.push((bind(([127, 0, 0, 1], port).into())?, go));
-            }
+        let mut parts = PARTS.map(|(part, _)| (part, false));
+        for ((_, wanted), (_, name)) in parts.iter_mut().zip(PARTS) {
+            *wanted = moves(name)?;
         }
         Ok(Some(Self {
             workers,
-            listeners,
+            socket: bind(([127, 0, 0, 1], port).into())?,
             parts,
-            defer_reads: var_os("CSE_DEFER_READS_TRIAL").is_some()
-                || mover("CSE_PATH_TRIAL")?.is_some(),
+            defer_reads: var_os("CSE_DEFER_READS_TRIAL").is_some() || moves("CSE_PATH_TRIAL")?,
         }))
     }
 }
@@ -982,8 +938,8 @@ impl Plan {
 /// Owns the shared threads. Their tasks end before the engine stops.
 pub(crate) struct SharedWorkers {
     addr: Option<SocketAddr>,
-    start: Option<oneshot::Sender<()>>,
-    stop: Option<oneshot::Sender<()>>,
+    start: Option<mpsc::Sender<()>>,
+    stop: Option<UnixStream>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -1002,13 +958,13 @@ impl SharedWorkers {
         };
         let Plan {
             workers,
-            listeners: sockets,
+            socket,
             parts,
             defer_reads,
         } = plan;
         let addr = match cfg.shared_worker_count {
             0 => None,
-            _ => Some(sockets[0].0.local_addr()?),
+            _ => Some(socket.local_addr()?),
         };
         let scheduler = match service.storage.get_scheduler().get_sched_pool() {
             SchedulerPool::Separated(pool) => Some(pool.clone()),
@@ -1065,80 +1021,50 @@ impl SharedWorkers {
             interval: service.health_feedback_interval,
             load: service.grpc_thread_load.clone(),
         };
-        let (start, ready) = oneshot::channel();
-        let (stop, exit) = oneshot::channel();
+        let (start, ready) = mpsc::channel();
+        let (stop, stopped) = UnixStream::pair()?;
         let store = thread_group::current_properties();
         let thread = thread::Builder::new()
             .name("shared-control".into())
             .spawn_wrapper(move || {
-                if ready.blocking_recv().is_err() {
+                if ready.recv().is_err() {
                     return;
                 }
                 thread_group::set_properties(store.clone());
-                #[cfg(feature = "goruntime-trial")]
-                if sockets.iter().any(|(_, go)| *go) {
-                    proc::set_gomaxprocs(workers);
-                }
-                // The goroutine pool alone needs Tokio only to accept sockets
-                // and supply runtime context, which this thread can do.
-                let mut rt = if sockets.iter().any(|(_, go)| !go) {
-                    worker_threads(workers)
-                } else {
-                    Builder::new_current_thread()
+                proc::set_gomaxprocs(workers);
+                let (cancel, shutdown) = watch::channel(false);
+                let worker = Worker {
+                    store,
+                    stop: shutdown,
                 };
-                let props = store.clone();
-                let enter = move || thread_group::set_properties(props.clone());
-                rt.with_sys_and_custom_hooks(enter, || {});
-                let rt = rt.enable_all().build().unwrap();
-                // The goroutine pool has a monitor thread that does this.
-                let _watch = sockets
-                    .iter()
-                    .any(|(_, go)| !go)
-                    .then(|| keep_watching(rt.handle().clone()));
-                rt.block_on(async move {
-                    let (cancel, shutdown) = watch::channel(false);
-                    let worker = |go| Worker {
-                        go,
-                        store: store.clone(),
-                        handle: Handle::current(),
-                        stop: shutdown.clone(),
-                    };
-                    let mut listeners = vec![];
-                    for (socket, go) in sockets {
-                        let worker = worker(go);
-                        let dialer = Dialer::new(worker.clone(), Work::Forward, &security, &cfg);
-                        let listener = Listener {
-                            socket: TcpListener::from_std(socket).unwrap(),
-                            worker,
-                            tls: tls.clone(),
-                            forwarder: Arc::new(Forwarder::new(dialer, home.clone(), &cfg)),
-                            admission: admission.clone(),
-                            cfg: cfg.clone(),
-                        };
-                        listeners.push(listen(listener, storage.clone(), extra.clone()));
+                let dialer = Dialer::new(worker.clone(), Work::Forward, &security, &cfg);
+                let listener = Listener {
+                    socket,
+                    stop: stopped,
+                    worker: worker.clone(),
+                    tls,
+                    forwarder: Arc::new(Forwarder::new(dialer, home, &cfg)),
+                    admission,
+                    cfg,
+                };
+                info!("shared workers started"; "count" => workers);
+                if parts.iter().any(|(_, moves)| *moves) {
+                    worker.start_connection(Work::Network, watch_timers());
+                }
+                for (part, moves) in parts {
+                    if moves {
+                        move_part(part, Some(worker.clone()));
                     }
-                    info!("shared workers started"; "count" => workers);
-                    if let Some(go) = parts.iter().find_map(|(_, to)| *to) {
-                        worker(go).start_connection(Work::Network, watch_timers());
-                    }
-                    for (part, to) in parts {
-                        if let Some(go) = to {
-                            move_part(part, Some(worker(go)));
-                        }
-                    }
-                    defer_local_reads(defer_reads);
-                    tokio::select! {
-                        _ = futures::future::join_all(listeners) => {},
-                        _ = exit => {},
-                    }
-                    defer_local_reads(false);
-                    for (part, _) in parts.iter().rev() {
-                        move_part(part, None);
-                    }
-                    drop(shutdown);
-                    cancel.send_replace(true);
-                    cancel.closed().await;
-                });
+                }
+                drop(worker);
+                defer_local_reads(defer_reads);
+                listen(listener, storage, extra);
+                defer_local_reads(false);
+                for (part, _) in parts.iter().rev() {
+                    move_part(part, None);
+                }
+                cancel.send_replace(true);
+                block_on(cancel.closed());
                 info!("shared workers stopped");
             })?;
         Ok(Some(Self {
@@ -1169,178 +1095,76 @@ impl Drop for SharedWorkers {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::UdpSocket,
-        sync::atomic::{AtomicU32, Ordering},
-    };
+    use std::time::{Duration, Instant};
+
+    use tikv_util::{poll_watch::in_request_task, task_timer::sleep_until};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
-    #[cfg(feature = "goruntime-trial")]
-    #[test]
-    fn test_only_connections_have_a_tokio_context() {
-        use tikv_util::{poll_watch::in_request_task, task_timer::sleep_until};
+    const LIMIT: Duration = Duration::from_secs(10);
 
-        let rt = Builder::new_current_thread().enable_all().build().unwrap();
-        let (_cancel, stop) = watch::channel(false);
-        let worker = Worker {
-            go: true,
-            store: None,
-            handle: rt.handle().clone(),
-            stop,
+    fn worker() -> (watch::Sender<bool>, Worker) {
+        let (cancel, stop) = watch::channel(false);
+        (cancel, Worker { store: None, stop })
+    }
+
+    #[test]
+    fn test_tasks_have_timers_without_a_tokio_runtime() {
+        let (_cancel, worker) = worker();
+        let look = |done: mpsc::Sender<_>| async move {
+            sleep_until(Instant::now() + Duration::from_millis(10)).await;
+            let runtime = tokio::runtime::Handle::try_current().is_ok();
+            done.send((in_request_task(), runtime)).unwrap();
         };
-        let look = |done: std::sync::mpsc::Sender<_>| async move {
-            // Nothing drives the Tokio runtime, so a Tokio timer would never fire.
-            sleep_until(std::time::Instant::now() + WATCH_INTERVAL).await;
-            done.send((in_request_task(), Handle::try_current().is_ok()))
-                .unwrap();
-        };
-        let limit = std::time::Duration::from_secs(10);
-        let (done, result) = std::sync::mpsc::channel();
+        let (done, result) = mpsc::channel();
         for work in [Work::Command, Work::RaftLoop] {
             worker.spawner(work)(Box::pin(look(done.clone())));
-            assert_eq!(result.recv_timeout(limit).unwrap(), (true, false));
+            assert_eq!(result.recv_timeout(LIMIT).unwrap(), (true, false));
         }
         worker.start_connection(Work::Network, look(done));
-        assert_eq!(result.recv_timeout(limit).unwrap(), (true, true));
+        assert_eq!(result.recv_timeout(LIMIT).unwrap(), (true, false));
     }
 
-    #[test]
-    fn test_busy_workers_look_for_messages() {
-        const BUSY_TASKS: u32 = 4;
-        let rt = worker_threads(1).enable_all().build().unwrap();
-        let runs = Arc::new(AtomicU32::new(0));
-        for _ in 0..BUSY_TASKS {
-            let runs = runs.clone();
-            // Always ready, like a long read.
-            rt.spawn(futures::future::poll_fn::<(), _>(move |cx| {
-                runs.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_micros(100));
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }));
-        }
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver.set_nonblocking(true).unwrap();
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender.connect(receiver.local_addr().unwrap()).unwrap();
-        let (seen, received) = std::sync::mpsc::channel();
-        let runs_seen = runs.clone();
-        rt.spawn(async move {
-            let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
-            while receiver.recv(&mut [0]).await.is_ok() {
-                seen.send(runs_seen.load(Ordering::SeqCst)).unwrap();
-            }
-        });
-        // The new runtime may take longer to begin with the tasks.
-        sender.send(&[1]).unwrap();
-        received.recv().unwrap();
-        let mut longest = 0;
-        for _ in 0..50 {
-            sender.send(&[1]).unwrap();
-            let sent = runs.load(Ordering::SeqCst);
-            longest = longest.max(received.recv().unwrap().saturating_sub(sent));
-        }
-        // The message's task then waits for its place among the others.
-        let limit = EVENT_INTERVAL + 2 * BUSY_TASKS;
-        assert!(longest <= limit, "noticed after {} runs", longest);
-        rt.shutdown_background();
-    }
-
-    /// With [`keep_watching`], a message waits for a held worker only for a
-    /// moment if another worker is idle.
-    #[test]
-    fn test_idle_worker_waits_for_messages_beside_held_ones() {
-        use std::time::{Duration, Instant};
-
-        const HOLD: Duration = Duration::from_millis(200);
-        for held in 1..=3 {
-            let rt = worker_threads(4).enable_all().build().unwrap();
-            let _watch = keep_watching(rt.handle().clone());
-            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-            receiver.set_nonblocking(true).unwrap();
-            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-            sender.connect(receiver.local_addr().unwrap()).unwrap();
-            let (seen, received) = std::sync::mpsc::channel();
-            rt.spawn(async move {
-                let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
-                while receiver.recv(&mut [0]).await.is_ok() {
-                    seen.send(()).unwrap();
-                }
-            });
-            let mut late = 0;
-            for _ in 0..5 {
-                // The worker that waits for messages goes to sleep last, so it is
-                // the first one to be woken for a task.
-                std::thread::sleep(Duration::from_millis(20));
-                sender.send(&[1]).unwrap();
-                received.recv().unwrap();
-                std::thread::sleep(Duration::from_millis(5));
-
-                let (holding, holds) = std::sync::mpsc::channel();
-                for _ in 0..held {
-                    let holding = holding.clone();
-                    rt.spawn(async move {
-                        holding.send(()).unwrap();
-                        std::thread::sleep(HOLD);
-                    });
-                }
-                (0..held).for_each(|_| holds.recv().unwrap());
-                let sent = Instant::now();
-                sender.send(&[1]).unwrap();
-                received.recv().unwrap();
-                late += usize::from(sent.elapsed() > HOLD / 4);
-                std::thread::sleep(HOLD);
-            }
-            // A slow machine may delay one.
-            assert!(late <= 1, "{} of 5 late, {} workers held", late, held);
-            rt.shutdown_background();
-        }
-    }
-
+    /// A task that holds its thread must not keep other clients waiting while
+    /// another worker is idle.
     #[test]
     fn test_held_worker_does_not_hide_messages() {
-        use std::time::{Duration, Instant};
-
         const HOLD: Duration = Duration::from_secs(1);
-        let rt = worker_threads(2).enable_all().build().unwrap();
-        let _watch = keep_watching(rt.handle().clone());
-        let pair = || {
-            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-            receiver.set_nonblocking(true).unwrap();
-            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-            sender.connect(receiver.local_addr().unwrap()).unwrap();
-            (sender, receiver)
+        let (_cancel, worker) = worker();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let echo = |hold: Duration| {
+            let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_nodelay(true).unwrap();
+            client.set_read_timeout(Some(LIMIT)).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = proc::TcpStream::from_std(socket).unwrap();
+            worker.start_client(async move {
+                while let Ok(byte) = socket.read_u8().await {
+                    socket.write_u8(byte).await.unwrap();
+                    thread::sleep(hold);
+                }
+            });
+            client
         };
-        let (hold, held) = pair();
-        let (sender, receiver) = pair();
-        let (holding, holds) = std::sync::mpsc::channel();
-        rt.spawn(async move {
-            let held = tokio::net::UdpSocket::from_std(held).unwrap();
-            while held.recv(&mut [0]).await.is_ok() {
-                holding.send(()).unwrap();
-                std::thread::sleep(HOLD);
-            }
-        });
-        let (seen, received) = std::sync::mpsc::channel();
-        rt.spawn(async move {
-            let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
-            while receiver.recv(&mut [0]).await.is_ok() {
-                seen.send(()).unwrap();
-            }
-        });
-        for _ in 0..3 {
-            // Both workers sleep, one of them for network messages.
-            std::thread::sleep(Duration::from_millis(50));
-            hold.send(&[1]).unwrap();
-            holds.recv().unwrap();
+        let ping = |mut client: &std::net::TcpStream| {
+            use std::io::{Read, Write};
             let sent = Instant::now();
-            sender.send(&[1]).unwrap();
-            received.recv().unwrap();
-            let noticed = sent.elapsed();
-            assert!(noticed < HOLD / 2, "noticed after {:?}", noticed);
-            std::thread::sleep(HOLD);
+            client.write_all(&[1]).unwrap();
+            client.read_exact(&mut [0]).unwrap();
+            sent.elapsed()
+        };
+        let holder = echo(HOLD);
+        let others: Vec<_> = (0..8).map(|_| echo(Duration::ZERO)).collect();
+        for _ in 0..3 {
+            // Lets the workers go to sleep.
+            thread::sleep(Duration::from_millis(50));
+            ping(&holder);
+            for other in &others {
+                let noticed = ping(other);
+                assert!(noticed < HOLD / 2, "noticed after {:?}", noticed);
+            }
+            thread::sleep(HOLD);
         }
-        rt.shutdown_background();
     }
 }

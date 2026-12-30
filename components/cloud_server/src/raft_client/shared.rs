@@ -26,10 +26,8 @@ use std::{
 };
 
 use futures::Stream;
-use hyper::{
-    http::uri::{PathAndQuery, Uri},
-    rt::Executor,
-};
+use http1::uri::{PathAndQuery, Uri};
+use hyper1::rt::Executor;
 use kvproto::{raft_serverpb::Done, tikvpb::BatchRaftMessage};
 use tikv_util::task_timer::timeout;
 use tokio::sync::{oneshot, watch};
@@ -89,10 +87,10 @@ impl RaftRoute {
     }
 
     /// Where to send this store's messages.
-    pub(super) fn listener(&self, store: &str, worker: &Worker) -> String {
+    pub(super) fn listener(&self, store: &str) -> String {
         let trial = store.rsplit_once(':').and_then(|(host, port)| {
             let port = self.peers.get(&port.parse().ok()?)?;
-            Some(format!("{host}:{}", port + worker.is_goruntime() as u16))
+            Some(format!("{host}:{port}"))
         });
         trial.unwrap_or_else(|| store.to_owned())
     }

@@ -2,14 +2,16 @@
 """Copies TiDB's goroutine scheduler into this directory.
 
     vendor/tidb-goruntime/update.py CHECKOUT COMMIT
+    vendor/tidb-goruntime/update.py --check
 
 CHECKOUT is a clone of https://github.com/ngaut/tidb that has COMMIT. The
 modules are copied as they are, except for the edits in EDITS. Their unit
 tests need the rest of TiDB's workspace and run there. Don't edit the copies:
-change TiDB. To check them, run this for the commit that src/lib.rs names; it
-must change nothing.
+change TiDB. It writes a hash of what it copied into third_party/sources.json,
+and --check fails if the files are no longer those.
 """
 
+import hashlib
 import json
 import pathlib
 import re
@@ -56,7 +58,27 @@ DEPENDENCIES = [
 ]
 
 
+def copied_hash():
+    total = hashlib.sha256()
+    for path in [HERE / "Cargo.toml", *sorted((HERE / "src").rglob("*.rs"))]:
+        name = path.relative_to(HERE).as_posix()
+        total.update(f"{name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    return total.hexdigest()
+
+
+def entry_of(sources):
+    [ours] = [e for e in sources["entries"] if e["name"] == "TiDB goroutine scheduler"]
+    return ours
+
+
 def main():
+    if sys.argv[1:] == ["--check"]:
+        if entry_of(json.loads(SOURCES.read_text())).get("copied_sha256") != copied_hash():
+            sys.exit(
+                "vendor/tidb-goruntime is not what update.py copied: change ngaut/tidb "
+                "and copy it again, never edit the copy"
+            )
+        return
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     checkout, commit = sys.argv[1:]
@@ -127,8 +149,9 @@ def main():
     )
 
     sources = json.loads(SOURCES.read_text())
-    [ours] = [e for e in sources["entries"] if e["name"] == "TiDB goroutine scheduler"]
+    ours = entry_of(sources)
     ours["revisions"] = [commit]
+    ours["copied_sha256"] = copied_hash()
     SOURCES.write_text(json.dumps(sources, indent=2, ensure_ascii=False) + "\n")
     print(f"copied {len(files)} files of {commit}")
 

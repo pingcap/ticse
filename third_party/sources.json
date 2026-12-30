@@ -72,7 +72,8 @@
           "path": "THIRD-PARTY-LICENSE",
           "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
         }
-      ]
+      ],
+      "copied_sha256": "1d5f0c0f3b4114fead8793a8e945da6a245316a04ad39d661cab42d8c5202849"
     },
     {
       "name": "aHash",

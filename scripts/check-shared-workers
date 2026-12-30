@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Rules of the shared workers (components/cloud_server/src/service/kv/shared*)
+that the compiler does not keep.
+
+    scripts/check-shared-workers            check this tree
+    scripts/check-shared-workers --plants   prove that each rule fails when broken
+
+1. Only the shared workers name the goroutine runtime. Everything else works
+   on either runtime and must not notice which one it is.
+2. Code that asks "does a task run here?" calls tikv_util::in_request_task().
+   Tokio's Handle says no on a goroutine worker, which has no Tokio runtime.
+3. vendor/tidb-goruntime is what its update.py copied.
+4. The shared workers have no Tokio runtime, so their files use nothing of
+   Tokio that needs one: no runtime, spawn, timer or socket.
+"""
+
+import pathlib
+import re
+import subprocess
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+SHARED = "components/cloud_server/src/service/kv/shared"
+RUNTIME = "vendor/tidb-goruntime/"
+ON_WORKERS = (SHARED, "components/cloud_server/src/raft_client/shared")
+
+# Rule 2: where Tokio's own handle is what the code needs, and why that is
+# right on a worker of another runtime. An entry that no longer matches fails.
+TOKIO_HANDLE = {
+    ("components/cloud/aws/src/util.rs", "new_credentials_provider"): "Runs while a store or a tool starts, not in a request.",
+    ("components/cloud_encryption/src/lib.rs", "decrypt_master_key"): "Tells Tokio that its thread will block. OPEN: on a goroutine worker the first use of a keyspace's key blocks the worker.",
+    ("components/cloud_worker/src/native_br.rs", "drop"): "Backup runs on its own Tokio runtime.",
+    ("components/cloud_server/src/status_server/mod.rs", "handle_dfs_file_read"): "The status server has a Tokio runtime of its own.",
+    ("components/cloud_server/src/service/kv/shared.rs", "on_worker"): "Asserts that a worker has no Tokio runtime.",
+    ("components/kvengine/src/dfs/azure.rs", "ensure_container"): "Runs when the storage client is made, not in a request.",
+    ("components/kvengine/src/ia/ia_file.rs", "read"): "Refuses a runtime with one thread, on which its wait would never end. OPEN: on a goroutine worker the read blocks the worker until the loader has the data.",
+    ("components/native_br/src/packing.rs", "maybe_block_in_place"): "Backup runs on its own Tokio runtime.",
+    ("components/tidb_query_common/src/storage/scanner.rs", "check_reschedule"): "Asks in_request_task() too; the remote coprocessor has a Tokio runtime and no request task.",
+    ("components/tidb_query_executors/src/util/columnar_scanner.rs", "build_columnar_scanner_internal"): "Asks in_request_task() too, for the same reason.",
+    ("components/tikv_util/src/lib.rs", "async_task_context_is_active"): "Asks in_request_task() too.",
+    ("components/tikv_util/src/task_timer.rs", "sleep_until"): "A worker of another runtime set its own timer, which is asked first.",
+    ("src/storage/txn/actions/prewrite.rs", "async_commit_timestamps"): "Both ways the thread waits for a lock that the latch keeps free.",
+}
+
+FUNCTION = re.compile(r"\bfn (\w+)")
+ASKS_TOKIO = re.compile(r"\bHandle::(try_)?current\b|\bruntime::Handle as\b")
+NAMES_RUNTIME = re.compile(r"\btidb_goruntime\b")
+NEEDS_TOKIO = re.compile(r"\btokio::(runtime|spawn|task|time|net|signal|fs|process)\b|\bTokio(Executor|Timer)\b|\buse tokio(;| as\b|::\*)")
+TOKIO_LIST = re.compile(r"\buse tokio::\{(.*?)\};", re.S)
+
+
+def product_lines(text):
+    """(number, function, line) without comments and without the unit tests at the end of a file."""
+    function = ""
+    lines = text.splitlines()
+    for number, line in enumerate(lines, 1):
+        if line.strip() == "#[cfg(test)]" and number < len(lines) and re.match(r"\s*(pub )?mod \w+ \{", lines[number]):
+            return
+        line = line.split("//")[0]
+        if found := FUNCTION.search(line):
+            function = found[1]
+        yield number, function, line
+
+
+def listed_from_tokio(text):
+    """(number, name) of what `use tokio::{...}` brings in, at the first level."""
+    text = "\n".join(line for _, _, line in product_lines(text))
+    for found in TOKIO_LIST.finditer(text):
+        names, before = found[1], None
+        while names != before:
+            names, before = re.sub(r"\{[^{}]*\}", "", names), names
+        for name in names.split(","):
+            yield text[: found.start()].count("\n") + 1, name.strip().split("::")[0].split(" ")[0]
+
+
+def check(files):
+    """files: path -> text. Returns what is wrong."""
+    wrong, used = [], set()
+    for path, text in files.items():
+        if path.startswith(RUNTIME):
+            continue
+        if path.endswith("Cargo.toml"):
+            if "tidb-goruntime" in text and path not in ("Cargo.toml", "components/cloud_server/Cargo.toml"):
+                wrong.append(f"{path}: only cloud_server depends on the goroutine runtime")
+            continue
+        if path.startswith(ON_WORKERS):
+            lines = [(number, line) for number, function, line in product_lines(text) if (path, function) not in TOKIO_HANDLE]
+            needs = [number for number, line in lines if NEEDS_TOKIO.search(line)]
+            needs += [number for number, name in listed_from_tokio(text) if NEEDS_TOKIO.search(f"tokio::{name}")]
+            wrong += [f"{path}:{number}: a shared worker has no Tokio runtime: use tidb_goruntime or tikv_util::task_timer" for number in needs]
+        test = path.startswith(("tests/", "components/test_")) or "/tests/" in path
+        for number, function, line in product_lines(text):
+            if NAMES_RUNTIME.search(line) and not path.startswith(SHARED):
+                wrong.append(f"{path}:{number}: only {SHARED}* names the goroutine runtime")
+            if not test and ASKS_TOKIO.search(line):
+                if (path, function) in TOKIO_HANDLE:
+                    used.add((path, function))
+                else:
+                    wrong.append(
+                        f"{path}:{number}: in {function}: ask tikv_util::in_request_task(), or say in "
+                        "scripts/check-shared-workers why Tokio's handle is right here"
+                    )
+    wrong += [f"{path}: {function} no longer asks Tokio for its handle: remove its line in scripts/check-shared-workers"
+              for path, function in TOKIO_HANDLE.keys() - used]
+    return wrong
+
+
+def tree():
+    names = subprocess.check_output(["git", "-C", REPO, "ls-files", "*.rs", "*Cargo.toml"], text=True).split("\n")
+    return {name: (REPO / name).read_text() for name in names if name and (REPO / name).exists() and not name.startswith("third_party/")}
+
+
+def copy_is_clean():
+    return subprocess.run([sys.executable, REPO / RUNTIME / "update.py", "--check"], stderr=subprocess.DEVNULL).returncode == 0
+
+
+def plants(files):
+    def with_line(path, line):
+        return {**files, path: line + "\n" + files[path]}
+    engine, read = "components/kvengine/src/lib.rs", "src/storage/mod.rs"
+    cases = {
+        "kvengine names the runtime": with_line(engine, "use tidb_goruntime::proc;"),
+        "kvengine depends on the runtime": with_line("components/kvengine/Cargo.toml", 'tidb-goruntime = { path = "x" }'),
+        "the read path asks Tokio": with_line(read, "fn planted() { tokio::runtime::Handle::try_current(); }"),
+        "the read path hides Handle behind a name": with_line(read, "use tokio::runtime::Handle as H;"),
+        "a worker spawns on Tokio": with_line(SHARED + ".rs", "fn planted() { tokio::spawn(async {}); }"),
+        "a worker sleeps on Tokio": with_line(SHARED + "/forward.rs", "use tokio::{sync::{mpsc, watch}, time::sleep};"),
+        "a worker lists Tokio's sockets": with_line(SHARED + "/dial.rs", "use tokio::{\n    io::AsyncRead,\n    net::TcpStream,\n};"),
+        "the raft client gives hyper Tokio's timer": with_line(ON_WORKERS[1] + ".rs", "use hyper_util::rt::TokioTimer;"),
+        "an exception is stale": {**files, "components/tikv_util/src/task_timer.rs": ""},
+    }
+    for name, planted in cases.items():
+        if not check(planted):
+            sys.exit(f"not found: {name}")
+        print(f"found: {name}")
+    copied = REPO / RUNTIME / "src/proc.rs"
+    before = copied.read_bytes()
+    try:
+        copied.write_bytes(before + b"// planted\n")
+        clean = copy_is_clean()
+    finally:
+        copied.write_bytes(before)
+    if clean:
+        sys.exit("not found: an edited line in the runtime's copy")
+    print("found: an edited line in the runtime's copy")
+
+
+files = tree()
+wrong = check(files)
+if not copy_is_clean():
+    wrong.append(f"{RUNTIME} is not what its update.py copied: change ngaut/tidb and copy it again")
+if wrong:
+    sys.exit("\n".join(wrong))
+if "--plants" in sys.argv[1:]:
+    plants(files)
+print("Shared worker rules passed.")

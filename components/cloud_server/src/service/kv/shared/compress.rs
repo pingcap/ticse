@@ -26,15 +26,17 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use flate2::{Compression, bufread};
-use hyper::{
-    Body, HeaderMap, Request, Response,
-    body::HttpBody,
-    client::conn::{ResponseFuture, SendRequest},
-    header::HeaderValue,
-    service::Service,
-};
+use futures::future::BoxFuture;
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
+use http1::{HeaderMap, Request, Response, header::HeaderValue};
+use hyper1::{body::Incoming, client::conn::http2::SendRequest};
 use tikv::server::{Config, config::GrpcCompressionType};
-use tonic::{Status, body::BoxBody};
+use tonic::{
+    Status,
+    body::BoxBody,
+    codegen::{Service, StdError},
+};
 
 const ENCODING: &str = "grpc-encoding";
 const ACCEPT_ENCODING: &str = "grpc-accept-encoding";
@@ -117,23 +119,76 @@ impl Packing {
     }
 }
 
-/// Makes the messages of a request plain. Refuses an unknown encoding.
-pub(super) fn unpack_request(req: Request<Body>) -> Result<Request<Body>, Status> {
-    let encoding = match req.headers().get(ENCODING).map(HeaderValue::as_bytes) {
-        None | Some(b"identity") => return Ok(req),
-        Some(b"gzip") => Encoding::Gzip,
-        Some(b"deflate") => Encoding::Deflate,
+/// Tells the client what it may compress with, as grpcio does in every answer
+/// that has a message.
+pub(super) fn name_encodings<B>(mut reply: Response<B>) -> Response<B> {
+    if !reply.headers().contains_key("grpc-status") {
+        let names = HeaderValue::from_static("identity, deflate, gzip");
+        reply.headers_mut().insert(ACCEPT_ENCODING, names);
+    }
+    reply
+}
+
+/// What a client sends.
+pub(crate) enum RequestBody {
+    /// As received.
+    Plain(Incoming),
+    Unpacked(Messages),
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = StdError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, StdError>>> {
+        match self.get_mut() {
+            Self::Plain(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+            Self::Unpacked(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Plain(body) => body.is_end_stream(),
+            Self::Unpacked(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Plain(body) => body.size_hint(),
+            Self::Unpacked(body) => body.size_hint(),
+        }
+    }
+}
+
+/// The encoding of a request's messages, if they are not plain. Refuses an
+/// unknown one.
+fn encoding_of(headers: &HeaderMap) -> Result<Option<Encoding>, Status> {
+    match headers.get(ENCODING).map(HeaderValue::as_bytes) {
+        None | Some(b"identity") => Ok(None),
+        Some(b"gzip") => Ok(Some(Encoding::Gzip)),
+        Some(b"deflate") => Ok(Some(Encoding::Deflate)),
         Some(other) => {
             let other = String::from_utf8_lossy(other);
-            return Err(Status::unimplemented(format!("unknown encoding {other}")));
+            Err(Status::unimplemented(format!("unknown encoding {other}")))
         }
+    }
+}
+
+/// Makes the messages of a request plain. Refuses an unknown encoding.
+pub(super) fn unpack_request(req: Request<RequestBody>) -> Result<Request<RequestBody>, Status> {
+    let Some(encoding) = encoding_of(req.headers())? else {
+        return Ok(req);
     };
     let (mut head, body) = req.into_parts();
     head.headers.remove(ENCODING);
-    let body = body.map_err(|e| Status::from_error(Box::new(e)));
-    let mut body = Messages::new(body.boxed_unsync(), Step::Unpack(encoding));
-    let data = futures::stream::poll_fn(move |cx| Pin::new(&mut body).poll_data(cx));
-    Ok(Request::from_parts(head, Body::wrap_stream(data)))
+    let body = body.map_err(Status::from_error).boxed_unsync();
+    let body = Messages::new(body, Step::Unpack(encoding));
+    Ok(Request::from_parts(head, RequestBody::Unpacked(body)))
 }
 
 /// What a response must be compressed with, for a request with these headers.
@@ -172,22 +227,23 @@ pub(crate) struct PackedRequests {
 }
 
 impl Service<Request<BoxBody>> for PackedRequests {
-    type Response = Response<Body>;
-    type Error = hyper::Error;
-    type Future = ResponseFuture;
+    type Response = Response<Incoming>;
+    type Error = hyper1::Error;
+    type Future = BoxFuture<'static, hyper1::Result<Response<Incoming>>>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<hyper::Result<()>> {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<hyper1::Result<()>> {
         self.requests.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<BoxBody>) -> ResponseFuture {
+    fn call(&mut self, req: Request<BoxBody>) -> Self::Future {
         let Some(packing) = self.packing else {
-            return self.requests.send_request(req);
+            return Box::pin(self.requests.send_request(req));
         };
         let (mut head, body) = req.into_parts();
         set_encoding(&mut head.headers, packing);
         let body = Messages::new(body, Step::Pack(packing)).boxed_unsync();
-        self.requests.send_request(Request::from_parts(head, body))
+        let req = Request::from_parts(head, body);
+        Box::pin(self.requests.send_request(req))
     }
 }
 
@@ -224,7 +280,7 @@ impl Step {
 }
 
 /// A gRPC body with a step applied to each message.
-struct Messages {
+pub(crate) struct Messages {
     body: BoxBody,
     step: Step,
     /// Received, but not a whole message yet.
@@ -264,44 +320,43 @@ impl Messages {
     }
 }
 
-impl HttpBody for Messages {
+impl Body for Messages {
     type Data = Bytes;
     type Error = Status;
 
-    fn poll_data(
+    fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Bytes, Status>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
         let this = self.get_mut();
         loop {
-            match ready!(Pin::new(&mut this.body).poll_data(cx)) {
-                Some(Ok(data)) => this.pending.extend_from_slice(&data),
-                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
-                None if this.pending.is_empty() => return Poll::Ready(None),
-                None => {
-                    this.pending.clear();
-                    let err = Status::internal("the body ends inside a message");
-                    return Poll::Ready(Some(Err(err)));
+            let frame = ready!(Pin::new(&mut this.body).poll_frame(cx)).transpose()?;
+            // Trailers follow the last message, or else the body just ends.
+            let end = match frame.map(Frame::into_data) {
+                Some(Ok(data)) => {
+                    this.pending.extend_from_slice(&data);
+                    match this.take_ready() {
+                        Ok(data) if data.is_empty() => continue,
+                        data => return Poll::Ready(Some(data.map(Frame::data))),
+                    }
                 }
+                Some(Err(trailers)) => Some(Ok(trailers)),
+                None => None,
+            };
+            if this.pending.is_empty() {
+                return Poll::Ready(end);
             }
-            match this.take_ready() {
-                Ok(data) if data.is_empty() => {}
-                data => return Poll::Ready(Some(data)),
-            }
+            this.pending.clear();
+            let err = Status::internal("the body ends inside a message");
+            return Poll::Ready(Some(Err(err)));
         }
-    }
-
-    fn poll_trailers(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<HeaderMap>, Status>> {
-        Pin::new(&mut self.get_mut().body).poll_trailers(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
+    use http_body_util::StreamBody;
 
     use super::*;
 
@@ -316,15 +371,13 @@ mod tests {
     fn run(step: Step, data: &[u8], chunk: usize) -> Result<Vec<u8>, Status> {
         let chunks: Vec<_> = data
             .chunks(chunk)
-            .map(|c| Ok::<_, io::Error>(Bytes::copy_from_slice(c)))
+            .map(|c| Ok(Frame::data(Bytes::copy_from_slice(c))))
             .collect();
-        let body = Body::wrap_stream(futures::stream::iter(chunks))
-            .map_err(|e| Status::from_error(Box::new(e)))
-            .boxed_unsync();
+        let body = StreamBody::new(futures::stream::iter(chunks)).boxed_unsync();
         let mut body = Messages::new(body, step);
         let mut out = vec![];
-        while let Some(data) = block_on(body.data()) {
-            out.extend(data?);
+        while let Some(frame) = block_on(body.frame()) {
+            out.extend(frame?.into_data().unwrap());
         }
         Ok(out)
     }
@@ -383,10 +436,8 @@ mod tests {
         );
         assert!(packing_for(gzip, &headers).is_none());
 
-        let mut req = Request::new(Body::empty());
-        let zstd = HeaderValue::from_static("zstd");
-        req.headers_mut().insert(ENCODING, zstd);
-        let err = unpack_request(req).unwrap_err();
+        headers.insert(ENCODING, HeaderValue::from_static("zstd"));
+        let err = encoding_of(&headers).unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
     }
 }

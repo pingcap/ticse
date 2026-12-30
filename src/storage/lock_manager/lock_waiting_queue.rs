@@ -65,12 +65,11 @@ use std::{
 };
 
 use dashmap::{self, mapref::entry::Entry as DashMapEntry};
-use futures_util::compat::Future01CompatExt;
 use keyed_priority_queue::KeyedPriorityQueue;
 use kvproto::kvrpcpb;
 use smallvec::SmallVec;
 use sync_wrapper::SyncWrapper;
-use tikv_util::{time::InstantExt, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{task_timer::wait_until, time::InstantExt};
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
@@ -599,7 +598,7 @@ impl<L: LockManager> LockWaitQueues<L> {
 
             let deadline = start_time + Duration::from_millis(current_delay_ms);
 
-            GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.unwrap();
+            wait_until(deadline).await;
 
             prev_delay_ms = current_delay_ms;
         }

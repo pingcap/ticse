@@ -48,6 +48,17 @@ pub async fn sleep_until(due: Instant) {
     }
 }
 
+/// The same for code that also runs on the store's own pools, whose Tokio
+/// runtimes may have no timers: there it uses the process's.
+pub async fn wait_until(due: Instant) {
+    if START_TIMER.get().is_some() {
+        sleep_until(due).await;
+    } else {
+        let delay = GLOBAL_TIMER_HANDLE.delay(due).compat();
+        delay.await.expect("global timer unexpectedly failed");
+    }
+}
+
 /// The time given to a future has passed.
 #[derive(Debug, thiserror::Error)]
 #[error("deadline has elapsed")]

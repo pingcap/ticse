@@ -405,7 +405,7 @@ pub struct Config {
     pub grpc_min_message_size_to_compress: usize,
     /// How many threads serve requests all the way: connections, reads,
     /// commands, the Raft loop and apply. 0 gives each of these threads of its
-    /// own.
+    /// own. The store lowers it to the number of its CPU cores.
     /// With shared workers, `grpc_concurrency` and `rpc_worker` have no effect
     /// on TiDB's requests.
     #[online_config(skip)]

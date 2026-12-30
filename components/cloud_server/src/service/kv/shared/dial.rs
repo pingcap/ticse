@@ -17,22 +17,19 @@
 use std::{future::Future, io, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use hyper::{
-    body::HttpBody,
-    client::conn::{self, SendRequest},
+use http_body::Body;
+use hyper_util::rt::TokioIo;
+use hyper1::{
+    client::conn::http2::{self, SendRequest},
     rt::Executor,
 };
 use security::{RpcConnector, SecurityManager};
-#[cfg(feature = "goruntime-trial")]
 use tidb_goruntime::proc;
 use tikv::server::Config;
 use tikv_util::poll_watch::Work;
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::{TcpStream, UnixStream, lookup_host},
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::Worker;
+use super::{MAX_FRAME_SIZE, MAX_HEADERS_SIZE, Worker, timer::Timer};
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -80,7 +77,7 @@ impl Dialer {
     /// Connects to a "host:port". Must run on the worker.
     pub(crate) async fn connect<B>(&self, addr: &str) -> io::Result<SendRequest<B>>
     where
-        B: HttpBody<Data = Bytes> + Send + 'static,
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let mut io = self.open(addr).await?;
@@ -94,29 +91,30 @@ impl Dialer {
     /// Uses a socket whose other end is in this process.
     pub(super) async fn connect_inside<B>(
         &self,
-        socket: std::os::unix::net::UnixStream,
+        socket: std::net::TcpStream,
     ) -> io::Result<SendRequest<B>>
     where
-        B: HttpBody<Data = Bytes> + Send + 'static,
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let io = Box::new(UnixStream::from_std(socket)?);
+        let io = Box::new(proc::TcpStream::from_std(socket)?);
         self.start(io, "this store").await
     }
 
     async fn start<B>(&self, io: Box<dyn Io>, addr: &str) -> io::Result<SendRequest<B>>
     where
-        B: HttpBody<Data = Bytes> + Send + 'static,
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (requests, connection) = conn::Builder::new()
-            .http2_only(true)
-            .http2_initial_stream_window_size(self.window)
-            .http2_initial_connection_window_size(self.window)
-            .http2_keep_alive_interval(self.keepalive)
-            .http2_keep_alive_timeout(self.keepalive_timeout)
-            .executor(self.clone())
-            .handshake(io)
+        let (requests, connection) = http2::Builder::new(self.clone())
+            .timer(Timer)
+            .initial_stream_window_size(self.window)
+            .initial_connection_window_size(self.window)
+            .max_header_list_size(MAX_HEADERS_SIZE)
+            .max_frame_size(MAX_FRAME_SIZE)
+            .keep_alive_interval(self.keepalive)
+            .keep_alive_timeout(self.keepalive_timeout)
+            .handshake(TokioIo::new(io))
             .await
             .map_err(io::Error::other)?;
         let addr = addr.to_owned();
@@ -129,23 +127,15 @@ impl Dialer {
     }
 
     async fn open(&self, addr: &str) -> io::Result<Box<dyn Io>> {
+        let (host, port) = addr.rsplit_once(':').ok_or(io::ErrorKind::InvalidInput)?;
+        let port = port.parse().map_err(io::Error::other)?;
         let mut result = Err(io::Error::new(io::ErrorKind::NotFound, "no address"));
-        for addr in lookup_host(addr).await? {
-            result = self.open_one(addr).await;
+        for addr in proc::lookup_host(host.trim_matches(['[', ']']), port).await? {
+            result = proc::TcpStream::connect(addr).await;
             if result.is_ok() {
                 break;
             }
         }
-        result
-    }
-
-    async fn open_one(&self, addr: std::net::SocketAddr) -> io::Result<Box<dyn Io>> {
-        #[cfg(feature = "goruntime-trial")]
-        if self.worker.is_goruntime() {
-            return Ok(Box::new(proc::TcpStream::connect(addr).await?));
-        }
-        let io = TcpStream::connect(addr).await?;
-        io.set_nodelay(true)?;
-        Ok(Box::new(io))
+        Ok(Box::new(result?))
     }
 }

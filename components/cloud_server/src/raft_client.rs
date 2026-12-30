@@ -667,7 +667,7 @@ where
         let worker = self.route.as_mut()?.borrow_and_update().clone()?;
         let cfg = self.builder.cfg.value();
         Some(shared::Link {
-            addr: shared.listener(addr, &worker),
+            addr: shared.listener(addr),
             dialer: Dialer::new(worker, Work::Network, &self.builder.security_mgr, &cfg),
             connect_timeout: cfg.raft_client_max_backoff.0,
             packing: Packing::of_raft_messages(&cfg),
