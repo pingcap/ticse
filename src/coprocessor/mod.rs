@@ -236,6 +236,12 @@ pub trait RequestHandler: Send {
     /// Installs the request's resource attribution for offloaded codec work.
     fn set_codec_metering(&mut self, _metering: CodecTaskMetering) {}
 
+    /// Returns remote timings to attach to the store tracker's V2 when the
+    /// worker omitted execution details.
+    fn take_remote_coprocessor_details(&mut self) -> Option<kvrpcpb::RemoteCoprocessorDetails> {
+        None
+    }
+
     /// Collects executor inputs for RUV2 billing.
     fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
         // Do nothing by default

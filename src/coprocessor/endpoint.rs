@@ -4210,6 +4210,97 @@ mod tests {
         );
     }
 
+    fn remote_dag_test_endpoint(
+        engine: &TestKvEngine,
+        worker: &ScriptedWorker,
+    ) -> Endpoint<TestKvEngine> {
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: worker.url.clone(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..KvEngineConfig::default()
+        })));
+        copr
+    }
+
+    #[test]
+    fn test_remote_dag_reports_backoff_only_for_retried_requests() {
+        let mut response = coppb::Response::default();
+        response.set_data(b"ok".to_vec());
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::SERVICE_UNAVAILABLE, b"busy".to_vec()),
+                (http::StatusCode::OK, response.write_to_bytes().unwrap()),
+            ],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let copr = remote_dag_test_endpoint(&engine, &worker);
+        let _scope = TestTrackerScope::new();
+        let request = || {
+            let req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            block_on(copr.parse_and_handle_unary_request(req, None))
+        };
+
+        // The first 503 schedules a jittered delay before the successful retry.
+        let retried = request();
+        assert_eq!(retried.get_data(), b"ok");
+        let details = retried
+            .get_exec_details_v2()
+            .get_remote_coprocessor_details();
+        assert_eq!(details.get_attempts(), 2);
+        let backoff = Duration::from_nanos(details.get_dispatch_backoff_nanos());
+        assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&backoff));
+        assert!(details.get_dispatch_nanos() >= details.get_dispatch_backoff_nanos());
+
+        // The worker now succeeds immediately. No delay carries over.
+        let first_try = request();
+        assert_eq!(first_try.get_data(), b"ok");
+        let details = first_try
+            .get_exec_details_v2()
+            .get_remote_coprocessor_details();
+        assert_eq!(details.get_attempts(), 1);
+        assert_eq!(details.get_dispatch_backoff_nanos(), 0);
+        assert_eq!(worker.bodies("/coprocessor").len(), 3);
+    }
+
+    #[test]
+    fn test_remote_error_uses_store_metrics_only_when_worker_omits_v2() {
+        let mut error = coppb::Response::default();
+        error.set_other_error("worker error".to_owned());
+        let without_v2 = error.write_to_bytes().unwrap();
+        // Even a partial worker V2 without a time detail takes precedence.
+        error
+            .mut_exec_details_v2()
+            .mut_ru_v2()
+            .set_kv_engine_cache_miss(3);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::OK, without_v2),
+                (http::StatusCode::OK, error.write_to_bytes().unwrap()),
+            ],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let copr = remote_dag_test_endpoint(&engine, &worker);
+        let _scope = TestTrackerScope::new();
+        for expected_misses in [7, 3] {
+            let req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            let future = copr.parse_and_handle_unary_request(req, None);
+            // Parsing installs the request tracker before the read pool runs.
+            with_tls_tracker(|tracker| tracker.metrics.kv_engine_cache_miss = 7);
+            let resp = block_on(future);
+            assert_eq!(resp.get_other_error(), "worker error");
+            let details = resp.get_exec_details_v2();
+            assert_eq!(
+                details.get_ru_v2().get_kv_engine_cache_miss(),
+                expected_misses
+            );
+            assert_eq!(details.get_remote_coprocessor_details().get_attempts(), 1);
+        }
+    }
+
     #[test]
     fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
         let mut page = coppb::Response::default();
@@ -4220,13 +4311,7 @@ mod tests {
             vec![(http::StatusCode::OK, page.write_to_bytes().unwrap())],
         );
         let engine = TestKvEngine::new().unwrap();
-        let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_coprocessor_addr: worker.url.clone(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_load_aware: false,
-            ..KvEngineConfig::default()
-        })));
+        let copr = remote_dag_test_endpoint(&engine, &worker);
 
         for (rows, bytes, cacheable) in [(0, 0, false), (1, 0, true), (0, 1, true)] {
             let mut req = make_remote_cache_test_dag_request(&engine, u64::MAX);

@@ -236,7 +236,21 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         assert!(response.get_other_error().is_empty(), "{:?}", response);
         assert!(!response.get_data().is_empty());
         let details = response.get_exec_details_v2();
-        assert_eq!(details.has_read_pool_task_details(), fairness);
+        // The worker reports its pool task in the remote details, leaving the
+        // top-level field to the store that relays the response.
+        assert!(!details.has_read_pool_task_details());
+        assert!(details.has_remote_coprocessor_details());
+        let remote = details.get_remote_coprocessor_details();
+        assert_eq!(remote.has_worker_pool_task_details(), fairness);
+        if !ia || tp != REQ_TYPE_DAG {
+            assert_eq!(remote.get_worker_prefetch_nanos(), 0, "{:?}", remote);
+        }
+        // Initial queueing after the permit is part of handle time only.
+        let stages = remote.get_worker_admission_wait_nanos()
+            + remote.get_worker_snapshot_nanos()
+            + remote.get_worker_prefetch_nanos()
+            + remote.get_worker_process_nanos();
+        assert!(stages <= remote.get_worker_handle_nanos(), "{:?}", remote);
         if ia && tp == REQ_TYPE_ANALYZE {
             assert!(
                 details
@@ -617,6 +631,120 @@ fn test_remote_coprocessor_offloads_heavy_response_decode() {
     assert_eq!(
         heavy_codec_samples(["client_decode"]),
         before.map(|count| count + 1)
+    );
+    // An offloaded decode waits for a worker, so its wait is reported apart
+    // from its run time.
+    let remote = resp.get_exec_details_v2().get_remote_coprocessor_details();
+    assert!(remote.get_response_decode_wait_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_response_decode_total_nanos()
+            >= remote.get_response_decode_wait_nanos() + remote.get_response_decode_run_nanos(),
+        "{:?}",
+        remote
+    );
+}
+
+#[test]
+fn test_remote_dag_reports_remote_coprocessor_details() {
+    let worker_ids = alloc_node_id_vec(1);
+    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_coprocessor_addr = worker_url.clone();
+        // Offload every eligible DAG, including one that reads only memtables.
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        // An idle store would otherwise keep the DAG local.
+        conf.kvengine.remote_coprocessor_load_aware = false;
+        conf.readpool.unified.keyspace_fairness.enabled = true;
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    let mut worker_options = TikvWorkerOptions::default();
+    worker_options.coprocessor_fairness.enabled = true;
+    cluster.start_tikv_workers(worker_ids, worker_options);
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let table = ProductTable::new();
+    let mut row_cache = RowCache::new(&table);
+    row_cache.add_rows(&[(1, Some("a"), 1), (2, Some("b"), 2), (3, Some("c"), 3)]);
+    Insert::new(&mut client, false).execute(row_cache);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+
+    // A full scan is offloaded to the worker.
+    let req = DagSelect::from(&table)
+        .key_ranges(vec![range.clone()])
+        .start_ts(client.get_ts())
+        .build();
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    let mut select = tipb::SelectResponse::default();
+    select.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(
+        DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
+        3
+    );
+    let details = resp.get_exec_details_v2();
+    // The worker sample must survive the endpoint adding the store's own task.
+    assert!(
+        details.get_read_pool_task_details().get_poll_count() > 0,
+        "{:?}",
+        details
+    );
+    assert!(details.has_remote_coprocessor_details(), "{:?}", details);
+    let remote = details.get_remote_coprocessor_details();
+    assert!(remote.get_request_bytes() > 0, "{:?}", remote);
+    // The decoder sees the serialized worker response, including metadata.
+    assert!(
+        remote.get_response_body_bytes() > resp.get_data().len() as u64,
+        "{:?}",
+        remote
+    );
+    assert_eq!(
+        details.get_ru_v2().get_coprocessor_response_bytes(),
+        resp.get_data().len() as u64
+    );
+    assert!(remote.get_dispatch_nanos() > 0, "{:?}", remote);
+    assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
+    assert_eq!(remote.get_dispatch_backoff_nanos(), 0, "{:?}", remote);
+    assert!(remote.get_lock_check_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_memtable_export_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_prepare_nanos()
+            >= remote.get_lock_check_nanos() + remote.get_memtable_export_nanos(),
+        "{:?}",
+        remote
+    );
+    // The small response is decoded inline without waiting for a codec task.
+    assert_eq!(remote.get_response_decode_wait_nanos(), 0);
+    assert!(remote.get_response_decode_run_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_response_decode_total_nanos() >= remote.get_response_decode_run_nanos(),
+        "{:?}",
+        remote
+    );
+    assert!(remote.has_worker_pool_task_details(), "{:?}", remote);
+    assert!(
+        remote.get_worker_pool_task_details().get_poll_count() > 0,
+        "{:?}",
+        remote
+    );
+
+    // A DAG with a limit is not offloaded, so it has no remote details.
+    let req = DagSelect::from(&table)
+        .limit(1)
+        .key_ranges(vec![range])
+        .start_ts(client.get_ts())
+        .build();
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    assert!(
+        !resp.get_exec_details_v2().has_remote_coprocessor_details(),
+        "{:?}",
+        resp.get_exec_details_v2()
     );
 }
 

@@ -77,7 +77,7 @@ use tikv_util::{
     http_response, info,
     memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
-    time::Instant,
+    time::{Instant, duration_to_ns},
     warn,
 };
 use tipb::DagRequest;
@@ -1163,6 +1163,7 @@ async fn handle_remote_coprocessor(
     } else {
         timeout
     };
+    let permit_start = Instant::now_coarse();
     let res = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
@@ -1179,6 +1180,8 @@ async fn handle_remote_coprocessor(
     };
     match res {
         Ok(Ok(permit)) => {
+            // Stop before submitting to the pool. Its queue wait is tracked separately.
+            let permit_wait_duration = permit_start.saturating_elapsed();
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1207,6 +1210,7 @@ async fn handle_remote_coprocessor(
                             mem_data,
                             snap_data,
                             handle_start,
+                            permit_wait_duration,
                             timeout,
                             deadline,
                             tag,
@@ -1341,6 +1345,7 @@ async fn handle_remote_coprocessor_internal(
     mem_data: Bytes,
     snap_data: Bytes,
     handle_start: Instant,
+    permit_wait_duration: Duration,
     timeout: Duration,
     deadline: Deadline,
     tag: String,
@@ -1379,6 +1384,8 @@ async fn handle_remote_coprocessor_internal(
     fail::fail_point!("worker_cop_before_snapshot");
     let snap_access_res =
         SnapAccess::construct_snapshot(&tag, &snap_ctx, &mem_data, &snap_data, mem_limiter).await;
+    // Stop before the next checkpoint can put the task back in the pool queue.
+    let snapshot_build_duration = snap_start.saturating_elapsed();
     if let Some(control) = &control {
         // Preparation has drained even on error. Honor cancellation/deadline
         // before recording a snapshot failure or starting prefetch.
@@ -1418,13 +1425,16 @@ async fn handle_remote_coprocessor_internal(
 
     let tracked = async move {
         let _tracker = tracker;
+        fail::fail_point!("worker_cop_after_snapshot");
         tikv_util::cooperative_checkpoint().await;
-        let prefetch_start = Instant::now_coarse();
+        let prefetch_stage_start = Instant::now_coarse();
+        let mut ia_prefetch_duration = Duration::ZERO;
         let mut prefetched_segments = Vec::new();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             // ON polls the DFS future inline. Dropping prefetch cancels IO
             // together with its permits, so it needs no preparation shield.
             fail::fail_point!("worker_cop_before_prefetch");
+            let prefetch_start = Instant::now_coarse();
             let prefetch_result = tikv::coprocessor::prefetch_ia_remote_segments(
                 &tag,
                 &snap_ctx,
@@ -1433,6 +1443,7 @@ async fn handle_remote_coprocessor_internal(
                 deadline,
             )
             .await;
+            ia_prefetch_duration = prefetch_start.saturating_elapsed();
             match prefetch_result {
                 Ok((cache_hit, retained)) => {
                     prefetched_segments = retained;
@@ -1555,9 +1566,9 @@ async fn handle_remote_coprocessor_internal(
         }
 
         let finish_time = Instant::now_coarse();
-        let permit_wait_duration = snap_start.saturating_duration_since(handle_start);
-        let snap_duration = prefetch_start.saturating_duration_since(snap_start);
-        let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
+        // The logs and histograms include the checkpoint after each stage.
+        let snap_duration = prefetch_stage_start.saturating_duration_since(snap_start);
+        let prefetch_duration = process_start.saturating_duration_since(prefetch_stage_start);
         let process_duration = finish_time.saturating_duration_since(process_start);
         let handle_duration = finish_time.saturating_duration_since(handle_start);
         let result = result.unwrap();
@@ -1570,16 +1581,24 @@ async fn handle_remote_coprocessor_internal(
         // Include the current scan poll. Encoding below belongs to this task
         // too, but cannot be included in a response already being serialized.
         tikv::read_pool::sync_read_pool_metrics_to_current_tracker(false);
+        let exec_details = response.mut_exec_details_v2();
+        // TiKV reports its own read-pool task in the top-level field when it
+        // relays this response, so the worker task belongs to the remote details.
+        exec_details.clear_read_pool_task_details();
+        let remote_details = exec_details.mut_remote_coprocessor_details();
+        remote_details.set_worker_handle_nanos(duration_to_ns(handle_duration));
+        remote_details.set_worker_admission_wait_nanos(duration_to_ns(permit_wait_duration));
+        remote_details.set_worker_snapshot_nanos(duration_to_ns(snapshot_build_duration));
+        remote_details.set_worker_prefetch_nanos(duration_to_ns(ia_prefetch_duration));
+        remote_details.set_worker_process_nanos(duration_to_ns(process_duration));
         with_tls_tracker(|tracker| {
             if let Some(details) = tracker.read_pool_task_details() {
-                response
-                    .mut_exec_details_v2()
-                    .set_read_pool_task_details(details);
+                remote_details.set_worker_pool_task_details(details);
             }
         });
         // process_duration includes queue and asynchronous IO waits. Report
         // cumulative queue wait and active poll times separately.
-        let pool_details = response.get_exec_details_v2().get_read_pool_task_details();
+        let pool_details = remote_details.get_worker_pool_task_details();
         let queue_wait_duration = Duration::from_nanos(pool_details.get_total_queue_wait_nanos());
         let poll_wall_duration = Duration::from_nanos(pool_details.get_poll_wall_nanos());
         let poll_cpu_duration = Duration::from_nanos(pool_details.get_poll_cpu_nanos());

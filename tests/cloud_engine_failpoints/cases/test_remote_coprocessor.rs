@@ -161,6 +161,12 @@ fn test_remote_cop_prefetch_failure_returns_error_detail() {
         "expected the injected error detail, got {:?}",
         resp
     );
+    // The worker failed before producing V2. Keep both the store tracker's
+    // execution metrics and the timings of the remote attempt.
+    let details = resp.get_exec_details_v2();
+    assert!(details.has_time_detail_v2(), "{:?}", details);
+    assert!(details.has_remote_coprocessor_details(), "{:?}", details);
+    assert_eq!(details.get_remote_coprocessor_details().get_attempts(), 1);
 }
 
 #[test]
@@ -2537,6 +2543,106 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64, fa
     );
 }
 
+fn worker_handle_time_outside_stages(
+    remote: &kvproto::kvrpcpb::RemoteCoprocessorDetails,
+) -> Duration {
+    let stages = remote.get_worker_admission_wait_nanos()
+        + remote.get_worker_snapshot_nanos()
+        + remote.get_worker_prefetch_nanos()
+        + remote.get_worker_process_nanos();
+    Duration::from_nanos(remote.get_worker_handle_nanos().saturating_sub(stages))
+}
+
+#[test]
+fn test_http_worker_snapshot_time_excludes_delay_after_construction() {
+    let fixture =
+        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Memtable, 2, 1, REQ_TYPE_DAG);
+    // Delay snapshot preparation, then simulate a wait at the next checkpoint.
+    let _guard = FailpointGuard::new()
+        .cfg("worker_cop_before_snapshot", "sleep(40)")
+        .cfg("worker_cop_after_snapshot", "sleep(80)");
+    let response = fixture.finish(fixture.send(1));
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    // Allow for the coarse clock. Only the first delay belongs to the snapshot.
+    let snapshot = Duration::from_nanos(remote.get_worker_snapshot_nanos());
+    assert!(snapshot >= Duration::from_millis(20), "{:?}", remote);
+    assert!(
+        worker_handle_time_outside_stages(remote) >= Duration::from_millis(60),
+        "{:?}",
+        remote
+    );
+}
+
+#[rstest::rstest]
+#[case::skipped(WorkerSnapshot::Memtable)]
+#[case::active(WorkerSnapshot::Ia)]
+fn test_http_worker_prefetch_time_excludes_delay_before_process(#[case] storage: WorkerSnapshot) {
+    let fixture = WorkerHttpFixture::with_execution(true, storage, 2, 1, REQ_TYPE_DAG);
+    // Delay one real segment read, then pause after the optional prefetch stage.
+    let _guard = FailpointGuard::new()
+        .cfg("cop_prefetch_segment", "1*sleep(40)")
+        .cfg("worker_cop_before_process", "sleep(80)");
+    let response = fixture.finish(fixture.send(1));
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    let prefetch = Duration::from_nanos(remote.get_worker_prefetch_nanos());
+    if storage.uses_ia() {
+        assert!(prefetch >= Duration::from_millis(20), "{:?}", remote);
+    } else {
+        assert!(prefetch.is_zero(), "{:?}", remote);
+    }
+    // Allow for the coarse worker clock. The second pause belongs only to handle
+    // time.
+    assert!(
+        worker_handle_time_outside_stages(remote) >= Duration::from_millis(60),
+        "{:?}",
+        remote
+    );
+}
+
+#[test]
+fn test_http_worker_admission_excludes_pool_queue_wait() {
+    // Occupy the sole pool thread while another request can still get a permit.
+    let fixture =
+        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Memtable, 4, 1, REQ_TYPE_DAG);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let _guard = FailpointGuard::new().cfg_callback("worker_cop_before_execute", move || {
+        entered.send(()).unwrap();
+        OperationGate::wait(&paused);
+    });
+    let first = fixture.send(1);
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let queued = fixture.send(2);
+    must_wait(
+        || worker_gauge("tikv_unified_read_pool_running_tasks") == 2.0,
+        5,
+        || "second request did not reach the worker pool".to_owned(),
+    );
+    // Keep the request queued across several ticks of the worker's coarse clock.
+    sleep(Duration::from_millis(40));
+    gate.release();
+    fixture.finish(first);
+    let response = fixture.finish(queued);
+    let remote = response
+        .get_exec_details_v2()
+        .get_remote_coprocessor_details();
+    let gap = worker_handle_time_outside_stages(remote);
+    assert!(gap >= Duration::from_millis(10), "{:?}", remote);
+    assert!(
+        remote
+            .get_worker_pool_task_details()
+            .get_total_queue_wait_nanos()
+            > 0,
+        "{:?}",
+        remote
+    );
+}
+
 #[test]
 fn test_http_worker_admission_keeps_keyspaces_separate() {
     use std::sync::{
@@ -2568,7 +2674,8 @@ fn test_http_worker_admission_keeps_keyspaces_separate() {
         assert!(
             response
                 .get_exec_details_v2()
-                .get_read_pool_task_details()
+                .get_remote_coprocessor_details()
+                .get_worker_pool_task_details()
                 .get_fair_queue_enabled()
         );
     }

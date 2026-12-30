@@ -496,10 +496,25 @@ includes idle groups until cleanup. Response details and finished logs report
 cumulative queue wait, poll wall and poll CPU durations through scan completion.
 Pool metrics also include encoding. `process_duration` remains scan-stage wall
 time, including rescheduling and asynchronous IO waits.
-The response uses the existing `ExecDetailsV2.read_pool_task_details` field.
-The originating CSE node can overwrite it with its own read-pool details, so use
-worker logs and metrics for worker attribution. A separate protobuf field is
-deferred.
+The worker reports its task and stages in `ExecDetailsV2.remote_coprocessor_details`.
+Admission ends when the limiter grants the permit. Worker handle time includes
+the initial pool wait. Cumulative queue wait also covers later rescheduling and
+can overlap execution, so adding it to the stage durations double counts time.
+`worker_snapshot_nanos` ends when snapshot construction returns.
+`worker_prefetch_nanos` measures only the IA prefetch call and is zero when
+the worker skips it. Handle time includes the checkpoint after each stage.
+The `snap_duration` and `prefetch_duration` logs and histograms also include
+the checkpoint following their respective stages.
+For remote DAGs dispatch ends when the HTTP task receives the full body.
+It includes retry backoff. `dispatch_backoff_nanos` sums the selected delays
+for network errors and retryable 503s, excluding any wait to resume after expiry.
+Decode total runs from that point until the caller has the decoded result.
+It includes the body copy, result delivery and caller rescheduling. Decode
+wait covers only task submission to decoder start and is zero for direct
+inline decoding. Both wait and run are part of the total.
+If the worker omits V2, the endpoint adds remote timings to the store tracker's V2.
+Legacy worker pool samples move to `worker_pool_task_details` before the
+endpoint records the store's task in `read_pool_task_details`.
 
 ### Timeouts, response size, and DFS cache
 

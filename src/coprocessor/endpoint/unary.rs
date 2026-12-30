@@ -351,7 +351,7 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
+        let (exec_details, mut exec_details_v2) = tracker.get_exec_details();
         tracker.on_finish_all_items();
         record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
         // Using "process_wall_time_ns"(in exec_details) here is better than
@@ -387,6 +387,9 @@ impl<E: Engine> Endpoint<E> {
         };
         output.response.set_exec_details(exec_details);
         if !output.response.has_exec_details_v2() {
+            if let Some(remote) = handler.take_remote_coprocessor_details() {
+                exec_details_v2.set_remote_coprocessor_details(remote);
+            }
             output.response.set_exec_details_v2(exec_details_v2);
         }
         // Fill RUV2 coprocessor-specific fields.

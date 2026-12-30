@@ -34,7 +34,7 @@ use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_H
 use kvproto::{
     coprocessor::{KeyRange, Request, Response},
     db9_coprocessor::{Db9DagRequest, Db9ScanKind},
-    kvrpcpb::ExecDetailsV2,
+    kvrpcpb::{ExecDetailsV2, RemoteCoprocessorDetails},
     metapb,
 };
 use protobuf::{Message, ProtobufResult};
@@ -52,7 +52,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
-    time::Instant,
+    time::{Instant, duration_to_ns},
     yatp_pool::RpcTaskMetricType,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
@@ -136,6 +136,8 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
 struct RemoteDispatchRetryState {
     retryable_errors: usize,
     consecutive_remote_network_errors: usize,
+    /// Sum of the selected delays, excluding scheduling after each timer fires.
+    backoff: Duration,
 }
 
 impl RemoteDispatchRetryState {
@@ -150,6 +152,18 @@ impl RemoteDispatchRetryState {
 
     fn should_fallback_to_local(&self) -> bool {
         self.consecutive_remote_network_errors >= COP_WORKER_FAILSAFE_MAX_ATTEMPTS
+    }
+
+    /// Count only delays followed by a retry. A deadline can end the request
+    /// before the next attempt is due.
+    async fn wait_for_retry(&mut self, delay: Duration, remaining: Duration) -> Result<()> {
+        if remaining <= delay {
+            sleep_async(remaining).await;
+            return Err(Error::DeadlineExceeded);
+        }
+        sleep_async(delay).await;
+        self.backoff += delay;
+        Ok(())
     }
 }
 
@@ -174,6 +188,8 @@ pub struct RemoteRequest {
 struct RemoteResponse {
     body: Vec<u8>,
     read_flow: FlowStatistics,
+    /// End of dispatch, before the body copy and the request task's next poll.
+    received_at: Instant,
 }
 
 fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
@@ -224,6 +240,7 @@ async fn remote_request(
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
+                let received_at = Instant::now();
                 if !status.is_success() && !is_pb_resp {
                     let msg = String::from_utf8_lossy(body.chunk()).to_string();
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
@@ -236,6 +253,7 @@ async fn remote_request(
                 Ok(RemoteResponse {
                     body: body.to_vec(),
                     read_flow,
+                    received_at,
                 })
             })
             .await
@@ -326,9 +344,9 @@ impl RemoteCopRpcCodec {
         metering: Option<CodecTaskMetering>,
         deadline: Deadline,
         body: Vec<u8>,
-    ) -> Result<ProtobufResult<Response>> {
+    ) -> Result<TimedDecodeResult> {
         if !self.config.should_offload_codec(body.len()) {
-            return Ok(decode_remote_response(&body));
+            return Ok(decode_remote_response(&body, None));
         }
         let mut queued_body_quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
         if queued_body_quota.alloc(body.len()).is_err() {
@@ -337,7 +355,7 @@ impl RemoteCopRpcCodec {
                 .inc();
             return self
                 .handle
-                .try_run_inline(keyspace_id, || decode_remote_response(&body))
+                .try_run_inline(keyspace_id, || decode_remote_response(&body, None))
                 .ok_or(Error::MemoryQuotaExceeded);
         }
         let dispatch = self.handle.dispatch_codec(
@@ -345,8 +363,12 @@ impl RemoteCopRpcCodec {
             RpcTaskType::RemoteCopDecode,
             None,
             metering,
-            (body, queued_body_quota),
-            RemoteCopCodec(self.config.clone()),
+            RemoteDecodeTask {
+                body,
+                quota: queued_body_quota,
+                submitted_at: Instant::now(),
+            },
+            RemoteCopCodec,
         );
         let ((output, _quota), _) = timeout_at(deadline, dispatch)
             .await?
@@ -1155,6 +1177,13 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.remote.set_codec_metering(metering);
     }
 
+    fn take_remote_coprocessor_details(&mut self) -> Option<RemoteCoprocessorDetails> {
+        if self.local.is_some() {
+            return None;
+        }
+        self.remote.take_remote_coprocessor_details()
+    }
+
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
         if let Some(local) = self.local.as_mut() {
             return local.set_copr_runtime_budget(budget);
@@ -1223,29 +1252,57 @@ fn set_remote_cache_metadata(
     }
 }
 
-struct RemoteCopCodec(RpcWorkerRuntimeConfig);
-
-fn decode_remote_response(body: &[u8]) -> ProtobufResult<Response> {
-    let mut response = Response::default();
-    response.merge_from_bytes(body)?;
-    Ok(response)
+/// Older workers report their own pool task in the slot the endpoint uses
+/// for the store's task. Move it even when the store has no sample to report.
+fn move_legacy_worker_pool_details(details: &mut ExecDetailsV2) {
+    if details.has_read_pool_task_details() {
+        let pool = details.take_read_pool_task_details();
+        let remote = details.mut_remote_coprocessor_details();
+        if !remote.has_worker_pool_task_details() {
+            remote.set_worker_pool_task_details(pool);
+        }
+    }
 }
 
-/// The same reservation covers the queued body and the result awaiting
-/// delivery.
-type WithBodyQuota<T> = (T, OwnedAllocated);
+/// Measure both intervals at the decoder so result delivery and resuming the
+/// caller cannot inflate codec wait.
+struct DecodeTiming {
+    wait: Duration,
+    run: Duration,
+}
 
-impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<ProtobufResult<Response>>>
-    for RemoteCopCodec
-{
-    fn codec(
-        (body, quota): WithBodyQuota<Vec<u8>>,
-    ) -> (WithBodyQuota<ProtobufResult<Response>>, usize) {
-        ((decode_remote_response(&body), quota), body.len())
+type TimedDecodeResult = ProtobufResult<(Response, DecodeTiming)>;
+
+fn decode_remote_response(body: &[u8], submitted_at: Option<Instant>) -> TimedDecodeResult {
+    let start = Instant::now();
+    let mut response = Response::default();
+    response.merge_from_bytes(body)?;
+    let run = start.saturating_elapsed();
+    let wait = submitted_at
+        .map(|submitted| start.saturating_duration_since(submitted))
+        .unwrap_or_default();
+    Ok((response, DecodeTiming { wait, run }))
+}
+
+struct RemoteDecodeTask {
+    body: Vec<u8>,
+    /// The reservation follows the queued body and then the result until
+    /// delivery.
+    quota: OwnedAllocated,
+    submitted_at: Instant,
+}
+
+struct RemoteCopCodec;
+
+impl CodecMethod<RemoteDecodeTask, (TimedDecodeResult, OwnedAllocated)> for RemoteCopCodec {
+    fn codec(task: RemoteDecodeTask) -> ((TimedDecodeResult, OwnedAllocated), usize) {
+        let result = decode_remote_response(&task.body, Some(task.submitted_at));
+        ((result, task.quota), task.body.len())
     }
 
-    fn estimate_offload(&self, (body, _): &WithBodyQuota<Vec<u8>>) -> bool {
-        self.0.should_offload_codec(body.len())
+    fn estimate_offload(&self, _: &RemoteDecodeTask) -> bool {
+        // RemoteCopRpcCodec already checked the live threshold before reserving quota.
+        true
     }
 }
 
@@ -1320,8 +1377,10 @@ impl RemoteDagDispatcher {
     /// when the endpoint shares one.
     async fn decode_response(
         &mut self,
-        RemoteResponse { body, read_flow }: RemoteResponse,
-    ) -> Result<ProtobufResult<Response>> {
+        RemoteResponse {
+            body, read_flow, ..
+        }: RemoteResponse,
+    ) -> Result<TimedDecodeResult> {
         self.read_flow = read_flow;
         match &self.remote_ctx.rpc_codec {
             Some(rpc_codec) => {
@@ -1334,21 +1393,16 @@ impl RemoteDagDispatcher {
                     )
                     .await
             }
-            None => Ok(decode_remote_response(&body)),
+            None => Ok(decode_remote_response(&body, None)),
         }
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
-        let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body, met_newer_ts) = encode_remote_request_body(
-            &cop_req,
-            &self.ranges,
-            self.req.start_ts,
-            &self.snap,
-            false,
-        );
-        let req_body = Bytes::from(req_body);
-
+    /// Returns the worker response and the retries that preceded it.
+    async fn dispatch(
+        &self,
+        req_body: Bytes,
+    ) -> Result<(RemoteResponse, RemoteDispatchRetryState)> {
+        let deadline = self.deadline;
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         // Remote network failures use a shorter backoff so TiKV can quickly
@@ -1369,7 +1423,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok((data, met_newer_ts)),
+                Ok(data) => return Ok((data, retry_state)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1397,11 +1451,7 @@ impl RemoteDagDispatcher {
                             .unwrap_or(RETRY_MAX_DELAY),
                         _ => unreachable!(),
                     };
-                    if dur_left <= delay {
-                        sleep_async(dur_left).await;
-                        return Err(Error::DeadlineExceeded);
-                    }
-                    sleep_async(delay).await;
+                    retry_state.wait_for_retry(delay, dur_left).await?;
                 }
                 Err(err) => return Err(err),
             }
@@ -1412,14 +1462,30 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
+        let prepare_start = Instant::now();
         let met_uncacheable_lock = self.check_locks()?;
-        let ret = self.dispatch(self.deadline).await;
-        match ret {
-            Ok((response, met_newer_ts)) => {
+        let export_start = Instant::now();
+        let (req_body, met_newer_ts, export_duration) = {
+            let (mem_data, met_newer_ts) =
+                self.snap.build_mem_data(&self.ranges, self.req.start_ts);
+            let export_duration = export_start.saturating_elapsed();
+            let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
+            let cop_req = self.req.write_to_bytes().unwrap();
+            let body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
+            (Bytes::from(body), met_newer_ts, export_duration)
+        };
+        let request_bytes = req_body.len() as u64;
+        let dispatch_start = Instant::now();
+        match self.dispatch(req_body).await {
+            Ok((response, retries)) => {
+                let received_at = response.received_at;
                 let memory_size = response.body.capacity();
-                let mut resp = self.decode_response(response).await?.map_err(|err| {
-                    Error::Other(format!("{}: decode response failed: {err}", self.tag))
-                })?;
+                let response_body_bytes = response.body.len() as u64;
+                let (mut resp, decode_timing) =
+                    self.decode_response(response).await?.map_err(|err| {
+                        Error::Other(format!("{}: decode response failed: {err}", self.tag))
+                    })?;
+                let decode_total = received_at.saturating_elapsed();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1431,10 +1497,36 @@ impl RequestHandler for RemoteDagDispatcher {
                     self.snap.get_write_sequence(),
                     met_uncacheable_lock || met_newer_ts,
                 );
-                let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
+                let details = if let Some(details) = resp.exec_details_v2.as_mut() {
+                    move_legacy_worker_pool_details(details);
+                    self.exec_details = Some(details.clone());
+                    details
+                } else {
+                    // Early worker errors can omit V2. Keep it absent on the
+                    // response so the endpoint uses the store tracker's V2.
+                    self.exec_details.insert(ExecDetailsV2::default())
+                };
+                let remote = details.mut_remote_coprocessor_details();
+                remote.set_request_bytes(request_bytes);
+                remote.set_response_body_bytes(response_body_bytes);
+                remote.set_prepare_nanos(duration_to_ns(
+                    dispatch_start.saturating_duration_since(prepare_start),
+                ));
+                remote.set_lock_check_nanos(duration_to_ns(
+                    export_start.saturating_duration_since(prepare_start),
+                ));
+                remote.set_memtable_export_nanos(duration_to_ns(export_duration));
+                remote.set_dispatch_nanos(duration_to_ns(
+                    received_at.saturating_duration_since(dispatch_start),
+                ));
+                remote.set_dispatch_backoff_nanos(duration_to_ns(retries.backoff));
+                remote.set_attempts(retries.retryable_errors as u64 + 1);
+                remote.set_response_decode_total_nanos(duration_to_ns(decode_total));
+                remote.set_response_decode_wait_nanos(duration_to_ns(decode_timing.wait));
+                remote.set_response_decode_run_nanos(duration_to_ns(decode_timing.run));
+                let scan_detail_v2 = details.get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
-                self.exec_details = Some(resp.get_exec_details_v2().clone());
                 Ok(HandlerOutput::ready_traced(
                     MEMTRACE_ROOT.trace_guard(resp, memory_size),
                 ))
@@ -1454,6 +1546,13 @@ impl RequestHandler for RemoteDagDispatcher {
 
     fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
         self.codec_metering = Some(metering);
+    }
+
+    fn take_remote_coprocessor_details(&mut self) -> Option<RemoteCoprocessorDetails> {
+        self.exec_details
+            .as_mut()?
+            .remote_coprocessor_details
+            .take()
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -2556,6 +2655,24 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_dispatch_backoff_sums_retries_and_excludes_deadline_wait() {
+        use futures::executor::block_on;
+
+        let mut retries = RemoteDispatchRetryState::default();
+        let remaining = Duration::from_secs(1);
+        block_on(retries.wait_for_retry(Duration::from_millis(1), remaining)).unwrap();
+        block_on(retries.wait_for_retry(Duration::from_millis(2), remaining)).unwrap();
+        assert_eq!(retries.backoff, Duration::from_millis(3));
+
+        let last = Duration::from_millis(1);
+        assert!(matches!(
+            block_on(retries.wait_for_retry(last, last)),
+            Err(Error::DeadlineExceeded)
+        ));
+        assert_eq!(retries.backoff, Duration::from_millis(3));
+    }
+
+    #[test]
     fn test_remote_dispatch_retry_state_keeps_pure_service_unavailable_out_of_fallback_window() {
         let mut retry_state = RemoteDispatchRetryState::default();
         for _ in 0..COP_WORKER_FAILSAFE_MAX_ATTEMPTS * 2 {
@@ -3422,6 +3539,33 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_worker_pool_details_move_to_worker_field() {
+        let mut pool = kvproto::kvrpcpb::PoolTaskDetails::default();
+        pool.set_poll_count(3);
+        let mut details = ExecDetailsV2::default();
+        details.set_read_pool_task_details(pool.clone());
+        move_legacy_worker_pool_details(&mut details);
+        assert!(!details.has_read_pool_task_details());
+        assert_eq!(
+            details
+                .get_remote_coprocessor_details()
+                .get_worker_pool_task_details(),
+            &pool
+        );
+
+        // Prefer the explicit worker sample when both fields are present.
+        details.mut_read_pool_task_details().set_poll_count(4);
+        move_legacy_worker_pool_details(&mut details);
+        assert!(!details.has_read_pool_task_details());
+        assert_eq!(
+            details
+                .get_remote_coprocessor_details()
+                .get_worker_pool_task_details(),
+            &pool
+        );
+    }
+
+    #[test]
     fn test_build_remote_dag_request_bypasses_large_topn() {
         let req_ctx = ReqContext::default_for_test();
         let dag = topn_dag(50_001, false);
@@ -3602,6 +3746,98 @@ mod tests {
         executor
     }
 
+    // Poll once and let the underlying work finish without resuming the caller.
+    fn poll_once_and_wait_for_wake<F: Future + ?Sized>(
+        runtime: &tokio::runtime::Runtime,
+        request: Pin<&mut F>,
+        on_pending: impl FnOnce(),
+    ) {
+        use std::task::{Context, Wake, Waker};
+
+        use tokio::sync::Notify;
+
+        struct OnCompletion(Notify);
+        impl Wake for OnCompletion {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+
+        let completed = Arc::new(OnCompletion(Notify::new()));
+        let waker = Waker::from(Arc::clone(&completed));
+        assert!(request.poll(&mut Context::from_waker(&waker)).is_pending());
+        on_pending();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), completed.0.notified())
+                .await
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn test_inline_decode_resume_delay_counts_only_toward_total() {
+        use crate::coprocessor::test_util::ScriptedWorker;
+
+        let mut response = Response::default();
+        response
+            .mut_exec_details_v2()
+            .mut_time_detail_v2()
+            .set_process_wall_time_ns(123);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(StatusCode::OK, response.write_to_bytes().unwrap())],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig::default())),
+            Arc::new(SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let ranges = vec![(snap.clone_start_key(), snap.clone_end_key())];
+        let mut dispatcher = RemoteDagDispatcher::new(
+            Default::default(),
+            snap,
+            ranges,
+            TsSet::Empty,
+            remote_ctx,
+            worker.url.clone(),
+            "inline-decode".to_owned(),
+            Deadline::from_now(Duration::from_secs(10)),
+        );
+
+        // Delay the read-pool task after HTTP completion, before inline decode.
+        let mut request = dispatcher.handle_request();
+        let start = Instant::now();
+        poll_once_and_wait_for_wake(&runtime, request.as_mut(), || {});
+        let max_dispatch_nanos = duration_to_ns(start.saturating_elapsed());
+        let delay = Duration::from_millis(50);
+        sleep(delay);
+        let output = runtime.block_on(request).unwrap();
+        let details = output.response.get_exec_details_v2();
+        assert_eq!(details.get_time_detail_v2().get_process_wall_time_ns(), 123);
+        let remote = details.get_remote_coprocessor_details();
+        assert!(
+            (1..=max_dispatch_nanos).contains(&remote.get_dispatch_nanos()),
+            "expected dispatch to finish within {} ns, got {:?}",
+            max_dispatch_nanos,
+            remote
+        );
+        assert_eq!(remote.get_response_decode_wait_nanos(), 0);
+        assert!(
+            remote.get_response_decode_total_nanos()
+                >= duration_to_ns(delay) + remote.get_response_decode_run_nanos(),
+            "{:?}",
+            remote
+        );
+    }
+
     #[test]
     fn test_remote_response_waits_for_decode_only_within_memory_quota() {
         use futures::{FutureExt as _, executor::block_on};
@@ -3713,6 +3949,7 @@ mod tests {
             .decode_response(RemoteResponse {
                 body: body.clone(),
                 read_flow: read_flow_from_headers(&headers).unwrap(),
+                received_at: Instant::now(),
             })
             .now_or_never();
         assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));
@@ -3729,7 +3966,22 @@ mod tests {
         assert!(queued.as_mut().now_or_never().is_none());
         drop(queued);
         assert_eq!(large.memory_quota.in_use(), body.len());
-        release_tx.send(()).unwrap();
+        // A second decode waits behind the blocked worker. Hold back the
+        // caller again after delivery to check that wait ends at decoder start.
+        let admitted = new_codec(body.len());
+        let mut pending = Box::pin(admitted.decode(keyspace_id, None, deadline, body.clone()));
+        let delay = Duration::from_millis(20);
+        let start = Instant::now();
+        poll_once_and_wait_for_wake(&runtime, pending.as_mut(), || {
+            sleep(delay);
+            release_tx.send(()).unwrap();
+        });
+        let before_resume = start.saturating_elapsed();
+        sleep(delay);
+        let (decoded, timing) = block_on(pending).unwrap().unwrap();
+        assert_eq!(decoded, response);
+        assert!((delay..=before_resume).contains(&timing.wait));
+        assert_eq!(admitted.memory_quota.in_use(), 0);
         block_on(server_decode).unwrap();
         let wait_start = Instant::now();
         while large.memory_quota.in_use() != 0 {
@@ -3738,9 +3990,14 @@ mod tests {
         }
 
         // With execution capacity available, both inline and offloaded decodes succeed.
-        for codec in [small.as_ref(), &large] {
-            let decoded = block_on(codec.decode(keyspace_id, None, deadline, body.clone()));
-            assert_eq!(decoded.unwrap().unwrap(), response);
+        for (codec, inline) in [(small.as_ref(), true), (&large, false)] {
+            let (decoded, timing) =
+                block_on(codec.decode(keyspace_id, None, deadline, body.clone()))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(decoded, response);
+            assert!(!timing.run.is_zero());
+            assert_eq!(timing.wait.is_zero(), inline);
         }
         assert_eq!(large.memory_quota.in_use(), 0);
         assert_eq!(skipped_for_quota(), skipped_before + 2);
