@@ -2863,7 +2863,17 @@ impl SnapAccessCore {
                 format!("fts query: columnar reads are disabled for table {table_id}").into(),
             ));
         }
-        if self.has_unconverted_ingest_files() {
+        // FTS delta readers skip pending SSTs, so retry only if a file in
+        // the shared snapshot can contain records for this table.
+        if self.has_unconverted_ingest_files()
+            && self
+                .data
+                .pending_ingest_tables(&self.data.col_levels.unconverted_ingest_files)?
+                .iter()
+                .any(|(_, sst)| {
+                    overlaps_records(sst.data_bound(), self.data.data_bound(), &[table_id])
+                })
+        {
             return Err(Error::Other(
                 "fts query: retry after ingest conversion".into(),
             ));
