@@ -255,6 +255,9 @@ impl S3Storage {
         loader = util::configure_region(loader, &bucket_region)?;
         loader = util::configure_endpoint(loader, &bucket_endpoint);
         loader = loader.http_client(client);
+        // Replay and STS tests specify their own endpoints and regions.
+        #[cfg(test)]
+        let loader = loader.empty_test_environment();
         Ok(loader.load().await)
     }
 
@@ -744,10 +747,16 @@ impl BlobStorage for S3Storage {
 #[cfg(test)]
 mod tests {
     use aws_sdk_s3::{config::Credentials, primitives::SdkBody};
-    use aws_smithy_runtime::client::http::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_runtime::client::http::test_util::{
+        ReplayEvent, StaticReplayClient, capture_request,
+    };
     use http::Uri;
 
     use super::*;
+
+    // Upload failpoints are process-wide. Only the test injecting them needs
+    // exclusive access, so ordinary uploads can still run in parallel.
+    static UPLOAD_FAILPOINTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     #[test]
     fn test_s3_get_content_md5() {
@@ -807,6 +816,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_s3_storage_multi_part() {
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let magic_contents = "567890";
 
         let bucket_name = StringNonEmpty::required("mybucket".to_string()).unwrap();
@@ -904,14 +914,12 @@ mod tests {
 
         client.assert_requests_match(&[]);
 
-        assert_eq!(
-            CLOUD_REQUEST_HISTOGRAM_VEC
-                .get_metric_with_label_values(&["s3", "upload_part"])
-                .unwrap()
-                .get_sample_count(),
-            // length of magic_contents
-            (magic_contents.len() / multi_part_size) as u64,
-        );
+        // The upload histogram also includes parts sent by other tests.
+        let parts = client
+            .actual_requests()
+            .filter(|request| request.uri().contains("partNumber="))
+            .count();
+        assert_eq!(parts, magic_contents.len().div_ceil(multi_part_size));
     }
 
     #[cfg(feature = "failpoints")]
@@ -984,8 +992,17 @@ mod tests {
         assert!(ret.unwrap() == 4);
         assert!(!buf.is_empty());
 
-        // inject put error
+        let _guard = UPLOAD_FAILPOINTS.write().await;
         let s3_put_obj_err_fp = "s3_put_obj_err";
+        let s3_timeout_injected_fp = "s3_timeout_injected";
+        let s3_sleep_injected_fp = "s3_sleep_injected";
+        tikv_util::defer!({
+            fail::remove(s3_put_obj_err_fp);
+            fail::remove(s3_sleep_injected_fp);
+            fail::remove(s3_timeout_injected_fp);
+        });
+
+        // inject put error
         fail::cfg(s3_put_obj_err_fp, "return").unwrap();
         s.put(
             "mykey",
@@ -996,10 +1013,6 @@ mod tests {
         .unwrap_err();
 
         fail::remove(s3_put_obj_err_fp);
-
-        // test timeout
-        let s3_timeout_injected_fp = "s3_timeout_injected";
-        let s3_sleep_injected_fp = "s3_sleep_injected";
 
         // inject 100ms timeout
         fail::cfg(s3_timeout_injected_fp, "return(100)").unwrap();
@@ -1024,14 +1037,58 @@ mod tests {
         )
         .await
         .unwrap();
-        fail::remove(s3_sleep_injected_fp);
-        fail::remove(s3_timeout_injected_fp);
-
         client.assert_requests_match(&[]);
     }
 
     #[tokio::test]
+    async fn test_s3_rejects_invalid_region_before_sending_request() {
+        let mut bucket = BucketConf::default(StringNonEmpty::static_str("bucket"));
+        bucket.region = Some(StringNonEmpty::static_str("invalid region"));
+        let (client, request) = capture_request(None);
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let storage =
+            S3Storage::new_with_creds_client_async(Config::default(bucket), client, creds)
+                .await
+                .unwrap();
+
+        let mut reader = storage.get("key");
+        reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+        request.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn test_s3_sdk_config_uses_regional_sts_for_assume_role() {
+        let mut bucket = BucketConf::default(StringNonEmpty::static_str("bucket"));
+        bucket.region = Some(StringNonEmpty::static_str("ap-southeast-2"));
+        let response = http::Response::new(SdkBody::from(
+            r#"<AssumeRoleResponse><AssumeRoleResult><Credentials>
+                <AccessKeyId>test-id</AccessKeyId>
+                <SecretAccessKey>test-secret</SecretAccessKey>
+                <SessionToken>test-token</SessionToken>
+                <Expiration>2099-01-01T00:00:00Z</Expiration>
+            </Credentials></AssumeRoleResult></AssumeRoleResponse>"#,
+        ));
+        let (client, request) = capture_request(Some(response));
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let sdk = S3Storage::load_sdk_config(&Config::default(bucket), client, creds)
+            .await
+            .unwrap();
+        let provider = AssumeRoleProvider::builder("arn:aws:iam::123456789012:role/test")
+            .configure(&sdk)
+            .build()
+            .await;
+
+        let session = provider.provide_credentials().await.unwrap();
+        assert_eq!(session.session_token(), Some("test-token"));
+        assert_eq!(
+            request.expect_request().uri(),
+            "https://sts.ap-southeast-2.amazonaws.com/"
+        );
+    }
+
+    #[tokio::test]
     async fn test_s3_storage_with_virtual_host() {
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let magic_contents = "abcd";
         let bucket_name = StringNonEmpty::required("bucket2".to_string()).unwrap();
         let mut bucket = BucketConf::default(bucket_name);
@@ -1075,6 +1132,7 @@ mod tests {
     async fn test_real_s3_storage() {
         use tikv_util::time::Limiter;
 
+        let _guard = UPLOAD_FAILPOINTS.read().await;
         let bucket = BucketConf {
             endpoint: Some(StringNonEmpty::required("http://127.0.0.1:9000".to_owned()).unwrap()),
             bucket: StringNonEmpty::required("bucket".to_owned()).unwrap(),
@@ -1095,25 +1153,29 @@ mod tests {
             ..Config::default(bucket)
         };
 
-        let limiter = Limiter::new(f64::INFINITY);
-
         let storage = S3Storage::new(s3).unwrap();
-        const LEN: usize = 1024 * 1024 * 4;
-        static CONTENT: [u8; LEN] = [50_u8; LEN];
-        storage
-            .put(
-                "huge_file",
-                PutResource(Box::new(limiter.limit(&CONTENT[..]))),
-                LEN as u64,
-            )
-            .await
-            .unwrap();
+        // Exercise both PutObject and a multipart upload with a short final part.
+        static CONTENT: [u8; MINIMUM_PART_SIZE + 1] = [50; MINIMUM_PART_SIZE + 1];
+        for (name, data) in [
+            ("huge_file", &CONTENT[..4 * 1024 * 1024]),
+            ("multipart_file", &CONTENT[..]),
+        ] {
+            let limiter = Limiter::new(f64::INFINITY);
+            storage
+                .put(
+                    name,
+                    PutResource(Box::new(limiter.limit(data))),
+                    data.len() as u64,
+                )
+                .await
+                .unwrap();
 
-        let mut reader = storage.get("huge_file");
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await.unwrap();
-        assert_eq!(buf.len(), LEN);
-        assert_eq!(buf.iter().position(|b| *b != 50_u8), None);
+            let mut reader = storage.get(name);
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf.len(), data.len());
+            assert!(buf == data, "unexpected contents for {}", name);
+        }
     }
 
     #[test]

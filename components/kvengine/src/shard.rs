@@ -5290,8 +5290,8 @@ impl LevelHandler {
         }
     }
 
-    #[maybe_async::both]
-    pub async fn get(
+    /// Reads the visible version from the one table that can contain the key.
+    pub fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -5299,25 +5299,9 @@ impl LevelHandler {
         out_val_owner: &mut Vec<u8>,
     ) -> table::Result<table::Value> {
         match self.get_table(key) {
-            Some(t) => {
-                self.get_in_table(key, version, key_hash, t, out_val_owner)
-                    .await
-            }
+            Some(tbl) => tbl.get(key, version, key_hash, out_val_owner, self.level),
             None => Ok(table::Value::new()),
         }
-    }
-
-    #[maybe_async::both]
-    async fn get_in_table(
-        &self,
-        key: InnerKey<'_>,
-        version: u64,
-        key_hash: u64,
-        tbl: &SsTable,
-        out_val_owner: &mut Vec<u8>,
-    ) -> table::Result<table::Value> {
-        tbl.get(key, version, key_hash, out_val_owner, self.level)
-            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.
@@ -5366,8 +5350,7 @@ impl LevelHandler {
         }
     }
 
-    #[maybe_async::both]
-    pub(crate) async fn get_newer(
+    pub(crate) fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -5378,9 +5361,7 @@ impl LevelHandler {
             return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl
-                .get_newer(key, version, key_hash, out_val_owner, self.level)
-                .await;
+            return tbl.get_newer(key, version, key_hash, out_val_owner, self.level);
         }
         Ok(table::Value::new())
     }

@@ -2771,7 +2771,6 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
-#[derive(Clone, Copy)]
 pub enum PreprocessScene<'a> {
     /// Normal online preprocessing in raftstore.
     Online {
@@ -2785,6 +2784,10 @@ pub enum PreprocessScene<'a> {
     /// log does not carry a timestamp and cannot be ordered safely across the
     /// later `truncate_ts` boundary.
     Restore,
+    /// Reconstructs source metadata for validation while retaining only
+    /// restore dependencies in `target_meta`. Source compaction outputs are
+    /// unavailable, so this scene never schedules physical change-set apply.
+    RaftGroupReplay { target_meta: &'a mut ShardMeta },
     /// Offline replay of committed raft logs inside merged-engine.
     ///
     /// This scene reuses rfstore preprocessing without running the full online
@@ -2795,6 +2798,74 @@ pub enum PreprocessScene<'a> {
 
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
+    /// Preprocesses one committed raft-log backup entry in `RaftGroupReplay`.
+    /// Ignored commands retain their index/term as empty entries for normal
+    /// apply. Unsupported topology changes fail the offline restore.
+    pub fn preprocess_raft_group_entry(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &mut Entry,
+    ) -> Result<()> {
+        let request = get_preprocess_cmd(entry);
+        if entry.entry_type != eraftpb::EntryType::EntryNormal
+            || request.as_ref().is_some_and(|request| {
+                request.has_admin_request()
+                    || check_region_epoch(request, self.get_preprocessed_region(), false).is_err()
+            })
+        {
+            clear_raft_group_entry(entry);
+        } else if let Some(custom) = request.as_ref().and_then(rlog::get_custom_log) {
+            match custom.get_type() {
+                rlog::CustomRaftLogType::TriggerTrimOverBound
+                | rlog::CustomRaftLogType::UpdateRaftLogBackupRegionState => {
+                    clear_raft_group_entry(entry)
+                }
+                rlog::CustomRaftLogType::EngineMeta => {
+                    let cs = custom.get_change_set()?;
+                    // truncate_ts changes visible history, but its cutoff is
+                    // absent from the ChangeSet and cannot be replayed safely.
+                    if cs.has_truncate_ts() {
+                        return Err(box_err!(
+                            "raft-log backup replay does not support truncate_ts, region {}, index {}, term {}",
+                            self.region_id(),
+                            entry.index,
+                            entry.term
+                        ));
+                    }
+                    if cs.has_snapshot()
+                        || cs.has_split()
+                        || cs.get_shard_delete()
+                        || cs.has_parent()
+                        || cs.has_restore_shard()
+                    {
+                        return Err(box_err!(
+                            "raft-log backup replay contains a topology change set: {:?}",
+                            cs
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let PreprocessResult::Rejected { reason, report_err } =
+            self.preprocess_committed_entry(ctx, entry)
+        else {
+            return Ok(());
+        };
+        // A duplicated property still needs its unpersisted memtable side
+        // effects, as in recovery. Other rejected commands become no-ops.
+        if reason != RejectedReason::Duplicated {
+            warn!("{} raft-log backup replay skipped rejected command", self.tag();
+                "log_index" => entry.index,
+                "log_term" => entry.term,
+                "reason" => ?reason,
+                "err" => ?report_err,
+            );
+            clear_raft_group_entry(entry);
+        }
+        Ok(())
+    }
+
     /// `preprocess_committed_entry` would process entries from applied index
     /// (of kvengine, during restore from snapshot or backup). So it should
     /// be able to properly handle entries before `ShardMeta.seq`.
@@ -3089,7 +3160,7 @@ impl PreprocessRef<'_> {
         }
         if cs.has_restore_shard() {
             match ctx.scene {
-                PreprocessScene::Restore => {
+                PreprocessScene::Restore | PreprocessScene::RaftGroupReplay { .. } => {
                     warn!(
                         "{} preprocess_change_set: reject restore_shard", tag;
                         "log_index" => entry.index, "log_term" => entry.term,
@@ -3119,6 +3190,14 @@ impl PreprocessRef<'_> {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            if let PreprocessScene::RaftGroupReplay { target_meta } = &mut ctx.scene {
+                // The target retains compaction inputs and loads its snapshot
+                // before applying entries above its data sequence.
+                if is_property_change_set(&cs) || cs.has_flush() {
+                    target_meta.apply_change_set(&cs);
+                }
+                return PreprocessResult::Ok;
+            }
             let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
@@ -5945,6 +6024,12 @@ pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     Some(cmd)
 }
 
+pub(super) fn clear_raft_group_entry(entry: &mut Entry) {
+    entry.entry_type = eraftpb::EntryType::EntryNormal;
+    entry.data = Default::default();
+    entry.context = Default::default();
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ReadyStats {
     pub messages: usize,
@@ -6242,7 +6327,9 @@ impl<'a> PreprocessContext<'a> {
     pub fn kv(&self) -> Option<&'a kvengine::Engine> {
         match &self.scene {
             PreprocessScene::Online { kv, .. } => Some(*kv),
-            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+            PreprocessScene::Restore
+            | PreprocessScene::RaftGroupReplay { .. }
+            | PreprocessScene::MergedEngine { .. } => None,
         }
     }
 
@@ -6250,7 +6337,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::Restore => None,
+            PreprocessScene::Restore | PreprocessScene::RaftGroupReplay { .. } => None,
             PreprocessScene::MergedEngine { router } => *router,
         }
     }

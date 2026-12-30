@@ -13,8 +13,6 @@ async-trait = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
-# Note: sts@1.40.0, s3@1.47.0 and kms@1.41.0 is the latest version that supports rustc 1.77...
-# We may update this after we update our rustc.
 aws-sdk-kms = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 
@@ -58,4 +56,6 @@ workspace-hack = { version = "0.1", path = "../../../workspace-hack" }
 aws-smithy-runtime = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
+rusoto_core = { workspace = true }
+rusoto_mock = { workspace = true }
 tokio = { workspace = true }

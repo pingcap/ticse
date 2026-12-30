@@ -552,8 +552,9 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
-- Export publication stays asynchronous to normal Raft processing. Published
-  coverage is replicated by a custom Raft command and constrains log GC.
+- Export stays asynchronous to normal Raft processing. Assign snapshot positions
+  before encoding progress commands so their coverage matches the returned metadata.
+  Propose only after upload succeeds, since committed coverage permits log GC.
 - The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Backup requests reconsider
@@ -578,7 +579,7 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   requirement.
   Block references carry checksums of their compressed bytes so range reads can
   verify integrity before decompression, without reading the entire segment or
-  reserializing entries. The envelope and inline snapshots have no application
+  reserializing entries. The envelope and its snapshots have no application
   checksum. DFS object addressing is the sole source of segment identity;
   serialized envelopes must not introduce a competing identity check.
   Segment cluster/store IDs are debug provenance reserved for future use;
@@ -1232,8 +1233,9 @@ CMEK data key auto rotation.
 rfstore includes a recovery path for offline or special restore flows.
 
 Recover handler overview.
-- `RecoverHandler` loads region meta and raft state from rfengine.
-- It replays entries from applied index to last preprocessed index.
+- `RecoverHandler` handles best-effort startup recovery. It loads region meta
+  and raft state from rfengine and replays entries from applied index to last
+  preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
 - Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
   and term. Replacing the metadata base and diffs together lets normal and
@@ -1242,6 +1244,15 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
+- The [archive recovery handler](src/store/raft_log_backup/replay.rs) receives
+  the shard installed by the shared loader and replays its prepared tail through
+  the standard Applier. Archive preprocessing retains compaction inputs because
+  backup does not retain the outputs.
+- Source and target metadata need independent mutable properties so source
+  cleanup leaves the target's delete prefixes intact. The archive reader
+  reapplies preprocessing decisions when it rereads each entry. Duplicate
+  property updates can still have memtable effects. A flush record can follow
+  newer writes, so recovery begins at the loaded shard's write sequence.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -1809,7 +1820,8 @@ in the same source file's `mod tests`; avoid separate test directories or path
 redirects.
 DSLs accept existing runtime objects and use their state; they must not depend
 on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
-is shared with native BR through `testexport`, following production dependencies.
+stages file dependencies in DFS so cases can open the replay engine with a
+cold cache.
 Keep wire-format expectations and the MVCC oracle independent of history construction.
 Before running tests after harness changes, repeat the dependency and redundancy
 review until a complete pass finds no further extraction or reuse to perform.

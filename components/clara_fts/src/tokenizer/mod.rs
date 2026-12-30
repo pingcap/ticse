@@ -15,11 +15,13 @@
 use lazy_static::lazy_static;
 use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenizerManager};
 
+mod japanese_v1;
 mod multilingual_v1;
 mod ngram_v1;
 mod path_hierarchy_v1;
 mod standard_v1;
 
+pub use japanese_v1::*;
 pub use multilingual_v1::*;
 pub use ngram_v1::*;
 pub use path_hierarchy_v1::*;
@@ -38,6 +40,7 @@ fn all_tokenizers() -> TokenizerManager {
     );
     manager.register("STANDARD_V1", standard_v1());
     manager.register("MULTILINGUAL_V1", multilingual_v1());
+    manager.register("JAPANESE_V1", japanese_v1());
     manager
 }
 

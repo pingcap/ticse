@@ -216,7 +216,8 @@ IA enablement (conceptual):
 ## Server Surface and Request Dispatch
 
 The worker exposes two servers:
-- An HTTP server (hyper) for most APIs.
+- An HTTP/1.1 server (hyper) for most APIs, over plain TCP or TLS. The shared
+  TLS acceptor advertises only HTTP/1.1, matching the status server.
 - An optional gRPC server for delegate remote coprocessor requests.
 
 Request dispatch is centralized in `server::start`.
@@ -886,7 +887,9 @@ Reasoning:
 
 ### Failure handling
 
-- Kubernetes API errors are logged and retried on the next loop.
+- The scaler and replication worker connect directly to the Kubernetes API.
+  [Their shared client](../replication_worker/src/kube.rs) limits idle reads
+  and leaves retries to the workers so a server retry delay cannot block cleanup.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
 

@@ -117,14 +117,19 @@ struct Credentials {
 
 impl AssumeRoleWithOidcProvider {
     pub fn new() -> Result<AssumeRoleWithOidcProvider, CredentialsError> {
-        let region = std::env::var(REGION_ID)
-            .map_err(|_| CredentialsError::new("failed to get region id from env"))?;
-        let oidc_provider_arn = std::env::var(OIDC_PROVIDER_ARN)
-            .map_err(|_| CredentialsError::new("failed to get oidc provider arn from env"))?;
-        let role_arn = std::env::var(ROLE_ARN)
-            .map_err(|_| CredentialsError::new("failed to get role arn from env"))?;
-        let oidc_token_file = std::env::var(TOKEN_FILE)
-            .map_err(|_| CredentialsError::new("failed to get oidc token file from env"))?;
+        Self::from_env(|key| std::env::var(key).ok())
+    }
+
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, CredentialsError> {
+        let required = |key: &str| {
+            get(key).filter(|v| !v.trim().is_empty()).ok_or_else(|| {
+                CredentialsError::new(format!("Aliyun OIDC requires non-empty {key}"))
+            })
+        };
+        let region = required(REGION_ID)?;
+        let oidc_provider_arn = required(OIDC_PROVIDER_ARN)?;
+        let role_arn = required(ROLE_ARN)?;
+        let oidc_token_file = required(TOKEN_FILE)?;
         let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
         Ok(AssumeRoleWithOidcProvider {
             region,
@@ -139,7 +144,9 @@ impl AssumeRoleWithOidcProvider {
 #[async_trait]
 impl ProvideAwsCredentials for AssumeRoleWithOidcProvider {
     async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        let token = String::from_utf8(fs::read(&self.oidc_token_file)?)?;
+        let token = fs::read_to_string(&self.oidc_token_file).map_err(|e| {
+            CredentialsError::new(format!("Aliyun OIDC token file read failed: {}", e.kind()))
+        })?;
         let timestamp = Utc::now().to_rfc3339();
         let params = vec![
             ("Action", "AssumeRoleWithOIDC"),
@@ -156,19 +163,34 @@ impl ProvideAwsCredentials for AssumeRoleWithOidcProvider {
             "https://sts.{}.{}/?{}",
             self.region, DOMAIN_STRING, query_string,
         );
+        // The URI contains the token. Only propagate the failing stage and HTTP
+        // status to the refresh log, never the request or response payload.
         let request = hyper::Request::post(uri)
             .body(hyper::Body::empty())
-            .unwrap();
-        let resp = self.client.request(request).await?;
+            .map_err(|_| CredentialsError::new("failed to build AssumeRoleWithOIDC request"))?;
+        let resp = self.client.request(request).await.map_err(|err| {
+            let reason = if err.is_timeout() {
+                "timeout"
+            } else if err.is_connect() {
+                "connection failed"
+            } else {
+                "request failed"
+            };
+            CredentialsError::new(format!("AssumeRoleWithOIDC: {reason}"))
+        })?;
         if !resp.status().is_success() {
             return Err(CredentialsError::new(format!(
                 "failed to AssumeRoleWithOIDC: {}",
                 resp.status()
             )));
         }
-        let body = hyper::body::to_bytes(resp.into_body()).await?;
-        let resp: AssumeRoleResponse = serde_json::from_slice(&body)?;
-        let expiration = chrono::DateTime::parse_from_rfc3339(&resp.credentials.expiration)?;
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .map_err(|_| CredentialsError::new("failed to read AssumeRoleWithOIDC response"))?;
+        let resp: AssumeRoleResponse = serde_json::from_slice(&body)
+            .map_err(|_| CredentialsError::new("invalid AssumeRoleWithOIDC response"))?;
+        let expiration = chrono::DateTime::parse_from_rfc3339(&resp.credentials.expiration)
+            .map_err(|_| CredentialsError::new("invalid AssumeRoleWithOIDC expiration"))?;
         Ok(AwsCredentials::new(
             resp.credentials.access_key_id,
             resp.credentials.access_key_secret,
@@ -267,8 +289,7 @@ impl EcsRamRoleCredentialsProvider {
         if !status.is_success() {
             if self.disable_imdsv1 {
                 return Err(CredentialsError::new(format!(
-                    "refresh ECS sts token err (IMDSv2 token), httpStatus: {status}, body={}",
-                    String::from_utf8_lossy(&body)
+                    "refresh ECS sts token err (IMDSv2 token), httpStatus: {status}"
                 )));
             } else {
                 return Ok(None);
@@ -387,19 +408,17 @@ impl EcsRamRoleCredentialsProvider {
 
         if status != hyper::StatusCode::OK {
             return Err(CredentialsError::new(format!(
-                "refresh ECS sts token err, httpStatus: {status}, message={}",
-                String::from_utf8_lossy(&body)
+                "refresh ECS sts token err, httpStatus: {status}"
             )));
         }
 
         let data: EcsRamRoleCredentials = serde_json::from_slice(&body)
-            .map_err(|e| CredentialsError::new(format!("json unmarshal fail: {e}")))?;
+            .map_err(|_| CredentialsError::new("invalid ECS credential response"))?;
 
         if data.code.as_deref() != Some("Success") {
-            return Err(CredentialsError::new(format!(
-                "refresh ECS sts token err, Code:{} is not Success",
-                data.code.as_deref().unwrap_or("None")
-            )));
+            return Err(CredentialsError::new(
+                "ECS credential response did not report success",
+            ));
         }
 
         let (ak, sk, token, exp) = match (
@@ -432,16 +451,46 @@ impl ProvideAwsCredentials for EcsRamRoleCredentialsProvider {
     }
 }
 
+type CredentialProvider = Arc<dyn ProvideAwsCredentials + Send + Sync>;
+
+// S3 creates its client infallibly. Report configuration errors on credential
+// lookup, just like other provider failures, without trying another identity.
+struct InvalidConfiguration(CredentialsError);
+
+#[async_trait]
+impl ProvideAwsCredentials for InvalidConfiguration {
+    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        Err(self.0.clone())
+    }
+}
+
+fn select_credential_provider(
+    is_set: impl Fn(&str) -> bool,
+    oidc: impl FnOnce() -> Result<CredentialProvider, CredentialsError>,
+    ecs: impl FnOnce() -> Result<CredentialProvider, CredentialsError>,
+) -> CredentialProvider {
+    // REGION_ID is shared with ECS deployments. Even partial OIDC configuration
+    // must never silently select the node role.
+    let provider = if [OIDC_PROVIDER_ARN, ROLE_ARN, TOKEN_FILE]
+        .into_iter()
+        .any(is_set)
+    {
+        oidc()
+    } else {
+        ecs()
+    };
+    provider.unwrap_or_else(|err| Arc::new(InvalidConfiguration(err)))
+}
+
+/// Bind one identity for the lifetime of the cache. An OIDC failure must reach
+/// ActiveRefreshingProvider so it can retain valid credentials and retry OIDC.
 pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, CredentialsError> {
-    let mut chain_provider = ChainProvider::default();
-    if let Ok(oidc_provider) = AssumeRoleWithOidcProvider::new() {
-        chain_provider.push(oidc_provider);
-    }
-    if let Ok(ecs_ram_provider) = EcsRamRoleCredentialsProvider::new() {
-        chain_provider.push(ecs_ram_provider);
-    }
-    let auto_refreshing_provider = ActiveRefreshingProvider::new(Arc::new(chain_provider));
-    Ok(auto_refreshing_provider)
+    let provider = select_credential_provider(
+        |key| std::env::var_os(key).is_some(),
+        || Ok(Arc::new(AssumeRoleWithOidcProvider::new()?)),
+        || Ok(Arc::new(EcsRamRoleCredentialsProvider::new()?)),
+    );
+    Ok(ActiveRefreshingProvider::new(provider))
 }
 
 // Aliyun KMS: GenerateDataKey
@@ -730,7 +779,93 @@ fn percent_encode(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    #[derive(Default)]
+    struct MockOidc(AtomicUsize);
+
+    #[async_trait]
+    impl ProvideAwsCredentials for MockOidc {
+        async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+            match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 | 2 => Err(CredentialsError::new("OIDC unavailable")),
+                1 => Ok(AwsCredentials::new("first", "secret", None, None)),
+                3 => Ok(AwsCredentials::new("renewed", "secret", None, None)),
+                _ => panic!("unexpected OIDC retry"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_oidc_credential_failures_never_select_ecs() {
+        let provider = select_credential_provider(
+            |_| true,
+            || Ok(Arc::new(MockOidc::default())),
+            || panic!("ECS must not be constructed when OIDC is configured"),
+        );
+
+        // Both initial lookup and refresh must expose the failure to the cache.
+        for expected in ["first", "renewed"] {
+            let err = provider.credentials().await.unwrap_err();
+            assert_eq!(err.message, "OIDC unavailable");
+            let creds = provider.credentials().await.unwrap();
+            assert_eq!(creds.aws_access_key_id(), expected);
+        }
+    }
+
+    #[test]
+    fn test_oidc_credentials_require_all_nonempty_settings() {
+        for key in [OIDC_PROVIDER_ARN, ROLE_ARN, TOKEN_FILE, REGION_ID] {
+            for value in [None, Some(""), Some("  ")] {
+                let result = AssumeRoleWithOidcProvider::from_env(|name| {
+                    if name == key {
+                        value
+                    } else {
+                        Some("configured")
+                    }
+                    .map(str::to_owned)
+                });
+                let Err(err) = result else {
+                    panic!("accepted missing or empty {key}");
+                };
+                assert!(err.message.contains(key));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_partial_oidc_credentials_do_not_fall_back_to_ecs() {
+        for key in [OIDC_PROVIDER_ARN, ROLE_ARN, TOKEN_FILE] {
+            let provider = select_credential_provider(
+                |name| name == key,
+                || Err(CredentialsError::new("incomplete OIDC configuration")),
+                || panic!("incomplete OIDC configuration must not select ECS"),
+            );
+            let err = ActiveRefreshingProvider::new(provider)
+                .credentials()
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, "incomplete OIDC configuration");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ecs_credentials_without_oidc() {
+        let provider = select_credential_provider(
+            |name| name == REGION_ID,
+            || panic!("region alone must not select OIDC"),
+            || {
+                Ok(Arc::new(rusoto_credential::StaticProvider::new_minimal(
+                    "ecs".to_owned(),
+                    "secret".to_owned(),
+                )))
+            },
+        );
+        let creds = provider.credentials().await.unwrap();
+        assert_eq!(creds.aws_access_key_id(), "ecs");
+    }
 
     #[test]
     fn test_percent_encode() {

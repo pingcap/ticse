@@ -36,6 +36,7 @@ object storage via HTTP and gRPC entrypoints.
             +----+-------------------------------+
             | S3-compatible object storage       |
             | - backup/*.meta                    |
+            | - Raft-log backup manifests      |
             | - store_backup/... (rlog/WAL data) |
             | - archive/* (packaged cold data)   |
             +----+-------------------------------+
@@ -688,13 +689,94 @@ Important invariants:
 - This offline engine has no local GC worker. Each `load_shards` call must
   release retired parent snapshots on success or error; children retain the
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
-- `shards_need_flush` and `shards_need_truncate` are computed only
-  after shards are loaded and raft state is known.
-- `BackupCluster` reuses a caller's resolved master key for restore or packing;
-  otherwise it decrypts from `restore_conf.security` once at construction.
-- After `BackupCluster` is built, the cached key is reused for WAL scanning
-  and kvengine setup. Do not issue a second KMS decrypt from later helper
-  paths.
+- `shards_need_flush` and `shards_need_truncate` are computed only after shards
+  are loaded. Rfengine-backed restore derives them from Raft state; direct
+  snapshot sources derive them from the materialized data.
+- `BackupCluster` reuses a caller's resolved master key for restore or packing,
+  or resolves it once from `restore_conf.security`. WAL scanning and KVEngine
+  setup use the cached key.
+
+### Raft-log backup and restore
+
+The [Raft-log backup developer guide](../../doc/features/raft_log_backup.md)
+covers Region snapshots, committed-log publication, and the shared restore
+pipeline. Architectural requirements for the replay/restore boundary:
+
+- Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
+  routes, configuration, metrics, failpoints, and manifest paths. Keep producers
+  and consumers aligned when changing these external names.
+- Backup and replay must support arbitrary Region sets across keyspaces. The
+  current single-keyspace backup scope is a collection policy, never a restore
+  restriction. Keyspace selection and coverage checks belong to the requested
+  keyspace restore operation, while replay operates on individual Region epochs.
+- The persisted data sequence belongs to the SST layout. Tail memtables and
+  unresolved locks stay in the restore engine until all Regions are ready.
+- Cluster identity validation belongs exclusively to the top-level API. Replay
+  tasks and snapshot wire representations carry operational state, without
+  cluster/keyspace identity fields added solely for validation. Restore policy
+  receives any required source identity through trusted runtime context. Segment
+  readers and object addressing are independent of stored cluster IDs.
+
+Raft-log replay uses the same engine as native BR lock resolution and flush
+([implementation](src/raft_log_backup/restore.rs)):
+- A backup has one `RegionMeta` per Region ID. [ResolvedBackupMeta](src/raft_log_backup/manifest.rs)
+  resolves each selected snapshot and verifies log coverage from its index
+  (exclusive) through the same Region's `state.replay_index()` (inclusive).
+  Keep snapshot references in manifests and payloads in segment metadata.
+  Decode a loaded snapshot only on replay admission to bound live shard layouts.
+  Boundaries follow the
+  [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
+- Leader changes can produce overlapping log blocks across segments.
+  [ContinuousLogBlocks](src/raft_log_backup/source.rs) selects one continuous range
+  per Region and block class before download. First-pass blocks share their
+  segment's compressed prefix until consumed in Region Raft order.
+  `restore-raft-log-concurrency` bounds both active Regions and archive reads
+  across all Regions. Each Region holds its decoded tail through synchronous
+  recovery, which must finish before the engine can close.
+- Restore expects the archive and its file dependencies in the restore worker's
+  DFS namespace. Each snapshot and its original tail share a segment. Later
+  extensions have higher IDs, so [discovery](src/raft_log_backup/source.rs)
+  starts at the earliest snapshot with a tail. Fixed-width lowercase hex IDs
+  keep LIST order consistent with publication order. A PD TSO taken after
+  capture bounds the scan independently of `backup_ts`, which can precede
+  publication. Snapshot-only Regions use direct reads. Bump the manifest
+  version independently of the segment format when ignoring an extension
+  would change restore semantics.
+- Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
+  concurrent jobs cannot fill the node's system temporary directory.
+- Replay validates source metadata through shared preprocessing while preserving
+  flush inputs and properties for restoration. Accepted ingest changes come from
+  the initial snapshot. Replay loads the resulting snapshot before passing
+  entries above its data sequence to the normal applier.
+  This boundary requires careful review: source hard-limit switches can precede
+  their flush records across batches, with intervening tail writes. Compaction
+  outputs are unavailable; backup retention keeps their inputs. Unexpected
+  topology or encryption state fails closed.
+- [`RaftLogBackupError`](src/error.rs) variants must describe reusable failure
+  classes or a specific condition that a caller explicitly needs to identify.
+  Preserve diagnostic context and decode causes within those classes. Validation
+  and internal encoding establish invariants; restore still requires complete,
+  contiguous publications through each Region's target. Classified directories
+  retain publication coverage independently of payload bounds: sparse metadata
+  must still prove coverage, while a trailing flush record must not force reading
+  already-persisted ordinary writes. Each block class certifies its own range.
+  Each entry belongs to exactly one class. Merging both payloads restores the
+  contiguous Raft tail, including empty entries and their terms.
+- Keep the replayed memtables and live lock state in the restore engine until
+  the shared lock resolver finishes. A sealed memtable can carry older
+  transaction-file properties than the live shard. Resolution searches primary
+  records across the complete restored keyspace, including Regions covered by
+  their initial snapshots. The shared flush path persists the resolved data.
+  The persisted max timestamp determines which Regions need all tables at load.
+  Writes above the cutoff in the tail are covered by truncating flushed Regions.
+- Exported-log state stays in the replay adapter. Online snapshots retain their
+  captured Region metadata and memtables; `is_online_snapshot` gates source-voter
+  placement, required scheduling guards, and target epoch fences.
+- The Raft-log backup timestamp is the MVCC cutoff. Replay ends at
+  `nop_after_index`, which equals `exported_index` for Regions with an empty
+  no-op suffix. An initial snapshot at or beyond this boundary can be restored
+  directly. Lock resolution, flush, region alignment, snapshot delivery, and
+  retained-file handling are shared with native BR.
 
 ### Shard selection and leader choice
 
@@ -1224,6 +1306,9 @@ Restore:
 - `native_br_restore_error{type=...}`: categorized restore failures.
 - `native_br_restore_pending_data_size`: throttler queue size.
 - `native_br_restored_data_size`, `native_br_restored_kv_size`.
+- Raft-group read-size observations distinguish complete metadata objects from
+  compressed data-block ranges. Repeated reads count again; compare transfer
+  volume separately from the deduplicated storage inventory.
 
 WAL:
 - `native_br_restore_rfengine_wal_epoch_overwritten_error`.
@@ -1310,7 +1395,12 @@ The repository-level tip applies here too:
 
 ## Testing and validation
 
-This crate has unit tests and depends heavily on integration tests.
+Exercise the durable producer/consumer boundary and assert the data visibility
+or resource retention it guarantees. Derive expected data independently of the
+history builder. Test archive selection with complete objects and observed DFS
+reads. Prefer the [export worker](../rfstore/src/store/raft_log_backup/testing/worker.rs)
+over hand-built publications. Construct malformed objects directly when needed.
+
 Suggested workflows:
 - `cargo test -p native_br` for unit tests.
 - `cargo test -p native_br --features failpoints` for failpoint coverage.
@@ -1318,20 +1408,6 @@ Suggested workflows:
 
 When changing restore logic, also consider running:
 - Targeted nextest runs for keyspace restore tests.
-
-## Appendix: data layout in object storage
-
-This is a conceptual layout.
-Do not treat it as a contract for external tools.
-
-```
-<dfs-prefix>/backup/<YYYYmmdd>/<HHMMSS>.meta
-<dfs-prefix>/store_backup/<store_id>/...   (rfengine data)
-<dfs-prefix>/archive/index/<YYYYmmdd>.idx
-<dfs-prefix>/archive/package/<YYYYmmdd>/<pkg>.pack
-```
-
-Paths are constructed by `S3Fs` and helpers in `backup.rs` and `archive.rs`.
 
 ## Appendix: error taxonomy (what to expect)
 
