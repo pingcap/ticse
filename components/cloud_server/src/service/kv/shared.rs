@@ -63,6 +63,7 @@ use tikv::{
 #[cfg(feature = "goruntime-trial")]
 use tikv_util::task_timer::set_thread_timers;
 use tikv_util::{
+    future::poll_future_notify,
     poll_watch::{Work, watch, watch_timers},
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     task_timer::timeout,
@@ -104,6 +105,8 @@ mod compress;
 mod conn_task;
 mod dial;
 mod forward;
+#[cfg(feature = "goruntime-trial")]
+mod goroutine;
 
 pub(crate) use self::{
     compress::{PackedRequests, Packing},
@@ -639,6 +642,12 @@ impl Worker {
         let worker = self.clone();
         move |task| {
             count_one(worker.name(), work.name());
+            #[cfg(feature = "goruntime-trial")]
+            if worker.go && matches!(work, Work::Command | Work::Read) && goroutine::wanted() {
+                count_one("goroutine", work.name());
+                goroutine::start_request(on_worker(worker.store.clone(), watch(work, task)));
+                return;
+            }
             // Every worker has work for the Raft loop, so it runs wherever it
             // was woken. Other tasks stay beside their creator.
             worker.start(work == Work::RaftLoop, watch(work, task));
@@ -649,14 +658,7 @@ impl Worker {
     fn start(&self, anywhere: bool, task: impl Future<Output = ()> + Send + 'static) {
         #[cfg(feature = "goruntime-trial")]
         if self.go {
-            let store = self.store.clone();
-            let mut task = Box::pin(task);
-            let task = std::future::poll_fn(move |cx| {
-                // The pool's threads belong to no store and to no Tokio runtime.
-                thread_group::change_properties(&store);
-                set_thread_timers(|due| Box::pin(proc::WorkerSleep::until(due)));
-                task.as_mut().poll(cx)
-            });
+            let task = on_worker(self.store.clone(), task);
             if anywhere {
                 proc::spawn_io_shared(task);
             } else {
@@ -673,6 +675,26 @@ impl Worker {
         work: Work,
         task: impl Future<Output = ()> + Send + 'static,
     ) {
+        self.start(false, self.connection(work, task));
+    }
+
+    /// The same for a client's connection. Its requests start beside it.
+    fn start_client(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let task = self.connection(Work::Network, task);
+        #[cfg(feature = "goruntime-trial")]
+        if self.go && goroutine::wanted() {
+            count_one("goroutine", "connection");
+            goroutine::start_connection(on_worker(self.store.clone(), task));
+            return;
+        }
+        self.start(false, task);
+    }
+
+    fn connection(
+        &self,
+        work: Work,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) -> impl Future<Output = ()> + Send + 'static {
         let mut stop = self.stop.clone();
         // Reads record their region for the panic report.
         let task = async move {
@@ -694,7 +716,7 @@ impl Worker {
                 task.as_mut().poll(cx)
             })
         };
-        self.start(false, watch(work, tikv_util::init_task_local(task)));
+        watch(work, tikv_util::init_task_local(task))
     }
 
     pub(crate) fn is_goruntime(&self) -> bool {
@@ -704,6 +726,34 @@ impl Worker {
     fn name(&self) -> &'static str {
         if self.go { "goruntime" } else { "tokio" }
     }
+}
+
+/// Readies a thread of the goroutine pool before each poll. They belong to no
+/// store and to no Tokio runtime.
+#[cfg(feature = "goruntime-trial")]
+fn on_worker(
+    store: Option<GroupProperties>,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut task = Box::pin(task);
+    std::future::poll_fn(move |cx| {
+        thread_group::change_properties(&store);
+        set_thread_timers(|due| Box::pin(proc::WorkerSleep::until(due)));
+        task.as_mut().poll(cx)
+    })
+}
+
+/// Runs a read of a client's batch: beside its connection if that is a
+/// goroutine, and else at once.
+pub(crate) fn start_read(read: impl Future<Output = ()> + Send + 'static) {
+    #[cfg(feature = "goruntime-trial")]
+    if goroutine::is_current() {
+        count_one("goroutine", "batched_read");
+        let read = watch(Work::Network, tikv_util::init_task_local(read));
+        goroutine::start_request(on_worker(thread_group::current_properties(), read));
+        return;
+    }
+    poll_future_notify(read);
 }
 
 async fn serve<
@@ -811,7 +861,7 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
         };
         #[cfg(feature = "goruntime-trial")]
         if pool.go {
-            pool.start_connection(Work::Network, async move {
+            pool.start_client(async move {
                 match socket.into_std().and_then(proc::TcpStream::from_std) {
                     Ok(socket) => admit(socket, tls, reads).await,
                     Err(err) => error!("socket registration failed"; "err" => %err),
@@ -819,7 +869,7 @@ async fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             });
             continue;
         }
-        pool.start_connection(Work::Network, admit(socket, tls, reads));
+        pool.start_client(admit(socket, tls, reads));
     }
 }
 

@@ -1772,7 +1772,12 @@ fn response_batch_commands_request<F, T>(
             }
         }
     };
-    poll_future_notify(task);
+    match label {
+        // These read where they are polled. Other requests only wait here for
+        // work that runs elsewhere.
+        GrpcTypeKind::kv_get | GrpcTypeKind::kv_batch_get => shared::start_read(task),
+        _ => poll_future_notify(task),
+    }
 }
 
 fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
