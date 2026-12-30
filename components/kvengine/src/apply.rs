@@ -544,7 +544,6 @@ pub(crate) fn estimate_tables_size_from_snapshot(
 }
 
 impl EngineCore {
-    /// Apply a prepared edit using its recorded columnar rules.
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
