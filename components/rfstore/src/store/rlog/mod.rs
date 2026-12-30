@@ -835,13 +835,6 @@ impl CustomBuilder {
         self.append_del_lock(key);
     }
 
-    /// Stamp only new proposals. Re-encoding an existing log must preserve its
-    /// version.
-    pub(crate) fn set_proposed_change_set(&mut self, cs: &mut kvenginepb::ChangeSet) {
-        cs.columnar_version = kvengine::COLUMNAR_VERSION;
-        self.set_change_set(cs);
-    }
-
     pub fn set_change_set(&mut self, cs: &kvenginepb::ChangeSet) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         let data = cs.write_to_bytes().unwrap();

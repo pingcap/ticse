@@ -3517,8 +3517,9 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        // A legacy ingest may invalidate the last table after scheduling.
-        if !data.col_levels.has_pending_inputs() || data.columnar_table_ids.is_empty() {
+        // Legacy ingest may invalidate the last table. Acknowledge the L0s
+        // with no output so the existing schema can drive the rebuild.
+        if !data.col_levels.has_pending_inputs() {
             info!("{} no columnar inputs ready for conversion", tag);
             return None;
         }

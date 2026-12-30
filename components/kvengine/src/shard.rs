@@ -2016,11 +2016,6 @@ impl Shard {
         }
 
         if data.col_levels.has_pending_inputs() {
-            // A legacy ingest can invalidate the last built table while L0s
-            // are pending. Clear the queue before rebuilding from row data.
-            if data.columnar_table_ids.is_empty() {
-                return Some(CompactionPriority::ColumnarClear);
-            }
             let Some(schema_file) = data.schema_file.as_ref() else {
                 return Some(CompactionPriority::ColumnarClear);
             };

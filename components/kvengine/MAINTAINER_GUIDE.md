@@ -931,9 +931,10 @@ Why:
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
-- For a built columnar table, ingest installs WRITE_CF L1+ SSTs and their
-  `unconverted_ingest_files` IDs together. Each ID covers every built table's
-  record interval inside the shard. Split children track their own intervals.
+- Legacy ingest invalidates the table's columnar coverage. If the last table
+  is invalidated, pending L0s can finish without output so the schema can
+  drive a rebuild. With incremental ingest, built tables track WRITE_CF L1+
+  SSTs in `unconverted_ingest_files` by record range, including after splits.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
   the shard version to invalidate earlier ChangeSets.
 

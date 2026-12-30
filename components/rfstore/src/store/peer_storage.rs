@@ -1612,6 +1612,7 @@ mod tests {
         };
 
         let mut base = edit(100);
+        base.columnar_version = 0;
         let snap = base.mut_snapshot();
         (snap.outer_start, snap.outer_end) = ApiV2::get_txn_keyspace_range(keyspace);
         snap.inner_key_off = api_version::api_v2::KEYSPACE_PREFIX_LEN as u32;
@@ -1686,6 +1687,7 @@ mod tests {
             let meta = persist(&mut peer, cs, false);
             assert_eq!((meta.schema.file_ver(), meta.schema.restore_ver()), (10, 0));
             let tables: &[i64] = if meta.seq == 101 { &[30, 31] } else { &[31] };
+            assert_eq!(meta.columnar_version, 0);
             check(&meta, tables, &[], 0);
             assert_eq!(meta.all_files().contains_key(&901), meta.seq == 102);
             assert_eq!(meta.all_files().contains_key(&902), meta.seq == 103);
@@ -1700,6 +1702,7 @@ mod tests {
 
         // Convert only the frozen prefix of the new ingests.
         let first = persist(&mut peer, ingest(104, 903, 31, 1), false);
+        assert_eq!(first.columnar_version, kvengine::COLUMNAR_VERSION);
         check(&first, &[31], &[903], 0);
         assert_eq!(first.data_sequence, 102);
         let mut convert = edit(106);
@@ -1725,6 +1728,7 @@ mod tests {
             .mut_clear_columnar_with_restore_version()
             .restore_version = 2;
         let legacy = persist(&mut peer, clear, false);
+        assert_eq!(legacy.columnar_version, kvengine::COLUMNAR_VERSION);
         check(&legacy, &[], &[], 106);
         assert_eq!(legacy.schema.restore_ver(), 2);
         let mut clear = edit(109);

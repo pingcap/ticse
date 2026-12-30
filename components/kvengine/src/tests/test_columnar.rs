@@ -1378,17 +1378,24 @@ fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
     write_data(wb, &tx);
     assert!(try_wait(|| shard.has_unconverted_l0s(), 5));
 
-    let mut cs = ingest_change(&shard, &ingest_sst(&engine, 0, 100), 3);
-    // Reserve the next apply sequence for the pre-upgrade Raft entry.
-    cs.sequence = write_data(WriteBatch::new(shard.id), &tx);
+    let apply_legacy = |mut cs: ChangeSet| {
+        cs.columnar_version = 0;
+        cs.sequence = write_data(WriteBatch::new(shard.id), &tx);
+        let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+    };
     shard.set_active(false);
     shard.set_outdated_schema_ver(0);
-    cs.columnar_version = 0;
-    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
-    engine.apply_change_set(&prepared).unwrap();
+    apply_legacy(ingest_change(&shard, &ingest_sst(&engine, 0, 100), 3));
     let priority = shard.get_compaction_priority();
-    assert!(matches!(priority, Some(CompactionPriority::ColumnarClear)));
-    assert!(block_on(engine.trigger_sst_to_columnar(&shard)).is_none());
+    assert!(matches!(priority, Some(CompactionPriority::SstToColumnar)));
+    let drain = run_compaction(&engine, engine.trigger_sst_to_columnar(&shard));
+    let comp = drain.get_columnar_compaction();
+    assert!(comp.get_columnar_change().get_columnar_creates().is_empty());
+    let meta = crate::ShardMeta::new(1, &shard.new_snap_access().display());
+    assert!(!meta.is_duplicated_columnar_compaction(comp));
+    apply_legacy(drain);
+    assert!(shard.get_schema_file().is_some());
 
     engine.set_shard_active(shard.id, true);
     assert!(wait_columnar_compaction_idle(&engine, &shard));

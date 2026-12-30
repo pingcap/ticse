@@ -559,6 +559,12 @@ fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case]
         engine.set_shard_active(id, false);
     }
 
+    // Only this leader opts in. Its successor must use the committed version.
+    crate::kvengine_online_config::update_config(
+        cluster.status_addr(node),
+        "raftstore.enable-incremental-columnar-ingest",
+        "true",
+    );
     // Exceed one conversion batch with ordinary SSTs alone.
     let eval = Mutex::new(EvalContext::default());
     let count = if built { 33 } else { 1 };

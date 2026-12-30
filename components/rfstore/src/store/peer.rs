@@ -4237,7 +4237,7 @@ impl Peer {
         ctx: &mut RaftContext,
         trace_ctx: TraceContext,
         mut cb: Callback,
-        req: RaftCmdRequest,
+        mut req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
         source: ProposalSource,
     ) -> bool {
@@ -4267,6 +4267,39 @@ impl Peer {
                 || cs.has_trim_over_bound()
                 || cs.has_restore_shard()
         });
+        if let Some(mut cs) = engine_meta_cs {
+            let meta = self.get_store().shard_meta.as_ref().unwrap();
+            // Proposals can cross Raft workers with different cached settings.
+            let version = if meta.columnar_version != 0 {
+                meta.columnar_version
+            } else if ctx.global.cfg.value().enable_incremental_columnar_ingest {
+                kvengine::COLUMNAR_VERSION
+            } else {
+                // Before using legacy rules, catch up with a previous leader's
+                // activation. Flush and property updates can proceed meanwhile.
+                if (tracks_columnar_meta || cs.has_compaction() || cs.has_major_compaction())
+                    && !self.has_applied_to_current_term()
+                {
+                    notify_stale_req(self.term(), cb, "waiting for columnar version");
+                    return false;
+                }
+                if kvenginepb::get_any_snap_from_changeset(&cs)
+                    .is_some_and(|snap| !snap.unconverted_ingest_files.is_empty())
+                {
+                    let err =
+                        box_err!("pending ingest snapshot requires incremental columnar ingest");
+                    cb.invoke_with_response(cmd_resp::err_resp(err, self.term()));
+                    return false;
+                }
+                0
+            };
+            if cs.columnar_version != version {
+                cs.columnar_version = version;
+                let mut builder = rlog::CustomBuilder::new();
+                builder.set_change_set(&cs);
+                req.set_custom_request(builder.build());
+            }
+        }
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);

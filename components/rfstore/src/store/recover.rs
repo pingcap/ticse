@@ -736,9 +736,9 @@ fn test_recover_skips_overlapping_compaction_and_other_rejected_edits() {
 
     // Rejected outputs can already be gone. Replaying the same log again
     // must never try to prepare those files or advance the shard metadata.
-    let mut check = |mut cs: kvenginepb::ChangeSet| {
+    let mut check = |cs: kvenginepb::ChangeSet| {
         let mut builder = rlog::CustomBuilder::new();
-        builder.set_proposed_change_set(&mut cs);
+        builder.set_change_set(&cs);
         let req = builder.build();
         let log = CustomRaftLog::new_from_data(req.get_data());
         let shard = engines.kv.get_shard(meta.id).unwrap();

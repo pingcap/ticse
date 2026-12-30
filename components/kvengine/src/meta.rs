@@ -180,6 +180,8 @@ pub struct ShardMeta {
     /// Last columnar publication or rewrite in this epoch. Appending row
     /// inputs via ingest or flush must not invalidate an in-flight conversion.
     pub(crate) columnar_revision: u64,
+    /// Highest committed columnar version, retained across leadership changes.
+    pub columnar_version: u32,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
@@ -267,6 +269,7 @@ impl ShardMeta {
             unconverted_l0s: snap.unconverted_l0s.clone(),
             unconverted_ingest_files: snap.unconverted_ingest_files.clone(),
             columnar_revision: snap.columnar_revision,
+            columnar_version: cs.columnar_version,
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
             raft_log_backup_revision: snap.raft_log_backup_revision,
             raft_log_backup_region_state: Self::decode_raft_log_backup_region_state(
@@ -470,6 +473,7 @@ impl ShardMeta {
             ver,
             range,
             inner_key_off,
+            columnar_version: parent.columnar_version,
             parent: Some(parent),
             properties: Properties::new().apply_pb(props),
             ..Default::default()
@@ -576,6 +580,7 @@ impl ShardMeta {
             self.apply_initial_flush(cs);
             return;
         }
+        self.columnar_version = self.columnar_version.max(cs.columnar_version);
         if cs.has_flush() {
             fail_point!("skip_apply_flush_shard_meta", |_| {});
             self.apply_flush(cs);
@@ -777,7 +782,10 @@ impl ShardMeta {
                     != self.files.values().filter(|f| f.is_columnar_file()).count();
         }
         if comp.target_level == 0 {
-            return self.columnar_table_ids.is_empty()
+            // A legacy L0 acknowledgement can complete after activation.
+            let drains_only_l0s =
+                comp.row_ssts.is_empty() && change.get_columnar_creates().is_empty();
+            return (self.columnar_table_ids.is_empty() && !drains_only_l0s)
                 || !has_row_inputs
                 || changes_tables
                 || !change.get_columnar_deletes().is_empty()
@@ -1222,6 +1230,7 @@ impl ShardMeta {
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
         let old_props = self.properties.clone();
         let mut new_meta = Self::new(self.engine_id, cs);
+        new_meta.columnar_version = self.columnar_version.max(cs.columnar_version);
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
@@ -1471,6 +1480,7 @@ impl ShardMeta {
         // Increase shard version to make change sets generated before restore shard
         // stale.
         let mut new_meta = Self::new(self.engine_id, cs);
+        new_meta.columnar_version = self.columnar_version;
         new_meta.data_sequence = cs.sequence;
         new_meta.ver = cs.shard_ver + 1;
         *self = new_meta;
@@ -1931,6 +1941,7 @@ impl ShardMeta {
 
     pub fn new_snapshot_diff_pb(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
+        cs.columnar_version = self.columnar_version;
         cs.set_sequence(self.seq);
         let snap = cs.mut_snapshot_diff();
         snap.raft_log_backup_revision = self.raft_log_backup_revision;
@@ -2058,6 +2069,7 @@ impl ShardMeta {
 
     fn build_change_set(&self, sst_range_hint: Option<DataBound<'_>>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
+        cs.columnar_version = self.columnar_version;
         cs.set_sequence(self.seq);
         let mut snap = self.new_snapshop_pb();
         let mut retained_l0s = sst_range_hint.map(|_| HashSet::new());
@@ -2186,6 +2198,7 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        self.columnar_version = self.columnar_version.max(source.columnar_version);
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
         let belongs_to_same_keyspace =
@@ -4097,6 +4110,7 @@ mod tests {
             let mut saved: pb::ChangeSet = protobuf::parse_from_bytes(&child.marshal()).unwrap();
             let [full, hinted] = snapshots(&ShardMeta::new(1, &saved));
             for cs in [&saved, &full, &hinted] {
+                assert_eq!(cs.columnar_version, COLUMNAR_VERSION);
                 let parent = cs.get_parent().get_snapshot();
                 let snap = cs.get_snapshot();
                 validate_pending_ingests(parent).unwrap();
@@ -4588,6 +4602,7 @@ mod tests {
         let mut target = new_shard_meta_for_range(42, 70, 0, 100, 20);
         let mut source = new_shard_meta_for_range(42, 69, 0, 100, 30);
         source.range = ShardRange::new(&source.range.outer_start, &target.range.outer_start);
+        source.columnar_version = COLUMNAR_VERSION;
         source.columnar_table_ids.push(70);
         source.schema.update_by_restore(0, 10, 0);
         target.schema.update_by_restore(0, 9, 0);
@@ -4603,6 +4618,7 @@ mod tests {
         target.commit_merge(&source, 500);
 
         let live = engine.get_shard(target.id).unwrap().get_data();
+        assert_eq!(target.columnar_version, COLUMNAR_VERSION);
         assert_eq!(target.columnar_table_ids, [69, 70]);
         assert_eq!(live.columnar_table_ids, target.columnar_table_ids);
         assert_eq!(target.schema.file_ver(), 10);

@@ -4283,8 +4283,8 @@ fn test_on_ingest_files(
         fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
     }
 
-    let mut cs = kvenginepb::ChangeSet::default();
-    cs.shard_ver = fsm.peer.region().get_region_epoch().version;
+    let epoch = fsm.peer.region().get_region_epoch();
+    let mut cs = kvengine::new_change_set(fsm.region_id(), epoch.version);
     if shard_version_mismatch {
         cs.shard_ver += 1;
     }
@@ -4296,7 +4296,15 @@ fn test_on_ingest_files(
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.on_ingest_files(cs, cb_factory());
-    if role == Follower {
+    if role == Leader && !not_initial_flushed && !shard_version_mismatch {
+        // A new producer may send v1 before the cluster enables incremental ingest.
+        let log = &handler.fsm.peer.raft_group.raft.raft_log;
+        let ctx = raft::GetEntriesContext::empty(false);
+        let entries = log.entries(log.last_index(), None, ctx).unwrap();
+        let cmd: RaftCmdRequest = protobuf::parse_from_bytes(&entries[0].data).unwrap();
+        let log = rlog::CustomRaftLog::new_from_data(cmd.get_custom_request().get_data());
+        assert_eq!(log.get_change_set().unwrap().columnar_version, 0);
+    } else if role == Follower {
         assert!(
             handler
                 .fsm
@@ -4799,7 +4807,7 @@ fn test_recover_parent_through_prepare_merge(#[case] pending: bool) {
                 0,
             ));
         let mut builder = CustomBuilder::new();
-        builder.set_proposed_change_set(&mut cs);
+        builder.set_change_set(&cs);
         let mut cmd = RaftCmdRequest::default();
         cmd.set_custom_request(builder.build());
         persist(&mut fsm, base + 1, cmd, true);

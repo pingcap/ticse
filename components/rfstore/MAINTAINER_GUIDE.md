@@ -753,9 +753,12 @@ Where change sets originate.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
-- Raft `ChangeSet.columnar_version` selects duplicate checks, ingest validation
-  and apply rules. Unmarked entries invalidate columnar coverage on ingest.
-  Version 1 tracks pending SSTs for incremental conversion.
+- `Peer::propose` selects `ChangeSet.columnar_version` for new edits. Enable
+  `raftstore.enable-incremental-columnar-ingest` only after all stores and
+  columnar readers support pending SSTs. The first accepted v1 edit activates
+  the shard. Snapshots and metadata diffs carry its highest committed version
+  across restarts and leader transfers. Each log entry's own version selects
+  duplicate checks, ingest validation and apply rules during replay.
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
 Legacy SST conversion consumes caller-supplied metadata and records. Validation
