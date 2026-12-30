@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use anyhow::bail;
 use bytes::Bytes;
@@ -35,7 +39,7 @@ use crate::{
     },
     tests::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
-        switch_mem_table, write_data,
+        new_test_engine_without_block_cache, switch_mem_table, try_wait, write_data,
     },
     util::{TxnFileLocks, test_util::KeyBuilder},
 };
@@ -152,6 +156,21 @@ fn test_txn_file_conflict_checks_ignore_incoming_flags(#[case] scan_incoming: bo
         .unwrap();
     assert_eq!(written_key, kb.i_to_outer_key(300));
     assert_eq!(meta.commit_ts, 3001);
+    if scan_incoming {
+        // The 50 misses before the shared lock must yield even when all
+        // lookups complete synchronously. Resume at the next unvisited key.
+        let mut scan = std::pin::pin!(snap.get_txn_file_conflict_lock_async(&conflict_txn_file));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let _guard = tikv_util::task_reschedule::PollRescheduleContextGuard::new(
+                std::time::Instant::now(),
+                Duration::ZERO,
+            );
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+        }
+        let (key, _) = futures::executor::block_on(scan).unwrap().unwrap();
+        assert_eq!(key, kb.i_to_outer_key(300));
+    }
     let (key, lock) = snap
         .get_txn_file_conflict_lock(&conflict_txn_file)
         .unwrap()
@@ -669,6 +688,61 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
     iter.rewind().unwrap();
     assert!(!iter.valid());
+}
+
+/// GC must keep a transaction chunk file while the snapshot of a long scan can
+/// still read it, even if the memtable was flushed and the chunk is older than
+/// the GC timeout.
+#[test]
+fn test_snapshot_reads_txn_file_after_flush_and_gc() {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_without_block_cache();
+    let kb = engine.key_builder();
+    let shard = engine.get_shard(1).unwrap();
+    let (start_ts, commit_ts) = (1000, 1002);
+    let chunk_id = 200;
+
+    // Commit a transaction file and take the snapshot of a scan.
+    let wb = build_attached_prewrite_wb(&engine, chunk_id, start_ts, 200, 300, None);
+    write_data(wb, &tx);
+    let mut wb = WriteBatch::new(1);
+    let user_meta = make_user_meta(start_ts, commit_ts);
+    let commit = make_txn_file_refs(start_ts, vec![chunk_id], vec![], user_meta);
+    wb.set_property(TXN_FILE_REF, &commit);
+    write_data(wb, &tx);
+    let snap = engine.get_snap_access(1).unwrap();
+
+    // Flush the memtable, so that the shard no longer refers to the chunk.
+    assert_eq!(shard.get_txn_chunks().len(), 1);
+    switch_mem_table(&tx);
+    assert!(try_wait(|| shard.get_txn_chunks().is_empty(), 10));
+
+    // Run GC as if the chunk had passed the timeout. Only the snapshot keeps it.
+    let gc = || {
+        engine
+            .txn_chunk_mgr
+            .gc_chunk_file(chunk_id, Duration::ZERO, 1)
+    };
+    let removed = gc();
+    let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
+    it.rewind().unwrap();
+    for i in 200..300 {
+        assert!(it.valid());
+        assert_eq!(it.val().unwrap(), kb.i_to_key(i).as_slice());
+        it.next().unwrap();
+    }
+    assert!(!it.valid());
+    assert!(!removed, "GC removed a chunk file in use");
+
+    // The file is garbage once the snapshot is gone. Another flush makes the engine
+    // release the old memtable.
+    drop(it);
+    drop(snap);
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &kb.i_to_outer_key(1), b"v", 0, &[], 2000);
+    write_data(wb, &tx);
+    switch_mem_table(&tx);
+    assert!(try_wait(gc, 10), "GC kept an unused chunk file");
 }
 
 pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(

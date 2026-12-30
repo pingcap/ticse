@@ -25,7 +25,10 @@ use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use health_controller::types::InspectFactor;
-use kvengine::limiter::StoreLimiter;
+use kvengine::{
+    dfs::{Dfs, InMemFs},
+    limiter::StoreLimiter,
+};
 use kvproto::{
     kvrpcpb::ApiVersion,
     metapb::{self},
@@ -72,6 +75,14 @@ pub(crate) fn new_test_engines_with_options(
     region: &metapb::Region,
     customize: impl FnOnce(&mut kvengine::Options),
 ) -> (Engines, TempDir) {
+    new_test_engines_with_dfs(region, Arc::new(InMemFs::new()), customize)
+}
+
+pub(crate) fn new_test_engines_with_dfs(
+    region: &metapb::Region,
+    dfs: Arc<dyn Dfs>,
+    customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -89,12 +100,11 @@ pub(crate) fn new_test_engines_with_options(
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
     let store_limiter = Arc::new(StoreLimiter::dummy());
 
-    let (sender, _) = tikv_util::mpsc::unbounded();
+    let (sender, receiver) = tikv_util::mpsc::unbounded();
     let meta_change_listener = Box::new(MetaChangeListener {
         sender: sender.clone(),
     });
 
-    let dfs = Arc::new(kvengine::dfs::InMemFs::new());
     let recoverer = crate::store::RecoverHandler::new(rf_engine.clone());
     let mut meta_iter = recoverer.clone();
     let pd_client = Arc::new(TestPdClient::new(1, false));
@@ -122,7 +132,7 @@ pub(crate) fn new_test_engines_with_options(
     )
     .unwrap();
 
-    let engines = Engines::new(kvengine, rf_engine, tikv_util::mpsc::unbounded(), None);
+    let engines = Engines::new(kvengine, rf_engine, (sender, receiver), None);
 
     let peer_id = region
         .get_peers()
@@ -133,6 +143,17 @@ pub(crate) fn new_test_engines_with_options(
     prepare_bootstrap_cluster(&engines, region, peer_id).unwrap();
 
     (engines, tmp_dir)
+}
+
+/// Builds a Peer and its Raft context for a Region with a local Peer on Store
+/// 1.
+pub(crate) fn new_test_peer_env(
+    region: &metapb::Region,
+    pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
+) -> (PeerFsm, RaftContext, TempDir) {
+    let (engines, dir) = new_test_engines_with_region(region);
+    let peer = new_test_peer_fsm(engines.clone(), region).unwrap();
+    (peer, new_test_raft_ctx(engines, pd_scheduler), dir)
 }
 
 // A mock transport implementation that captures Raft messages sent by peers.
@@ -242,6 +263,7 @@ pub(crate) fn new_test_raft_ctx(
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
+        backup_policy: Default::default(),
         cfg,
         engines,
         store: metapb::Store::default(),

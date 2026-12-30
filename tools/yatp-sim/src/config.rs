@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tikv_util::config::ReadableDuration;
 
+use crate::coprocessor::{CoprocessorConfig, PrepareConfig};
+
 const MAX_SLICE_PRECHARGE_US: u64 = 1_000_000;
 const YATP_SIM_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const GLOBAL_OVERRIDE_FIELDS: &str = concat!(
@@ -24,11 +26,11 @@ const GLOBAL_OVERRIDE_FIELDS: &str = concat!(
     "read-pool.fair-global-cpu-admission.admit-interval-us, ",
     "read-pool.fair-global-cpu-admission.request-timeout"
 );
-const KEYSPACE_OVERRIDE_FIELDS: &str = "count";
+const KEYSPACE_OVERRIDE_FIELDS: &str = "count, prepare.rows, prepare.columns.NAME.length";
 const TASK_OVERRIDE_FIELDS: &str = concat!(
     "enabled, arrival-mode, qps, concurrency, task-cpu-us, task-cpu-jitter-us, slice-cpu-us, ",
     "slice-cpu-jitter-us, blocking-wall-us, blocking-wall-jitter-us, priority, ",
-    "start-time, duration, slow-threshold"
+    "start-time, duration, slow-threshold, coprocessor.[child.]*{start, rows, condition.terms, count}"
 );
 
 /// A command-line assignment applied after the TOML file is deserialized.
@@ -165,6 +167,8 @@ pub struct KeyspaceGroupConfig {
     pub count: usize,
     #[serde(default)]
     pub tasks: Vec<TaskConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<PrepareConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -177,9 +181,17 @@ pub struct TaskConfig {
     #[serde(default)]
     pub qps: Option<f64>,
     pub concurrency: usize,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_coprocessor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub coprocessor: Option<CoprocessorConfig>,
+    #[serde(default)]
     pub task_cpu_us: u64,
     #[serde(default)]
     pub task_cpu_jitter_us: u64,
+    #[serde(default)]
     pub slice_cpu_us: u64,
     #[serde(default)]
     pub slice_cpu_jitter_us: u64,
@@ -195,6 +207,19 @@ pub struct TaskConfig {
     pub duration: ReadableDuration,
     #[serde(default = "zero_duration")]
     pub slow_threshold: ReadableDuration,
+}
+
+// Normalize embedded JSON and native TOML before applying CLI overrides.
+// Reports always serialize the typed tree, never an escaped JSON string.
+fn deserialize_coprocessor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<CoprocessorConfig>, D::Error> {
+    let plan = match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(json) => serde_json::from_str(&json),
+        tree => serde_json::from_value(tree),
+    };
+    plan.map(Some)
+        .map_err(|error| serde::de::Error::custom(format!("invalid coprocessor plan: {error}")))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -411,6 +436,11 @@ impl SimulatorConfig {
                 .checked_add(group.count)
                 .context("total keyspace count overflows usize")?;
 
+            if let Some(prepare) = &group.prepare {
+                prepare
+                    .validate()
+                    .with_context(|| format!("keyspace group {:?}", group.name))?;
+            }
             let mut task_names = HashSet::new();
             for task in &group.tasks {
                 if task.enabled {
@@ -456,32 +486,54 @@ impl SimulatorConfig {
             "{} must be greater than zero",
             field("concurrency")
         );
-        ensure!(
-            task.task_cpu_us > 0,
-            "{} must be greater than zero",
-            field("task-cpu-us")
-        );
-        ensure!(
-            task.slice_cpu_us > 0,
-            "{} must be greater than zero",
-            field("slice-cpu-us")
-        );
-        checked_jitter_upper(
-            task.task_cpu_us,
-            task.task_cpu_jitter_us,
-            &field("task-cpu-jitter-us"),
-        )?;
-        checked_jitter_upper(
-            task.slice_cpu_us,
-            task.slice_cpu_jitter_us,
-            &field("slice-cpu-jitter-us"),
-        )?;
-        checked_jitter_upper(
-            task.blocking_wall_us,
-            task.blocking_wall_jitter_us,
-            &field("blocking-wall-jitter-us"),
-        )?;
-
+        if let Some(cop) = &task.coprocessor {
+            ensure!(
+                [
+                    task.task_cpu_us,
+                    task.task_cpu_jitter_us,
+                    task.slice_cpu_us,
+                    task.slice_cpu_jitter_us,
+                    task.blocking_wall_us,
+                    task.blocking_wall_jitter_us
+                ]
+                .iter()
+                .all(|&v| v == 0),
+                "{} cannot use synthetic CPU or blocking times",
+                field("coprocessor")
+            );
+            let prepare = group
+                .prepare
+                .as_ref()
+                .with_context(|| format!("{} requires group prepare", field("coprocessor")))?;
+            cop.validate(prepare)
+                .with_context(|| field("coprocessor"))?;
+        } else {
+            ensure!(
+                task.task_cpu_us > 0,
+                "{} must be greater than zero",
+                field("task-cpu-us")
+            );
+            ensure!(
+                task.slice_cpu_us > 0,
+                "{} must be greater than zero",
+                field("slice-cpu-us")
+            );
+            checked_jitter_upper(
+                task.task_cpu_us,
+                task.task_cpu_jitter_us,
+                &field("task-cpu-jitter-us"),
+            )?;
+            checked_jitter_upper(
+                task.slice_cpu_us,
+                task.slice_cpu_jitter_us,
+                &field("slice-cpu-jitter-us"),
+            )?;
+            checked_jitter_upper(
+                task.blocking_wall_us,
+                task.blocking_wall_jitter_us,
+                &field("blocking-wall-jitter-us"),
+            )?;
+        }
         ensure!(
             task.start_time.0 < self.duration.0,
             "{} must be shorter than the global duration",
@@ -542,7 +594,24 @@ impl SimulatorConfig {
 }
 
 fn apply_keyspace_field(group: &mut KeyspaceGroupConfig, field: &str, value: &str) -> Result<()> {
+    if let Some(name) = field
+        .strip_prefix("prepare.columns.")
+        .and_then(|f| f.strip_suffix(".length"))
+    {
+        return group
+            .prepare
+            .as_mut()
+            .context("missing group prepare")?
+            .set_length(name, parse_override_value(value, field)?);
+    }
     match field {
+        "prepare.rows" => {
+            group
+                .prepare
+                .as_mut()
+                .context("missing group prepare")?
+                .rows = parse_override_value(value, field)?
+        }
         "count" => group.count = parse_override_value(value, field)?,
         _ => bail!(
             "unknown --set-keyspace field {field:?}; supported fields: {KEYSPACE_OVERRIDE_FIELDS}"
@@ -552,6 +621,34 @@ fn apply_keyspace_field(group: &mut KeyspaceGroupConfig, field: &str, value: &st
 }
 
 fn apply_task_field(task: &mut TaskConfig, field: &str, value: &str) -> Result<()> {
+    if let Some(mut path) = field.strip_prefix("coprocessor.") {
+        use CoprocessorConfig::*;
+        let mut node = task
+            .coprocessor
+            .as_mut()
+            .context("missing task coprocessor")?;
+        while let Some(rest) = path.strip_prefix("child.") {
+            node = match node {
+                Limit { child, .. } | Selection { child, .. } => child,
+                TableScan { .. } | IndexScan { .. } => bail!("scan has no child in {field:?}"),
+            };
+            path = rest;
+        }
+        match (node, path) {
+            (TableScan { start, .. } | IndexScan { start, .. }, "start") => {
+                *start = parse_override_value(value, field)?
+            }
+            (TableScan { rows, .. } | IndexScan { rows, .. }, "rows") => {
+                *rows = Some(parse_override_value(value, field)?)
+            }
+            (Selection { condition, .. }, "condition.terms") => {
+                condition.terms = parse_override_value(value, field)?
+            }
+            (Limit { count, .. }, "count") => *count = parse_override_value(value, field)?,
+            _ => bail!("invalid operator override {field:?}"),
+        }
+        return Ok(());
+    }
     match field {
         "enabled" => task.enabled = parse_override_value(value, field)?,
         "arrival-mode" => task.arrival_mode = parse_arrival_mode(value, field)?,
@@ -1033,6 +1130,37 @@ slice-cpu-us = 10
         ] {
             SimulatorConfig::parse_with_overrides(MINIMAL_CLOSED_LOOP, &[config_override])
                 .unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_coprocessor_rejects_zero_limit_after_overrides() {
+        for scan in ["table-scan", "index-scan"] {
+            let source = format!(
+                r#"
+[[keyspace-groups]]
+name = "test"
+prepare.rows = 2
+prepare.index = "category"
+prepare.columns = [{{ name = "category", type = "int" }}]
+
+[[keyspace-groups.tasks]]
+name = "read"
+arrival-mode = "closed-loop"
+concurrency = 1
+coprocessor.type = "limit"
+coprocessor.count = 1
+coprocessor.child.type = "{scan}"
+"#
+            );
+            SimulatorConfig::parse(&source).unwrap();
+
+            let overrides = [task_override("test", "read", "coprocessor.count=0")];
+            let error = SimulatorConfig::parse_with_overrides(&source, &overrides).unwrap_err();
+            assert_eq!(
+                error.root_cause().to_string(),
+                "limit.count must be positive"
+            );
         }
     }
 

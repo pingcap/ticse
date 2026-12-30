@@ -36,14 +36,12 @@ pub struct FileRange {
     offset: u64,
     length: usize,
     origin: FillOrigin,
+    owner: Option<Arc<()>>,
 }
 
 impl FileRange {
-    pub(super) fn with_origin(&self, origin: FillOrigin) -> Self {
-        Self {
-            origin,
-            ..self.clone()
-        }
+    pub(super) fn with_origin(self, origin: FillOrigin) -> Self {
+        Self { origin, ..self }
     }
 
     async fn load(&self) -> Result<Bytes> {
@@ -69,7 +67,7 @@ tokio::task_local! {
     static READS: RefCell<FilledReads>;
 }
 
-/// Ranges retained until the operation completes, even when IA bypasses cache
+/// A replayable step may need several ranges even when IA bypasses cache
 /// admission.
 #[derive(Default)]
 struct FilledReads {
@@ -119,6 +117,30 @@ pub async fn with_not_ready_retry<T>(mut operation: impl FnMut() -> Result<T>) -
     }
 }
 
+/// Identifies fills requested by suspended row navigation, even when the caller
+/// starts a new retry scope or replays other reads before resuming it.
+#[derive(Default)]
+pub(crate) struct FillOwner(Arc<()>);
+
+impl FillOwner {
+    pub(crate) fn track(&self, range: &mut FileRange) {
+        range.owner = Some(self.0.clone());
+    }
+
+    /// A composite step can require multiple fills before it succeeds.
+    /// Release those fills together and leave the caller's reads intact.
+    pub(crate) fn release(&self) {
+        let _ = READS.try_with(|reads| {
+            reads.borrow_mut().filled.retain(|(range, _)| {
+                range
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| !Arc::ptr_eq(owner, &self.0))
+            });
+        });
+    }
+}
+
 // The same backing file may be reached through a newly positioned child.
 fn replayed(file: &Arc<dyn File>, offset: u64, length: usize) -> Option<Bytes> {
     READS
@@ -148,6 +170,7 @@ fn read_cached(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> 
         offset,
         length: buf.len(),
         origin: FillOrigin::Value,
+        owner: None,
     }))
 }
 
@@ -190,9 +213,18 @@ mod tests {
             Err(Error::NotReady(_))
         ));
         // Replaying the second miss still needs the first range.
+        let owner = FillOwner::default();
         with_not_ready_retry(|| {
             assert_eq!(read(&file, 0, 1)?.as_ref(), b"a");
-            read_at(&file, &mut buf, 1)
+            let mut result = read_at(&file, &mut buf, 1);
+            if let Err(Error::NotReady(range)) = &mut result {
+                owner.track(range);
+            }
+            result?;
+            owner.release();
+            assert!(replayed(&file, 1, 2).is_none());
+            assert_eq!(replayed(&file, 0, 1).unwrap().as_ref(), b"a");
+            Ok(())
         })
         .await
         .unwrap();

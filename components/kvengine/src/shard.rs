@@ -10,7 +10,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -82,6 +82,14 @@ impl From<&[u8]> for MajorCompactionType {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingColumnarGc {
+    pub(crate) task_id: u64,
+    pub(crate) schema_version: i64,
+    pub(crate) schema_file_id: u64,
+    pub(crate) proposed: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
@@ -92,6 +100,7 @@ pub(crate) struct ShardPendingOperations {
     // Whether the schema worker has a pending or transiting entry for this shard.
     pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
+    pub(crate) columnar_gc: Option<PendingColumnarGc>,
 }
 
 impl ShardPendingOperations {
@@ -104,6 +113,7 @@ impl ShardPendingOperations {
             storage_class_spec: StorageClassSpec::default(),
             storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
+            columnar_gc: None,
         }
     }
 }
@@ -149,7 +159,7 @@ pub struct Shard {
 
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
-    pub(crate) compacting: AtomicBool, // for statistics only
+    compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
@@ -165,6 +175,8 @@ pub struct Shard {
     // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
+    // Stays set on the retired parent even for readers holding its Arc.
+    pub(crate) split_parent: AtomicBool,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -426,6 +438,7 @@ impl Shard {
             estimated_columnar_size: Default::default(),
             estimated_columnar_kv_size: Default::default(),
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
+            split_parent: AtomicBool::new(false),
             sst_max_ts: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),
@@ -566,6 +579,10 @@ impl Shard {
             mem_tbls.push(CfTable::new());
         }
         let mut shard_prepare_type = FilePrepareType::default();
+        let snap_keyspace_id = kvenginepb::get_any_snap_from_changeset(&cs)
+            .and_then(|snap| ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()));
+        // IA files cache segments in the main queue of the shard's keyspace.
+        let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             crate::table::blobtable::validate_blob_id_map(
@@ -581,7 +598,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                snap_keyspace_id,
             )
         } else {
             EncryptionState::Disabled
@@ -595,8 +612,11 @@ impl Shard {
             for (id, fm) in &ids {
                 let file = if fm.can_use_ia() {
                     ctx.meta_file_cache.get(id).map(|inner| {
-                        Arc::new(IaFile::from_inner(inner, charge_ia_remote_read))
-                            as Arc<dyn table::file::File>
+                        Arc::new(IaFile::from_inner(
+                            inner,
+                            charge_ia_remote_read,
+                            keyspace_id,
+                        )) as Arc<dyn table::file::File>
                     })
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
@@ -606,6 +626,7 @@ impl Shard {
                             .get_segment_handle(
                                 ident,
                                 fm.file_type,
+                                keyspace_id,
                                 Some(ctx.dfs.deref()),
                                 charge_ia_remote_read,
                                 false,
@@ -675,6 +696,7 @@ impl Shard {
                     strict_file_memory_quota,
                     strict_file_memory_quota_wait_timeout,
                     charge_ia_remote_read,
+                    keyspace_id,
                 )
                 .await
                 .map(|file| (id, fm, file))
@@ -819,6 +841,7 @@ impl Shard {
         strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
         strict_file_memory_quota_wait_timeout: std::time::Duration,
         charge_ia_remote_read: bool,
+        keyspace_id: u32,
     ) -> Result<Arc<dyn table::file::File>> {
         fail::fail_point!("prepare_file_memory_limit_exceeded", |_| {
             Err(Error::MemoryLimitExceeded(0))
@@ -869,11 +892,16 @@ impl Shard {
                                 table_meta,
                                 ia_mgr.clone(),
                                 charge_ia_remote_read,
+                                keyspace_id,
                             )?;
                             Ok::<_, Error>(file.inner().clone())
                         })
                         .await?;
-                    Ok(Arc::new(IaFile::from_inner(inner, charge_ia_remote_read)))
+                    Ok(Arc::new(IaFile::from_inner(
+                        inner,
+                        charge_ia_remote_read,
+                        keyspace_id,
+                    )))
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
@@ -881,6 +909,7 @@ impl Shard {
                         .get_segment_handle(
                             ident,
                             fm.file_type,
+                            keyspace_id,
                             Some(fs),
                             charge_ia_remote_read,
                             false,
@@ -943,9 +972,12 @@ impl Shard {
         };
         let shard_bound = data.data_bound();
         let mut ia_blob_size = 0;
+        // Only per-keyspace queues read the keyspace IA files and sizes.
+        let keyspace_isolation = self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity;
+        let mut keyspace_ia_files = Vec::new();
         // Collect blob metrics and IA usage in one pass over physical files.
         // Preserve split-boundary estimates and the IA overlap check.
-        for blob_table in data.blob_tbl_map.files.values() {
+        for (&blob_id, blob_table) in &data.blob_tbl_map.files {
             engine_metrics.blob_tables_count += 1;
             let size = if shard_bound.contains_bound(blob_table.data_bound()) {
                 blob_table.size()
@@ -958,6 +990,9 @@ impl Shard {
                 && shard_bound.overlap_bound(blob_table.data_bound())
             {
                 ia_blob_size += size;
+                if keyspace_isolation {
+                    keyspace_ia_files.push((blob_id, size));
+                }
             }
         }
         let mut store_usage_stats = ShardStoreUsageStats {
@@ -973,15 +1008,26 @@ impl Shard {
                 level_stats.engine_metrics.partial_tables;
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
+            if cf == WRITE_CF && keyspace_isolation {
+                data.collect_level_ia_files(l, &sc_spec, &mut keyspace_ia_files);
+            }
             false
         });
 
+        // Columnar, vector index and FTS files are always opened as IA files, so
+        // they count in the keyspace IA size that sizes its IA cache queue.
         data.for_each_columnar_level(|cl| {
             let level_stats = data.get_columnar_level_stats(cl.level);
             store_usage_stats.engine_metrics.columnar_level_files[cl.level] = cl.files.len();
             store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
                 level_stats.columnar_size;
             lv_stats.add(&level_stats, WRITE_CF);
+            if keyspace_isolation {
+                for file in &cl.files {
+                    let size = data.size_within_shard_bound(file, file.size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
+            }
             false
         });
 
@@ -990,19 +1036,35 @@ impl Shard {
             store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
                 vector_index_size += file.file_size();
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file_size());
+                    keyspace_ia_files.push((file.file_id(), size));
+                }
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
             fts_size += file.file().size();
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for file in data.fts_levels.l1() {
             fts_size += file.file().size();
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
                 fts_size += file.file().size();
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file().size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
             }
         }
 
@@ -1041,6 +1103,12 @@ impl Shard {
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
+        // Keep the default empty Arc without allocating a new slice per refresh.
+        if !keyspace_ia_files.is_empty() {
+            store_usage_stats.keyspace_ia_size =
+                keyspace_ia_files.iter().map(|&(_, size)| size).sum();
+            store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        }
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -1208,7 +1276,7 @@ impl Shard {
     /// disagrees with its outer start, or that spans more than one keyspace,
     /// also returns no key because an inner key cannot be converted back to an
     /// unambiguous outer key.
-    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Option<ApproxSplitKey> {
         // Allow several overlapping L0s in addition to stable levels. The byte
         // cap also prevents a single large index from consuming unbounded work.
         self.approx_split_with_index_budget(
@@ -1228,7 +1296,7 @@ impl Shard {
         &self,
         start_key: &[u8],
         end_key: &[u8],
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         self.approx_split_with_index_budget(
             start_key,
             end_key,
@@ -1245,7 +1313,7 @@ impl Shard {
         end_key: &[u8],
         max_index_files: usize,
         max_index_bytes: u64,
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         self.approx_split_with_index_budget(
             start_key,
             end_key,
@@ -1262,14 +1330,14 @@ impl Shard {
         max_index_files: usize,
         max_index_bytes: u64,
         allow_region_fallback: bool,
-    ) -> Result<Option<ApproxSplitKey>> {
+    ) -> Option<ApproxSplitKey> {
         // `keyspace_id` is cached when the range is created, but range bounds
         // can be replaced by merge/recovery code. Re-derive the ID before
         // using `to_outer_key`, and reject ranges whose exclusive end belongs
         // to another keyspace.
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
         if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
-            return Ok(None);
+            return None;
         }
 
         let data = self.get_data();
@@ -1289,7 +1357,7 @@ impl Shard {
             cmp::min(end_key, data.outer_end.as_ref())
         };
         if !range_end.is_empty() && range_start >= range_end {
-            return Ok(None);
+            return None;
         }
 
         let range = DataBound::new(
@@ -1298,7 +1366,7 @@ impl Shard {
             false,
         );
         if range.lower_bound >= range.upper_bound {
-            return Ok(None);
+            return None;
         }
 
         let region_range = data.data_bound();
@@ -1309,7 +1377,7 @@ impl Shard {
             .filter(|table| table.is_sst_file() && (table.level == 0 || table.cf == WRITE_CF as i8))
         {
             if table.overlap_bound(range) {
-                return Ok(None);
+                return None;
             }
             if table.overlap_bound(region_range) {
                 region_metadata_complete = false;
@@ -1347,7 +1415,7 @@ impl Shard {
         let last = sst_start_keys.partition_point(|key| key.as_ref() < range.upper_bound);
         if first < last {
             let outer_key = self.to_outer_key(sst_start_keys[first + (last - first) / 2].as_ref());
-            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+            return Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key)));
         }
 
         let mut fallback = fallback_range.and_then(|_| {
@@ -1403,7 +1471,7 @@ impl Shard {
                             &last_index_err,
                         );
                         let outer_key = self.to_outer_key(inner.as_ref());
-                        return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+                        return Some(ApproxSplitKey::Block(Key::from_raw(&outer_key)));
                     }
                     if let Some(inner) = region_key {
                         fallback = Some(ApproxSplitKey::Block(Key::from_raw(
@@ -1420,7 +1488,7 @@ impl Shard {
             }
         }
         Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
-        Ok(fallback)
+        fallback
     }
 
     fn report_half_split_index_errors(
@@ -1811,21 +1879,24 @@ impl Shard {
                     return;
                 }
             }
-            *self.compaction_priority.write().unwrap() = if !is_columnar {
-                Some(CompactionPriority::Major {
-                    score: 2.0,
-                    is_manual: true,
-                })
-            } else {
-                Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add: vec![],
-                    table_ids_to_clear: vec![],
-                    is_manual: true,
-                    schema_version: data.schema_file.as_ref().unwrap().get_version(),
-                })
-            };
-            return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            if !is_columnar || data.has_selectable_columnar_major_files() {
+                *self.compaction_priority.write().unwrap() = if !is_columnar {
+                    Some(CompactionPriority::Major {
+                        score: 2.0,
+                        is_manual: true,
+                    })
+                } else {
+                    Some(CompactionPriority::ColumnarMajor {
+                        table_ids_to_add: vec![],
+                        table_ids_to_clear: vec![],
+                        is_manual: true,
+                        schema_version: data.schema_file.as_ref().unwrap().get_version(),
+                    })
+                };
+                return;
+            }
+        }
+        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
             .expect("check destroy-range readiness")
         {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
@@ -2668,6 +2739,11 @@ impl Shard {
         load_bool(&self.compacting)
     }
 
+    /// Sets the compaction status reported in shard statistics.
+    pub(crate) fn set_compacting(&self, compacting: bool) {
+        store_bool(&self.compacting, compacting);
+    }
+
     /// Check whether to trigger GC-related compaction.
     ///
     /// Due to high costs of major compaction, the current strategies are
@@ -2758,6 +2834,220 @@ impl Shard {
         }
 
         false
+    }
+
+    /// Schedule one rewrite of the shard's entire L2, using cached file
+    /// properties.
+    pub fn check_need_columnar_gc(&self, meta: &ShardMeta, gc_safe_point: u64) -> bool {
+        if !self.opt.enable_columnar_gc()
+            || !self.ready_to_compact()
+            || self.is_compacting()
+            || self.has_compaction_priority()
+            || self.has_pending_manual_major_compaction()
+        {
+            return false;
+        }
+        let data = self.get_data();
+        if meta.ver != self.ver
+            || !meta.schema.is_valid()
+            || meta.schema.file_ver() != data.schema_version
+            || data.schema_file_id() != Some(meta.schema.file_id())
+            || meta.columnar_l2_snap_version != data.col_levels.l2_snap_version
+            || meta.columnar_table_ids != data.columnar_table_ids
+            || !self.needs_columnar_l2_gc(&data, gc_safe_point)
+            || !meta
+                .matches_columnar_l2_files(data.col_levels.levels[2].files.iter().map(|f| f.id()))
+        {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::ColumnarL2Gc {
+            schema_version: data.schema_version,
+        });
+        true
+    }
+
+    fn can_gc_columnar_l2_files(&self, data: &ShardData, gc_safe_point: u64) -> Option<(u64, u64)> {
+        if !self.opt.build_columnar()
+            || self.opt.ignore_columnar_table_load
+            || data.schema_file.is_none()
+            || data.columnar_table_ids.is_empty()
+            || data.col_levels.l2_snap_version.is_zero()
+            || gc_safe_point == 0
+        {
+            return None;
+        }
+        let tables = data.get_columnar_table_ids_in_schema();
+        let (mut rows, mut reclaimable) = (0u64, 0u64);
+        for file in &data.col_levels.levels[2].files {
+            if file
+                .iter_tables()
+                .any(|id| tables.binary_search(id).is_err())
+                || file.get_max_version() > gc_safe_point
+                || !self.contains_bound(file.data_bound())
+            {
+                return None;
+            }
+            let (count, reclaimable_rows) = file.row_counts()?;
+            rows = rows.saturating_add(count);
+            reclaimable = reclaimable.saturating_add(reclaimable_rows);
+        }
+        Some((rows, reclaimable))
+    }
+
+    pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
+        self.opt.enable_columnar_gc()
+            && !data.has_unconverted_l0s()
+            && self
+                .can_gc_columnar_l2_files(data, gc_safe_point)
+                .is_some_and(|(rows, reclaimable)| {
+                    reclaimable > 0
+                        && reclaimable as f64 / rows as f64 >= self.opt.compaction_tombs_ratio
+                })
+    }
+
+    fn matches_columnar_gc_locked(
+        &self,
+        data: &ShardData,
+        proposal: Option<(&ShardMeta, u64)>,
+        pending: Option<&PendingColumnarGc>,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let l2 = &data.col_levels.levels[2].files;
+        proposal.is_none_or(|(m, task_id)| {
+            m.ver == self.ver
+                && m.schema.file_ver() == data.schema_version
+                && m.columnar_table_ids == data.columnar_table_ids
+                && m.matches_columnar_l2_gc(comp)
+                && data.schema_file_id().is_some_and(|id| {
+                    m.schema.file_id() == id
+                        && pending.is_some_and(|p| {
+                            !p.proposed
+                                && p.schema_version == data.schema_version
+                                && p.schema_file_id == id
+                                && p.task_id == task_id
+                        })
+                })
+        }) && data.col_levels.l2_snap_version.into_inner() == comp.snap_version
+            && !l2.is_empty()
+            && self.can_gc_columnar_l2_files(data, gc_safe_point).is_some()
+            && l2.iter().map(|f| f.id()).eq(comp
+                .get_columnar_change()
+                .get_columnar_deletes()
+                .iter()
+                .map(|f| f.id))
+    }
+
+    /// Validate an L2-only GC against ordered L2 inputs, safe point, schema,
+    /// and bounds (plus optional preprocessed `ShardMeta`) without rejecting
+    /// unrelated memtable switches, row flushes, or L0/L1 files.
+    pub fn matches_columnar_gc(
+        &self,
+        proposal: Option<(&ShardMeta, u64)>,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let data = self.get_data();
+        let pending = self.pending_ops.read().unwrap();
+        self.matches_columnar_gc_locked(
+            &data,
+            proposal,
+            pending.columnar_gc.as_ref(),
+            comp,
+            gc_safe_point,
+        )
+    }
+
+    /// Atomically validate an L2-only GC result and mark the matching pending
+    /// attempt as proposed so stale or duplicate results cannot reuse it.
+    pub fn try_begin_columnar_gc_proposal(
+        &self,
+        meta: &ShardMeta,
+        task_id: u64,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let data = self.get_data();
+        let mut pending = self.pending_ops.write().unwrap();
+        if !self.matches_columnar_gc_locked(
+            &data,
+            Some((meta, task_id)),
+            pending.columnar_gc.as_ref(),
+            comp,
+            gc_safe_point,
+        ) {
+            return false;
+        }
+        pending.columnar_gc.as_mut().unwrap().proposed = true;
+        true
+    }
+
+    pub fn matches_empty_manual_columnar_completion(&self, meta: &ShardMeta) -> bool {
+        if self.pending_ops.read().unwrap().manual_major_compaction
+            != MajorCompactionType::EnableColumnar
+            || !self.opt.build_columnar()
+            || self.opt.ignore_columnar_table_load
+            || !self.ready_to_compact()
+            || self.is_compacting()
+            || self.has_compaction_priority()
+            || meta.ver != self.ver
+            || !meta.schema.is_valid()
+            || !meta.unconverted_l0s.is_empty()
+        {
+            return false;
+        }
+        let data = self.get_data();
+        let l2_ver = data.col_levels.l2_snap_version;
+        if l2_ver.is_zero()
+            || data.has_unconverted_l0s()
+            || data.mem_tbls.iter().any(|t| t.get_cf(WRITE_CF).size() > 0)
+            || data.columnar_table_ids.is_empty()
+            || data
+                .schema_file
+                .as_ref()
+                .is_none_or(|f| f.tables_with_columnar().is_empty())
+            || data.has_selectable_columnar_major_files()
+            || meta.schema.file_ver() != data.schema_version
+            || meta.columnar_table_ids != data.columnar_table_ids
+            || meta.columnar_l2_snap_version != l2_ver
+            || meta.fts_l0_snap_version != data.fts_levels.l0_snap_version
+        {
+            return false;
+        }
+        let meta_vec = meta
+            .vector_indexes
+            .iter()
+            .map(|v| {
+                let ver = if v.snap_version != 0 {
+                    v.snap_version
+                } else {
+                    v.get_files()
+                        .iter()
+                        .map(|f| f.snap_version)
+                        .max()
+                        .unwrap_or(0)
+                };
+                SnapVersion::from(ver)
+            })
+            .min()
+            .unwrap_or_else(SnapVersion::zero);
+        if meta_vec != data.min_vec_index_version() {
+            return false;
+        }
+        let (to_add, to_clear) = self.get_table_ids_need_columnar_major_compaction(&data);
+        if !to_add.is_empty() || !to_clear.is_empty() {
+            return false;
+        }
+        let live: HashSet<u64> = data.get_all_columnar_files().into_iter().collect();
+        let meta_cols = meta.files.iter().filter(|(_, fm)| fm.is_columnar_file());
+        meta_cols
+            .clone()
+            .all(|(id, fm)| fm.level < 2 && live.contains(id))
+            && meta_cols.count() == live.len()
     }
 
     /// Combine cached L2+ counts with mature L1 files. Shared L1 files
@@ -3317,6 +3607,39 @@ impl Shard {
     #[cfg(feature = "testexport")]
     pub fn storage_class_spec_equals(&self, spec: &StorageClassSpec) -> bool {
         &self.pending_ops.read().unwrap().storage_class_spec == spec
+    }
+
+    /// Publish the runner's local task ID and the schema used for its rewrite.
+    pub fn set_pending_columnar_gc(&self, pending: Option<(u64, i64, u64)>) {
+        self.pending_ops.write().unwrap().columnar_gc = pending.map(
+            |(task_id, schema_version, schema_file_id)| PendingColumnarGc {
+                task_id,
+                schema_version,
+                schema_file_id,
+                proposed: false,
+            },
+        );
+    }
+
+    pub(crate) fn take_pending_columnar_gc(
+        &self,
+        task_id: u64,
+        expected_proposed: bool,
+        on_release: impl FnOnce(),
+    ) -> bool {
+        let mut ops = self.pending_ops.write().unwrap();
+        if ops
+            .columnar_gc
+            .as_ref()
+            .is_some_and(|p| p.proposed == expected_proposed && p.task_id == task_id)
+        {
+            ops.columnar_gc = None;
+            // Order Applied before a concurrent leadership reset can send Clear.
+            on_release();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn data_all_persisted(&self) -> bool {
@@ -3921,7 +4244,6 @@ impl fmt::Debug for ShardData {
             .field("schema_version", &self.schema_version)
             .field("restore_version", &self.restore_version)
             .field("schema_file", &self.schema_file_id())
-            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -4304,6 +4626,45 @@ impl ShardDataCore {
         files
     }
 
+    fn min_vec_index_version(&self) -> SnapVersion {
+        self.vector_indexes
+            .iter()
+            .map(|v| v.snap_version())
+            .min()
+            .unwrap_or_else(SnapVersion::zero)
+    }
+
+    pub(crate) fn upper_columnar_selectable_watermarks(&self) -> (SnapVersion, SnapVersion) {
+        (
+            self.min_vec_index_version(),
+            self.fts_levels.l0_snap_version,
+        )
+    }
+
+    pub(crate) fn is_upper_columnar_file_selectable(
+        version: SnapVersion,
+        vec_ver: SnapVersion,
+        fts_ver: SnapVersion,
+    ) -> bool {
+        (vec_ver.is_zero() || vec_ver >= version) && (fts_ver.is_zero() || fts_ver >= version)
+    }
+
+    pub(crate) fn has_selectable_columnar_major_files(&self) -> bool {
+        if !self.col_levels.levels[2].files.is_empty() {
+            return true;
+        }
+        let (vec_ver, fts_ver) = self.upper_columnar_selectable_watermarks();
+        self.col_levels.levels[..2].iter().any(|l| {
+            l.files.iter().any(|f| {
+                Self::is_upper_columnar_file_selectable(
+                    f.get_snap_version().unwrap(),
+                    vec_ver,
+                    fts_ver,
+                )
+            })
+        })
+    }
+
     pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {
         let mut max_version = SnapVersion::zero();
         for cl in self.col_levels.levels.iter() {
@@ -4517,6 +4878,40 @@ impl ShardDataCore {
             stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
         });
         stats
+    }
+
+    /// Collects the IA tables of a write-CF level with their sizes within this
+    /// shard, counted as `calc_storage_class_stats_for_level` counts them.
+    fn collect_level_ia_files(
+        &self,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+        files: &mut Vec<(u64, u64)>,
+    ) {
+        if !sc_spec.can_be_ia() {
+            return;
+        }
+        for (i, tbl) in level.tables.iter().enumerate() {
+            if !sc_spec.must_be_ia() && !tbl.is_storage_class_ia() {
+                continue;
+            }
+            let size = if self.is_over_bound_table(level, i, tbl) {
+                tbl.size() / 2
+            } else {
+                tbl.size()
+            };
+            files.push((tbl.id(), size));
+        }
+    }
+
+    /// `size` of a file, or half of it when the file crosses the shard bound
+    /// and split shares it with a sibling shard.
+    fn size_within_shard_bound(&self, file: &impl BoundedDataSet, size: u64) -> u64 {
+        if self.data_bound().contains_bound(file.data_bound()) {
+            size
+        } else {
+            size / 2
+        }
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
@@ -4974,9 +5369,20 @@ impl LevelHandler {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone)]
 pub struct Properties {
     m: Arc<RwLock<HashMap<String, Bytes>>>,
+}
+
+impl fmt::Debug for Properties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep formatting non-blocking, as with RwLock's Debug implementation.
+        match self.m.try_read() {
+            Ok(m) => fmt::Debug::fmt(&*m, f),
+            Err(TryLockError::Poisoned(err)) => fmt::Debug::fmt(&*err.into_inner(), f),
+            Err(TryLockError::WouldBlock) => f.write_str("<locked>"),
+        }
+    }
 }
 
 impl Properties {
@@ -5869,6 +6275,27 @@ mod tests {
     }
 
     #[test]
+    fn test_refresh_reuses_empty_keyspace_ia_files() {
+        let (sst, blob) = build_blob_layout(&[b'a'; 8192], LZ4_COMPRESSION, 100, 0..100, 0);
+        let shard = new_shard_with_blob_layout(
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            sst,
+            blob,
+            blob_gc_test_options(),
+        );
+        let files = shard
+            .store_usage_stats
+            .read()
+            .unwrap()
+            .keyspace_ia_files
+            .clone();
+        assert!(files.is_empty());
+        shard.refresh_states();
+        let stats = shard.store_usage_stats.read().unwrap();
+        assert!(Arc::ptr_eq(&files, &stats.keyspace_ia_files));
+    }
+
+    #[test]
     fn test_blob_gc_not_triggered_for_compressed_blobs_in_use() {
         // Every blob is referenced, so compression alone must not make the blob
         // table look like garbage.
@@ -6056,18 +6483,15 @@ mod tests {
         assert!(
             shard
                 .approx_split_with_index_budget(b"b", b"y", 1, bytes, false)
-                .unwrap()
                 .is_none()
         );
         assert!(
             shard
                 .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1, false)
-                .unwrap()
                 .is_none()
         );
-        let Some(ApproxSplitKey::Block(key)) = shard
-            .approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
-            .unwrap()
+        let Some(ApproxSplitKey::Block(key)) =
+            shard.approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
         else {
             panic!("the second index should be usable within both budgets");
         };
@@ -6083,13 +6507,11 @@ mod tests {
             assert!(
                 shard
                     .approx_split_with_index_budget(b"b", b"c", files, byte_limit, true)
-                    .unwrap()
                     .is_none()
             );
         }
-        let Some(ApproxSplitKey::Block(key)) = shard
-            .approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
-            .unwrap()
+        let Some(ApproxSplitKey::Block(key)) =
+            shard.approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
         else {
             panic!("Region fallback should use the remaining index budget");
         };
@@ -6434,6 +6856,22 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties_debug_prints_map_without_lock_details() {
+        let properties = Properties::new();
+        assert_eq!(format!("{:?}", properties), "{}");
+
+        properties.set(TERM_KEY, b"term-value");
+        assert_eq!(format!("{:?}", properties), r#"{"term": b"term-value"}"#);
+    }
+
+    #[test]
+    fn test_properties_debug_does_not_wait_for_write_lock() {
+        let properties = Properties::new();
+        let _guard = properties.m.write().unwrap();
+        assert_eq!(format!("{:?}", properties), "<locked>");
     }
 
     #[test]

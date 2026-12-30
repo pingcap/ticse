@@ -721,9 +721,16 @@ fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_sta
     req.set_query_stats(region_stat.query_stats);
     req.set_approximate_size(region_stat.approximate_size);
     req.set_approximate_keys(region_stat.approximate_keys);
-    let approximate_kv_size = region_stat.approximate_kv_size;
+    // PD can identify an empty IA-capable region by a single byte of IA data.
+    // Apply the same floor to total KV size since IA bytes are a subset.
+    let min_ia_size = u64::from(region_stat.can_be_ia);
+    let approximate_kv_size = region_stat.approximate_kv_size.max(min_ia_size);
     req.set_approximate_kv_size(approximate_kv_size);
-    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size.min(approximate_kv_size));
+    req.set_approximate_ia_kv_size(
+        region_stat
+            .approximate_ia_kv_size
+            .clamp(min_ia_size, approximate_kv_size),
+    );
     req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
     req.set_cpu_usage(region_stat.cpu_usage);
     req.set_cpu_stats(region_stat.cpu_stats);
@@ -2309,6 +2316,28 @@ mod tests {
         let mut malformed = pdpb::WatchGcStatesResponse::default();
         malformed.set_changes(vec![pdpb::GcStateChange::default()].into());
         decode_gc_states(malformed).unwrap_err();
+    }
+
+    #[test]
+    fn test_region_heartbeat_identifies_ia_regions_without_ia_data() {
+        for (can_be_ia, kv_size, expected_kv_size, expected_ia_size) in [
+            (false, 0, 0, 0),
+            (true, 0, 1, 1),
+            (false, 100, 100, 0),
+            (true, 100, 100, 1),
+        ] {
+            let mut req = pdpb::RegionHeartbeatRequest::default();
+            set_region_heartbeat_stats(
+                &mut req,
+                RegionStat {
+                    can_be_ia,
+                    approximate_kv_size: kv_size,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(req.get_approximate_kv_size(), expected_kv_size);
+            assert_eq!(req.get_approximate_ia_kv_size(), expected_ia_size);
+        }
     }
 
     #[test]

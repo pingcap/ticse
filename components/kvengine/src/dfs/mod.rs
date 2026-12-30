@@ -321,38 +321,9 @@ pub trait Dfs: Any + Sync + Send {
         Err(format!("multipart upload is not supported for {}", key))
     }
 
+    /// Returns the backend key used to address this file.
     fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        let prefix = self.get_prefix();
-        match file_type {
-            FileType::Sst => {
-                format!("{}/{:02x}/{:016x}.sst", prefix, idx, file_id)
-            }
-            FileType::Blob => {
-                format!("{}/blob/{:02x}/{:016x}.blob", prefix, idx, file_id)
-            }
-            FileType::TxnChunk => {
-                format!("{}/txn/{:02x}/{:016x}.txn", prefix, idx, file_id)
-            }
-            FileType::Schema => {
-                format!("{}/schema/{:02x}/{:016x}.schema", prefix, idx, file_id)
-            }
-            FileType::Columnar => {
-                format!("{}/col/{:02x}/{:016x}.col", prefix, idx, file_id)
-            }
-            FileType::VectorIndex => {
-                format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
-            }
-            FileType::FtsPackedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftspack", prefix, idx, file_id)
-            }
-            FileType::FtsDedicatedFile => {
-                format!("{}/fts/{:02x}/{:016x}.ftsded", prefix, idx, file_id)
-            }
-            FileType::EncryptionDict => {
-                format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
-            }
-        }
+        file_type.file_key(&self.get_prefix(), file_id)
     }
 }
 
@@ -547,9 +518,37 @@ pub enum FileType {
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
     EncryptionDict = 8,
+    RaftLogSegmentMeta = 9,
+    RaftLogSegment = 10,
 }
 
+/// Relative prefix shared by segment metadata writers and range scans.
+pub const RAFT_LOG_SEGMENT_META_PREFIX: &str = "raft_log/segment_meta/";
+
 impl FileType {
+    fn file_key(self, namespace: &str, file_id: u64) -> String {
+        let prefix = match self {
+            FileType::Sst => "",
+            FileType::TxnChunk => "txn/",
+            FileType::Schema => "schema/",
+            FileType::Columnar => "col/",
+            FileType::Blob => "blob/",
+            FileType::VectorIndex => "vec/",
+            FileType::FtsPackedFile | FileType::FtsDedicatedFile => "fts/",
+            FileType::EncryptionDict => "encdict/",
+            FileType::RaftLogSegment => "raft_log/segments/",
+            // A single prefix lets restore list metadata in publication order.
+            FileType::RaftLogSegmentMeta => {
+                return format!("{namespace}/{RAFT_LOG_SEGMENT_META_PREFIX}{file_id:016x}.meta");
+            }
+        };
+        let partition = fingerprint64(&file_id.to_le_bytes()) as u8;
+        format!(
+            "{namespace}/{prefix}{partition:02x}/{file_id:016x}.{}",
+            self.suffix()
+        )
+    }
+
     pub fn from_u8(t: u8) -> Option<FileType> {
         match t {
             0 => Some(FileType::Sst),
@@ -561,6 +560,8 @@ impl FileType {
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
             8 => Some(FileType::EncryptionDict),
+            9 => Some(FileType::RaftLogSegmentMeta),
+            10 => Some(FileType::RaftLogSegment),
             _ => None,
         }
     }
@@ -576,6 +577,8 @@ impl FileType {
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
             FileType::EncryptionDict => "encdict",
+            FileType::RaftLogSegmentMeta => "meta",
+            FileType::RaftLogSegment => "segment",
         }
     }
 
@@ -590,6 +593,8 @@ impl FileType {
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
             FileType::EncryptionDict => unimplemented!(), // TODO
+            FileType::RaftLogSegmentMeta => unimplemented!(),
+            FileType::RaftLogSegment => unimplemented!(),
         }
     }
 }
@@ -611,6 +616,8 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::Columnar,
         FileType::VectorIndex,
         FileType::EncryptionDict,
+        FileType::RaftLogSegmentMeta,
+        FileType::RaftLogSegment,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -719,6 +726,8 @@ impl LocalFs {
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
             FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
+            FileType::RaftLogSegmentMeta => self.dir.join(format!("{:016x}.meta", file_id)),
+            FileType::RaftLogSegment => self.dir.join(format!("{:016x}.segment", file_id)),
         }
     }
 }

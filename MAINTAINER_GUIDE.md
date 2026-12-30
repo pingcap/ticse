@@ -684,6 +684,11 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
 Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
 route, and only the worker merges. For a full-sampling request that asks for
 merged results while a remote worker is active, each batch task keeps one store
@@ -1145,6 +1150,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.
@@ -1293,6 +1300,12 @@ Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
 - Reproduce CDC workflows when changing merged_engine or replication_worker.
 - Validate backup and restore flows when changing rfengine or native_br.
+- Random Raft-log backup workloads keep a fixed subset of source keyspaces
+  across export lifecycle events so ordinary workloads drive data evolution.
+  Capture the reference state and manifest cutoff under an exclusive keyspace
+  lock, then retain a shared lock through publication: writes can continue while
+  in-place restore and destroy range stay excluded. Keep historical reference
+  states bounded and restore admission separate from source event scheduling.
 
 ## 19. Reading map and companion docs
 

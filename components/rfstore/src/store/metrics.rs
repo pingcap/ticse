@@ -79,6 +79,62 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_raft_log_export_cas_misses_total",
+            "Committed Raft log backup state updates skipped by a peer due to a CAS mismatch",
+            &["reason"],
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER: IntCounterVec =
+        register_int_counter_vec!(
+            "native_br_raft_log_export_initial_snapshots_total",
+            "Initial snapshots constructed by export preparation, labeled by cause; repeated preparations count again",
+            &["reason"],
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES: HistogramVec =
+        register_histogram_vec!(
+            "native_br_raft_log_export_object_upload_bytes",
+            "Bytes in each successful metadata or data object upload, including repeated uploads",
+            &["kind"],
+            exponential_buckets(256.0, 2.0, 32).unwrap()
+        )
+        .unwrap();
+}
+
+lazy_static! {
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_REPLAY_DURATION_SECONDS: Histogram =
+        register_histogram!(
+            "native_br_restore_raft_log_backup_region_replay_duration_seconds",
+            "Duration of one successfully completed Region replay, including snapshot-only replay",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_ENTRY_COUNT: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_entry_count",
+        "Committed Raft log entries consumed in one successfully completed Region replay",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_written_bytes",
+        "Applier-accounted write bytes per completed Region replay, including txn-file sizes",
+        exponential_buckets(1024.0, 2.0, 30).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_WRITTEN_KEYS: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_written_keys",
+        "Applier-accounted key writes per completed Region replay, including estimated txn-file entries",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RAFT_LOG_BACKUP_REGION_RAFT_BYTES: Histogram = register_histogram!(
+        "native_br_restore_raft_log_backup_region_raft_bytes",
+        "Serialized entry bytes consumed in one successfully completed Region replay",
+        exponential_buckets(1024.0, 2.0, 30).unwrap()
+    )
+    .unwrap();
     pub static ref PERMITTED_SWITCH_APPENDS: IntCounter = register_int_counter!(
         "rfstore_io_independent_memtable_switch_appends_total",
         "Raft log appends carrying independent persistence permission for an ordinary memtable switch."

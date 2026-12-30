@@ -77,22 +77,18 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-// NOTE: In async test, access underlying file with async methods is not
-// checked, as `load_data` can only generate tables with `LocalFile`.
-// TODO: generate sstables with `IaFile`.
-#[maybe_async::test]
-async fn test_engine() {
+#[test]
+fn test_engine() {
     ::test_util::init_log_for_test();
     for implementation in [
         MemTableImplementation::Arena,
         MemTableImplementation::Crossbeam,
     ] {
-        test_engine_with_memtable_implementation(implementation).await;
+        test_engine_with_memtable_implementation(implementation);
     }
 }
 
-#[maybe_async::both]
-async fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
+fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
     let (engine, applier_tx) =
         new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
             options.enable_crossbeam_memtable = implementation == MemTableImplementation::Crossbeam;
@@ -137,13 +133,12 @@ async fn test_engine_with_memtable_implementation(implementation: MemTableImplem
         true,
         None,
         engine.opts.blob_table_build_options.min_blob_size,
-    )
-    .await;
-    check_iterator(begin, end, &engine).await;
+    );
+    check_iterator(begin, end, &engine);
 }
 
-#[maybe_async::test]
-async fn test_large_value_survives_memtable_flush() {
+#[test]
+fn test_large_value_survives_memtable_flush() {
     const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
 
     ::test_util::init_log_for_test();
@@ -175,7 +170,7 @@ async fn test_large_value_survives_memtable_flush() {
     );
     {
         let snap = shard.new_snap_access();
-        let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
+        let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
         assert_eq!(item.get_value(), value);
     }
 
@@ -190,15 +185,15 @@ async fn test_large_value_survives_memtable_flush() {
     );
 
     let snap = shard.new_snap_access();
-    let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), value);
-    let item = snap.get(WRITE_CF, versioned_key, 1).await.unwrap();
+    let item = snap.get(WRITE_CF, versioned_key, 1).unwrap();
     assert_eq!(item.get_value(), b"version-1");
-    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), b"version-2");
-    let item = snap.get(WRITE_CF, deleted_key, 1).await.unwrap();
+    let item = snap.get(WRITE_CF, deleted_key, 1).unwrap();
     assert_eq!(item.get_value(), b"before-delete");
-    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).unwrap();
     assert!(item.is_deleted());
 }
 
@@ -1092,8 +1087,8 @@ fn test_lost_tombstone_issue() {
 // This test case construct a three level LSM tree and with different version
 // and add tombstone with latest version. Iterator should return all versions of
 // the key, excluding the tombstoned key.
-#[maybe_async::test]
-async fn test_read_iterator_all_versions() {
+#[test]
+fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -1108,15 +1103,15 @@ async fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals).await,
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals).await,
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals).await,
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
         1,
     );
 
@@ -1125,8 +1120,8 @@ async fn test_read_iterator_all_versions() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard).unwrap();
-    let mut iter = snap.new_iterator(cf, false, true, None, false).await;
-    iter.seek(shard.outer_start.chunk()).await.unwrap();
+    let mut iter = snap.new_iterator(cf, false, true, None, false);
+    iter.seek(shard.outer_start.chunk()).unwrap();
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -1154,7 +1149,7 @@ async fn test_read_iterator_all_versions() {
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val().unwrap(), key.repeat(2).as_slice());
-        iter.next().await.unwrap();
+        iter.next().unwrap();
     }
 }
 
@@ -1305,6 +1300,37 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
         iter.next().unwrap();
     }
     assert_eq!(expected, 25);
+}
+
+#[rstest]
+#[case::forward(false)]
+#[case::reverse(true)]
+fn test_iterator_seek_past_range_repositions_for_adjacent_range(
+    #[case] reversed: bool,
+    #[values(false, true)] has_later_key: bool,
+) {
+    let (engine, _) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+    let mem = shard.get_writable_mem_table();
+    let key = |i| engine.key_builder.i_to_outer_key(i);
+    let bound = |i| Bytes::from(key(i));
+    let (start, first, target) = if reversed { (4, 3, 1) } else { (0, 1, 3) };
+    put_write_cf_memtable_record(&mem, &key(first), 9, 10);
+    if has_later_key {
+        put_write_cf_memtable_record(&mem, &key(target), 9, 10);
+    }
+
+    let snap = shard.new_snap_access();
+    let mut iter = snap.new_iterator(WRITE_CF, reversed, false, None, false);
+    iter.set_range(bound(start), bound(start + 1)).unwrap();
+    // This seek skips the first key of [1, 4), landing on a later key or EOF.
+    iter.seek(&key(target)).unwrap();
+    assert!(!iter.valid());
+
+    let seeked = iter.set_range(bound(1), bound(4)).unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.key(), key(first));
+    assert!(seeked);
 }
 
 #[test]
@@ -2214,7 +2240,7 @@ fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[test]
@@ -2262,7 +2288,7 @@ fn test_approx_split_rejects_multi_keyspace_range() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[rstest]
@@ -2295,7 +2321,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
@@ -2336,7 +2361,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
         .unwrap()
-        .unwrap()
     {
         ApproxSplitKey::Block(key) => assert_eq!(
             key.into_encoded(),
@@ -2360,7 +2384,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 
@@ -2377,7 +2400,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 }
@@ -2404,7 +2426,7 @@ fn test_approx_split_does_not_return_range_start() {
     shard.set_data_opt(builder.build(), false);
 
     let start = outer_key(100);
-    match shard.approx_split(&start, &outer_key(120)).unwrap() {
+    match shard.approx_split(&start, &outer_key(120)) {
         None => {}
         Some(ApproxSplitKey::Sst(key) | ApproxSplitKey::Block(key)) => {
             assert_ne!(key.to_raw().unwrap(), start);
@@ -2436,7 +2458,6 @@ fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(200))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {
@@ -2474,7 +2495,6 @@ fn test_approx_split_returns_none_when_no_in_span_block() {
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(200))
-            .unwrap()
             .is_none()
     );
 }
@@ -2506,7 +2526,6 @@ fn test_approx_split_finds_smaller_sst_within_index_budget() {
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
     let key = shard
         .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 2, u64::MAX)
-        .unwrap()
         .expect("smaller SST should still be tried within budget");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2549,7 +2568,6 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
             1,
             small.current_index_size(),
         )
-        .unwrap()
         .expect("oversized SST must not consume the only file-load slot");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2561,9 +2579,8 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
 fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("hot-span block must take priority over the Region SST start");
     };
@@ -2576,9 +2593,8 @@ fn test_approx_split_region_fallback_reuses_loaded_indexes() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[20, 450]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("a block outside the hot span should keep the Region splitable");
     };
@@ -2594,9 +2610,8 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 50], &[300, 400]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Sst(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Sst(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("Region SST metadata should provide the last-resort key");
     };
@@ -2607,7 +2622,6 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     assert!(
         shard
             .approx_split_with_region_fallback(&outer_key(700), &outer_key(800))
-            .unwrap()
             .is_none()
     );
 }
@@ -2621,7 +2635,6 @@ fn test_approx_split_does_not_read_index_beyond_file_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2639,7 +2652,6 @@ fn test_approx_split_failed_index_load_consumes_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2671,7 +2683,6 @@ fn test_approx_split_uses_loaded_l0() {
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
         .unwrap()
-        .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
             key.into_encoded(),
@@ -2679,6 +2690,88 @@ fn test_approx_split_uses_loaded_l0() {
         ),
         ApproxSplitKey::Block(_) => panic!("loaded L0 start key must participate"),
     }
+}
+
+pub(crate) fn collect_during_local_split() -> (u64, stats::StoreUsageStats, u64) {
+    use kvenginepb as pb;
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    let split = |id: u64, child: u64, at: usize| {
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(id);
+        cs.set_shard_ver(engine.get_shard(id).unwrap().ver);
+        cs.set_sequence(10 * child);
+        let mut split = pb::Split::new();
+        split.mut_keys().push(engine.key_builder.i_to_outer_key(at));
+        for shard_id in [child, id] {
+            let mut props = pb::Properties::new();
+            props.set_shard_id(shard_id);
+            split.mut_new_shards().push(props);
+        }
+        cs.set_split(split);
+        engine.engine.split(cs, 1, &[]).unwrap();
+    };
+    split(1, 2, 1000);
+    let ids = engine.get_all_shard_id_vers();
+    let first = engine.get_shard(ids[0].id).unwrap();
+    let target = engine.get_shard(ids[1].id).unwrap();
+    let base = if target.id == 2 { 0 } else { 1000 };
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    for offset in [100, 600] {
+        let start = base + offset;
+        cf.add_table(
+            new_table(
+                &engine,
+                offset as u64,
+                start,
+                start + 100,
+                1,
+                false,
+                &mut Vec::new(),
+            ),
+            1,
+        );
+    }
+    target.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let mut data = ShardDataBuilder::new(target.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    target.set_data(data.build());
+    engine.refresh_shard_states(&target);
+    let key = target.keyspace_id;
+    let full = engine.collect_store_usage_stats().ia_data_size_by_keyspace[&key];
+    assert!(full > 0);
+    // T1: Block the real collector on its first shard after enumeration.
+    let guard = first.store_usage_stats.write().unwrap();
+    let refs = Arc::strong_count(&first);
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let started = Instant::now();
+    while Arc::strong_count(&first) <= refs {
+        assert!(started.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Split the other shard between its SSTs before the collector gets it.
+    split(target.id, 3, base + 500);
+    let fresh = engine.get_shard(target.id).unwrap();
+    assert!(fresh.ver > target.ver);
+    assert_eq!(fresh.get_all_files().len(), 1);
+    assert_eq!(engine.get_shard(3).unwrap().get_all_files().len(), 1);
+    // T3: Resume the same collection and compare with a complete traversal.
+    drop(guard);
+    let sample = task.join().unwrap();
+    let correct = engine.collect_store_usage_stats();
+    assert_eq!(sample.num_shards + 1, correct.num_shards);
+    assert!(sample.incomplete_shard_sample);
+    assert!(!correct.incomplete_shard_sample);
+    assert!(sample.ia_data_size_by_keyspace[&key] < full);
+    (full, sample, correct.ia_data_size_by_keyspace[&key])
 }
 
 #[test]
@@ -2710,7 +2803,6 @@ fn test_approx_split_uses_ia_sst_index() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {
@@ -3530,8 +3622,7 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
-#[maybe_async::both]
-async fn new_table_ext<F>(
+fn new_table_ext<F>(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3573,15 +3664,12 @@ where
     builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
-    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts)
-        .await
-        .unwrap();
-    let file = InMemFile::new(id, data).await;
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts).unwrap();
+    let file = InMemFile::new(id, data);
     SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
-#[maybe_async::both]
-async fn new_table(
+fn new_table(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3590,7 +3678,7 @@ async fn new_table(
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
-    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
+    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals)
 }
 
 fn txn_file_extra_cf_fixture(engine: &TestEngine, bounds: std::ops::Range<usize>) -> TxnFile {
@@ -4061,15 +4149,6 @@ fn dfs_create_table(
     runtime.block_on(fs.create(file_id, data, opts))
 }
 
-async fn dfs_create_table_async(
-    dfs: &dyn dfs::Dfs,
-    file_id: u64,
-    data: Bytes,
-    opts: dfs::Options,
-) -> dfs::Result<()> {
-    dfs.create(file_id, data, opts).await
-}
-
 fn new_l0table_file(
     engine: &TestEngine,
     id: u64,
@@ -4189,8 +4268,7 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-#[maybe_async::both]
-async fn check_get(
+fn check_get(
     begin: usize,
     end: usize,
     version: u64,
@@ -4206,7 +4284,7 @@ async fn check_get(
         let snap = SnapAccess::new(&shard).unwrap();
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version).await.unwrap();
+            let item = snap.get(cf, key.as_bytes(), version).unwrap();
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -4237,8 +4315,7 @@ async fn check_get(
     }
 }
 
-#[maybe_async::both]
-async fn check_iterator(begin: usize, end: usize, en: &Engine) {
+fn check_iterator(begin: usize, end: usize, en: &Engine) {
     for cf in 0..3 {
         let mut i = begin;
         // let ids = vec![2, 3, 4, 5, 1];
@@ -4246,8 +4323,8 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         for id in ids {
             let shard = en.get_shard(id).unwrap();
             let snap = SnapAccess::new(&shard).unwrap();
-            let mut iter = snap.new_iterator(cf, false, false, None, true).await;
-            iter.seek(shard.outer_start.chunk()).await.unwrap();
+            let mut iter = snap.new_iterator(cf, false, false, None, true);
+            iter.seek(shard.outer_start.chunk()).unwrap();
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
@@ -4256,7 +4333,7 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
                 assert_eq!(iter.key(), key.as_bytes());
                 assert_eq!(iter.val().unwrap(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next().await.unwrap();
+                iter.next().unwrap();
             }
         }
         assert_eq!(i, end);
@@ -4297,4 +4374,107 @@ pub(crate) fn generate_encryption_key() -> EncryptionKey {
     let master_key_plain_text = thread_rng().gen::<[u8; 32]>().to_vec();
     let master_key = MasterKey::new(&master_key_plain_text);
     master_key.generate_encryption_key()
+}
+
+#[test]
+fn test_collect_store_usage_stats_rejects_removal_after_enumeration() {
+    let (engine, _tx) = new_test_engine();
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(10);
+    cs.mut_split().mut_keys().push(b"k50000".to_vec());
+    for id in [2, 1] {
+        let mut props = kvenginepb::Properties::new();
+        props.set_shard_id(id);
+        cs.mut_split().mut_new_shards().push(props);
+    }
+    engine.engine.split(cs, 1, &[]).unwrap();
+    // T1: Hold both locks so either traversal order blocks after enumeration.
+    let a = engine.get_shard(1).unwrap();
+    let b = engine.get_shard(2).unwrap();
+    let first = a.store_usage_stats.write().unwrap();
+    let second = b.store_usage_stats.write().unwrap();
+    let refs = (Arc::strong_count(&a), Arc::strong_count(&b));
+    let reader = engine.engine.clone();
+    let task = thread::spawn(move || reader.collect_store_usage_stats());
+    let start = Instant::now();
+    while Arc::strong_count(&a) <= refs.0 && Arc::strong_count(&b) <= refs.1 {
+        assert!(start.saturating_elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    // T2: Remove the shard which the reader has yet to visit.
+    let other = if Arc::strong_count(&a) > refs.0 { 2 } else { 1 };
+    assert!(engine.remove_shard(other));
+    drop((first, second));
+    let sample = task.join().unwrap();
+    assert_eq!(sample.num_shards, 1);
+    assert!(sample.incomplete_shard_sample);
+    let next = engine.collect_store_usage_stats();
+    assert!(!next.incomplete_shard_sample);
+    assert_eq!(next.num_shards, 1);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn test_collect_store_usage_stats_at_ingest_publication() {
+    use schema::schema::{StorageClass, StorageClassSpec};
+
+    let (engine, _tx) = new_test_engine_opt_with_custom_options(true, 256, "", |opts| {
+        opts.ia.keyspace_isolation = true;
+        opts.ia.dynamic_capacity = true;
+    });
+    // T1: Replace an existing shard with a snapshot containing one IA file.
+    let parent = engine.get_shard(1).unwrap();
+    parent.set_property(
+        STORAGE_CLASS_KEY,
+        &StorageClassSpec::from(StorageClass::Ia).marshal(),
+    );
+    let table = new_table(&engine, 100, 100, 140, 1, false, &mut Vec::new());
+    let expected = table.size();
+    assert!(expected > 0);
+    let mut cs = kvenginepb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(2);
+    cs.set_sequence(2);
+    let snap = cs.mut_snapshot();
+    snap.set_outer_start(parent.outer_start.to_vec());
+    snap.set_outer_end(parent.outer_end.to_vec());
+    snap.set_inner_key_off(parent.get_data().inner_key_off as u32);
+    snap.set_properties(parent.properties.to_pb(1));
+    snap.mut_table_creates()
+        .push(table.to_table_create(WRITE_CF, 1));
+    let mut prepared = apply::ChangeSet::new(cs);
+    prepared.ln_tables.insert(table.id(), table);
+
+    // T2: Run the collector immediately after publication, before scheduling.
+    let reader = engine.engine.clone();
+    let writer = thread::current().id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fail::cfg_callback("after_ingest_shard_publish", move || {
+        if thread::current().id() == writer {
+            tx.send((
+                reader.get_shard(1).unwrap().ver,
+                reader.collect_store_usage_stats(),
+            ))
+            .unwrap();
+        }
+    })
+    .unwrap();
+    tikv_util::defer!(fail::remove("after_ingest_shard_publish"));
+    engine.ingest(prepared, false).unwrap();
+
+    // T3: The first visible version must already agree with the settled one.
+    let (version, sample) = rx.try_recv().unwrap();
+    let settled = engine.collect_store_usage_stats();
+    assert_eq!(version, 2);
+    assert_eq!(
+        settled.ia_data_size_by_keyspace[&parent.keyspace_id],
+        expected
+    );
+    assert!(!sample.incomplete_shard_sample);
+    assert_eq!(
+        sample.ia_data_size_by_keyspace,
+        settled.ia_data_size_by_keyspace
+    );
 }

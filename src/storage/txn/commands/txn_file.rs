@@ -32,7 +32,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
-use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
+use tikv_kv::{Snapshot, SnapshotExt, TxnFileWriteData, WriteData};
 use tikv_util::{
     Either,
     metrics::{ServerIsBusyType, new_server_is_busy},
@@ -43,8 +43,8 @@ use crate::storage::{
     ProcessResult, TxnStatus, kv,
     lock_manager::LockManager,
     mvcc::{
-        self, CloudReader, Error as MvccError, ErrorInner, MvccTxn, Result as MvccResult,
-        SharedLockUpgradeHint, TxnCommitRecord,
+        self, CloudReader, Error as MvccError, ErrorInner, InMemoryLockContext, MvccTxn,
+        Result as MvccResult, SharedLockUpgradeHint, TxnCommitRecord,
         metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC,
     },
     txn::{
@@ -361,11 +361,107 @@ impl TxnFileCommand {
         }
     }
 
-    fn get_conflict_lock(
+    /// Returns the half-open range of raw outer keys covered by the txn file
+    /// within the snapshot's region.
+    fn scan_range(&self, snap: &SnapAccess) -> Option<(Vec<u8>, Vec<u8>)> {
+        let txn_file = self.txn_file();
+        if txn_file.is_empty() {
+            return None;
+        }
+
+        let prefix = ApiV2::get_keyspace_prefix_by_id(snap.get_keyspace_id());
+        let mut lower = prefix.clone();
+        lower.extend_from_slice(&txn_file.smallest().max(txn_file.lower_bound()));
+        let mut upper = prefix;
+        if txn_file.biggest() < txn_file.upper_bound() {
+            upper.extend_from_slice(&txn_file.biggest());
+            upper.push(0); // exclusive upper bound including the last file key
+        } else {
+            upper.extend_from_slice(&txn_file.upper_bound());
+        }
+
+        if lower.as_slice() < snap.get_start_key() {
+            lower = snap.get_start_key().to_vec();
+        }
+        if upper.as_slice() > snap.get_end_key() {
+            upper = snap.get_end_key().to_vec();
+        }
+        (lower < upper).then_some((lower, upper))
+    }
+
+    // The txn-file latch is held through prewrite completion and blocks new
+    // pessimistic locks on the file's keys. Locks on other keys may change
+    // between batches without affecting correctness, so a read guard per
+    // batch is sufficient.
+    #[maybe_async::both]
+    async fn get_in_memory_conflict_lock(
+        &self,
+        snap: &SnapAccess,
+        context: &InMemoryLockContext,
+    ) -> MvccResult<Option<(Vec<u8>, txn_types::Lock)>> {
+        {
+            let locks = context.txn_ext.pessimistic_locks.read();
+            locks
+                .check_term_version_status(context.term, context.version)
+                .map_err(kv::Error::from)?;
+            if locks.is_empty() {
+                return Ok(None);
+            }
+        }
+        let Some((lower, upper)) = self.scan_range(snap) else {
+            return Ok(None);
+        };
+        let txn_file = self.txn_file();
+        let mut start = Key::from_raw(&lower);
+        let end = Key::from_raw(&upper);
+
+        const LOCK_SCAN_BATCH_SIZE: usize = 64;
+        loop {
+            // Copy a bounded batch so txn chunk reads and cooperative
+            // rescheduling never hold the peer's lock-table guard.
+            let (locks, has_remain) = {
+                let locks = context.txn_ext.pessimistic_locks.read();
+                locks
+                    .check_term_version_status(context.term, context.version)
+                    .map_err(kv::Error::from)?;
+                locks.scan_locks(Some(&start), Some(&end), |_, _| true, LOCK_SCAN_BATCH_SIZE)
+            };
+            let mut last_key = Vec::new();
+            for (key, lock) in locks {
+                last_key = key.into_raw()?;
+                if txn_file.contains_key(InnerKey::from_outer_key(&last_key))? {
+                    return Ok(Some((last_key, lock)));
+                }
+            }
+            if !has_remain {
+                return Ok(None);
+            }
+            // Advance past exactly the last inspected key, including when the
+            // next key has that key as a prefix.
+            last_key.push(0);
+            start = Key::from_raw(&last_key);
+            fail::fail_point!("txn::txn_file_after_memory_lock_scan_batch");
+            super::check_command_batch_reschedule(LOCK_SCAN_BATCH_SIZE).await;
+        }
+    }
+
+    #[maybe_async::both]
+    async fn get_conflict_lock(
         &self,
         snap_access: &SnapAccess,
-    ) -> kvengine::table::Result<Option<(Vec<u8>, txn_types::LockOrSharedLocks)>> {
-        snap_access.get_txn_file_conflict_lock(self.txn_file())
+        in_memory_lock_ctx: Option<&InMemoryLockContext>,
+    ) -> MvccResult<Option<(Vec<u8>, txn_types::LockOrSharedLocks)>> {
+        if let Some(context) = in_memory_lock_ctx {
+            if let Some((key, lock)) = self
+                .get_in_memory_conflict_lock(snap_access, context)
+                .await?
+            {
+                return Ok(Some((key, Either::Left(lock))));
+            }
+        }
+        Ok(snap_access
+            .get_txn_file_conflict_lock(self.txn_file())
+            .await?)
     }
 
     #[maybe_async::both]
@@ -396,21 +492,12 @@ impl TxnFileCommand {
     #[maybe_async::both]
     #[allow(dead_code)]
     async fn check_constraint_by_linear_match(&self, snap_access: &SnapAccess) -> MvccResult<()> {
-        let mut txn_file_iter = TxnFileIterator::new(self.txn_file().clone(), false);
-        let prefix = if snap_access.get_keyspace_id() > 0 {
-            ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap()
-        } else {
-            &[]
+        let Some((start_key, end_key)) = self.scan_range(snap_access) else {
+            return Ok(());
         };
-        let prefix_len = prefix.len();
-        let mut start_key = prefix.to_vec();
-        start_key.extend_from_slice(self.txn_file().smallest().deref());
-        let mut end_key = prefix.to_vec();
-        end_key.extend_from_slice(self.txn_file().biggest().deref());
-        end_key.push(0);
-        let mut snap_iter = snap_access
-            .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
-            .await;
+        let mut txn_file_iter = TxnFileIterator::new(self.txn_file().clone(), false);
+        let mut snap_iter =
+            snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
         snap_iter
             .set_range(start_key.into(), end_key.into())
             .await?;
@@ -418,8 +505,8 @@ impl TxnFileCommand {
         let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
-            let snap_key = snap_iter.key();
-            match &snap_key[prefix_len..].cmp(txn_key.deref()) {
+            let snap_key = InnerKey::from_outer_key(snap_iter.key());
+            match snap_key.cmp(&txn_key) {
                 Ordering::Less => {
                     snap_iter.next().await?;
                 }
@@ -498,6 +585,7 @@ impl TxnFileCommand {
     async fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
+        in_memory_lock_ctx: Option<&InMemoryLockContext>,
         concurrency_manager: &ConcurrencyManager,
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
@@ -524,7 +612,10 @@ impl TxnFileCommand {
                     return Err(err.into());
                 }
             }
-            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access)? {
+            if let Some((key, conflict_lock)) = self
+                .get_conflict_lock(snap_access, in_memory_lock_ctx)
+                .await?
+            {
                 match conflict_lock {
                     Either::Left(conflict_lock) => {
                         if conflict_lock.ts != self.ts() {
@@ -648,6 +739,8 @@ impl TxnFileCommand {
             let reader =
                 CloudReader::new_with_scan_mode(snap_access.clone(), true, extra_cf_scan_mode);
             let current_raw_key = ApiV2::get_keyspace_prefix_by_id(snap_access.get_keyspace_id());
+            // TODO(#7474): Check in-memory pessimistic locks, including entries
+            // skipped by txn chunk constraint-block filtering.
             let mut checker = TxnFilePessimisticActionChecker {
                 err: None,
                 start_ts,
@@ -1265,7 +1358,15 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         };
         let pr = match *cmd {
             Command::Prewrite(_) => {
-                self.process_prewrite(snap, &txn.concurrency_manager)
+                let in_memory_lock_ctx = {
+                    let ext = snapshot.ext();
+                    ext.get_txn_ext().map(|txn_ext| InMemoryLockContext {
+                        txn_ext: txn_ext.clone(),
+                        term: ext.get_term().map_or(0, |term| term.get()),
+                        version: ctx.get_region_epoch().get_version(),
+                    })
+                };
+                self.process_prewrite(snap, in_memory_lock_ctx.as_ref(), &txn.concurrency_manager)
                     .await?
             }
             Command::PrewritePessimistic(_) => {
@@ -1888,27 +1989,33 @@ impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-        EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
+        EXTRA_CF, EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
             txn_file::{OP_PUT, TxnCtx, TxnFile, TxnFileId},
         },
-        test_engine::{ApplyTask, TestEngine, new_test_engine},
+        test_engine::{ApplyTask, Splitter, TestEngine, new_test_engine, new_test_engine_api_v2},
     };
     use kvenginepb::TxnFileRefs;
     use kvproto::metapb;
     use raft::StateRole;
-    use raftstore::coprocessor::RegionInfo;
+    use raftstore::{coprocessor::RegionInfo, store::TxnExt};
     use tikv_util::{deadline::Deadline, mpsc};
+    use txn_types::PessimisticLock;
 
     use super::*;
-    use crate::storage::txn::commands::Rollback;
+    use crate::storage::txn::{
+        commands::Rollback, sched_pool::tests::assert_yields_to_waiting_tenant,
+    };
 
     static NEXT_TEST_TXN_CHUNK_ID: AtomicU64 = AtomicU64::new(1_000_000);
 
@@ -1944,7 +2051,7 @@ mod tests {
         result_rx.recv().unwrap().unwrap();
     }
 
-    fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize) -> u64 {
+    fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize, op: u8) -> u64 {
         let chunk_id = NEXT_TEST_TXN_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
@@ -1952,7 +2059,7 @@ mod tests {
             chunk_builder
                 .add_entry(
                     InnerKey::from_outer_key(&key),
-                    OP_PUT,
+                    op,
                     PessimisticAction::SkipCheck,
                     &key,
                 )
@@ -2004,7 +2111,7 @@ mod tests {
         let chunks = chunk_ranges
             .iter()
             .map(|&(start, end)| {
-                let chunk_id = build_test_txn_chunk(engine, start, end);
+                let chunk_id = build_test_txn_chunk(engine, start, end, OP_PUT);
                 txn_chunk_manager.get(chunk_id).unwrap()
             })
             .collect();
@@ -2672,6 +2779,296 @@ mod tests {
                 .unwrap_err(),
             ExpectedRegionError::StaleCommand,
         );
+    }
+
+    #[test]
+    fn test_txn_file_scan_range_clips_file_and_region_bounds() {
+        for (engine, tx) in [new_test_engine(), new_test_engine_api_v2()] {
+            let key_builder = engine.key_builder();
+            let key = |i| key_builder.i_to_outer_key(i);
+            let snap = engine.get_snap_access(1).unwrap();
+            let make_cmd = |lower: &[u8], upper: &[u8]| {
+                new_test_txn_file_command(build_test_txn_file(
+                    &engine,
+                    42,
+                    &[(2, 20)],
+                    make_test_lock_prefix(key(2), 42, 43),
+                    InnerKey::from_inner_buf(lower),
+                    InnerKey::from_inner_buf(upper),
+                ))
+            };
+
+            // The physical range includes the final key in the chunk.
+            let full = make_cmd(b"", GLOBAL_SHARD_END_KEY);
+            let mut exclusive_end = key(19);
+            exclusive_end.push(0);
+            assert_eq!(full.scan_range(&snap), Some((key(2), exclusive_end)));
+
+            // A transaction file may reference only part of a chunk.
+            let clipped = make_cmd(&key_builder.i_to_key(4), &key_builder.i_to_key(17));
+            assert_eq!(clipped.scan_range(&snap), Some((key(4), key(17))));
+
+            // Empty files have no smallest or biggest key.
+            let mut empty = new_missing_test_txn_file_command(42);
+            empty.txn_file_snapshot = Some(txn_file_snapshot(new_test_lock_txn_file(42)));
+            assert!(empty.scan_range(&snap).is_none());
+            empty.check_constraint_by_linear_match(&snap).unwrap();
+
+            // Split the shard to exercise region clipping independently of
+            // the file bounds.
+            drop(snap);
+            let shard = engine.get_shard(1).unwrap();
+            let mut splitter = Splitter::new(vec![], shard.id_ver(), 1, tx);
+            splitter.split(key(8), vec![2, 1]);
+            splitter.split(key(17), vec![3, 1]);
+            let middle = engine.get_snap_access(3).unwrap();
+            assert_eq!(full.scan_range(&middle), Some((key(8), key(17))));
+            let right = engine.get_snap_access(1).unwrap();
+            assert!(clipped.scan_range(&right).is_none());
+            clipped.check_constraint_by_linear_match(&right).unwrap();
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::locks(LOCK_CF)]
+    #[case::writes(WRITE_CF)]
+    #[case::committed_locks(EXTRA_CF)]
+    fn test_txn_file_prewrite_yields_before_late_conflict(#[case] cf: usize) {
+        let (engine, tx) = new_test_engine();
+        let kb = engine.key_builder();
+        // Only the last key overlaps the file. All intervening entries must
+        // count towards the scan budget even though they don't match.
+        let file = build_test_txn_file(
+            &engine,
+            42,
+            &[(1, 2), (100, 101)],
+            make_test_lock_prefix(kb.i_to_outer_key(1), 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for i in 2..=100 {
+            let key = kb.i_to_outer_key(i);
+            let meta = UserMeta::new(50, 51).to_array();
+            match cf {
+                LOCK_CF => wb.put(
+                    cf,
+                    &key,
+                    &make_test_lock_prefix(key.clone(), 50, 51),
+                    0,
+                    &[],
+                    0,
+                ),
+                WRITE_CF => wb.put(cf, &key, b"v", 0, &meta, 51),
+                EXTRA_CF => wb.put(
+                    cf,
+                    &kvengine::encode_extra_txn_status_key(&key, 50),
+                    &[0],
+                    0,
+                    &meta,
+                    51,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        write_test_data(wb, &tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let expected = kb.i_to_outer_key(100);
+        let mut cmd = new_test_txn_file_command(file);
+        cmd.lock_prefix =
+            TxnFileCommand::build_lock_prefix(&cmd.txn_file_snapshot().txn_file_ref).unwrap();
+        assert_yields_to_waiting_tenant(&format!("sched-txn-file-{cf}"), async move {
+            let cm = ConcurrencyManager::new(42.into());
+            let err = cmd
+                .process_prewrite_async(&snap, None, &cm)
+                .await
+                .unwrap_err();
+            match *err.0 {
+                ErrorInner::KeyIsLocked(lock) if cf == LOCK_CF => {
+                    assert_eq!(lock.get_key(), expected)
+                }
+                ErrorInner::WriteConflict {
+                    key,
+                    conflict_commit_ts,
+                    ..
+                } if cf != LOCK_CF => {
+                    assert_eq!(key, expected);
+                    assert_eq!(conflict_commit_ts, 51.into());
+                }
+                e => panic!("unexpected prewrite error: {:?}", e),
+            }
+        });
+    }
+
+    #[test]
+    fn test_txn_file_prewrite_yields_during_constraint_checks() {
+        let (engine, tx) = new_test_engine();
+        let kb = engine.key_builder();
+        // No single chunk reaches the checkpoint interval.
+        let chunks = (1..101)
+            .step_by(20)
+            .map(|start| {
+                let id = build_test_txn_chunk(&engine, start, start + 20, OP_INSERT);
+                engine.get_txn_chunk_manager().get(id).unwrap()
+            })
+            .collect();
+        let file = TxnFile::new(
+            TxnFileId::new(1, 1, 42),
+            chunks,
+            TxnCtx::new(
+                Bytes::new(),
+                make_test_lock_prefix(kb.i_to_outer_key(1), 42, 43).into(),
+                0,
+                InnerKey::from_inner_buf(b""),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            ),
+        )
+        .unwrap();
+        // An older write passes the conflict check but violates uniqueness.
+        let key = kb.i_to_outer_key(100);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(
+            WRITE_CF,
+            &key,
+            b"v",
+            0,
+            &UserMeta::new(10, 11).to_array(),
+            11,
+        );
+        write_test_data(wb, &tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let mut cmd = new_test_txn_file_command(file);
+        cmd.lock_prefix =
+            TxnFileCommand::build_lock_prefix(&cmd.txn_file_snapshot().txn_file_ref).unwrap();
+        assert_yields_to_waiting_tenant("sched-txn-file-insert", async move {
+            let cm = ConcurrencyManager::new(42.into());
+            let err = cmd
+                .process_prewrite_async(&snap, None, &cm)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(*err.0, ErrorInner::AlreadyExist { key: existing } if existing == key)
+            );
+        });
+    }
+
+    #[test]
+    fn test_txn_file_in_memory_conflict_lock_bounds_and_batches() {
+        for (engine, _tx) in [new_test_engine(), new_test_engine_api_v2()] {
+            let key_builder = engine.key_builder();
+            let lower = key_builder.i_to_key(1);
+            let upper = key_builder.i_to_key(102);
+            let txn_file = build_test_txn_file(
+                &engine,
+                42,
+                &[(0, 2), (100, 103)],
+                make_test_lock_prefix(key_builder.i_to_outer_key(1), 42, 43),
+                InnerKey::from_inner_buf(&lower),
+                InnerKey::from_inner_buf(&upper),
+            );
+            let cmd = new_test_txn_file_command(txn_file);
+            let snap = engine.get_snap_access(1).unwrap();
+            let context = InMemoryLockContext {
+                txn_ext: Arc::new(TxnExt::default()),
+                term: 7,
+                version: 9,
+            };
+
+            // The matching key is beyond the first scan batch. Locks outside
+            // the file bounds and gaps must not cause conflicts.
+            let make_lock = |i| PessimisticLock {
+                primary: key_builder.i_to_outer_key(i).into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 3000,
+                for_update_ts: 11.into(),
+                min_commit_ts: TimeStamp::zero(),
+                last_change_ts: TimeStamp::zero(),
+                versions_to_last_change: 0,
+            };
+            let conflict_key = key_builder.i_to_outer_key(100);
+            {
+                let mut locks = context.txn_ext.pessimistic_locks.write();
+                locks.term = context.term;
+                locks.version = context.version;
+                locks
+                    .insert(
+                        std::iter::once(0)
+                            .chain(2..=100)
+                            .chain(std::iter::once(102))
+                            .map(|i| (Key::from_raw(&key_builder.i_to_outer_key(i)), make_lock(i)))
+                            .collect(),
+                    )
+                    .unwrap();
+                if snap.get_keyspace_id() > 0 {
+                    let mut outside_key =
+                        ApiV2::get_txn_keyspace_prefix(snap.get_keyspace_id() + 1);
+                    outside_key.extend_from_slice(&key_builder.i_to_key(1));
+                    locks
+                        .insert(vec![(Key::from_raw(&outside_key), make_lock(1))])
+                        .unwrap();
+                }
+                // Treat locks pending deletion as visible until apply finishes.
+                locks.get_mut(&Key::from_raw(&conflict_key)).unwrap().1 = true;
+            }
+            let (key, lock) = cmd
+                .get_in_memory_conflict_lock(&snap, &context)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key, conflict_key);
+            assert_eq!(lock, make_lock(100).to_lock());
+
+            context
+                .txn_ext
+                .pessimistic_locks
+                .write()
+                .remove(&Key::from_raw(&conflict_key));
+            assert!(
+                cmd.get_in_memory_conflict_lock(&snap, &context)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn test_txn_file_in_memory_conflict_lock_rejects_stale_snapshot() {
+        let (engine, _tx) = new_test_engine();
+        let txn_file = build_test_txn_file(
+            &engine,
+            42,
+            &[(0, 1)],
+            make_test_lock_prefix(engine.key_builder().i_to_outer_key(0), 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let cmd = new_test_txn_file_command(txn_file);
+        let snap = engine.get_snap_access(1).unwrap();
+        let txn_ext = Arc::new(TxnExt::default());
+        {
+            let mut locks = txn_ext.pessimistic_locks.write();
+            locks.term = 7;
+            locks.version = 9;
+        }
+        for (term, version, stale_term) in [(6, 9, true), (7, 8, false)] {
+            let context = InMemoryLockContext {
+                txn_ext: txn_ext.clone(),
+                term,
+                version,
+            };
+            let err = cmd
+                .get_in_memory_conflict_lock(&snap, &context)
+                .unwrap_err();
+            let ErrorInner::Kv(err) = *err.0 else {
+                panic!("expected region error, got {:?}", err);
+            };
+            let kv::ErrorInner::Request(region_err) = *err.0 else {
+                panic!("expected request region error, got {:?}", err);
+            };
+            assert_eq!(region_err.has_stale_command(), stale_term);
+            assert_eq!(region_err.has_epoch_not_match(), !stale_term);
+        }
     }
 
     #[test]

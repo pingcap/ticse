@@ -97,7 +97,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
 
         let mut modifies = vec![];
         let mut txn = None;
-        let mut reader: Option<SnapshotReader<S>> = None;
+        let mut reader: Option<SnapshotReader> = None;
 
         let total_keys = self.items.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);

@@ -19,7 +19,8 @@ TIDB_VERSION=""
 PD_VERSION=""
 TIKV_VERSION=""
 TICDC_VERSION=""
-REBUILD_IMAGE=1
+PULL_IMAGE=1
+USE_BUILD_CACHE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
 KEEP_TMP_ON_ERROR=0
@@ -39,9 +40,11 @@ show_help() {
 	print_help_option "--test <all/with_tidb/upgrade/replication/cdc>" "Set the name of test case to run"
 	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
 	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
+	print_help_option "--tidb-next-gen" "Use Next-Gen TiDB and PD binaries"
 	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
 	print_help_option "--ticdc-version <tag>" "Set the TiCDC version for cdc/replication image build"
-	print_help_option "--no-rebuild-image" "Do NOT rebuild the testing Docker image"
+	print_help_option "--no-rebuild-image" "Omit --pull when building the testing Docker image"
+	print_help_option "--no-build-cache" "Rebuild the testing Docker image without the build cache"
 	print_help_option "--keep-tmp-on-error" "Keep temporary data on error for debugging"
 	print_help_option "--memory-profile" "Enable memory profiling"
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
@@ -99,7 +102,10 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--no-rebuild-image)
-		REBUILD_IMAGE=0
+		PULL_IMAGE=0
+		;;
+	--no-build-cache)
+		USE_BUILD_CACHE=0
 		;;
 	--keep-tmp-on-error)
 		KEEP_TMP_ON_ERROR=1
@@ -250,8 +256,11 @@ fi
 
 declare -a BUILD_IMAGE_ARGS
 BUILD_IMAGE_ARGS=()
-if [ "$REBUILD_IMAGE" -eq 1 ]; then
-	BUILD_IMAGE_ARGS+=(--pull --no-cache)
+if [ "$PULL_IMAGE" -eq 1 ]; then
+	BUILD_IMAGE_ARGS+=(--pull)
+fi
+if [ "$USE_BUILD_CACHE" -eq 0 ]; then
+	BUILD_IMAGE_ARGS+=(--no-cache)
 fi
 
 # https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile

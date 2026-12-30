@@ -58,6 +58,7 @@ pub enum PeerMsg {
     /// group.
     SignificantMsg(SignificantMsg),
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    ColumnarGcFinished(kvenginepb::ChangeSet, u64),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -131,7 +132,7 @@ impl PeerMsg {
             PeerMsg::ApplyResult(_) => 5,
             PeerMsg::CasualMessage(_) => 6,
             PeerMsg::SignificantMsg(_) => 7,
-            PeerMsg::GenerateEngineChangeSet(..) => 8,
+            PeerMsg::GenerateEngineChangeSet(..) | PeerMsg::ColumnarGcFinished(..) => 8,
             PeerMsg::ApplySnapshotResult(_) => 9,
             PeerMsg::PrepareChangeSetResult(..) => 10,
             PeerMsg::PrepareCommitMergeResult(..) => 11,
@@ -241,6 +242,7 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    ColumnarGcFinished(kvenginepb::ChangeSet, u64),
     ProposeEngineChangeSet {
         region_id: u64,
         cs: kvenginepb::ChangeSet,
@@ -404,6 +406,7 @@ pub(crate) enum RaftCommandKind {
     Default,
     InlineMvcc,
     LoadSplit,
+    SizeSplit,
 }
 
 impl RaftCommand {

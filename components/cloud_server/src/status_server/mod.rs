@@ -27,16 +27,17 @@ use api_version::{
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
-use concurrency_manager::ConcurrencyManager;
+use concurrency_manager::{ConcurrencyManager, InvalidMaxTsUpdate};
 use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
 };
 use file_system::IoType;
-use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
-    self, Body, Method, Request, Response, Server, StatusCode, header,
+    self, Body, Method, Request, Response, Server, StatusCode,
+    body::HttpBody,
+    header,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
     server::{Builder as HyperBuilder, accept::Accept, conn::AddrIncoming},
     service::{make_service_fn, service_fn},
@@ -52,7 +53,9 @@ use kvengine::{
 use kvenginepb::ChangeSet;
 use kvproto::{
     coprocessor::DelegateResponse,
-    errorpb, metapb,
+    errorpb,
+    kvrpcpb::IsolationLevel,
+    metapb,
     metapb::BucketStats,
     pdpb,
     pdpb::{Peers, SyncRegionResponse},
@@ -74,8 +77,7 @@ use rfengine::{
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
-        TERM_KEY,
+        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, StoreMsg, TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
@@ -87,8 +89,12 @@ use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
-    server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
-    storage::{CloudStore, config::StorageRuntimeConfig},
+    coprocessor::Error as CopError,
+    server::{
+        config::Config as ServerConfig,
+        status_server::{parse_cpu_profile_query, start_one_cpu_profile},
+    },
+    storage::{CloudStore, config::StorageRuntimeConfig, mvcc},
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
@@ -97,9 +103,9 @@ use tikv_util::{
     future::paired_future_callback,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
-    logger::set_log_level,
+    logger::get_string_by_level,
     memory::MemoryLimiterGuard,
-    metrics::{dump, dump_to},
+    metrics::{dump, dump_gzip},
     shutdown_runtimes,
     store::find_peer,
     sys::{
@@ -118,11 +124,11 @@ use tokio::{
     },
     task::JoinSet,
 };
-use txn_types::{TimeStamp, TsSet};
+use txn_types::{Key, Lock, TimeStamp, TsSet};
 
 use self::authorization::is_authorized;
 use crate::{
-    config_reload,
+    config_reload::{self, ReloadOutcome},
     server::Result,
     status_server::metrics::{
         DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
@@ -244,6 +250,7 @@ const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
 const SNAPSHOT_CHECK_LEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const SNAPSHOT_TSO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Current metadata-only file-reference response version.
 pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
 const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -270,10 +277,10 @@ fn observe_snapshot_cache_validation(result: &'static str) {
         .inc();
 }
 
-fn observe_snapshot_lock_check(result: &'static str, lock_check_start: Instant) {
+fn observe_snapshot_lock_check(result: &'static str, elapsed: Duration) {
     SNAPSHOT_LOCK_CHECK_DURATION
         .with_label_values(&[result])
-        .observe(lock_check_start.saturating_elapsed().as_secs_f64());
+        .observe(elapsed.as_secs_f64());
 }
 
 fn observe_snapshot_build(build_start: Instant) {
@@ -383,7 +390,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
-    reload_context: Option<Arc<config_reload::ReloadContext>>,
+    reload_context: Arc<config_reload::ReloadContext>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -391,6 +398,35 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
+}
+
+/// A valid `PUT /config/reload` body is under 100 bytes.
+const MAX_RELOAD_REQUEST_BYTES: usize = 4096;
+
+/// The `PUT /config/reload` request body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadRequest {
+    /// SHA-256 of the exact config file bytes, in lowercase hexadecimal.
+    expected_sha256: String,
+}
+
+/// Reads a `ReloadRequest`, or `None` for a body that is too large, is not a
+/// JSON object, or has missing or unknown fields.
+async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadRequest>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_RELOAD_REQUEST_BYTES {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    // Serde also accepts a struct as a JSON array of its fields.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes).ok())
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -412,6 +448,7 @@ impl StatusServer {
         status_thread_pool_size: usize,
         server_config: Arc<VersionTrack<ServerConfig>>,
         cfg_controller: ConfigController,
+        reload_context: Arc<config_reload::ReloadContext>,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
         kvengine: kvengine::Engine,
@@ -437,7 +474,7 @@ impl StatusServer {
             addr: None,
             server_config,
             cfg_controller,
-            reload_context: None,
+            reload_context,
             router,
             security_config,
             kvengine,
@@ -446,17 +483,6 @@ impl StatusServer {
             pd_client,
             region_info_accessor,
         })
-    }
-
-    /// Retains startup inputs without enabling a reload route.
-    pub fn set_reload_context(&mut self, context: Arc<config_reload::ReloadContext>) {
-        self.reload_context = Some(context);
-    }
-
-    /// Startup resolution evidence, absent for standalone status-server
-    /// callers.
-    pub fn reload_context(&self) -> Option<&config_reload::ReloadContext> {
-        self.reload_context.as_deref()
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
@@ -656,12 +682,25 @@ impl StatusServer {
                 None => false,
             };
         }
+        // Fingerprint the snapshot before either encoder runs so operators can
+        // compare configured values across nodes without reading credentials.
+        let mut config = cfg_controller.get_current();
+        for value in [
+            &mut config.dfs.s3_key_id,
+            &mut config.dfs.s3_secret_key,
+            &mut config.dfs.azure.connection_string,
+            &mut config.dfs.azure.account_key,
+            &mut config.security.master_key.cipher_text,
+        ] {
+            if !value.is_empty() {
+                let digest = hex::encode(openssl::sha::sha256(value.as_bytes()));
+                *value = format!("[REDACTED:sha256:{digest}]");
+            }
+        }
         let encode_res = if full {
-            // Get all config
-            serde_json::to_string(&cfg_controller.get_current())
+            serde_json::to_string(&config)
         } else {
-            // Filter hidden config
-            serde_json::to_string(&cfg_controller.get_current().get_encoder())
+            serde_json::to_string(&config.get_encoder())
         };
         Ok(match encode_res {
             Ok(json) => Response::builder()
@@ -756,6 +795,16 @@ impl StatusServer {
         Ok(response)
     }
 
+    /// Runs a config update off the event loop: it blocks while it waits for a
+    /// reload in progress and while it dispatches.
+    async fn apply_config_update(
+        update: impl FnOnce() -> online_config::Result<()> + Send + 'static,
+    ) -> std::result::Result<(), String> {
+        tokio::task::spawn_blocking(move || update().map_err(|e| format!("{:?}", e)))
+            .await
+            .unwrap_or_else(|_| Err("update task did not complete".to_owned()))
+    }
+
     async fn update_config(
         cfg_controller: ConfigController,
         req: Request<Body>,
@@ -767,59 +816,83 @@ impl StatusServer {
                 ok(())
             })
             .await?;
-        Ok(match decode_json(&body) {
-            Ok(change) => match cfg_controller.update(change) {
-                Err(e) => make_response(
+        let change = match decode_json(&body) {
+            Ok(change) => change,
+            Err(e) => {
+                return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to update, error: {:?}", e),
-                ),
-                Ok(_) => {
-                    let mut resp = Response::default();
-                    *resp.status_mut() = StatusCode::OK;
-                    resp
-                }
-            },
+                    format!("failed to decode, error: {:?}", e),
+                ));
+            }
+        };
+        let updated = Self::apply_config_update(move || cfg_controller.update(change)).await;
+        Ok(match updated {
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to update, error: {}", e),
             ),
+            Ok(_) => {
+                let mut resp = Response::default();
+                *resp.status_mut() = StatusCode::OK;
+                resp
+            }
         })
     }
 
-    /// Collects a CPU profile, rejecting durations that overflow the deadline.
-    pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-        let seconds: u64 = match query_pairs.get("seconds") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 10,
+    /// Handles `PUT /config/reload`, with the serialized `ReloadOutcome` as
+    /// the response body. The request content type is not checked.
+    async fn reload_config(
+        ctx: StatusContext,
+        req: Request<Body>,
+    ) -> hyper::Result<Response<Body>> {
+        let outcome = match read_reload_request(req.into_body()).await? {
+            None => ReloadOutcome::InvalidRequest,
+            Some(request) => {
+                let reload_context = ctx.reload_context.clone();
+                let cfg_controller = ctx.cfg_controller.clone();
+                // Reading the file, validation and dispatch all block.
+                ctx.thread_pool
+                    .spawn_blocking(move || {
+                        reload_context.reload(&cfg_controller, &request.expected_sha256)
+                    })
+                    .await
+                    // A panic may have stopped it while applying; a cancelled
+                    // task never ran, but cannot be told apart here.
+                    .unwrap_or_else(|_| {
+                        error!("config reload task did not complete");
+                        ReloadOutcome::RuntimeStateUncertain
+                    })
+            }
         };
+        let status = match outcome {
+            ReloadOutcome::Reloaded { .. } | ReloadOutcome::Unchanged { .. } => StatusCode::OK,
+            ReloadOutcome::InvalidRequest | ReloadOutcome::InvalidConfig => StatusCode::BAD_REQUEST,
+            ReloadOutcome::RestartRequired { .. } | ReloadOutcome::RuntimeStateUncertain => {
+                StatusCode::CONFLICT
+            }
+            ReloadOutcome::ConfigContentMismatch { .. } => StatusCode::PRECONDITION_FAILED,
+            ReloadOutcome::ConfigReadFailed | ReloadOutcome::ApplyFailed => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Ok(Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&outcome).unwrap()))
+            .unwrap())
+    }
 
-        let frequency: i32 = match query_pairs.get("frequency") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 99, /* Default frequency of sampling. 99Hz to avoid coincide with special
-                         * periods */
+    /// Collects a CPU profile with validated sampling frequency and duration.
+    pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
+        let (deadline, frequency) = match parse_cpu_profile_query(req.uri().query().unwrap_or("")) {
+            Ok(params) => params,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
         };
 
         let prototype_content_type: hyper::http::HeaderValue =
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        // A panic here terminates the process through the global panic hook.
-        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(seconds))
-        else {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "seconds is too large".to_owned(),
-            ));
-        };
         let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
@@ -838,7 +911,12 @@ impl StatusServer {
         }
     }
 
-    async fn change_log_level(req: Request<Body>) -> hyper::Result<Response<Body>> {
+    /// Changes `log.level` through the config controller, so config reload
+    /// sees it, without writing the config file.
+    async fn change_log_level(
+        cfg_controller: ConfigController,
+        req: Request<Body>,
+    ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -850,13 +928,21 @@ impl StatusServer {
         let log_level_request: std::result::Result<LogLevelRequest, serde_json::error::Error> =
             serde_json::from_slice(&body);
 
-        match log_level_request {
-            Ok(req) => {
-                set_log_level(req.log_level.into());
-                Ok(Response::new(Body::empty()))
-            }
-            Err(err) => Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-        }
+        let level = match log_level_request {
+            Ok(req) => get_string_by_level(req.log_level.into()),
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let change = std::collections::HashMap::from([("log.level".to_owned(), level.to_owned())]);
+        let updated =
+            Self::apply_config_update(move || cfg_controller.update_without_persistence(change))
+                .await;
+        Ok(match updated {
+            Ok(()) => Response::new(Body::empty()),
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to change log level, error: {}", e),
+            ),
+        })
     }
 
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
@@ -1460,6 +1546,75 @@ impl StatusServer {
             .unwrap())
     }
 
+    fn snapshot_range(
+        query: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+        shard: &Shard,
+    ) -> std::result::Result<(Bytes, Bytes), Response<Body>> {
+        let bound = |name: &str, default: &Bytes| match query.get(name) {
+            Some(value) => hex::decode(value.as_bytes()).map(Bytes::from).map_err(|_| {
+                make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("{name} is not a valid hex string"),
+                )
+            }),
+            None => Ok(default.clone()),
+        };
+        let start = bound("start_key", &shard.outer_start)?.max(shard.outer_start.clone());
+        let end = bound("end_key", &shard.outer_end)?.min(shard.outer_end.clone());
+        if start >= end {
+            return Err(make_response(
+                StatusCode::BAD_REQUEST,
+                "empty snapshot range",
+            ));
+        }
+        Ok((start, end))
+    }
+
+    async fn confirm_snapshot_max_ts(
+        ctx: &StatusContextInner,
+        read_ts: TimeStamp,
+    ) -> std::result::Result<(), CopError> {
+        let tso = tokio::time::timeout(SNAPSHOT_TSO_TIMEOUT, ctx.pd_client.get_tso())
+            .await
+            .map_err(|_| CopError::RemoteServiceUnavailable("snapshot TSO check timed out".into()))?
+            .map_err(|_| CopError::RemoteServiceUnavailable("snapshot TSO unavailable".into()))?;
+        // get_tso() samples group 0. A different keyspace group may
+        // already have issued R, so a second miss is retryable.
+        ctx.concurrency_manager
+            .update_max_ts_with_clock(read_ts, tso, "kvengine_snapshot")
+            .map_err(|_| {
+                CopError::RemoteServiceUnavailable(
+                    "default TSO cannot confirm snapshot timestamp".into(),
+                )
+            })
+    }
+
+    fn check_snapshot_memory_locks(
+        ctx: &StatusContextInner,
+        read_ts: TimeStamp,
+        start: &[u8],
+        end: &[u8],
+    ) -> std::result::Result<(), CopError> {
+        ctx.concurrency_manager
+            .read_range_check(
+                Some(&Key::from_raw(start)),
+                Some(&Key::from_raw(end)),
+                |key, lock| {
+                    Lock::check_ts_conflict(
+                        Cow::Borrowed(lock),
+                        key,
+                        read_ts,
+                        &TsSet::Empty,
+                        &TsSet::Empty,
+                        IsolationLevel::Si,
+                    )
+                    .map(|_| ())
+                },
+            )
+            .map_err(mvcc::Error::from)?;
+        Ok(())
+    }
+
     // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx&shard_ver=xxx[&start_key=xxx&
     // end_key=xxx][&meta_seq=xxx&write_seq=xxx]
     //
@@ -1470,8 +1625,8 @@ impl StatusServer {
     // always contains all MVCC versions in memtable data and carries a capability
     // header so the client can safely reuse it across `start_ts`. In this mode,
     // the server still checks locks with the real `start_ts` before returning a
-    // cache hit. Legacy requests with `start_ts == u64::MAX` keep the old behavior
-    // for rolling upgrade compatibility.
+    // cache hit. For rolling upgrades, a legacy `u64::MAX` cache hit returns
+    // 304 before consuming the lock check result.
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
         ctx: StatusContext,
@@ -1526,18 +1681,83 @@ impl StatusServer {
             }
             response
         };
-        if let Err(response) =
-            Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
-        {
-            return Ok(if response.status().is_success() {
-                with_snapshot_cache_capability(response)
-            } else {
-                response
-            });
-        }
         let make_ok_response = |body: Vec<u8>| -> Response<Body> {
             with_snapshot_cache_capability(Response::new(Body::from(body)))
         };
+        let lock_error = |error: CopError, elapsed: Duration| {
+            if let CopError::Locked(info) = error {
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_LOCKED, elapsed);
+                observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
+                let mut response = DelegateResponse::default();
+                response.set_locked(info);
+                make_ok_response(response.write_to_bytes().unwrap())
+            } else {
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_ERROR, elapsed);
+                let status = match error {
+                    CopError::InvalidMaxTsUpdate(_) => StatusCode::BAD_REQUEST,
+                    CopError::RemoteServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                make_response(status, error.to_string())
+            }
+        };
+
+        let check_leader = |ctx| {
+            Self::check_kvengine_shard_leader(ctx, shard_id, shard_ver).map_err(|response| {
+                if response.status().is_success() {
+                    with_snapshot_cache_capability(response)
+                } else {
+                    response
+                }
+            })
+        };
+        let range = ctx
+            .kvengine
+            .get_shard(shard_id)
+            .filter(|s| s.ver == shard_ver)
+            .and_then(|shard| {
+                let (start, end) = Self::snapshot_range(&query_pairs, &shard).ok()?;
+                Some((shard.range.clone(), start, end))
+            });
+        let checked = if let Some((range, start, end)) = range {
+            let begin = Instant::now_coarse();
+            let read_ts = TimeStamp::new(start_ts);
+            let manager = &ctx.concurrency_manager;
+            // Publish R before scanning so a subsequent fast commit chooses
+            // a timestamp above R. Leave room for it below the reserved MAX.
+            let max_read_ts = TimeStamp::new(u64::MAX - 2);
+            let published = if read_ts.is_max() {
+                Ok(())
+            } else if read_ts > max_read_ts {
+                Err(InvalidMaxTsUpdate {
+                    attempted_ts: read_ts,
+                    limit: max_read_ts,
+                }
+                .into())
+            } else if read_ts > manager.max_ts()
+                && manager
+                    .update_max_ts_with_clock(read_ts, TimeStamp::now(), "kvengine_snapshot")
+                    .is_err()
+            {
+                // Redirect a follower before waiting for a potentially slow TSO.
+                if let Err(response) = check_leader(ctx.clone()).await {
+                    return Ok(response);
+                }
+                Self::confirm_snapshot_max_ts(&ctx, read_ts).await
+            } else {
+                Ok(())
+            };
+            let result = published
+                .and_then(|()| Self::check_snapshot_memory_locks(&ctx, read_ts, &start, &end));
+            Some((range, result, begin.saturating_elapsed()))
+        } else {
+            None
+        };
+        // Leadership can change during PD confirmation or the memory scan.
+        // Routing errors take precedence over provisional local results.
+        if let Err(response) = check_leader(ctx.clone()).await {
+            return Ok(response);
+        }
         let mut delegate_resp = DelegateResponse::default();
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
@@ -1561,6 +1781,24 @@ impl StatusServer {
                         }
                     }
                 }
+                let (outer_start, outer_end) = match Self::snapshot_range(&query_pairs, &shard) {
+                    Ok(range) => range,
+                    Err(response) => return Ok(response),
+                };
+                let memory_elapsed = match checked {
+                    Some((range, result, elapsed)) if range == shard.range => {
+                        if let Err(err) = result {
+                            return Ok(lock_error(err, elapsed));
+                        }
+                        elapsed
+                    }
+                    _ => {
+                        return Ok(make_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "shard changed during snapshot lock check",
+                        ));
+                    }
+                };
                 let start = Instant::now_coarse();
                 let snap_access = match shard.try_new_snap_access() {
                     Ok(snap_access) => snap_access,
@@ -1571,37 +1809,9 @@ impl StatusServer {
                         ));
                     }
                 };
-                let outer_start = if query_pairs.contains_key("start_key") {
-                    match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "start_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_start.clone()
-                };
-                let outer_end = if query_pairs.contains_key("end_key") {
-                    match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
-                        Err(_) => {
-                            return Ok(make_response(
-                                StatusCode::BAD_REQUEST,
-                                "end_key is not a valid hex string",
-                            ));
-                        }
-                    }
-                } else {
-                    shard.outer_end.clone()
-                };
-                let region_snapshot =
-                    RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
-                    region_snapshot,
+                    snap_access.clone(),
                     start_ts,
                     TsSet::default(),
                     TsSet::default(),
@@ -1614,19 +1824,12 @@ impl StatusServer {
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
                     .check_locks_in_range(&outer_start, &outer_end, false, false)
-                    .map_err(tikv::coprocessor::Error::from);
-                let lock_check_result = match &lock_check_res {
-                    Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
-                    Err(tikv::coprocessor::Error::Locked(_)) => SNAPSHOT_LOCK_CHECK_LOCKED,
-                    Err(_) => SNAPSHOT_LOCK_CHECK_ERROR,
-                };
-                observe_snapshot_lock_check(lock_check_result, lock_check_start);
-                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
-                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
-                    delegate_resp.set_locked(lock_info);
-                    let body = delegate_resp.write_to_bytes().unwrap();
-                    return Ok(make_ok_response(body));
+                    .map_err(CopError::from);
+                let elapsed = memory_elapsed + lock_check_start.saturating_elapsed();
+                if let Err(err) = lock_check_res {
+                    return Ok(lock_error(err, elapsed));
                 }
+                observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_OK, elapsed);
                 if for_new_snapshot_cache {
                     if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
@@ -3792,22 +3995,55 @@ impl StatusServer {
         ))))
     }
 
+    /// Flips the restart-only engine switch `name` with `set`, which returns
+    /// the previous value. A real change leaves the live config stale, so
+    /// reload must stop reporting success until restart.
+    async fn switch_restart_only_setting(
+        cfg_controller: ConfigController,
+        name: &str,
+        switch: bool,
+        set: impl FnOnce() -> bool + Send + 'static,
+    ) -> Response<Body> {
+        let flipped = tokio::task::spawn_blocking(move || {
+            let updates = cfg_controller.lock_updates();
+            let previous = set();
+            if previous != switch {
+                updates.mark_runtime_state_uncertain();
+            }
+            previous
+        })
+        .await;
+        let Ok(previous) = flipped else {
+            return make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "switch task did not complete",
+            );
+        };
+        info!("{} switch: {} -> {}", name, previous, switch);
+        make_response(
+            StatusCode::OK,
+            format!("{}: {} -> {}", name, previous, switch),
+        )
+    }
+
     /// Enable/disable to build columnar tables
     ///
     /// POST /build_columnar?switch=true|false
     async fn handle_build_columnar(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        engine: kvengine::Engine,
+        cfg_controller: ConfigController,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let previous = engine.opts.set_build_columnar(switch);
-            info!("build columnar switch: {} -> {}", previous, switch);
-            Ok(make_response(
-                StatusCode::OK,
-                format!("build columnar: {} -> {}", previous, switch),
-            ))
+            Ok(Self::switch_restart_only_setting(
+                cfg_controller,
+                "build columnar",
+                switch,
+                move || engine.opts.set_build_columnar(switch),
+            )
+            .await)
         } else {
             Ok(make_response(
                 StatusCode::BAD_REQUEST,
@@ -3901,17 +4137,19 @@ impl StatusServer {
     /// POST /build_fts_index?switch=true|false
     async fn handle_build_fts_index(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        engine: kvengine::Engine,
+        cfg_controller: ConfigController,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let previous = engine.opts.set_build_fts_index(switch);
-            info!("build fts index switch: {} -> {}", previous, switch);
-            Ok(make_response(
-                StatusCode::OK,
-                format!("build fts index: {} -> {}", previous, switch),
-            ))
+            Ok(Self::switch_restart_only_setting(
+                cfg_controller,
+                "build fts index",
+                switch,
+                move || engine.opts.set_build_fts_index(switch),
+            )
+            .await)
         } else {
             Ok(make_response(
                 StatusCode::BAD_REQUEST,
@@ -4387,15 +4625,25 @@ impl StatusServer {
 
     fn handle_get_metrics(
         req: Request<Body>,
-        mgr: &ConfigController,
+        ctx: &StatusContext,
     ) -> hyper::Result<Response<Body>> {
-        let should_simplify = mgr.get_current().server.simplify_metrics;
+        let should_simplify = ctx.cfg_controller.get_current().server.simplify_metrics;
         let gz_encoding = client_accept_gzip(&req);
+        // Scrapes must be serialized across the process so each dump reads
+        // the compaction gauges prepared for that scrape.
+        ctx.kvengine.gather_compaction_demand_metrics();
         let metrics = if gz_encoding {
             // gzip can reduce the body size to less than 1/10.
-            let mut encoder = GzEncoder::new(vec![], Compression::default());
-            dump_to(&mut encoder, should_simplify);
-            encoder.finish().unwrap()
+            match dump_gzip(should_simplify) {
+                Ok(metrics) => metrics,
+                Err(e) => {
+                    warn!("gzip metrics export failed"; "err" => ?e);
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Metrics export failed",
+                    ));
+                }
+            }
         } else {
             dump(should_simplify).into_bytes()
         };
@@ -4456,6 +4704,7 @@ impl StatusServer {
         let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
+            reload_context: self.reload_context.clone(),
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
@@ -4479,6 +4728,7 @@ impl StatusServer {
             router: self.router.clone(),
         };
         // Start to serve.
+        let builder = builder.http1_only(true);
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let peer_identity = conn.peer_identity();
             let ctx = ctx.clone();
@@ -4514,7 +4764,7 @@ impl StatusServer {
                         let start = Instant::now();
                         let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
-                                Self::handle_get_metrics(req, &ctx.cfg_controller)
+                                Self::handle_get_metrics(req, &ctx)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
                             (Method::GET, "/ready") => {
@@ -4552,6 +4802,9 @@ impl StatusServer {
                             (Method::POST, "/config") => {
                                 Self::update_config(ctx.cfg_controller.clone(), req).await
                             }
+                            (Method::PUT, "/config/reload") => {
+                                Self::reload_config(ctx.clone(), req).await
+                            }
                             (Method::GET, "/debug/pprof/profile") => {
                                 Self::dump_cpu_prof_to_resp(req).await
                             }
@@ -4573,7 +4826,7 @@ impl StatusServer {
                                 Self::handle_sync_region(req, ctx).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
-                                Self::change_log_level(req).await
+                                Self::change_log_level(ctx.cfg_controller.clone(), req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 if path.starts_with("/kvengine/online-snapshot/file-refs/") {
@@ -4649,13 +4902,13 @@ impl StatusServer {
                                 Self::handle_clear_columnar(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_columnar") => {
-                                Self::handle_build_columnar(req, &ctx.kvengine).await
+                                Self::handle_build_columnar(req, ctx.kvengine.clone(), ctx.cfg_controller.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/clear_fts_index") => {
                                 Self::handle_clear_fts_index(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_fts_index") => {
-                                Self::handle_build_fts_index(req, &ctx.kvengine).await
+                                Self::handle_build_fts_index(req, ctx.kvengine.clone(), ctx.cfg_controller.clone()).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_read(req, ctx).await
@@ -4771,6 +5024,7 @@ impl StatusServer {
 struct StatusContextInner {
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
+    reload_context: Arc<config_reload::ReloadContext>,
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
@@ -5371,6 +5625,7 @@ mod tests {
         service::{make_service_fn, service_fn},
     };
     use protobuf::Message;
+    use tikv::config::{ConfigController, TikvConfig};
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
@@ -5382,6 +5637,19 @@ mod tests {
         online_snapshot_dump_concurrency, online_snapshot_memory_permits,
     };
     use crate::StatusServer;
+
+    #[test]
+    fn test_decode_json_rejects_nested_raw_values_and_preserves_scalars() {
+        // Exercise serde_json's nested RawValue guard with two small objects.
+        let nested = br#"{"limit":{"$serde_json::private::RawValue":"{\"$serde_json::private::RawValue\":\"42\"}"}}"#;
+        let err = super::decode_json(nested).unwrap_err();
+        assert!(err.is::<serde_json::Error>());
+
+        let changes = super::decode_json(br#"{"limit":42,"enabled":true,"name":"hot"}"#).unwrap();
+        assert_eq!(changes["limit"], "42");
+        assert_eq!(changes["enabled"], "true");
+        assert_eq!(changes["name"], "hot");
+    }
 
     #[tokio::test]
     async fn test_change_set_requests_reject_malformed_protobuf() {
@@ -5855,20 +6123,137 @@ mod tests {
         assert!(encoded_row_key >= encoded_wrong_end);
     }
 
-    #[test]
-    fn test_dump_cpu_profile_rejects_overflowing_seconds() {
-        for seconds in [u64::MAX, u64::MAX - 1] {
-            let req = Request::builder()
-                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
-                .body(Body::empty())
-                .unwrap();
-            let resp =
-                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+    async fn get_config_json(controller: &ConfigController, uri: &str) -> serde_json::Value {
+        let req = Request::get(uri).body(Body::empty()).unwrap();
+        let resp = StatusServer::get_config(req, controller).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
 
-            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
-            let body =
-                futures::executor::block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
-            assert_eq!(body.as_ref(), b"seconds is too large");
+    #[tokio::test]
+    async fn test_get_config_fingerprints_credentials_in_both_views() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_bucket = "test-bucket".to_owned();
+        config.dfs.s3_key_id = "test-s3-id".to_owned();
+        config.dfs.s3_secret_key = "test-s3-secret".to_owned();
+        config.dfs.azure.connection_string = "test-connection".to_owned();
+        config.dfs.azure.account_key = "test-azure-key".to_owned();
+        config.security.master_key.cipher_text = "test-wrapped-key".to_owned();
+        let controller = ConfigController::new(config.clone());
+        let empty = ConfigController::new(TikvConfig::default());
+
+        for uri in ["/config", "/config?full=true"] {
+            let json = get_config_json(&controller, uri).await;
+            let unset = get_config_json(&empty, uri).await;
+            let serialized = json.to_string();
+            for (path, value) in [
+                ("/dfs/s3-key-id", &config.dfs.s3_key_id),
+                ("/dfs/s3-secret-key", &config.dfs.s3_secret_key),
+                (
+                    "/dfs/azure/connection-string",
+                    &config.dfs.azure.connection_string,
+                ),
+                ("/dfs/azure/account-key", &config.dfs.azure.account_key),
+                (
+                    "/security/master-key/cipher-text",
+                    &config.security.master_key.cipher_text,
+                ),
+            ] {
+                let digest = hex::encode(openssl::sha::sha256(value.as_bytes()));
+                assert_eq!(
+                    json.pointer(path).unwrap(),
+                    &format!("[REDACTED:sha256:{digest}]")
+                );
+                assert_eq!(unset.pointer(path).unwrap(), "");
+                assert!(!serialized.contains(value));
+            }
+            assert_eq!(json["dfs"]["s3-bucket"], "test-bucket");
+            assert_eq!(json.get("metric").is_some(), uri.ends_with("full=true"));
+        }
+        assert_eq!(controller.get_current(), config);
+    }
+
+    #[tokio::test]
+    async fn test_get_config_fingerprints_distinguish_rotated_credentials_across_nodes() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "test-s3-id".to_owned();
+        config.dfs.s3_secret_key = "original-secret".to_owned();
+        let first = ConfigController::new(config.clone());
+        config.dfs.s3_secret_key = "rotated-secret".to_owned();
+        let second = ConfigController::new(config);
+
+        let a = get_config_json(&first, "/config").await;
+        let b = get_config_json(&second, "/config?full=true").await;
+        assert_eq!(
+            a["dfs"]["s3-key-id"],
+            "[REDACTED:sha256:1d016dc17cab4f6409e26c45b9bde210a2f8a94643ebe1a79d451610fa2cafe3]"
+        );
+        assert_eq!(a["dfs"]["s3-key-id"], b["dfs"]["s3-key-id"]);
+        assert_ne!(a["dfs"]["s3-secret-key"], b["dfs"]["s3-secret-key"]);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_profile_validates_frequency_on_server_and_worker() {
+        use tikv::server::status_server::{
+            StatusServer as WorkerStatusServer, parse_cpu_profile_query,
+        };
+
+        assert_eq!(parse_cpu_profile_query("").unwrap().1, 99);
+        for frequency in [1, 1000] {
+            let query = format!("frequency={frequency}");
+            assert_eq!(parse_cpu_profile_query(&query).unwrap().1, frequency);
+        }
+        for frequency in ["0", "-1", "1001", "invalid"] {
+            let req = || {
+                Request::get(format!("/debug/pprof/profile?frequency={frequency}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let server = StatusServer::dump_cpu_prof_to_resp(req()).await.unwrap();
+            let worker = WorkerStatusServer::<u8, u8>::dump_cpu_prof_to_resp(req())
+                .await
+                .unwrap();
+            assert_eq!(server.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(worker.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn test_cpu_profile_duration_defaults_and_limits() {
+        use std::time::Instant;
+
+        use tikv::server::status_server::parse_cpu_profile_query;
+
+        for (query, seconds) in [("", 10), ("seconds=0", 0), ("seconds=300", 300)] {
+            let duration = Duration::from_secs(seconds);
+            let earliest = Instant::now() + duration;
+            let (deadline, _) = parse_cpu_profile_query(query).unwrap();
+            assert!((earliest..=Instant::now() + duration).contains(&deadline));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dump_cpu_profile_rejects_excessive_seconds_on_server_and_worker() {
+        use futures::FutureExt;
+        use tikv::server::status_server::StatusServer as WorkerStatusServer;
+
+        for seconds in [301, 5_000_000_000, u64::MAX - 1, u64::MAX] {
+            let req = || {
+                Request::get(format!("/debug/pprof/profile?seconds={seconds}"))
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let server = StatusServer::dump_cpu_prof_to_resp(req()).now_or_never();
+            let worker = WorkerStatusServer::<u8, u8>::dump_cpu_prof_to_resp(req()).now_or_never();
+            for result in [server, worker] {
+                let resp = result
+                    .expect("invalid duration must fail immediately")
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                assert_eq!(body.as_ref(), b"seconds is too large");
+            }
         }
     }
 

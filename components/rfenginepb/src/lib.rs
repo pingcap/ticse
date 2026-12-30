@@ -9,11 +9,23 @@ pub mod changeset;
 pub mod raft_log_backup;
 pub use changeset::*;
 pub use raft_log_backup::{
-    FileDependency, InitialSnapshot, InitialSnapshot_oneof_data, RaftEntryRecord,
-    RaftLogBackupMeta, RaftLogBackupRegionState, RaftLogBackupResponse, RaftLogSegmentBlock,
+    FileDependency, InitialSnapshot, InitialSnapshotRef, RaftEntryRecord, RaftLogBackupMeta,
+    RaftLogBackupRegionState, RaftLogBackupResponse, RaftLogBackupStateUpdate, RaftLogSegmentBlock,
     RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType, RaftLogSegmentMeta, RaftLogSegmentRef,
-    RegionMeta, RegionMetaResult, RegionMetaResult_oneof_result, SnapshotPosition,
+    RegionMeta, RegionMetaResult, RegionMetaResult_oneof_result,
 };
+
+impl RaftLogBackupMeta {
+    /// Manifest format, independent of the segment and log block formats.
+    pub const VERSION: u32 = 1;
+}
+
+impl RaftLogBackupRegionState {
+    /// Inclusive archive boundary before the certified no-op suffix.
+    pub fn replay_index(&self) -> u64 {
+        self.nop_after_index
+    }
+}
 
 // The generated `Debug` implementation is too verbose (especially the
 // `keyspace_meta` field), so we provide the `Display`.
