@@ -72,8 +72,12 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
+<<<<<<< HEAD
         table,
         txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
+=======
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT, TxnFileScanBudget},
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -2057,7 +2061,9 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(
+    /// Find the first conflicting lock, scanning the smaller side.
+    #[maybe_async::both]
+    pub async fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
     ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
@@ -2068,6 +2074,7 @@ impl SnapAccessCore {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
+<<<<<<< HEAD
             let mut txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
             txn_file_iter.rewind();
             while txn_file_iter.valid() {
@@ -2092,13 +2099,43 @@ impl SnapAccessCore {
                 txn_file_iter.next();
             }
             return None;
+=======
+            let bounds = DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false);
+            return Ok(txn_file
+                .find_map_key(bounds, |txn_file_key| {
+                    let mut val = vec![];
+                    let version = self.get_mem_table_snap_version().into_inner();
+                    let lock_val = self.get_value(
+                        LOCK_CF,
+                        txn_file_key,
+                        version,
+                        &mut AccessPath::default(),
+                        &mut val,
+                        &other_lock_txn_files,
+                    )?;
+                    if lock_val.is_valid() && !lock_val.is_deleted() {
+                        let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
+                        // Return outer key.
+                        let mut key = self.data.keyspace_prefix().to_vec();
+                        key.extend_from_slice(txn_file_key.deref());
+                        return Ok(Some((key, conflict_lock)));
+                    }
+                    Ok(None)
+                })
+                .await
+                .expect("failed to read txn file keys for lock conflict check"));
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         }
         let mut lock_iter =
             self.new_table_iterator(LOCK_CF, false, true, Some(txn_file.start_ts()));
         self.seek_txn_file(&mut lock_iter, txn_file);
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+<<<<<<< HEAD
         let mut outer_val_buf = vec![];
+=======
+        let mut budget = TxnFileScanBudget::default();
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         while lock_iter.valid() {
             if lock_iter.key() >= upper_bound {
                 return None;
@@ -2116,7 +2153,12 @@ impl SnapAccessCore {
                 key.extend_from_slice(lock_iter.key().as_ref());
                 return Some((key, conflict_lock));
             }
+<<<<<<< HEAD
             lock_iter.next();
+=======
+            lock_iter.next().expect("read table iterator");
+            budget.on_entry().await;
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         }
         None
     }
@@ -2137,7 +2179,11 @@ impl SnapAccessCore {
         self.seek_txn_file(&mut write_iter, txn_file).await;
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+<<<<<<< HEAD
         let mut outer_val_buf = vec![];
+=======
+        let mut budget = TxnFileScanBudget::default();
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
@@ -2162,7 +2208,14 @@ impl SnapAccessCore {
                     return Some((key, um));
                 }
             }
+<<<<<<< HEAD
             next!(write_iter).await;
+=======
+            Self::next_txn_file(write_iter.as_mut())
+                .await
+                .expect("read table iterator");
+            budget.on_entry().await;
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         }
         self.get_txn_file_extra_cf_conflict_write(txn_file).await
     }
@@ -2190,8 +2243,15 @@ impl SnapAccessCore {
             .max(txn_file.lower_bound())
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
+<<<<<<< HEAD
         iter.seek(lower_bound).await;
+=======
+        iter.seek(lower_bound).expect("read table iterator");
+        let mut budget = TxnFileScanBudget::default();
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
         while iter.valid() {
+            // Include tombstones and side data skipped by the early continues.
+            budget.on_entry().await;
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
