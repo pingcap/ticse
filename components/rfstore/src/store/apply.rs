@@ -1207,6 +1207,13 @@ impl Applier {
         let mut encryption_pause = None;
         match log_type {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
+                crate::store::peer_worker::io_trace::row(
+                    self.region_id(),
+                    ctx.exec_log_term,
+                    log_index,
+                    "Prewrite",
+                    k,
+                );
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
@@ -1215,6 +1222,13 @@ impl Applier {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
             CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
+                crate::store::peer_worker::io_trace::row(
+                    self.region_id(),
+                    ctx.exec_log_term,
+                    log_index,
+                    "Commit",
+                    k,
+                );
                 if encryption_pause.is_none() {
                     encryption_pause = self.commit_lock(engine, wb, k, commit_ts, log_index).err();
                 }
@@ -1534,6 +1548,14 @@ impl Applier {
                     deferred_at: now,
                 });
             } else {
+                crate::store::peer_worker::io_trace::progress(
+                    "callback",
+                    self.region_id(),
+                    ctx.exec_log_term,
+                    ctx.exec_log_index,
+                    ctx.exec_log_index,
+                    self.id(),
+                );
                 cmd_cb.invoke_with_response(response);
             }
         }
@@ -2057,6 +2079,14 @@ impl Applier {
                     results.push_back(res);
                 }
             }
+            crate::store::peer_worker::io_trace::progress(
+                "apply",
+                self.region_id(),
+                entry.term,
+                entry.index,
+                entry.index,
+                self.id(),
+            );
             applied_count = pos + 1;
         }
 

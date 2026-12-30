@@ -40,6 +40,7 @@ use tikv_util::{
 };
 
 mod fair_metrics;
+pub(in crate::store) mod io_trace;
 mod persist;
 #[cfg(test)]
 mod persistence_fairness_properties;
@@ -1824,6 +1825,10 @@ impl IoWorker {
     fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>, selected: usize, kind: PersistKind) {
         IO_CHANNEL_PENDING_TASKS.set(self.receiver.len() as i64);
         self.batch_seq = self.batch_seq.wrapping_add(1);
+        let tracing = io_trace::enabled();
+        if tracing {
+            io_trace::batch(self.batch_seq, &tasks, matches!(kind, PersistKind::Barrier));
+        }
         let sample_at = self
             .batch_seq
             .is_multiple_of(IO_STAGE_SAMPLE_INTERVAL)
@@ -1850,6 +1855,7 @@ impl IoWorker {
                 .observe_batch(kind, selected, self.wb.estimated_size());
         }
         let timer = StdInstant::now();
+        let mut actual = 0;
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
@@ -1868,6 +1874,7 @@ impl IoWorker {
                 fail_point!("rfstore_before_mvcc_persist");
             }
             let write_size = self.engine.persist(wb).unwrap();
+            actual = write_size;
             #[cfg(feature = "failpoints")]
             if contains_mvcc {
                 fail_point!("rfstore_after_mvcc_persist_before_notify");
@@ -1890,6 +1897,13 @@ impl IoWorker {
             }
             STORE_WRITE_RAFTDB_DURATION_HISTOGRAM.observe(duration_to_sec(write_raft_db_dur));
             STORE_WRITE_TRIGGER_SIZE_HISTOGRAM.observe(write_size as f64);
+        }
+        if tracing {
+            io_trace::end(
+                self.batch_seq,
+                actual,
+                after_write.saturating_duration_since(timer),
+            );
         }
         if !self.sampled_readies.is_empty() {
             let persisted = after_write.saturating_duration_since(timer).as_secs_f64();
@@ -1914,6 +1928,7 @@ impl IoWorker {
                         "from_peer_id" => msg.get_from_peer().get_id(),
                         "to_peer_id" => msg.get_to_peer().get_id(),
                     );
+                    io_trace::message("send", msg.get_region_id(), msg.get_message());
                     if let Err(err) = self.trans.send(msg) {
                         error!("failed to send persist raft message {:?}", err);
                     }
