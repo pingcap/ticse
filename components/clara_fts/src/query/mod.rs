@@ -1016,6 +1016,10 @@ mod tests {
             ("other", "database recovery"),
             ("databases recovery", "other"),
             ("rec", "other"),
+            ("ste", "other"),
+            ("step", "other"),
+            ("steps", "other"),
+            ("store", "other"),
         ];
         for (a, b) in documents {
             writer.add_document_fields([(title, a), (body, b)])?;
@@ -1101,6 +1105,22 @@ mod tests {
                 "reocver",
                 json!({"distance":2,"last_as_prefix":true}),
                 vec![0, 1, 2, 3],
+                0,
+                Some(1.0),
+            ),
+            (
+                "store",
+                json!({"distance":1,"last_as_prefix":true}),
+                vec![8],
+                0,
+                Some(1.0),
+            ),
+            ("store", json!({"distance":2}), vec![5, 8], 0, Some(1.0)),
+            // Deleting "or" gives "ste". Appending "p" or "ps" must preserve that prefix match.
+            (
+                "store",
+                json!({"distance":2,"last_as_prefix":true}),
+                vec![5, 6, 7, 8],
                 0,
                 Some(1.0),
             ),
