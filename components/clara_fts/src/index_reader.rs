@@ -791,6 +791,27 @@ mod tests {
     });
 
     #[test]
+    fn test_japanese_tokenizer_for_index_and_query() -> Result<()> {
+        let mut writer = crate::TantivyIndexWriter::new_in_memory("JAPANESE_V1")?;
+        for text in ["東京都の天気予報", "東京です", "京都の観光ガイド"] {
+            writer.add_document(text)?;
+        }
+        let reader = IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        let mut results = Vec::new();
+        for (text, ids) in [("東京", &[0, 1][..]), ("天気予報", &[0]), ("京都", &[2])] {
+            let query = make_unscored_query(&PlainFtsQueryInfo {
+                query: text.to_owned(),
+                tokenizer: "JAPANESE_V1".to_owned(),
+                ..Default::default()
+            });
+            reader.search(&query, &mut results)?;
+            assert_doc_ids_eq(&results, ids);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[rustfmt::skip]
     fn test_tokenizer() -> Result<()> {
         let mut w = crate::TantivyIndexWriter::new_in_memory("MULTILINGUAL_V1")?;
