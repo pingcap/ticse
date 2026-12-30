@@ -25,7 +25,10 @@ use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use health_controller::types::InspectFactor;
-use kvengine::limiter::StoreLimiter;
+use kvengine::{
+    dfs::{Dfs, InMemFs},
+    limiter::StoreLimiter,
+};
 use kvproto::{
     kvrpcpb::ApiVersion,
     metapb::{self},
@@ -72,6 +75,14 @@ pub(crate) fn new_test_engines_with_options(
     region: &metapb::Region,
     customize: impl FnOnce(&mut kvengine::Options),
 ) -> (Engines, TempDir) {
+    new_test_engines_with_dfs(region, Arc::new(InMemFs::new()), customize)
+}
+
+pub(crate) fn new_test_engines_with_dfs(
+    region: &metapb::Region,
+    dfs: Arc<dyn Dfs>,
+    customize: impl FnOnce(&mut kvengine::Options),
+) -> (Engines, TempDir) {
     let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
@@ -94,7 +105,6 @@ pub(crate) fn new_test_engines_with_options(
         sender: sender.clone(),
     });
 
-    let dfs = Arc::new(kvengine::dfs::InMemFs::new());
     let recoverer = crate::store::RecoverHandler::new(rf_engine.clone());
     let mut meta_iter = recoverer.clone();
     let pd_client = Arc::new(TestPdClient::new(1, false));

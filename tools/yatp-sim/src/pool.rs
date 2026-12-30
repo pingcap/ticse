@@ -76,9 +76,6 @@ impl SimulatorReadPool {
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(
                 config.keyspace_fairness.slice_precharge_us,
             )),
-            // The simulated workload never reaches a wall-time checkpoint, so
-            // this slice is inert here until the workload calls
-            // `tikv_util::cooperative_checkpoint`.
             fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics: Some(keyspace_metrics),
             running_tasks,
