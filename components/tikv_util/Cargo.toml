@@ -27,6 +27,7 @@ dashmap = { workspace = true }
 derive_more = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
+flate2 = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }

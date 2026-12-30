@@ -254,22 +254,6 @@
           "sha256": "bf083c91f2c5cbe8b58d6578635d3046588e5b21e684a733700794d5b8259038"
         }
       ]
-    },
-    {
-      "name": "Tokio",
-      "version": "1.51.6",
-      "license": "MIT",
-      "url": "https://github.com/tokio-rs/tokio",
-      "sources": [
-        "third_party/tokio"
-      ],
-      "adaptation_notice": "Portions modified by PingCAP, Inc.",
-      "license_files": [
-        {
-          "path": "third_party/licenses/tokio-MIT.txt",
-          "sha256": "253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552"
-        }
-      ]
     }
   ]
 }

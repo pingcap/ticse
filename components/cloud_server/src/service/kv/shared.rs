@@ -140,9 +140,7 @@ fn worker_threads(count: usize) -> Builder {
         .worker_threads(count)
         .thread_name("shared-worker")
         .thread_stack_size(STACK_SIZE)
-        .event_interval(EVENT_INTERVAL)
-        // Needs `keep_watching`.
-        .wake_for_queued_work_only();
+        .event_interval(EVENT_INTERVAL);
     threads
 }
 

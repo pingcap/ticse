@@ -158,7 +158,8 @@ impl SecurityManager {
             .with_cert_resolver(cert_resolver);
 
         let mut tls_config = tls_config;
-        tls_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+        // Match the HTTP/1-only status and worker listeners on both transports.
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = TlsAcceptor::new(incoming, tls_config);
 
         Ok(acceptor)
@@ -1154,15 +1155,18 @@ pub(crate) mod tests {
                 let Either::Right(acceptor) = mgr.acceptor(incoming).unwrap() else {
                     panic!("TLS acceptor expected");
                 };
-                let config = rustls::ClientConfig::builder_with_provider(rustls_crypto_provider())
-                    .with_protocol_versions(&[version])
-                    .unwrap()
-                    .with_root_certificates(load_root_store(&cfg.ca_path).unwrap())
-                    .with_client_auth_cert(
-                        vec![cert.0.der().clone()],
-                        PrivateKeyDer::try_from(cert.1.serialize_der()).unwrap(),
-                    )
-                    .unwrap();
+                let mut config =
+                    rustls::ClientConfig::builder_with_provider(rustls_crypto_provider())
+                        .with_protocol_versions(&[version])
+                        .unwrap()
+                        .with_root_certificates(load_root_store(&cfg.ca_path).unwrap())
+                        .with_client_auth_cert(
+                            vec![cert.0.der().clone()],
+                            PrivateKeyDer::try_from(cert.1.serialize_der()).unwrap(),
+                        )
+                        .unwrap();
+                assert_eq!(acceptor.config.alpn_protocols, [b"http/1.1"]);
+                config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                 let (server_io, client_io) = tokio::io::duplex(4096);
                 let mut server = TlsStream::new(server_io, acceptor.config);
                 let identity = capture_before.then(|| server.peer_identity());
@@ -1190,6 +1194,7 @@ pub(crate) mod tests {
                                 .connect("localhost".try_into().unwrap(), client_io)
                                 .await
                                 .unwrap();
+                            assert_eq!(client.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
                             if write_first {
                                 client.read_exact(&mut [0]).await.unwrap();
                             } else {

@@ -15,7 +15,6 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use cloud_server::StatusServer as CloudStatusServer;
 use dashmap::DashMap;
-use flate2::{Compression, write::GzEncoder};
 use http::{
     HeaderValue, Method, Request, Response, StatusCode,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
@@ -76,7 +75,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
     memory::{MemoryLimiter, MemoryLimiterGuard},
-    metrics::{dump, dump_to},
+    metrics::{dump, dump_gzip},
     time::Instant,
     warn,
 };
@@ -225,6 +224,7 @@ where
     I::Conn: HttpServerConnection + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let shutdown = ctx.http_shutdown.clone();
+    let builder = builder.http1_only(true);
     let server = builder.serve(make_service_fn(move |conn: &C| {
         let peer_identity = conn.peer_identity();
         let ctx = ctx.clone();
@@ -1716,9 +1716,13 @@ async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>>
     let gz_encoding = client_accept_gzip(&req);
     let metrics = if gz_encoding {
         // gzip can reduce the body size to less than 1/10.
-        let mut encoder = GzEncoder::new(vec![], Compression::default());
-        dump_to(&mut encoder, true);
-        encoder.finish().unwrap()
+        match dump_gzip(true) {
+            Ok(metrics) => metrics,
+            Err(e) => {
+                warn!("gzip metrics export failed"; "err" => ?e);
+                return http_response!(StatusCode::INTERNAL_SERVER_ERROR, "Metrics export failed");
+            }
+        }
     } else {
         dump(true).into_bytes()
     };

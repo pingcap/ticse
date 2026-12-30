@@ -302,6 +302,14 @@ fn ia_history_blob_fixture(
 
 // Key 1 has a cold blob at version 10 and an inline value at 20.
 fn ia_history_fixture(ia_sst: bool) -> crate::test_engine::TestEngine {
+    ia_point_read_fixture(ia_sst, true).0
+}
+
+// Key 1 has a cold blob at version 10 and optionally an inline value at 20.
+fn ia_point_read_fixture(
+    ia_sst: bool,
+    inline_latest: bool,
+) -> (crate::test_engine::TestEngine, IaManager) {
     use crate::{
         EXTRA_CF, FileMeta, LOCK_CF, ShardCf, ShardCfBuilder, ShardDataBuilder, WRITE_CF,
         dfs::FileType,
@@ -345,13 +353,15 @@ fn ia_history_fixture(ia_sst: bool) -> crate::test_engine::TestEngine {
     let blob_table = BlobTable::new(Arc::new(ia_blob)).unwrap();
 
     let mut builder = Builder::new(101, 256, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
-    builder
-        .add(
-            key.as_ref(),
-            &Value::new_with_meta_version(0, 20, 0, b"current"),
-            None,
-        )
-        .unwrap();
+    if inline_latest {
+        builder
+            .add(
+                key.as_ref(),
+                &Value::new_with_meta_version(0, 20, 0, b"current"),
+                None,
+            )
+            .unwrap();
+    }
     let mut old = Value::new_with_meta_version(0, 10, 0, b"");
     old.set_blob_ref();
     builder.add(key.as_ref(), &old, Some(reference)).unwrap();
@@ -377,7 +387,120 @@ fn ia_history_fixture(ia_sst: bool) -> crate::test_engine::TestEngine {
     data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
     data.set_blob_tbls(std::collections::HashMap::from([(102, blob_table)]).into());
     shard.set_data(data.build());
-    engine
+    (engine, manager)
+}
+
+#[test]
+fn test_prefix_probe_returns_not_ready_until_cold_sst_is_filled() {
+    let (engine, _) = ia_point_read_fixture(true, true);
+    let snap = engine.get_shard(1).unwrap().new_snap_access();
+    let key = engine.key_builder().i_to_outer_key(1);
+    assert!(matches!(
+        snap.has_data_in_prefix(&key),
+        Err(crate::table::Error::NotReady(_))
+    ));
+    assert!(block_on(snap.has_data_in_prefix_async(&key)).unwrap());
+    assert!(snap.has_data_in_prefix(&key).unwrap());
+    assert!(
+        !block_on(snap.has_data_in_prefix_async(&engine.key_builder().i_to_outer_key(2))).unwrap()
+    );
+}
+
+#[test]
+fn test_point_reads_fill_cold_sst_and_history() {
+    use crate::{WRITE_CF, table::Error::NotReady};
+
+    let (engine, _) = ia_point_read_fixture(true, true);
+    let snap = engine.get_shard(1).unwrap().new_snap_access();
+    let key = engine.key_builder().i_to_outer_key(1);
+    assert!(matches!(snap.get(WRITE_CF, &key, 10), Err(NotReady(_))));
+    assert!(matches!(
+        snap.get_newer(WRITE_CF, &key, 10),
+        Err(NotReady(_))
+    ));
+    assert!(matches!(
+        snap.has_newer(WRITE_CF, &key, 10),
+        Err(NotReady(_))
+    ));
+    assert!(block_on(snap.has_newer_async(WRITE_CF, &key, 10)).unwrap());
+    assert!(!block_on(snap.has_newer_async(WRITE_CF, &key, 20)).unwrap());
+
+    let latest = block_on(snap.get_async(WRITE_CF, &key, 0)).unwrap();
+    assert_eq!(
+        (latest.version, latest.get_value()),
+        (20, b"current".as_slice())
+    );
+    let history = block_on(snap.get_async(WRITE_CF, &key, 10)).unwrap();
+    assert_eq!(
+        (history.version, history.get_value()),
+        (10, b"history".as_slice())
+    );
+    assert!(
+        !block_on(snap.get_async(WRITE_CF, &key, 9))
+            .unwrap()
+            .is_valid()
+    );
+}
+
+#[test]
+fn test_point_reads_propagate_blob_fill_errors_but_has_newer_skips_blobs() {
+    use crate::{WRITE_CF, table::Error};
+
+    let (engine, _) = ia_point_read_fixture(true, false);
+    block_on(engine.fs.permanently_remove(
+        102,
+        crate::dfs::Options::default().with_type(crate::dfs::FileType::Blob),
+    ))
+    .unwrap();
+    let snap = engine.get_shard(1).unwrap().new_snap_access();
+    let key = engine.key_builder().i_to_outer_key(1);
+    assert!(block_on(snap.has_newer_async(WRITE_CF, &key, 9)).unwrap());
+    assert!(matches!(
+        block_on(snap.get_async(WRITE_CF, &key, 10)),
+        Err(Error::Io(_))
+    ));
+    assert!(matches!(
+        block_on(snap.get_newer_async(WRITE_CF, &key, 9)),
+        Err(Error::Io(_))
+    ));
+}
+
+#[rstest::rstest]
+#[case::get(false)]
+#[case::get_newer(true)]
+fn test_point_read_rechecks_memtable_after_blob_fill(#[case] newer: bool) {
+    use crate::{WRITE_CF, table::Error::NotReady};
+
+    let (engine, manager) = ia_point_read_fixture(false, false);
+    let shard = engine.get_shard(1).unwrap();
+    let snap = shard.new_snap_access();
+    let key = engine.key_builder().i_to_outer_key(1);
+    assert!(snap.has_newer(WRITE_CF, &key, 9).unwrap());
+    assert!(matches!(snap.get(WRITE_CF, &key, 0), Err(NotReady(_))));
+    assert!(matches!(
+        snap.get_newer(WRITE_CF, &key, 9),
+        Err(NotReady(_))
+    ));
+
+    block_on(async {
+        // The SST is local. Hold the only download permit so the lookup
+        // suspends after selecting the blob reference.
+        let permit = manager.acquire_concurrency_permit(None).await;
+        let mut read = std::pin::pin!(async {
+            if newer {
+                snap.get_newer_async(WRITE_CF, &key, 9).await
+            } else {
+                snap.get_async(WRITE_CF, &key, 0).await
+            }
+        });
+        assert!(futures::poll!(read.as_mut()).is_pending());
+
+        // Publish a newer version while the point read is waiting for the blob.
+        super::put_write_cf_memtable_record(&shard.get_writable_mem_table(), &key, 12, 15);
+        drop(permit);
+        let item = read.await.unwrap();
+        assert_eq!((item.version, item.get_value()), (15, b"value".as_slice()));
+    });
 }
 
 #[test]
@@ -931,6 +1054,19 @@ fn test_row_iterator_releases_completed_cold_block_fills(
         let outside = kb.i_to_outer_key(if reversed { 23 } else { 0 });
         iter.seek_async(&outside).await.unwrap();
         check_scan(&mut iter, 11, 12);
+
+        // A prefix probe must keep its cursor across the tombstones. The
+        // cold file rejects a new fill while the previous one is retained.
+        if !newer_versions {
+            assert!(
+                !snap
+                    .has_data_in_prefix_async(&kb.i_to_outer_key(1))
+                    .await
+                    .unwrap()
+            );
+            assert!(file.fills.swap(0, Relaxed) > 1);
+            assert_eq!(file.live_fills.load(Relaxed), 0);
+        }
 
         // Probe across cold blocks without resolving hidden rows. A short
         // budget must fall back to a seek exactly once, even across fills.

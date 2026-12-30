@@ -7,7 +7,7 @@ edition = "2018"
 publish = false
 
 [features]
-testexport = ["cloud_encryption/testexport", "kvengine/testexport", "tikv_alloc/testexport"]
+testexport = ["dep:security", "dep:tempfile", "cloud_encryption/testexport", "kvengine/testexport", "tikv_alloc/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
@@ -45,7 +45,6 @@ kvproto = { workspace = true }
 lazy_static = { workspace = true }
 legacy_sst = { workspace = true }
 log_wrappers = { workspace = true }
-maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }
@@ -64,6 +63,7 @@ resource_metering = { workspace = true }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 schema = { workspace = true }
+security = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_with = { workspace = true }
@@ -72,6 +72,7 @@ slog-global = { workspace = true }
 slog-term = { workspace = true }
 smallvec = { workspace = true }
 sst_importer = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_alloc = { workspace = true }

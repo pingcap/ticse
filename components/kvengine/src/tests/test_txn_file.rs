@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    future::Future,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -45,6 +46,72 @@ use crate::{
 
 fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> EncryptionState {
     enc_key.to_encryption_state()
+}
+
+#[test]
+fn test_txn_file_conflict_and_constraint_on_cold_write_blocks() {
+    use std::sync::Arc;
+
+    use futures::executor::block_on;
+
+    use crate::{
+        EXTRA_CF, ShardCf, ShardCfBuilder, ShardDataBuilder,
+        table::{
+            ChecksumType,
+            Error::NotReady,
+            NO_COMPRESSION, Value,
+            file::InMemFile,
+            sstable::{BlockCache, Builder, SsTable},
+        },
+    };
+
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
+    let incoming = build_txn_file(&engine, 10, 14, 15, None, |_| OP_INSERT, None);
+    let mut builder = Builder::new(8010, 1, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+    // The first write predates the transaction; only the next block conflicts.
+    for (i, ts) in [(10, 10), (12, 30)] {
+        let encoded = Value::encode_buf(0, &UserMeta::new(ts - 1, ts).to_array(), ts, b"v");
+        builder
+            .add(
+                kb.i_to_inner_key(i).as_ref(),
+                &Value::decode(&encoded),
+                None,
+            )
+            .unwrap();
+    }
+    let mut bytes = vec![];
+    builder.finish(0, &mut bytes).unwrap();
+    let sst = SsTable::new(
+        Arc::new(InMemFile::new_async_only(8010, bytes.into())),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    let shard = engine.get_shard(1).unwrap();
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    cf.add_table(sst, 1);
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(data.build());
+    let snap = shard.new_snap_access();
+
+    assert!(matches!(
+        snap.get_txn_file_conflict_write(&incoming),
+        Err(NotReady(_))
+    ));
+    let (key, meta) = block_on(snap.get_txn_file_conflict_write_async(&incoming))
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, kb.i_to_outer_key(12));
+    assert_eq!(meta.commit_ts, 30);
+
+    assert!(matches!(
+        snap.check_txn_file_constraint(&incoming, 15),
+        Err(NotReady(_))
+    ));
+    let existing = block_on(snap.check_txn_file_constraint_async(&incoming, 15)).unwrap();
+    assert_eq!(existing, Some(kb.i_to_outer_key(10)));
 }
 
 #[rstest]
@@ -155,6 +222,21 @@ fn test_txn_file_conflict_checks_ignore_incoming_flags(#[case] scan_incoming: bo
         .unwrap();
     assert_eq!(written_key, kb.i_to_outer_key(300));
     assert_eq!(meta.commit_ts, 3001);
+    if scan_incoming {
+        // The 50 misses before the shared lock must yield even when all
+        // lookups complete synchronously. Resume at the next unvisited key.
+        let mut scan = std::pin::pin!(snap.get_txn_file_conflict_lock_async(&conflict_txn_file));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let _guard = tikv_util::task_reschedule::PollRescheduleContextGuard::new(
+                std::time::Instant::now(),
+                Duration::ZERO,
+            );
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+        }
+        let (key, _) = futures::executor::block_on(scan).unwrap().unwrap();
+        assert_eq!(key, kb.i_to_outer_key(300));
+    }
     let (key, lock) = snap
         .get_txn_file_conflict_lock(&conflict_txn_file)
         .unwrap()
