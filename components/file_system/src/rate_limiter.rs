@@ -424,6 +424,11 @@ impl PriorityBasedIoRateLimiter {
             self.bytes_per_epoch[p - 1].store(remaining_budgets, Ordering::Relaxed);
         }
         let p = IoPriority::Low as usize;
+        let served_by_skipped_epochs = std::cmp::min(
+            (remaining_budgets as f32 * skipped_epochs) as usize,
+            locked.pending_bytes[p],
+        );
+        locked.pending_bytes[p] -= served_by_skipped_epochs;
         let to_serve_pending_bytes = std::cmp::min(locked.pending_bytes[p], remaining_budgets);
         locked.pending_bytes[p] -= to_serve_pending_bytes;
         self.bytes_through[p].store(to_serve_pending_bytes, Ordering::Relaxed);
@@ -673,6 +678,21 @@ mod tests {
             threads,
             stop: Some(stop),
         }
+    }
+
+    #[test]
+    fn test_low_priority_backlog_drains_while_idle() {
+        let limiter = PriorityBasedIoRateLimiter::new(true /* strict */);
+        limiter.set_bytes_per_sec(100_000); // 1000 bytes per 10 ms epoch.
+        let low = IoPriority::Low as usize;
+        let now = Instant::now_coarse();
+        let mut locked = limiter.protected.lock();
+        locked.pending_bytes[low] = 16_000;
+        locked.next_refill_time = now;
+        limiter.refill(&mut locked, now + Duration::from_millis(100));
+        // Ten skipped epochs and the new one serve 1000 bytes each. The range allows
+        // for `f32` rounding.
+        assert!((4_990..=5_010).contains(&locked.pending_bytes[low]));
     }
 
     #[test]
