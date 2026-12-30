@@ -1072,7 +1072,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 TiDB goroutine scheduler - Apache-2.0
 https://github.com/ngaut/tidb
-Revision: 856e5be868ccc3ab78d20502bfb36317565f7d20
+Revision: ed6760281e669ae23965988eadc90c2e67a9fbde
 Copyright 2026 PingCAP, Inc.
 Portions adapted by PingCAP, Inc.
 

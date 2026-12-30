@@ -56,7 +56,7 @@
     {
       "name": "TiDB goroutine scheduler",
       "revisions": [
-        "856e5be868ccc3ab78d20502bfb36317565f7d20"
+        "ed6760281e669ae23965988eadc90c2e67a9fbde"
       ],
       "license": "Apache-2.0",
       "url": "https://github.com/ngaut/tidb",

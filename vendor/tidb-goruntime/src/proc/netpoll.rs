@@ -64,6 +64,21 @@ pub(super) struct Netpoll {
     waiting: AtomicUsize,
     /// When the selector was last polled ([`super::nanotime`]).
     polled_at: std::sync::atomic::AtomicU64,
+    /// Polls of this selector that could not wait, and polls that could
+    /// (each one `epoll_wait`); sysmon prints them with the scheduling
+    /// latencies (`TIDB_GOROUTINE_SCHED_LATENCY`).
+    zero_polls: std::sync::atomic::AtomicU64,
+    waiting_polls: std::sync::atomic::AtomicU64,
+}
+
+/// Every worker's poll counts since the last call: (zero-time, waiting).
+pub(super) fn take_poll_counts() -> (u64, u64) {
+    super::workers().shared.iter().fold((0, 0), |(zero, waiting), worker| {
+        (
+            zero + worker.net.zero_polls.swap(0, Ordering::Relaxed),
+            waiting + worker.net.waiting_polls.swap(0, Ordering::Relaxed),
+        )
+    })
 }
 
 /// Worker `owner`'s selector.
@@ -106,6 +121,8 @@ impl Netpoll {
             next: AtomicUsize::new(2),
             waiting: AtomicUsize::new(0),
             polled_at: std::sync::atomic::AtomicU64::new(0),
+            zero_polls: std::sync::atomic::AtomicU64::new(0),
+            waiting_polls: std::sync::atomic::AtomicU64::new(0),
             driver: Mutex::new(Driver {
                 poll,
                 events: Events::with_capacity(256),
@@ -222,6 +239,11 @@ impl Netpoll {
             }
         }
         self.polled_at.store(super::nanotime(), Ordering::Relaxed);
+        if wait == Some(std::time::Duration::ZERO) {
+            self.zero_polls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.waiting_polls.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -231,12 +253,8 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(owner: usize, writable: bool) -> Self {
-        let write = Direction::new(owner);
-        if writable {
-            write.state.store(READY, Ordering::Release);
-        }
-        Self { read: Direction::new(owner), write }
+    fn new(owner: usize) -> Self {
+        Self { read: Direction::new(owner), write: Direction::new(owner) }
     }
 }
 
@@ -350,33 +368,17 @@ struct Registration {
 
 impl Registration {
     fn new(raw: RawFd) -> io::Result<Self> {
-        Self::with_interest(raw, mio::Interest::READABLE | mio::Interest::WRITABLE)
-    }
-
-    /// Without `WRITABLE` the descriptor counts as writable until a write
-    /// reports otherwise ([`Self::watch_writes`]).
-    fn with_interest(raw: RawFd, interest: mio::Interest) -> io::Result<Self> {
         let owner = registering_worker();
         let net = netpoll(owner);
         let token = Token(net.next.fetch_add(1, Ordering::Relaxed));
-        let entry = Arc::new(Entry::new(owner, !interest.is_writable()));
+        let entry = Arc::new(Entry::new(owner));
         net.entries.lock().insert(token, Arc::clone(&entry));
-        if let Err(error) = net.registry.register(&mut SourceFd(&raw), token, interest) {
+        let both = mio::Interest::READABLE | mio::Interest::WRITABLE;
+        if let Err(error) = net.registry.register(&mut SourceFd(&raw), token, both) {
             net.entries.lock().remove(&token);
             return Err(error);
         }
         Ok(Self { raw, token, entry })
-    }
-
-    /// Adds or removes the write filter. Adding it reports a descriptor that
-    /// is already writable, so a wait armed first cannot miss the space.
-    fn watch_writes(&self, watch: bool) -> io::Result<()> {
-        let interest = if watch {
-            mio::Interest::READABLE | mio::Interest::WRITABLE
-        } else {
-            mio::Interest::READABLE
-        };
-        netpoll(self.entry.write.owner).registry.reregister(&mut SourceFd(&self.raw), self.token, interest)
     }
 }
 
@@ -423,7 +425,7 @@ impl Fd {
         &self,
         interest: Interest,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
+        interrupt: Option<&crate::notify::Notify>,
         io: impl FnMut() -> io::Result<R>,
     ) -> io::Result<R> {
         self.wait(interest, deadline, interrupt, io, |_| false)
@@ -433,11 +435,10 @@ impl Fd {
     pub fn wait_read(
         &self,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
         len: usize,
         io: impl FnMut() -> io::Result<usize>,
     ) -> io::Result<usize> {
-        self.wait(Interest::Read, deadline, interrupt, io, |n| {
+        self.wait(Interest::Read, deadline, None, io, |n| {
             (1..len).contains(n)
         })
     }
@@ -446,7 +447,7 @@ impl Fd {
         &self,
         interest: Interest,
         deadline: Option<Instant>,
-        interrupt: Option<&tokio::sync::Notify>,
+        interrupt: Option<&crate::notify::Notify>,
         mut io: impl FnMut() -> io::Result<R>,
         drained: impl Fn(&R) -> bool,
     ) -> io::Result<R> {
@@ -477,46 +478,27 @@ pub struct TcpStream {
     socket: std::net::TcpStream,
     reader: Option<EventListener>,
     writer: Option<EventListener>,
-    /// The selector reports write space. Kept only while a write is blocked:
-    /// macOS posts an edge-triggered write event for every acknowledged
-    /// response, which wakes an idle worker with nothing to do.
-    watching_writes: bool,
 }
 
 impl TcpStream {
-    /// Register a nonblocking socket that the server accepted on a different reactor.
-    pub fn from_accepted(socket: std::net::TcpStream) -> io::Result<Self> {
+    /// An accepted (or otherwise connected) socket, made nonblocking and
+    /// registered with the shared poller (Go `netFD` after `accept`).
+    pub fn from_std(socket: std::net::TcpStream) -> io::Result<Self> {
+        super::workers();
         socket.set_nonblocking(true)?;
-        let registration = Registration::with_interest(socket.as_raw_fd(), mio::Interest::READABLE)?;
-        Ok(Self { registration, socket, reader: None, writer: None, watching_writes: false })
+        let registration = Registration::new(socket.as_raw_fd())?;
+        socket.set_nodelay(true)?;
+        Ok(Self {
+            registration,
+            socket,
+            reader: None,
+            writer: None,
+        })
     }
 
-    fn poll_write_with(
-        &mut self,
-        cx: &mut Context<'_>,
-        mut op: impl FnMut(&std::net::TcpStream) -> io::Result<usize>,
-    ) -> Poll<io::Result<usize>> {
-        let Self { registration, socket, writer, watching_writes, .. } = self;
-        let result = registration.entry.write.poll_io(
-            cx,
-            writer,
-            || {
-                let result = op(socket);
-                if !*watching_writes
-                    && result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-                {
-                    registration.watch_writes(true)?;
-                    *watching_writes = true;
-                }
-                result
-            },
-            |_| false,
-        );
-        if *watching_writes && matches!(result, Poll::Ready(Ok(_))) {
-            registration.watch_writes(false)?;
-            *watching_writes = false;
-        }
-        result
+    /// The peer's address.
+    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.peer_addr()
     }
 
     /// Start a nonblocking connection and wait for completion on this worker's selector.
@@ -551,8 +533,6 @@ impl TcpStream {
             socket,
             reader: None,
             writer: None,
-            // Connecting waited for the write filter. The first write drops it.
-            watching_writes: true,
         })
     }
 }
@@ -585,7 +565,13 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().poll_write_with(cx, |mut socket| socket.write(buf))
+        let this = self.get_mut();
+        this.registration.entry.write.poll_io(
+            cx,
+            &mut this.writer,
+            || (&this.socket).write(buf),
+            |_| false,
+        )
     }
 
     fn poll_write_vectored(
@@ -593,7 +579,13 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.get_mut().poll_write_with(cx, |mut socket| socket.write_vectored(bufs))
+        let this = self.get_mut();
+        this.registration.entry.write.poll_io(
+            cx,
+            &mut this.writer,
+            || (&this.socket).write_vectored(bufs),
+            |_| false,
+        )
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -617,72 +609,6 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[test]
-    fn accepted_socket_round_trips_on_the_worker_and_observes_eof() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (socket, _) = listener.accept().unwrap();
-        let timeout = Duration::from_secs(5);
-        client.set_read_timeout(Some(timeout)).unwrap();
-        client.set_write_timeout(Some(timeout)).unwrap();
-        let (done, result) = mpsc::channel();
-        spawn_io(async move {
-            let mut stream = TcpStream::from_accepted(socket).unwrap();
-            let mut buf = [0; 4];
-            stream.read_exact(&mut buf).await.unwrap();
-            stream.write_all(&buf).await.unwrap();
-            assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
-            done.send(()).unwrap();
-        });
-        client.write_all(b"ping").unwrap();
-        let mut reply = [0; 4];
-        client.read_exact(&mut reply).unwrap();
-        assert_eq!(&reply, b"ping");
-        client.shutdown(Shutdown::Write).unwrap();
-        result.recv_timeout(timeout).unwrap();
-    }
-
-    #[test]
-    fn an_accepted_socket_watches_writes_only_while_one_is_blocked() {
-        const LEN: usize = 32 << 20;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (socket, _) = listener.accept().unwrap();
-        let timeout = Duration::from_secs(10);
-        client.set_read_timeout(Some(timeout)).unwrap();
-        let (blocked, when_blocked) = mpsc::channel();
-        let (done, result) = mpsc::channel();
-        spawn_io(async move {
-            let mut stream = TcpStream::from_accepted(socket).unwrap();
-            stream.write_all(b"small").await.unwrap();
-            assert!(!stream.watching_writes);
-            let data = vec![7; LEN];
-            let mut sent = 0;
-            // The client reads nothing until a write has blocked.
-            poll_fn(|cx| loop {
-                match Pin::new(&mut stream).poll_write(cx, &data[sent..]) {
-                    Poll::Ready(n) => sent += n.unwrap(),
-                    Poll::Pending => {
-                        assert!(stream.watching_writes);
-                        let _ = blocked.send(());
-                        return Poll::Pending;
-                    }
-                }
-                if sent == LEN {
-                    return Poll::Ready(());
-                }
-            })
-            .await;
-            assert!(!stream.watching_writes);
-            done.send(()).unwrap();
-        });
-        when_blocked.recv_timeout(timeout).unwrap();
-        let mut received = vec![0; b"small".len() + LEN];
-        client.read_exact(&mut received).unwrap();
-        assert!(received[5..].iter().all(|b| *b == 7));
-        result.recv_timeout(timeout).unwrap();
-    }
 
     #[test]
     fn short_tcp_read_consumes_the_edge_and_preserves_eof() {
@@ -719,7 +645,7 @@ mod tests {
             for expected in [3, 0] {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let n = fd
-                    .wait_read(Some(deadline), None, buf.len(), || reader.read(&mut buf))
+                    .wait_read(Some(deadline), buf.len(), || reader.read(&mut buf))
                     .unwrap();
                 assert_eq!(n, expected);
             }
@@ -745,7 +671,7 @@ mod tests {
             let fd = Fd::new(reader.as_raw_fd());
             let mut buf = [0; 8];
             let deadline = Instant::now() + Duration::from_secs(2);
-            let n = fd.wait_read(Some(deadline), None, buf.len(), || reader.read(&mut buf)).unwrap();
+            let n = fd.wait_read(Some(deadline), buf.len(), || reader.read(&mut buf)).unwrap();
             assert_eq!(n, 1);
             let worker = super::super::WORKER.with(|w| w.get().unwrap().shared.index);
             (worker, fd.registration.get().unwrap().entry.read.owner)

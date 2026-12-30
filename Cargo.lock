@@ -11160,6 +11160,7 @@ dependencies = [
  "crossbeam-channel",
  "event-listener 5.4.1",
  "libc",
+ "lock_api",
  "mio 1.2.1",
  "parking_lot 0.12.5",
  "rustix 1.1.2",

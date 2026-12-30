@@ -11,8 +11,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Scheduler subset used by the TiCSE loopback experiment.
+//! TiDB's goroutine scheduler, copied by `update.py`. Don't edit.
+//! Source: ngaut/tidb ed6760281e669ae23965988eadc90c2e67a9fbde
 
+// TiCSE's compiler is older than TiDB's, which has it stable.
+#![feature(atomic_try_update)]
 #![deny(unsafe_code)]
 
 mod block_profile;
@@ -20,5 +23,11 @@ mod cgroup;
 #[allow(unsafe_code)]
 pub mod chan;
 #[allow(unsafe_code)]
+mod golock;
+pub mod notify;
+#[allow(unsafe_code)]
 pub mod proc;
 mod sched_latency;
+pub mod sync;
+#[allow(unsafe_code)]
+pub mod time;
