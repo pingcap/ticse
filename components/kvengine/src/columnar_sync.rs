@@ -53,13 +53,13 @@ impl ColumnarSyncBytes {
 
     /// Clone the current totals. The map is left unchanged.
     ///
-    /// Returns an empty map when metering is off, so a heartbeat does not
-    /// attach a report.
-    pub fn snapshot(&self) -> HashMap<u32, u64> {
+    /// Returns `None` when metering is off. Returns `Some` with an empty map
+    /// when metering is on and no keyspace has converted yet.
+    pub fn snapshot(&self) -> Option<HashMap<u32, u64>> {
         if !self.enabled {
-            return HashMap::new();
+            return None;
         }
-        self.totals.lock().unwrap().clone()
+        Some(self.totals.lock().unwrap().clone())
     }
 }
 
@@ -82,7 +82,7 @@ mod tests {
         let total_before = crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
         let bytes = ColumnarSyncBytes::new(false);
         bytes.record(1, 10);
-        assert!(bytes.snapshot().is_empty());
+        assert!(bytes.snapshot().is_none());
         assert_eq!(
             crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
             total_before
@@ -93,11 +93,12 @@ mod tests {
     fn snapshot_keeps_totals_and_later_applies() {
         let _guard = metric_lock();
         let bytes = ColumnarSyncBytes::new(true);
+        assert!(bytes.snapshot().unwrap().is_empty());
         bytes.record(7, 100);
         bytes.record(9, 50);
-        let first = bytes.snapshot();
+        let first = bytes.snapshot().unwrap();
         bytes.record(7, 20);
-        let second = bytes.snapshot();
+        let second = bytes.snapshot().unwrap();
         assert_eq!(first.get(&7), Some(&100));
         assert_eq!(first.get(&9), Some(&50));
         assert_eq!(second.get(&7), Some(&120));
@@ -121,14 +122,24 @@ mod tests {
         let cs = columnar_change_set(&shard, seq + 1, 100);
         engine.apply_change_set_with_metering(&cs).unwrap();
         assert_eq!(
-            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            engine
+                .core
+                .columnar_sync_bytes
+                .snapshot()
+                .unwrap()
+                .get(&keyspace_id),
             Some(&100)
         );
 
         // Replaying the same sequence is skipped before metering.
         engine.apply_change_set_with_metering(&cs).unwrap();
         assert_eq!(
-            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            engine
+                .core
+                .columnar_sync_bytes
+                .snapshot()
+                .unwrap()
+                .get(&keyspace_id),
             Some(&100)
         );
 
@@ -137,7 +148,12 @@ mod tests {
             .apply_change_set(&columnar_change_set(&shard, seq + 2, 50))
             .unwrap();
         assert_eq!(
-            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            engine
+                .core
+                .columnar_sync_bytes
+                .snapshot()
+                .unwrap()
+                .get(&keyspace_id),
             Some(&100)
         );
 

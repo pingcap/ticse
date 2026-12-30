@@ -3305,13 +3305,11 @@ impl PdRunner {
 
 /// Copy this process's monotonic columnar totals into a heartbeat report.
 ///
-/// An empty copy, including when metering is off, returns `None` so the
-/// request omits `columnar_sync`.
+/// Metering off returns `None` so the request omits `columnar_sync`. Metering
+/// on always returns a report. An empty map still sends empty `stats`, so PD
+/// can record a zero baseline before the first conversion.
 fn columnar_sync_report(bytes: &kvengine::ColumnarSyncBytes) -> Option<pdpb::ColumnarSyncReport> {
-    let totals = bytes.snapshot();
-    if totals.is_empty() {
-        return None;
-    }
+    let totals = bytes.snapshot()?;
     let mut report = pdpb::ColumnarSyncReport::default();
     for (keyspace_id, column_write_bytes) in totals {
         let mut stat = pdpb::ColumnarSyncStat::default();
@@ -4242,7 +4240,8 @@ mod tests {
     #[test]
     fn columnar_sync_report_copies_totals_without_clearing() {
         let bytes = kvengine::ColumnarSyncBytes::new(true);
-        assert!(columnar_sync_report(&bytes).is_none());
+        let empty = columnar_sync_report(&bytes).unwrap();
+        assert!(empty.get_stats().is_empty());
         bytes.record(7, 100);
         bytes.record(9, 50);
         bytes.record(3, 0);
@@ -4250,13 +4249,13 @@ mod tests {
         assert_eq!(report.get_stats().len(), 2);
         assert_eq!(report_bytes(&report, 7), 100);
         assert_eq!(report_bytes(&report, 9), 50);
-        assert_eq!(bytes.snapshot().get(&7), Some(&100));
+        assert_eq!(bytes.snapshot().unwrap().get(&7), Some(&100));
 
         bytes.record(7, 20);
         let again = columnar_sync_report(&bytes).unwrap();
         assert_eq!(report_bytes(&again, 7), 120);
         assert_eq!(report_bytes(&report, 7), 100);
-        assert_eq!(bytes.snapshot().get(&7), Some(&120));
+        assert_eq!(bytes.snapshot().unwrap().get(&7), Some(&120));
 
         let disabled = kvengine::ColumnarSyncBytes::new(false);
         disabled.record(1, 10);
