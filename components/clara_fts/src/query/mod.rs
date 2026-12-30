@@ -991,7 +991,7 @@ mod tests {
         info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
         let mut leaf = match_leaf(tipb::ScalarFuncSig::FtsMatchWord, "inherit", text, fields);
         let mut metadata: serde_json::Value = serde_json::from_slice(leaf.get_val()).unwrap();
-        metadata["word_options"] = options;
+        metadata["match_options"] = options;
         leaf.set_val(serde_json::to_vec(&metadata).unwrap());
         info.mut_match_expr().push(leaf);
         info

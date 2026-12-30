@@ -75,7 +75,7 @@ struct FtsExprMetadataV1 {
     #[serde(default)]
     fields: Option<Vec<FtsMatchFieldRef>>,
     #[serde(default)]
-    word_options: Option<FtsWordOptions>,
+    match_options: Option<FtsWordOptions>,
 }
 
 /// How to combine tokens within one field. Fields are always disjoined.
@@ -312,7 +312,7 @@ fn parse_match_expr(
 }
 
 fn validate_logical_node_metadata(expr: &tipb::Expr, metadata: &FtsExprMetadataV1) -> Result<()> {
-    if metadata.query.is_some() || metadata.fields.is_some() || metadata.word_options.is_some() {
+    if metadata.query.is_some() || metadata.fields.is_some() || metadata.match_options.is_some() {
         bail!(
             "FTS match_expr node {:?} contains leaf-only metadata",
             expr.get_sig()
@@ -329,13 +329,13 @@ fn parse_match_predicate(
     let FtsExprMetadataV1 {
         query,
         fields,
-        word_options,
+        match_options,
         ..
     } = metadata;
-    if word_options.is_some() && match_type != FtsMatchType::Word {
-        bail!("word_options requires FtsMatchWord");
+    if match_options.is_some() && match_type != FtsMatchType::Word {
+        bail!("match_options requires FtsMatchWord");
     }
-    let word_options = word_options.unwrap_or_default();
+    let word_options = match_options.unwrap_or_default();
     if word_options.distance > 2 {
         bail!("FtsMatchWord distance must be 0, 1 or 2");
     }
@@ -775,7 +775,7 @@ mod tests {
         for metadata in [
             r#"{"version":1,"fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
             r#"{"version":1,"query":"rust"}"#,
-            r#"{"version":1,"word_options":{"distance":1}}"#,
+            r#"{"version":1,"match_options":{"distance":1}}"#,
         ] {
             let logical = boolean(
                 tipb::ScalarFuncSig::LogicalAnd,
@@ -864,6 +864,12 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown field `boost`"));
+
+        let err = parse_match_exprs(&[make_expression(
+            r#"{"version":1,"word_options":{"distance":1}}"#,
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `word_options`"));
 
         let err = parse_match_exprs(&[make_expression(
             r#"{"version":1,"score_mode":"constant","query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,

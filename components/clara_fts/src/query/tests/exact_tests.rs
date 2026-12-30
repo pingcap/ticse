@@ -493,7 +493,7 @@ fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()>
     };
     assert_eq!(
         err.to_string(),
-        "FtsMatchWord on non-text EXACT column 101 requires default word_options"
+        "FtsMatchWord on non-text EXACT column 101 requires default match_options"
     );
 
     let mut invalid_base64 = PlainFtsQueryInfo::default().as_query_info();

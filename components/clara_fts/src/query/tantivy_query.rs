@@ -431,7 +431,7 @@ fn lower_exact_field_match(
     }
     if predicate.word_options != FtsWordOptions::default() {
         bail!(
-            "FtsMatchWord on non-text EXACT column {} requires default word_options",
+            "FtsMatchWord on non-text EXACT column {} requires default match_options",
             resolved.index_field.get_col_id()
         );
     }
