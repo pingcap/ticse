@@ -178,14 +178,7 @@ pub(crate) fn new_test_engine_with_master_key(
     master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
-    build_test_engine_from_tester(
-        tester,
-        Arc::new(InMemFs::new()),
-        false,
-        "",
-        None,
-        master_key,
-    )
+    build_test_engine_from_tester(tester, false, "", None, master_key)
 }
 
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
@@ -198,7 +191,6 @@ pub fn new_test_engine_default_options(
     let tester = EngineTester::new_with_default_options(enable_inner_key_off);
     build_test_engine_from_tester(
         tester,
-        Arc::new(InMemFs::new()),
         enable_inner_key_off,
         "",
         None,
@@ -214,7 +206,6 @@ pub fn new_test_engine_opt(
     let tester = EngineTester::new(enable_inner_key_off, block_size);
     build_test_engine_from_tester(
         tester,
-        Arc::new(InMemFs::new()),
         enable_inner_key_off,
         key_prefix,
         None,
@@ -246,10 +237,9 @@ pub fn new_test_engine_with_dfs(
     key_prefix: &str,
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    let tester = EngineTester::new_with_dfs(fs, enable_inner_key_off, block_size, customize);
     build_test_engine_from_tester(
         tester,
-        fs,
         enable_inner_key_off,
         key_prefix,
         None,
@@ -271,14 +261,7 @@ pub(crate) fn new_test_engine_with_blob(
         ..Default::default()
     });
     Arc::get_mut(&mut tester.core).unwrap().config = config;
-    build_test_engine_from_tester(
-        tester,
-        Arc::new(InMemFs::new()),
-        true,
-        "",
-        None,
-        MasterKey::new(&[1u8; 32]),
-    )
+    build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
 }
 
 #[cfg(test)]
@@ -292,7 +275,6 @@ pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
     build_test_engine_from_tester(
         tester,
-        Arc::new(InMemFs::new()),
         enable_inner_key_off,
         key_prefix,
         Some(legacy_gc_safe_point_cache),
@@ -353,7 +335,6 @@ pub fn install_lock_cf_test_table(
 
 fn build_test_engine_from_tester(
     tester: EngineTester,
-    fs: Arc<dyn dfs::Dfs>,
     enable_inner_key_off: bool,
     key_prefix: &str,
     legacy_gc_safe_point_cache: Option<Arc<dashmap::DashMap<u32, u64>>>,
@@ -369,7 +350,7 @@ fn build_test_engine_from_tester(
     let store_limiter = Arc::new(StoreLimiter::dummy());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
-        fs,
+        tester.fs.clone(),
         tester.opts.clone(),
         tester.config.clone(),
         &mut meta_iter,
@@ -441,7 +422,12 @@ impl EngineTester {
         let tmp_dir = TempDir::new().unwrap();
         let mut opts = Options::default();
         opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
-        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+        Self::new_with_options(
+            Arc::new(InMemFs::new()),
+            enable_inner_key_off,
+            tmp_dir,
+            opts,
+        )
     }
 
     fn new_with_custom_options(
@@ -449,13 +435,32 @@ impl EngineTester {
         block_size: usize,
         customize: impl FnOnce(&mut Options),
     ) -> Self {
+        Self::new_with_dfs(
+            Arc::new(InMemFs::new()),
+            enable_inner_key_off,
+            block_size,
+            customize,
+        )
+    }
+
+    fn new_with_dfs(
+        fs: Arc<dyn dfs::Dfs>,
+        enable_inner_key_off: bool,
+        block_size: usize,
+        customize: impl FnOnce(&mut Options),
+    ) -> Self {
         let tmp_dir = TempDir::new().unwrap();
         let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
         customize(&mut opts);
-        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+        Self::new_with_options(fs, enable_inner_key_off, tmp_dir, opts)
     }
 
-    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
+    fn new_with_options(
+        fs: Arc<dyn dfs::Dfs>,
+        enable_inner_key_off: bool,
+        tmp_dir: TempDir,
+        opts: Options,
+    ) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
@@ -466,6 +471,7 @@ impl EngineTester {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
                 metas,
+                fs,
                 opts: Arc::new(opts),
                 config,
                 id: AtomicU64::new(0),
@@ -477,6 +483,7 @@ impl EngineTester {
 struct EngineTesterCore {
     _tmp_dir: TempDir,
     metas: dashmap::DashMap<u64, Arc<ShardMeta>>,
+    fs: Arc<dyn dfs::Dfs>,
     opts: Arc<Options>,
     config: KvEngineConfig,
     id: AtomicU64,
