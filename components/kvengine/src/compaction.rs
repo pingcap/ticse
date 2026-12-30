@@ -1927,11 +1927,11 @@ impl Engine {
                 self.trigger_gc_lock_file(&shard).transpose()
             }
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => {
+            Some(CompactionPriority::SstToColumnar) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
-                self.trigger_l0_to_columnar(&shard).await
+                self.trigger_sst_to_columnar(&shard).await
             }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -3511,7 +3511,7 @@ impl Engine {
         Some(self.compact_columnar_inputs(req, &data).await)
     }
 
-    pub(crate) async fn trigger_l0_to_columnar(
+    pub(crate) async fn trigger_sst_to_columnar(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -4966,7 +4966,7 @@ pub(crate) enum CompactionPriority {
     TrimOverBound,
     GcLockFile,
     GcExtraFile,
-    L0ToColumnar,
+    SstToColumnar,
     ColumnarL0 {
         score: f64,
     },
@@ -5030,7 +5030,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => f64::MAX,
             CompactionPriority::GcLockFile => 1.5,
             CompactionPriority::GcExtraFile => 1.5,
-            CompactionPriority::L0ToColumnar => 2.0,
+            CompactionPriority::SstToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
             CompactionPriority::ColumnarL2Gc { .. } => 0.0,
@@ -5057,7 +5057,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::GcLockFile => -1,
             CompactionPriority::GcExtraFile => -1,
-            CompactionPriority::L0ToColumnar => 0,
+            CompactionPriority::SstToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
             CompactionPriority::ColumnarL2Gc { .. } => 2,
@@ -5084,7 +5084,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::GcLockFile => 1,
             CompactionPriority::GcExtraFile => 2,
-            CompactionPriority::L0ToColumnar => 0,
+            CompactionPriority::SstToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
             CompactionPriority::ColumnarL2Gc { .. } => -1,

@@ -1853,10 +1853,10 @@ impl Shard {
     fn refresh_compaction_priority(&self) {
         let data = self.get_data();
 
-        // unconverted L0 to columnar has the highest priority. In merging state, only
-        // L0 to columnar compaction is allowed.
-        if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
-            *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
+        // Prioritize columnar conversion of L0s and ingested SSTs. During a merge,
+        // rfstore only allows compactions that convert all pending L0s.
+        if let Some(priority) = self.check_sst_to_columnar_priority(&data) {
+            *self.compaction_priority.write().unwrap() = Some(priority);
             return;
         }
 
@@ -2010,7 +2010,7 @@ impl Shard {
         *lock = priority;
     }
 
-    fn check_l0_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+    fn check_sst_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         if self.opt.ignore_columnar_table_load {
             return None;
         }
@@ -2051,7 +2051,7 @@ impl Shard {
                 return Some(CompactionPriority::ColumnarClear);
             }
             fail::fail_point!("kvengine_l0_to_columnar", |_| None);
-            return Some(CompactionPriority::L0ToColumnar);
+            return Some(CompactionPriority::SstToColumnar);
         }
 
         None

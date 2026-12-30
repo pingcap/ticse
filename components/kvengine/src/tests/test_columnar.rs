@@ -1388,7 +1388,7 @@ fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
     engine.apply_change_set(&prepared).unwrap();
     let priority = shard.get_compaction_priority();
     assert!(matches!(priority, Some(CompactionPriority::ColumnarClear)));
-    assert!(block_on(engine.trigger_l0_to_columnar(&shard)).is_none());
+    assert!(block_on(engine.trigger_sst_to_columnar(&shard)).is_none());
 
     engine.set_shard_active(shard.id, true);
     assert!(wait_columnar_compaction_idle(&engine, &shard));
@@ -2677,7 +2677,7 @@ fn setup_blob_ingest(level: usize, with_blob: bool) -> (TestEngine, Arc<crate::S
 #[test]
 fn test_legacy_ingest_preserves_existing_blob_mapping() {
     let (engine, shard, _) = setup_blob_ingest(3, true);
-    let converted = run_compaction(&engine, engine.trigger_l0_to_columnar(&shard));
+    let converted = run_compaction(&engine, engine.trigger_sst_to_columnar(&shard));
     apply_synchronously(&engine, &shard, converted);
     let saved = shard.new_snap_access().display();
     let mut meta = crate::ShardMeta::new(1, &saved);

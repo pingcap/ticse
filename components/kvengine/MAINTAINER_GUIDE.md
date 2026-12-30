@@ -1079,7 +1079,7 @@ CompactionPriority includes:
 - Major compaction (manual or automatic).
 - Destroy range, truncate_ts, trim_over_bound.
 - GC of lock files or extra CF files.
-- L0 to columnar conversion.
+- Columnar conversion of L0s and ingested SSTs.
 - Columnar L0/L1/major/clear.
 - Vector index update (incremental or rebuild).
 - FTS maintenance (incremental build, new index build, etc).
@@ -1342,7 +1342,7 @@ Why:
   even if the schema file is temporarily cleared during schema refresh or
   non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
-- `L0ToColumnar` consumes up to 32 pending ordinary SSTs and 32 flushed
+- `SstToColumnar` consumes up to 32 pending ordinary SSTs and 32 flushed
   files together. Incremental output goes to columnar L0.
   Upgrade workers before TiKV and roll them back last. Both versions use
   compactor protocol v3, so TiKV checks the worker's `row_ssts` response
