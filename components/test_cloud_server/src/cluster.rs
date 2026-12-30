@@ -1083,7 +1083,7 @@ impl ServerCluster {
     pub fn tikv_worker_endpoints(&self) -> Vec<String> {
         self.tikv_workers
             .keys()
-            .map(|&idx| tikv_worker_addr(idx))
+            .map(|&idx| worker_addr(idx))
             .collect()
     }
 
@@ -1126,7 +1126,7 @@ impl ServerCluster {
 
             let mut tikv_worker_conf = cloud_worker::Config {
                 io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
-                addr: tikv_worker_addr(idx),
+                addr: worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(pd_endpoints.clone()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
@@ -1275,7 +1275,7 @@ impl ServerCluster {
         dfs.conn_options = DFSConnOptions::default();
         let config = cloud_worker::Config {
             io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
-            addr: tikv_worker_addr(worker_id),
+            addr: worker_addr(worker_id),
             cop_addr: String::new(),
             pd: self
                 .tikv_worker_configs
@@ -1316,7 +1316,7 @@ impl ServerCluster {
         for ep in self
             .tikv_worker_endpoints()
             .into_iter()
-            .chain(self.cop_workers.keys().copied().map(tikv_worker_addr))
+            .chain(self.cop_workers.keys().copied().map(worker_addr))
         {
             wait_tikv_worker_healthy(ep.clone(), self.security_mgr.clone(), timeout)
                 .await
@@ -1337,7 +1337,7 @@ impl ServerCluster {
             .path()
             .join(format!("schema-manager-{worker_idx}"));
         let worker_config = cloud_worker::Config {
-            addr: tikv_worker_addr(worker_idx),
+            addr: worker_addr(worker_idx),
             cop_addr: "".to_string(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
             security: tikv_config.security.clone(),
@@ -1991,12 +1991,13 @@ pub fn generate_worker_pools(
     cluster.cop_worker_configs = cop_worker_configs;
 }
 
-fn tikv_worker_addr(idx: u16) -> String {
+/// Shared listen address for TiKV and cop workers in the same ID space.
+pub(super) fn worker_addr(idx: u16) -> String {
     format!("127.0.0.1:{}", 17000 + idx)
 }
 
 pub fn tikv_worker_cop_url(idx: u16) -> String {
-    format!("http://{}/coprocessor", tikv_worker_addr(idx))
+    format!("http://{}/coprocessor", worker_addr(idx))
 }
 
 #[derive(Clone)]

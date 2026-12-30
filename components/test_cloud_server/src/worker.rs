@@ -13,17 +13,16 @@
 // limitations under the License.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    net::SocketAddr,
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use hyper::http;
 use rand::prelude::*;
 use tikv::config::TikvConfig;
 use tikv_util::info;
 
-use crate::{ServerCluster, tikv_worker_cop_url};
+use crate::{ServerCluster, cluster::worker_addr};
 
 /// Reject new permits during independent per-worker intervals until workload
 /// shutdown.
@@ -148,19 +147,12 @@ pub struct WorkerPools {
 }
 
 impl WorkerPools {
-    /// Bind each nonempty pool. A single pool serves both read roles. Only TiKV
-    /// accepts uploads.
+    /// Bind each nonempty pool. A single pool serves both read roles. Upload
+    /// clients target the TiKV pool.
     pub fn new(tikv_workers: &[u16], cop_workers: &[u16]) -> Self {
         let addresses = |ids: &[u16]| {
             ids.iter()
-                .map(|&id| {
-                    tikv_worker_cop_url(id)
-                        .parse::<http::Uri>()
-                        .unwrap()
-                        .authority()
-                        .unwrap()
-                        .clone()
-                })
+                .map(|&id| worker_addr(id).parse().unwrap())
                 .collect()
         };
         Self::bind(addresses(tikv_workers), addresses(cop_workers))
@@ -217,10 +209,7 @@ impl WorkerPools {
         }
     }
 
-    fn bind(
-        tikv_workers: Vec<http::uri::Authority>,
-        cop_workers: Vec<http::uri::Authority>,
-    ) -> Self {
+    fn bind(tikv_workers: Vec<SocketAddr>, cop_workers: Vec<SocketAddr>) -> Self {
         assert!(
             !tikv_workers.is_empty() || !cop_workers.is_empty(),
             "at least one worker is required"
@@ -272,94 +261,35 @@ impl WorkerPools {
 
     async fn serve(
         listener: Option<std::net::TcpListener>,
-        backends: Vec<http::uri::Authority>,
+        backends: Vec<SocketAddr>,
         is_cop_pool: bool,
         mut stopped: tokio::sync::watch::Receiver<bool>,
     ) {
-        use std::sync::atomic::AtomicUsize;
+        use tokio::net::{TcpListener, TcpStream};
 
-        use hyper::{
-            Body, Client, Request, Response, Server,
-            service::{make_service_fn, service_fn},
-        };
         let Some(listener) = listener else { return };
-        let backends = Arc::new(backends);
-        let cursors = Arc::new([(); 4].map(|_| AtomicUsize::new(0)));
-        let attempts = cursors.clone();
-        let client = Client::builder()
-            .retry_canceled_requests(false)
-            .build_http::<Body>();
-        let make = make_service_fn(move |_| {
-            let client = client.clone();
-            let backends = backends.clone();
-            let cursors = cursors.clone();
-            async move {
-                Ok::<_, std::io::Error>(service_fn(move |mut request: Request<Body>| {
-                    let client = client.clone();
-                    let route = match request.uri().path() {
-                        "/compact" => Some(0),
-                        "/txn_chunk" if !is_cop_pool => Some(1),
-                        "/coprocessor" => Some(2),
-                        "/coprocessor/batch" => Some(3),
-                        _ => None,
-                    };
-                    let backend = route.map(|path| {
-                        backends[cursors[path].fetch_add(1, Ordering::Relaxed) % backends.len()]
-                            .clone()
-                    });
-                    async move {
-                        let Some(authority) = backend else {
-                            return Ok::<_, hyper::Error>(
-                                Response::builder().status(404).body(Body::empty()).unwrap(),
-                            );
-                        };
-                        Self::strip(request.headers_mut());
-                        request
-                            .headers_mut()
-                            .insert(http::header::HOST, authority.as_str().parse().unwrap());
-                        let mut parts = request.uri().clone().into_parts();
-                        parts.scheme = Some(http::uri::Scheme::HTTP);
-                        parts.authority = Some(authority);
-                        *request.uri_mut() = http::Uri::from_parts(parts).unwrap();
-                        let mut response = client.request(request).await?;
-                        Self::strip(response.headers_mut());
-                        Ok(response)
-                    }
-                }))
-            }
-        });
-        Server::from_tcp(listener)
-            .unwrap()
-            .serve(make)
-            .with_graceful_shutdown(async move {
-                let _ = stopped.changed().await;
-            })
-            .await
-            .unwrap();
-        for (path, cursor) in attempts.iter().enumerate() {
-            info!("pool assignments"; "cop" => is_cop_pool, "route" => path, "attempts" => cursor.load(Ordering::Relaxed));
-        }
-    }
-
-    fn strip(headers: &mut http::HeaderMap) {
-        while let Some(value) = headers.remove(http::header::CONNECTION) {
-            if let Ok(value) = value.to_str() {
-                for name in value.split(',') {
-                    headers.remove(name.trim());
+        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let mut assignments = vec![0usize; backends.len()];
+        let mut next = 0;
+        loop {
+            let accepted = tokio::select! {
+                _ = stopped.changed() => break,
+                result = listener.accept() => result,
+            };
+            let (mut client, _) = accepted.unwrap();
+            // Select before spawning so task scheduling cannot reorder assignments.
+            let backend = backends[next];
+            assignments[next] += 1;
+            next = (next + 1) % backends.len();
+            tokio::spawn(async move {
+                if let Ok(mut worker) = TcpStream::connect(backend).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut worker).await;
                 }
-            }
+            });
         }
-        for name in [
-            "keep-alive",
-            "proxy-connection",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ] {
-            headers.remove(name);
+        for (backend, count) in backends.iter().zip(assignments) {
+            info!("pool assignments"; "cop" => is_cop_pool, "backend" => %backend, "connections" => count);
         }
     }
 }
@@ -397,67 +327,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_worker_pools_route_unequal_replica_counts() {
-        use std::io::{Read, Write};
-        let listeners = (0..4)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect::<Vec<_>>();
+    #[tokio::test]
+    async fn test_worker_pools_rotate_connections_independently() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+        let mut listeners = Vec::new();
+        for _ in 0..4 {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        }
         let addresses = listeners
             .iter()
-            .map(|listener| listener.local_addr().unwrap().to_string().parse().unwrap())
+            .map(|l| l.local_addr().unwrap())
             .collect::<Vec<_>>();
         let pools = super::WorkerPools::bind(addresses[..1].to_vec(), addresses[1..].to_vec());
-        let routes = [
-            "/coprocessor",
-            "/coprocessor/batch",
-            "/compact",
-            "/txn_chunk",
-        ];
-        let upstream = std::thread::spawn(move || {
-            for index in [0, 1, 0, 2, 0, 3, 0, 1] {
-                for route in routes {
-                    if index != 0 && route == "/txn_chunk" {
-                        continue;
-                    }
-                    let (mut stream, _) = listeners[index].accept().unwrap();
-                    let mut buf = [0; 1024];
-                    let n = stream.read(&mut buf).unwrap();
-                    assert!(buf[..n].starts_with(format!("POST {route} ").as_bytes()));
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{index}"
-                    )
-                    .unwrap();
+        let exchange = async {
+            for index in [1, 0, 2, 3, 0, 1] {
+                let endpoint = if index == 0 {
+                    &pools.tikv_workers
+                } else {
+                    &pools.cop_workers
+                };
+                let mut client = TcpStream::connect(endpoint).await.unwrap();
+                let (mut worker, _) = listeners[index].accept().await.unwrap();
+                // Both requests stay on this connection, regardless of path or pool.
+                for path in ["/unknown", "/txn_chunk"] {
+                    let request =
+                        format!("POST {path} HTTP/1.1\r\nHost: pool\r\nContent-Length: 0\r\n\r\n");
+                    client.write_all(request.as_bytes()).await.unwrap();
+                    let mut received = vec![0; request.len()];
+                    worker.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, request.as_bytes());
+                    let response = b"HTTP/1.1 204 No Content\r\n\r\n";
+                    worker.write_all(response).await.unwrap();
+                    let mut reply = vec![0; response.len()];
+                    client.read_exact(&mut reply).await.unwrap();
+                    assert_eq!(reply, response);
                 }
             }
-        });
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let client = hyper::Client::new();
-            let send = |addr: &str, route: &str| {
-                let request = hyper::Request::post(format!("http://{addr}{route}"))
-                    .body(hyper::Body::empty())
-                    .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(5), client.request(request))
-            };
-            for addr in [&pools.tikv_workers, &pools.cop_workers] {
-                let response = send(addr, "/unknown").await.unwrap().unwrap();
-                assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
-            }
-            for expected in ["1", "2", "3", "1"] {
-                for (addr, result) in [(&pools.tikv_workers, "0"), (&pools.cop_workers, expected)] {
-                    for route in routes {
-                        let response = send(addr, route).await.unwrap().unwrap();
-                        if addr == &pools.cop_workers && route == "/txn_chunk" {
-                            assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
-                        } else {
-                            assert_eq!(hyper::body::to_bytes(response).await.unwrap(), result);
-                        }
-                    }
-                }
-            }
-        });
-        upstream.join().unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+            .await
+            .unwrap();
+
+        // Shutdown must close idle relays even while the client stays connected.
+        let mut idle = TcpStream::connect(&pools.tikv_workers).await.unwrap();
+        let (_worker, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listeners[0].accept())
+                .await
+                .unwrap()
+                .unwrap();
+        drop(pools);
+        assert_eq!(idle.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[test]
@@ -480,8 +402,7 @@ mod tests {
 
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr =
-            |listener: &TcpListener| listener.local_addr().unwrap().to_string().parse().unwrap();
+        let addr = |listener: &TcpListener| listener.local_addr().unwrap();
         let pools = super::WorkerPools::bind(vec![addr(&first), addr(&second)], vec![addr(&first)]);
         let upstream = async move {
             for (index, listener) in [first, second].into_iter().enumerate() {
