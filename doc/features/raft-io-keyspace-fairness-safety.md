@@ -271,9 +271,9 @@ Renaming peer and keyspace IDs preserves the modeled predecessor relation.
 The test runs **921,060 canonical traces** after eliminating equivalent
 ownership sequences. Its oracle checks semantic same-peer/barrier
 predecessors, no loss or duplication, complete
-drain, and that independent reordering actually occurs. A non-fitting selection
-retains its pending unit and starts a fresh batch. Exact fits, empty units, and
-oversized units exercise the size bound without splitting a unit.
+drain, and that independent reordering actually occurs. Only the last unit can reach or cross the byte
+target. Exact fits, empty units, and oversized units exercise that boundary
+without splitting a unit.
 It does not duplicate the throughput-selection algorithm. The general ordering
 argument above, rather than this finite bound, covers longer streams.
 
@@ -289,19 +289,21 @@ WAL slots or MANIFEST fail the test.
 The before image must recover the prior transition state, and the after
 image must recover every durable participant of the transition together.
 
-The 512 KiB real-worker fixture checks physical WAL batches across five
-keyspaces. Small units stop before a non-fitting successor, a Ready-only unit
-still completes, and oversized ordinary and cross-peer barrier units persist
-whole and alone. Explicit Stop and channel disconnect both drain accepted
-work. Full reopen verifies payloads, notifications, and both barrier
-participants. A separate fixture checks an exact-fit barrier and a barrier
-that exceeds the remaining space by one byte.
+The 512 KiB real-worker fixture compares the physical WAL for FIFO and fair
+scheduling with the same selection order across six keyspaces. Three 200 KiB
+writes share a batch. A small write, a Ready-only unit and a 1 MiB write follow
+in the next batch. The oversized cross-peer barrier stays intact. Explicit Stop
+and channel disconnect both drain accepted fair work. The test checks Ready
+notifications and reopens the WAL to verify payloads and both barrier
+participants. Another fixture checks a barrier with spare capacity, an exact
+fit and a one-byte overshoot. If the predecessor fills the batch or the target
+is zero, the barrier starts a new batch. No successor shares its persist.
 
 ### Fault cuts and denominators
 
 | Layer | Defined cases | Recovery assertion |
 | --- | --- | --- |
-| [Store-local state exploration](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs) | **15,543/15,543 crash edges** from 15,745 reachable states. FIFO/fair selection retains one-/three-unit controls, and fair selection also uses byte limits 0, 1, 3, 4, and 8. The seven units have estimated sizes 0, 2, 3, 1, 7, 0, and 1 and include independent work, repeated attribution changes through keyspace 0, a split, child replacement, and parent cleanup. Each reachable phase except the stopped phase has a crash edge. An in-flight write has old-prefix and complete-batch outcomes. | Every reachable image and recovery preserves predecessors, atomic envelopes, notification durability, and reconstruction of the parent edge. Byte-limited batches exceed their limit only for one indivisible unit. The oracle rejects invalid ordering, partial envelopes, early notifications, missing edges, and oversized co-batches. |
+| [Store-local state exploration](../../components/rfstore/src/store/peer_worker/persistence_fault_model.rs) | **15,342/15,342 crash edges** from 15,587 reachable states. FIFO/fair selection retains one-/three-unit controls, and fair selection also uses byte limits 0, 1, 3, 4, and 8. The seven units have estimated sizes 0, 2, 3, 1, 7, 0, and 1 and include independent work, repeated attribution changes through keyspace 0, a split, child replacement, and parent cleanup. Each reachable phase except the stopped phase has a crash edge. An in-flight write has old-prefix and complete-batch outcomes. | Every reachable image and recovery preserves predecessors, atomic envelopes, notification durability, and reconstruction of the parent edge. For a multi-unit batch the prefix before the last unit must be below the byte target. The oracle rejects invalid ordering, partial envelopes, early notifications, missing edges, and extra selections after reaching the target. |
 | [Real IO worker and single synchronous WAL](../../components/rfstore/src/store/peer_worker/persistence_wal_recovery.rs) | **14 images**, with fairness OFF/ON. For append in the same epoch, test the old prefix, a bad final-record checksum, and a complete record. For rotation, also test an initialized new epoch with no complete record. Each image reopens twice. | The two peers' barrier effects appear together or are both absent. Previously persisted records survive. Recovery repairs the bad tail, and the second reopen recovers the same records. |
 | [Region lifecycle](../../tests/cloud_engine_failpoints/cases/test_raft_io_fairness.rs) | **72 paired cases**. Four split shapes, four commit-merge directions, and four child snapshot/destroy shapes, each with fairness OFF/ON and batch targets of 1 byte, 512 KiB, and 1 MiB. The suite also checks destruction with a residual self-edge. | The split parent and merge participants recover with their original ranges before the transition, then recover the whole transition atomically. A child recovers with its parent dependency before replacement/destruction. The recovered edge disappears only once the replacement or tombstone is durable. Acknowledged unaffected writes survive. |
 | [Background compaction](../../tests/cloud_engine_failpoints/cases/test_rfengine.rs) | Two images with different-keyspace peers, before directory sync of the compacted files and after manifest publication. This exercises the shared rfengine contract directly. | Reopen reconstructs the exact log entries and peer state from the old WAL or the published compacted files plus newer WAL. |
@@ -404,8 +406,8 @@ is sampled before selection. Only heads preceding the earliest barrier are
 eligible. For a competitor with initial charge B at most A, at most
 `floor((A - B) / minimum_charge) + 1` successful selections can precede the
 target. Sum these counts and add one for the target. The queue and oracle take
-the same injected minimum charge. A rejected non-fitting selection neither
-pops nor charges work and does not count toward this bound. Ties use
+the same injected minimum charge. Each successful selection charges a whole
+unit, including the unit crossing the byte target. Ties use
 `(throughput, sequence, keyspace)`.
 
 Seeded random states, fixed populations through 65 tenants, oversized units,
@@ -424,7 +426,7 @@ notification, dependency-release and restart boundaries, including both
 outcomes of an interrupted write. The model does not duplicate the throughput
 selector. This bridge uses a physical batch of one unit. The production queue
 enumeration and WAL tests separately cover byte-limited merging and recovery.
-These bounds do not change the existing 15,543-case crash-model denominator.
+These bounds do not change the existing 15,342-case crash-model denominator.
 
 ## WAL representations and divergent copies
 

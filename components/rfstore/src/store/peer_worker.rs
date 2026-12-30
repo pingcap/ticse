@@ -1350,9 +1350,7 @@ impl<T> ThroughputFairQueue<T> {
         self.barriers.front().map_or(u64::MAX, |task| task.sequence)
     }
 
-    // An empty batch has no remaining-byte limit, so even an oversized unit
-    // can make progress. Otherwise leave a non-fitting winner in the queue.
-    fn pop(&mut self, remaining_bytes: Option<u64>) -> Option<(T, bool, u64, Option<Duration>)> {
+    fn pop(&mut self) -> Option<(T, bool, u64, Option<Duration>)> {
         let barrier_sequence = self.barrier_sequence();
         let mut best_blocked = None;
         let selected_keyspace = self
@@ -1362,7 +1360,7 @@ impl<T> ThroughputFairQueue<T> {
                 let task = queue.tasks.front()?;
                 let priority = (queue.throughput, task.sequence, keyspace_id);
                 if task.sequence < barrier_sequence {
-                    Some((priority, task.cost))
+                    Some(priority)
                 } else {
                     if best_blocked.is_none_or(|best| priority < best) {
                         best_blocked = Some(priority);
@@ -1371,17 +1369,11 @@ impl<T> ThroughputFairQueue<T> {
                 }
             })
             .min();
-        let selected_size = selected_keyspace
-            .map(|(_, cost)| cost)
-            .or_else(|| self.barriers.front().map(|task| task.cost))?;
-        if remaining_bytes.is_some_and(|remaining| selected_size > remaining) {
-            return None;
-        }
 
         // Count only a queue head that would have won this selection with the
         // sequence check lifted. The diagnostic does not change the winner.
         if let Some(blocked) = best_blocked
-            .filter(|&blocked| selected_keyspace.is_none_or(|(priority, _)| blocked < priority))
+            .filter(|&blocked| selected_keyspace.is_none_or(|priority| blocked < priority))
         {
             let head = self
                 .keyspaces
@@ -1396,7 +1388,7 @@ impl<T> ThroughputFairQueue<T> {
             }
         }
 
-        if let Some(((_, _, keyspace_id), _)) = selected_keyspace {
+        if let Some((_, _, keyspace_id)) = selected_keyspace {
             let queue = self.keyspaces.get_mut(&keyspace_id).unwrap();
             let task = queue.tasks.pop_front().unwrap();
             let charged_cost = task.cost.max(self.min_cost);
@@ -1484,13 +1476,10 @@ impl PersistQueue {
         }
     }
 
-    fn pop(
-        &mut self,
-        remaining_bytes: Option<u64>,
-    ) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
+    fn pop(&mut self) -> Option<(PersistUnit, bool, u64, Option<Duration>)> {
         match self {
             Self::Fifo(queue) => queue.pop_front().map(|unit| (unit, false, 0, None)),
-            Self::Fair(queue) => queue.pop(remaining_bytes),
+            Self::Fair(queue) => queue.pop(),
         }
     }
 
@@ -1735,12 +1724,10 @@ impl IoWorker {
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
             let mut ends_at_barrier = false;
+            // Match FIFO's soft target: take the whole winner while below the
+            // target, even if it crosses it. A barrier always ends the batch.
             while total_estimated_size < self.max_batch_size || tasks.is_empty() {
-                let remaining_bytes = (!tasks.is_empty())
-                    .then(|| (self.max_batch_size - total_estimated_size) as u64);
-                let Some((unit, barrier, charged_cost, barrier_wait)) =
-                    self.pending.pop(remaining_bytes)
-                else {
+                let Some((unit, barrier, charged_cost, barrier_wait)) = self.pending.pop() else {
                     break;
                 };
                 IO_FAIR_CHARGED_BYTES.inc_by(charged_cost);
@@ -2168,9 +2155,9 @@ mod tests {
         queue.push(None, 1, 3);
         queue.push(Some((3, 1)), 1, 4);
         for expected in 1..=4 {
-            assert_eq!(queue.pop(None).unwrap().0, expected);
+            assert_eq!(queue.pop().unwrap().0, expected);
         }
-        assert!(queue.pop(None).is_none());
+        assert!(queue.pop().is_none());
     }
 
     #[test]
@@ -2624,27 +2611,25 @@ mod tests {
         queue.push(Some((2, 2)), 1, "victim-1");
         queue.push(Some((2, 2)), 1, "victim-2");
 
-        assert_eq!(queue.pop(None).unwrap().0, "large");
-        assert_eq!(queue.pop(None).unwrap().0, "victim-1");
-        assert_eq!(queue.pop(None).unwrap().0, "victim-2");
-        assert_eq!(queue.pop(None).unwrap().0, "offender-next");
+        assert_eq!(queue.pop().unwrap().0, "large");
+        assert_eq!(queue.pop().unwrap().0, "victim-1");
+        assert_eq!(queue.pop().unwrap().0, "victim-2");
+        assert_eq!(queue.pop().unwrap().0, "offender-next");
     }
 
     #[test]
-    fn test_throughput_queue_defers_nonfitting_winner_without_charging() {
+    fn test_throughput_queue_charges_full_winner_before_smaller_unit() {
         let mut queue = ThroughputFairQueue::new(IO_FAIR_MIN_UNIT_COST, IO_FAIR_MAX_REJOIN_LAG);
         queue.push(Some((1, 1)), 256 * 1024, "first");
         queue.push(Some((2, 2)), 300 * 1024, "winner");
         queue.push(Some((3, 3)), 1, "smaller");
 
-        assert_eq!(queue.pop(None).unwrap().0, "first");
-        assert!(queue.pop(Some(256 * 1024)).is_none());
-        assert_eq!(queue.len, 2);
-        assert_eq!(queue.keyspaces[&2].throughput, 0);
-        assert_eq!(queue.pending_peers[&2].units, 1);
-        assert_eq!(queue.pop(None).unwrap().0, "winner");
+        assert_eq!(queue.pop().unwrap().0, "first");
+        assert_eq!(queue.pop().unwrap(), ("winner", false, 300 * 1024, None));
+        assert_eq!(queue.keyspaces[&2].throughput, 300 * 1024);
+        assert!(!queue.pending_peers.contains_key(&2));
         assert_eq!(
-            queue.pop(Some(1)).unwrap(),
+            queue.pop().unwrap(),
             ("smaller", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
     }
@@ -2664,14 +2649,14 @@ mod tests {
             }
         }
         assert_eq!(queue.active_keyspaces(), 5);
-        assert_eq!(queue.pop(None).unwrap().0, (0, 0));
+        assert_eq!(queue.pop().unwrap().0, (0, 0));
         assert_eq!(queue.keyspaces[&0].throughput, 1024 * 1024);
         for request in 0..2 {
             for keyspace in 1..=4 {
-                assert_eq!(queue.pop(Some(4096)).unwrap().0, (keyspace, request));
+                assert_eq!(queue.pop().unwrap().0, (keyspace, request));
             }
         }
-        assert_eq!(queue.pop(None).unwrap().0, (0, 1));
+        assert_eq!(queue.pop().unwrap().0, (0, 1));
         assert!(queue.pending_peers.is_empty());
         assert_eq!(queue.len, 0);
     }
@@ -2684,15 +2669,15 @@ mod tests {
         queue.push(Some((2, 2)), 0, "other-keyspace");
 
         assert_eq!(
-            queue.pop(None).unwrap(),
+            queue.pop().unwrap(),
             ("empty-first", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
         assert_eq!(
-            queue.pop(None).unwrap(),
+            queue.pop().unwrap(),
             ("other-keyspace", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
         assert_eq!(
-            queue.pop(None).unwrap(),
+            queue.pop().unwrap(),
             ("empty-next", false, IO_FAIR_MIN_UNIT_COST as u64, None)
         );
     }
@@ -2704,37 +2689,37 @@ mod tests {
         queue.push(None, 0, "barrier");
         queue.push(Some((2, 2)), 1, "after");
 
-        assert_eq!(queue.pop(None).unwrap(), ("before", false, 10, None));
-        assert_eq!(queue.pop(None).unwrap(), ("barrier", true, 1, None));
-        assert_eq!(queue.pop(None).unwrap(), ("after", false, 1, None));
+        assert_eq!(queue.pop().unwrap(), ("before", false, 10, None));
+        assert_eq!(queue.pop().unwrap(), ("barrier", true, 1, None));
+        assert_eq!(queue.pop().unwrap(), ("after", false, 1, None));
     }
 
     #[test]
     fn test_barrier_wait_tracks_a_skipped_head_through_the_last_older_barrier() {
         let mut queue = ThroughputFairQueue::new(1, 1024);
         queue.push(Some((10, 1)), 100, "prime");
-        assert_eq!(queue.pop(None).unwrap().0, "prime");
+        assert_eq!(queue.pop().unwrap().0, "prime");
         queue.push(Some((10, 1)), 10, "older");
         queue.push(None, 1, "first-fence");
         queue.push(None, 1, "last-fence");
         queue.push(Some((20, 2)), 1, "victim");
         queue.push(Some((21, 2)), 1, "same-keyspace-successor");
 
-        assert_eq!(queue.pop(None).unwrap(), ("older", false, 10, None));
+        assert_eq!(queue.pop().unwrap(), ("older", false, 10, None));
         let started = queue.keyspaces[&2].tasks[0].blocked_since.unwrap();
         assert!(queue.keyspaces[&2].tasks[1].blocked_since.is_none());
-        assert_eq!(queue.pop(None).unwrap(), ("first-fence", true, 1, None));
+        assert_eq!(queue.pop().unwrap(), ("first-fence", true, 1, None));
         queue.finish_barrier(started + Duration::from_millis(3));
         assert!(queue.keyspaces[&2].tasks[0].barrier_wait.is_none());
 
-        assert_eq!(queue.pop(None).unwrap(), ("last-fence", true, 1, None));
+        assert_eq!(queue.pop().unwrap(), ("last-fence", true, 1, None));
         queue.finish_barrier(started + Duration::from_millis(5));
         assert_eq!(
-            queue.pop(None).unwrap(),
+            queue.pop().unwrap(),
             ("victim", false, 1, Some(Duration::from_millis(5)))
         );
         assert_eq!(
-            queue.pop(None).unwrap(),
+            queue.pop().unwrap(),
             ("same-keyspace-successor", false, 1, None)
         );
     }
@@ -2743,13 +2728,13 @@ mod tests {
     fn test_throughput_queue_bounds_idle_credit_and_keeps_oversize_debt() {
         let mut queue = ThroughputFairQueue::new(1, 10);
         queue.push(Some((1, 1)), 100, "large");
-        assert_eq!(queue.pop(None).unwrap().0, "large");
+        assert_eq!(queue.pop().unwrap().0, "large");
 
         queue.push(Some((1, 1)), 1, "same-keyspace");
         queue.push(Some((2, 2)), 1, "new-keyspace");
         assert_eq!(queue.keyspaces[&1].throughput, 100);
         assert_eq!(queue.keyspaces[&2].throughput, 90);
-        assert_eq!(queue.pop(None).unwrap().0, "new-keyspace");
+        assert_eq!(queue.pop().unwrap().0, "new-keyspace");
     }
 
     #[test]
@@ -2757,7 +2742,7 @@ mod tests {
         let mut queue = ThroughputFairQueue::new(1, 10);
         for id in [1, 2] {
             queue.push(Some((id, id as u32)), 20, id);
-            assert_eq!(queue.pop(None).unwrap().0, id);
+            assert_eq!(queue.pop().unwrap().0, id);
         }
         // Keep a backlog in a third keyspace up to the cleanup boundary.
         let sweep = IO_FAIR_LEDGER_CLEANUP_INTERVAL;
@@ -2781,11 +2766,11 @@ mod tests {
         queue.push(Some((1, 1)), 1, sweep + 1);
         assert_eq!(queue.keyspaces[&1].throughput, queue.max_throughput - 10);
         for seq in 3..=sweep + 1 {
-            let (value, barrier, ..) = queue.pop(None).unwrap();
+            let (value, barrier, ..) = queue.pop().unwrap();
             assert_eq!((value, barrier), (seq, seq == sweep));
         }
         assert!(queue.pending_peers.is_empty());
-        assert!(queue.pop(None).is_none());
+        assert!(queue.pop().is_none());
         assert_eq!(queue.len, 0);
     }
 
@@ -2793,7 +2778,7 @@ mod tests {
     fn test_throughput_queue_fences_repeated_peer_keyspace_changes() {
         let mut queue = ThroughputFairQueue::new(1, 10);
         queue.push(Some((7, 42)), 100, "prime");
-        assert_eq!(queue.pop(None).unwrap().0, "prime");
+        assert_eq!(queue.pop().unwrap().0, "prime");
         assert!(queue.pending_peers.is_empty());
 
         queue.push(Some((7, 42)), 1, "old");
@@ -2809,14 +2794,14 @@ mod tests {
             ("unknown-owner", true),
             ("new-again", true),
         ] {
-            assert_eq!(queue.pop(None).unwrap(), (value, barrier, 1, None));
+            assert_eq!(queue.pop().unwrap(), (value, barrier, 1, None));
         }
         assert!(queue.pending_peers.is_empty());
         assert_eq!(queue.len, 0);
 
         // A fully drained peer needs neither ownership history nor a fence.
         queue.push(Some((7, 42)), 1, "after-drain");
-        assert_eq!(queue.pop(None).unwrap(), ("after-drain", false, 1, None));
+        assert_eq!(queue.pop().unwrap(), ("after-drain", false, 1, None));
         assert!(queue.pending_peers.is_empty());
     }
 
@@ -2870,7 +2855,7 @@ mod tests {
         let cost_patterns = [[0; UNITS], [1, 64, 4, 128, 0], [128, 4, 64, 1, 0]];
         let mut traces = 0;
         let mut observed_independent_reordering = false;
-        let mut observed_refused_unit = false;
+        let mut observed_crossing_unit = false;
         let mut observed_oversized_unit = false;
         let mut observed_exact_fit = false;
         // Peer IDs and keyspace IDs are symmetric under relabeling (task sequence
@@ -2908,27 +2893,12 @@ mod tests {
                                 pushed += 1;
                                 continue;
                             }
-                            let remaining = (batch_units > 0).then(|| limit - batch_bytes);
-                            let queued = queue.len;
-                            let selection = queue.pop(remaining);
-                            let refused = selection.is_none();
-                            let (selected, barrier, ..) = selection.unwrap_or_else(|| {
-                                assert!(batch_units > 0);
-                                assert_eq!(queue.len, queued);
-                                observed_refused_unit = true;
-                                batch_bytes = 0;
-                                batch_units = 0;
-                                queue.pop(None).unwrap()
-                            });
-                            if refused {
-                                assert!(costs[selected] as u64 > remaining.unwrap());
-                            }
+                            assert!(batch_units == 0 || batch_bytes < limit);
+                            let (selected, barrier, ..) = queue.pop().unwrap();
                             batch_bytes += costs[selected] as u64;
                             batch_units += 1;
-                            if batch_bytes > limit {
-                                assert_eq!(batch_units, 1);
-                                observed_oversized_unit = true;
-                            }
+                            observed_crossing_unit |= batch_units > 1 && batch_bytes > limit;
+                            observed_oversized_unit |= batch_units == 1 && batch_bytes > limit;
                             observed_exact_fit |= batch_bytes == limit && limit > 0;
                             assert!(selected < pushed);
                             assert!(!persisted[selected], "duplicate selection");
@@ -2962,7 +2932,7 @@ mod tests {
                             }
                         }
                         assert!(persisted.iter().all(|done| *done));
-                        assert!(queue.pop(None).is_none());
+                        assert!(queue.pop().is_none());
                         assert!(queue.pending_peers.is_empty());
                         traces += 1;
                     }
@@ -2970,7 +2940,7 @@ mod tests {
             }
         }
         assert_eq!(traces, 921_060);
-        assert!(observed_refused_unit);
+        assert!(observed_crossing_unit);
         assert!(observed_oversized_unit);
         assert!(observed_exact_fit);
         assert!(observed_independent_reordering);
@@ -3206,20 +3176,26 @@ mod tests {
 
     #[test]
     fn test_io_worker_unclassified_metadata_barrier_delimits_wal_batches() {
-        assert_io_worker_metadata_barrier_batch_boundary(true);
+        // The barrier closes the batch even with room for its successor.
+        assert_io_worker_metadata_barrier_batch_boundary(|_, _| usize::MAX);
+        assert_io_worker_metadata_barrier_batch_boundary(|_, combined| combined);
+        // Once the predecessor alone reaches the target, the barrier starts fresh.
+        assert_io_worker_metadata_barrier_batch_boundary(|before, _| before);
+        assert_io_worker_metadata_barrier_batch_boundary(|_, _| 0);
     }
 
     #[test]
-    fn test_io_worker_persists_nonfitting_barrier_in_separate_wal_batch() {
-        assert_io_worker_metadata_barrier_batch_boundary(false);
+    fn test_io_worker_allows_barrier_to_cross_target_but_fences_successor() {
+        assert_io_worker_metadata_barrier_batch_boundary(|_, combined| combined - 1);
     }
 
     #[test]
-    fn test_io_worker_byte_limit_preserves_oversized_units_and_barriers_on_shutdown() {
+    fn test_io_worker_soft_target_preserves_oversized_units_and_barriers_on_shutdown() {
         use crate::store::tests::{MockTransport, new_test_engines};
 
         const LIMIT: usize = 512 * 1024;
-        for send_stop in [false, true] {
+        // Distinct, equally charged keyspaces yield the same selection order as FIFO.
+        for (fair, send_stop) in [(false, true), (true, false), (true, true)] {
             let (engines, dir) = new_test_engines();
             let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
             let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
@@ -3232,17 +3208,18 @@ mod tests {
                 0,
                 false,
                 Arc::new(AtomicU64::new(0)),
-                true,
+                fair,
             );
             let (epoch, _) = engines.raft.get_epoch_offset();
             let mut expected_entries = Vec::new();
 
-            // Small writes cross the batch limit, followed by a Ready-only
-            // unit and an indivisible oversized write across five keyspaces.
+            // Three small writes cross the target. The next batch combines a
+            // light write, a Ready-only unit and one whole oversized write.
             for (peer, keyspace, payload_bytes) in [
                 (10, 0, 200 * 1024),
                 (20, 1, 200 * 1024),
                 (30, 2, 200 * 1024),
+                (35, 5, 4096),
                 (40, 3, 0),
                 (50, 4, 1024 * 1024),
             ] {
@@ -3261,7 +3238,7 @@ mod tests {
                     keyspace,
                     entries,
                     Some(1),
-                    true,
+                    fair,
                 );
                 sender
                     .send(Some(IoWorkerTask::PersistUnits(units)))
@@ -3282,7 +3259,7 @@ mod tests {
             engines.raft.apply(&barrier);
             sender
                 .send(Some(IoWorkerTask::PersistUnits(build_persist_units(
-                    barrier, true,
+                    barrier, fair,
                 ))))
                 .unwrap();
             let mut tail = peer_migration_entry(1, false);
@@ -3296,7 +3273,7 @@ mod tests {
                     0,
                     vec![tail],
                     Some(1),
-                    true,
+                    fair,
                 ))))
                 .unwrap();
             if send_stop {
@@ -3312,10 +3289,10 @@ mod tests {
                 };
                 notified.push(ready.peer_id);
             }
-            assert_eq!(notified, [10, 20, 30, 40, 50, 60]);
+            assert_eq!(notified, [10, 20, 30, 35, 40, 50, 60]);
 
             // Read the physical WAL before reopen so live engine state cannot
-            // conceal an oversized co-batch or a partially persisted barrier.
+            // conceal an incorrect batch boundary or a partial barrier.
             let raft_dir = engines.raft.dir.clone();
             let mut cfg = rfengine::RfEngineConfig::default();
             cfg.wal_sync_dir = engines
@@ -3346,15 +3323,15 @@ mod tests {
                     if peers.iter().all(|&peer| peer < 10) {
                         return;
                     }
-                    if batch.estimated_size() > LIMIT {
-                        assert!(peers == [50] || peers == [70, 80]);
+                    if peers == [10, 20, 30] || peers == [35, 50] || peers == [70, 80] {
+                        assert!(batch.estimated_size() > LIMIT);
                     }
                     batches.push(peers);
                 })
                 .unwrap();
             assert_eq!(
                 batches,
-                [vec![10, 20], vec![30], vec![50], vec![70, 80], vec![60]]
+                [vec![10, 20, 30], vec![35, 50], vec![70, 80], vec![60]]
             );
             let reopened =
                 rfengine::RfEngine::open(&raft_dir, &cfg, Some(dir.path()), None).unwrap();
@@ -3371,7 +3348,9 @@ mod tests {
         }
     }
 
-    fn assert_io_worker_metadata_barrier_batch_boundary(barrier_fits: bool) {
+    fn assert_io_worker_metadata_barrier_batch_boundary(
+        target: impl FnOnce(usize, usize) -> usize,
+    ) {
         use crate::store::tests::{MockTransport, new_test_engines};
 
         let (engines, dir) = new_test_engines();
@@ -3391,13 +3370,9 @@ mod tests {
             engines.raft.apply(&batch);
             build_persist_units(batch, true)
         });
-        let combined_size =
-            units[0].0[0].raft_wb.estimated_size() + units[1].0[0].raft_wb.estimated_size();
-        let max_batch_size = if barrier_fits {
-            combined_size
-        } else {
-            combined_size - 1
-        };
+        let before_size = units[0].0[0].raft_wb.estimated_size();
+        let combined_size = before_size + units[1].0[0].raft_wb.estimated_size();
+        let max_batch_size = target(before_size, combined_size);
         let (peer_sender, _peer_receiver) = crate::raft_router_peer_channel(0);
         let (store_sender, _store_receiver) = tikv_util::mpsc::unbounded();
         let (mut worker, sender) = IoWorker::new(
@@ -3453,9 +3428,8 @@ mod tests {
                 }
             })
             .unwrap();
-        // The predecessor shares the barrier's persist only when both fit.
-        // Both metadata participants stay together, before the successor.
-        if barrier_fits {
+        // The whole barrier may cross the target, but its successor cannot join.
+        if before_size < max_batch_size {
             assert_eq!(
                 batches,
                 [(true, true, true, false), (false, false, false, true)]
