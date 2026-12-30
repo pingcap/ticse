@@ -543,10 +543,16 @@ impl IncrementalBackupFile {
         Some(Self::from_datetime(utc))
     }
 
+<<<<<<< HEAD
     pub fn from_id(backup_id: u64) -> Self {
         let datetime = NaiveDateTime::from_timestamp_opt(backup_id as i64, 0).unwrap();
         let utc = DateTime::<Utc>::from_utc(datetime, Utc);
         Self::from_datetime(utc)
+=======
+    /// Returns the backup for a Unix timestamp in seconds if it fits UTC.
+    pub fn try_from_id(backup_id: u64) -> Option<Self> {
+        DateTime::from_timestamp(i64::try_from(backup_id).ok()?, 0).map(Self::from_datetime)
+>>>>>>> e31b65abef (cloud_server, cloud_worker: validate HTTP inputs and redact config responses (#7624))
     }
 
     pub fn id(&self) -> u64 {
@@ -701,7 +707,7 @@ mod tests {
         let backup1 = IncrementalBackupFile::try_from_full_path(&full_path).unwrap();
         assert_eq!(backup, backup1);
 
-        let backup2 = IncrementalBackupFile::from_id(backup.id());
+        let backup2 = IncrementalBackupFile::try_from_id(backup.id()).unwrap();
         assert_eq!(backup, backup2);
 
         let backup_ts = TimeStamp::compose(datetime.timestamp_millis() as u64, 0);
