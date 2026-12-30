@@ -15,10 +15,11 @@
 use std::{cmp::Reverse, collections::HashSet, ops::RangeInclusive};
 
 use bytes::Bytes;
+use futures::Stream;
 use itertools::Itertools;
 use kvengine::{
     ShardMeta,
-    dfs::{Dfs, FileType, Options},
+    dfs::{Dfs, FileType, Options, RAFT_LOG_SEGMENT_META_PREFIX},
 };
 use kvproto::metapb;
 use raft::eraftpb::Entry;
@@ -31,6 +32,43 @@ use txn_types::Key;
 
 use super::decode_error_source;
 use crate::error::{RaftLogBackupError, Result};
+
+/// Object-store operations specific to Raft-log backup archives.
+pub trait BackupStorageExt: Dfs {
+    /// Lists segment metadata IDs in ascending order from `min_id` inclusive.
+    /// Unrelated keys are ignored. A listing error ends the stream.
+    fn enumerate_segment_metas(&self, min_id: u64) -> impl Stream<Item = Result<u64>> + Send + '_;
+}
+
+impl<T: Dfs + ?Sized> BackupStorageExt for T {
+    fn enumerate_segment_metas(&self, min_id: u64) -> impl Stream<Item = Result<u64>> + Send + '_ {
+        async_stream::try_stream! {
+            let root = format!("{}/{RAFT_LOG_SEGMENT_META_PREFIX}", self.get_prefix());
+            // LIST excludes its cursor. The bare ID sorts just before the .meta key.
+            let mut cursor = Some(format!("{min_id:016x}"));
+            while let Some(start) = cursor {
+                let (objects, _, next) = self
+                    .list(&start, Some(RAFT_LOG_SEGMENT_META_PREFIX), Some(1_000))
+                    .await?;
+                for object in objects {
+                    if let Some(id) = object.key.strip_prefix(&root).and_then(segment_meta_id) {
+                        yield id;
+                    }
+                }
+                cursor = next;
+            }
+        }
+    }
+}
+
+// Only canonical names preserve numeric order and round-trip through file_key.
+fn segment_meta_id(name: &str) -> Option<u64> {
+    let id = name.strip_suffix(".meta")?;
+    if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(id, 16).ok()
+}
 
 /// Replay inputs for one Region, excluding the export's dependency list.
 pub(super) struct RegionSource {
@@ -372,11 +410,7 @@ pub(super) async fn read_preprocess_batch(
 #[cfg(test)]
 mod tests {
     use futures::TryStreamExt;
-    use kvengine::dfs::{
-        EnumerateOptions,
-        FileType::{RaftLogSegment, RaftLogSegmentMeta},
-        new_dfs_from_config,
-    };
+    use kvengine::dfs::{FileType::RaftLogSegmentMeta, new_dfs_from_config};
     use protobuf::Message;
     use rfstore::store::raft_log_backup::testing::history::History;
     use test_cloud_server::oss::prepare_dfs;
@@ -421,21 +455,21 @@ mod tests {
         let mut meta = worker.capture(vec![worker.seed_with_meta(&active, &shard, 8, &entries)]);
         meta.regions.push(earlier.regions.into_vec().pop().unwrap());
 
-        let read_bytes = |kind, id| oss.read_bytes_stats_for_path(&dfs.file_key(id, kind)) as u64;
+        let read_bytes =
+            |id| oss.read_bytes_stats_for_path(&dfs.file_key(id, RaftLogSegmentMeta)) as u64;
         rt.block_on(async {
-            let data: Vec<_> = dfs
-                .enumerate(RaftLogSegment, Default::default())
-                .try_collect()
-                .await
-                .unwrap();
-            assert_eq!(data.len(), 1);
+            let meta_ids: Vec<_> = meta
+                .regions
+                .iter()
+                .map(|region| region.get_state().get_initial_snapshot().segment_meta_id)
+                .collect();
             let resolved = ResolvedBackupMeta::resolve(dfs.as_ref(), meta, 2)
                 .await
                 .unwrap();
             for source in &resolved.sources {
                 source.extract_snapshot(1).unwrap();
             }
-            assert_eq!(read_bytes(RaftLogSegment, data[0]), 0);
+            assert_eq!(oss.read_bytes_stats_for_path("raft_log/segments/"), 0);
             let mut actual = Vec::new();
             for source in resolved.sources {
                 for block in source.logs.blocks(6, 8, [BlockEntryType::Ordinary].into()) {
@@ -449,15 +483,13 @@ mod tests {
             }
             assert_eq!(actual, entries);
 
-            let mut ids = dfs.enumerate(RaftLogSegmentMeta, Default::default());
-            while let Some(id) = ids.try_next().await.unwrap() {
+            assert_eq!(read_bytes(gap), 0);
+            for id in meta_ids {
                 let key = dfs.file_key(id, RaftLogSegmentMeta);
-                let expected = if id == gap {
-                    0
-                } else {
+                assert_eq!(
+                    read_bytes(id),
                     object_root.join(key).metadata().unwrap().len()
-                };
-                assert_eq!(read_bytes(RaftLogSegmentMeta, id), expected);
+                );
             }
         });
     }
@@ -509,12 +541,14 @@ mod tests {
     }
 
     #[test]
-    fn test_segment_meta_listing_includes_min_id_across_pages() {
-        let (path, _oss, config) = prepare_dfs("raft-group-archive");
+    fn test_segment_meta_listing_skips_unrelated_keys_across_pages() {
+        let (path, oss, mut config) = prepare_dfs("raft-group-archive");
+        config.conn_options.max_retry_count = 0;
         let object_root = path.path().join("oss").join(&config.s3_bucket);
         let dfs = new_dfs_from_config(config);
 
-        // Leave one ID below the inclusive bound and span two LIST pages.
+        let listing = dfs.enumerate_segment_metas(1);
+        // Objects added before the first poll must appear even across LIST pages.
         let dir = object_root
             .join(dfs.get_prefix())
             .join("raft_log/segment_meta");
@@ -523,13 +557,36 @@ mod tests {
             std::fs::write(object_root.join(dfs.file_key(id, RaftLogSegmentMeta)), []).unwrap();
         }
 
+        std::fs::create_dir(dir.join("other")).unwrap();
+        for name in [
+            "other/0000000000000005.meta",
+            "000000000000000A.meta",
+            "10.meta",
+            "backup.meta",
+            "0000000000000003.segment",
+        ] {
+            std::fs::write(dir.join(name), []).unwrap();
+        }
+
         let ids = dfs
             .get_runtime()
-            .block_on(
-                dfs.enumerate(RaftLogSegmentMeta, EnumerateOptions { min_id: Some(1) })
-                    .try_collect::<Vec<_>>(),
-            )
+            .block_on(listing.try_collect::<Vec<_>>())
             .unwrap();
         assert_eq!(ids, (1..=1_001).collect::<Vec<_>>());
+
+        // A failed second page must surface once and end the listing.
+        dfs.get_runtime().block_on(async {
+            let listing = dfs.enumerate_segment_metas(1);
+            futures::pin_mut!(listing);
+            assert_eq!(listing.try_next().await.unwrap(), Some(1));
+            oss.set_fail_all(true);
+            listing
+                .as_mut()
+                .try_collect::<Vec<_>>()
+                .await
+                .expect_err("the next LIST request must fail");
+            oss.set_fail_all(false);
+            assert_eq!(listing.try_next().await.unwrap(), None);
+        });
     }
 }

@@ -816,7 +816,7 @@ impl Runner {
 mod tests {
     use std::collections::BTreeSet;
 
-    use kvengine::dfs::InMemFs;
+    use kvengine::dfs::{InMemFs, LocalFs};
     use protobuf::Message;
     use raftstore::RegionInfo;
     use test_pd_client::TestPdClient;
@@ -962,16 +962,16 @@ mod tests {
         #[case] coverage: Option<(u64, u64)>,
         #[case] force: bool,
     ) {
-        use futures::StreamExt;
-
+        let dir = tempfile::tempdir().unwrap();
         let region = region_in_keyspace(301, 501, 17);
         // A one-byte limit still permits the last whole entry.
-        let exporter = exporter_with_config(
+        let exporter = exporter_with_dfs(
             vec![leader(&region)],
             Config {
                 raft_log_export_region_size_limit: ReadableSize(1),
                 ..Config::default()
             },
+            Arc::new(LocalFs::new(dir.path())),
         );
         // With coverage through 12 the incremental read fits, but the stale
         // ingest at 13 requires a fresh snapshot with a longer tail.
@@ -1003,17 +1003,8 @@ mod tests {
                     .unwrap_err()
                     .contains("export limit")
             );
-            for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
-                assert!(
-                    exporter
-                        .dfs
-                        .enumerate(file_type, Default::default())
-                        .next()
-                        .await
-                        .is_none()
-                );
-            }
         });
+        assert!(dir.path().read_dir().unwrap().next().is_none());
 
         // After flush, the new baseline and the last entry cover the entire read.
         exporter.advance_data_sequence(&region, 12);
@@ -1139,7 +1130,7 @@ mod tests {
         let changed = region_in_keyspace(301, 501, 17);
         let idle = region_in_keyspace(307, 503, 17);
         let dir = tempfile::tempdir().unwrap();
-        let dfs = Arc::new(kvengine::dfs::LocalFs::new(dir.path()));
+        let dfs = Arc::new(LocalFs::new(dir.path()));
         // Allow the data upload, then fail the atomic rename of the metadata.
         std::fs::create_dir(dfs.local_file_path(SEGMENT_META_ID, FileType::RaftLogSegmentMeta))
             .unwrap();
@@ -1207,10 +1198,13 @@ mod tests {
 
     #[test]
     fn test_idle_noop_suffix_reuses_coverage_without_uploading() {
-        use futures::StreamExt;
-
+        let dir = tempfile::tempdir().unwrap();
         let region = region_in_keyspace(301, 501, 17);
-        let exporter = exporter(vec![leader(&region)]);
+        let exporter = exporter_with_dfs(
+            vec![leader(&region)],
+            Config::default(),
+            Arc::new(LocalFs::new(dir.path())),
+        );
         let target = exporter.seed(&region, 100, 101, Some((100, 101)), &[entry(101, 1, b"")]);
         exporter.dfs.get_runtime().block_on(async {
             for force_generate_initial_snapshot in [false, true] {
@@ -1231,17 +1225,8 @@ mod tests {
                 assert_eq!(state.exported_index, 101);
                 assert_eq!(state.replay_index(), 100);
             }
-            for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
-                assert!(
-                    exporter
-                        .dfs
-                        .enumerate(file_type, Default::default())
-                        .next()
-                        .await
-                        .is_none()
-                );
-            }
         });
+        assert!(dir.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]
@@ -1334,11 +1319,7 @@ mod tests {
     pub const SEGMENT_META_ID: u64 = (1_u64 << 62) + 1;
 
     fn exporter(regions: Vec<RegionInfo>) -> Exporter {
-        exporter_with_config(regions, Config::default())
-    }
-
-    fn exporter_with_config(regions: Vec<RegionInfo>, config: Config) -> Exporter {
-        exporter_with_dfs(regions, config, Arc::new(InMemFs::new()))
+        exporter_with_dfs(regions, Config::default(), Arc::new(InMemFs::new()))
     }
 
     fn exporter_with_dfs(regions: Vec<RegionInfo>, config: Config, dfs: Arc<dyn Dfs>) -> Exporter {

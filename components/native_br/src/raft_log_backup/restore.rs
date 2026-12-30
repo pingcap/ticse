@@ -100,11 +100,13 @@ pub fn restore_keyspace(
 mod tests {
     use kvengine::{
         LOCK_CF, ShardMeta, WRITE_CF,
-        test_engine::{new_test_engine_opt_with_custom_options, new_test_lock},
+        dfs::new_dfs_from_config,
+        test_engine::{new_test_engine_with_dfs, new_test_lock},
     };
     use rfstore::store::{
         initial_change_set, initial_region, raft_log_backup::testing::history::History,
     };
+    use test_cloud_server::oss::prepare_dfs;
     use txn_types::Key;
 
     use super::*;
@@ -123,10 +125,10 @@ mod tests {
     fn test_raft_log_backup_resolves_snapshot_secondary_from_replayed_primary(
         #[case] concurrency: usize,
     ) {
-        let (engine, _tasks) = new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
-            opts.for_restore = true
-        });
-        let dfs = engine.get_dfs();
+        let (_path, _oss, config) = prepare_dfs("raft-group-restore");
+        let dfs = new_dfs_from_config(config);
+        let (engine, _tasks) =
+            new_test_engine_with_dfs(dfs.clone(), false, 4096, "", |opts| opts.for_restore = true);
         let archive = Archive::new(dfs.clone());
         let primary = b"a-primary";
         let secondary = b"s-secondary";

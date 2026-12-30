@@ -22,7 +22,7 @@ use std::{
 
 use engine_traits::GetObjectOptions;
 use futures::{StreamExt, TryStreamExt, stream};
-use kvengine::dfs::{Dfs, EnumerateOptions, FileType};
+use kvengine::dfs::Dfs;
 use rfenginepb::{
     InitialSnapshot, RaftLogBackupMeta, RaftLogBackupRegionState,
     RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
@@ -30,7 +30,7 @@ use rfenginepb::{
 use rfstore::store::raft_log_backup::format::SegmentMeta;
 
 use super::{
-    BACKUP_DIR, archive_read_error, keyspace_region_range,
+    BACKUP_DIR, BackupStorageExt, archive_read_error, keyspace_region_range,
     source::{BlockRef, ContinuousLogBlocks, RegionSource},
 };
 use crate::error::{Error, RaftLogBackupError::InvalidArchive, Result};
@@ -206,14 +206,9 @@ impl ResolutionPlan {
             .range(..first)
             .map(|(&id, _)| id)
             .collect();
-        let mut listing = dfs.enumerate(
-            FileType::RaftLogSegmentMeta,
-            EnumerateOptions {
-                min_id: Some(first),
-            },
-        );
+        let listing = dfs.enumerate_segment_metas(first);
+        futures::pin_mut!(listing);
         while let Some(id) = listing.try_next().await? {
-            // DFS yields ascending IDs.
             if id >= upper_bound {
                 break;
             }
@@ -244,8 +239,8 @@ impl ResolutionPlan {
                 }
             }
         }
-        // DFS enumeration and buffered reads preserve segment order. Blocks
-        // before a Region's snapshot belong to an older publication.
+        // Segments arrive in ID order, so blocks before a Region's snapshot
+        // belong to an older publication.
         for file in segment.metadata.segment_refs.into_vec() {
             for descriptor in file.block_refs.into_vec() {
                 let Some(region) = self.loaded.get_mut(&descriptor.region_id) else {

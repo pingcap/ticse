@@ -16,8 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
-use kvengine::dfs::{Dfs, EnumerateOptions, FileType, LocalFs, Options, Result};
+use kvengine::dfs::{Dfs, LocalFs, Options, Result};
 use tempfile::TempDir;
 
 // TempDirDfs is a wrapper of `LocalFs` with a temp dir.
@@ -41,10 +40,6 @@ impl Default for TempDirFs {
 
 #[async_trait]
 impl Dfs for TempDirFs {
-    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
-        self.fs.enumerate(file_type, opts)
-    }
-
     async fn exists(&self, file_id: u64, opts: Options) -> Result<bool> {
         self.fs.exists(file_id, opts).await
     }

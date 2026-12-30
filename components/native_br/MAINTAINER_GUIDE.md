@@ -735,11 +735,13 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   recovery, which must finish before the engine can close.
 - Restore expects the archive and its file dependencies in the restore worker's
   DFS namespace. Each snapshot and its original tail share a segment. Later
-  extensions have higher IDs, so discovery starts at the earliest snapshot with
-  a tail. A PD TSO taken after capture bounds the scan independently of
-  `backup_ts`, which can precede publication. Snapshot-only Regions use direct
-  reads. Bump the manifest version when ignoring an extension would change
-  restore semantics, independently of the segment format.
+  extensions have higher IDs, so [discovery](src/raft_log_backup/source.rs)
+  starts at the earliest snapshot with a tail. Fixed-width lowercase hex IDs
+  keep LIST order consistent with publication order. A PD TSO taken after
+  capture bounds the scan independently of `backup_ts`, which can precede
+  publication. Snapshot-only Regions use direct reads. Bump the manifest
+  version independently of the segment format when ignoring an extension
+  would change restore semantics.
 - Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
   concurrent jobs cannot fill the node's system temporary directory.
 - Replay validates source metadata through shared preprocessing while preserving

@@ -16,10 +16,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use dashmap::DashSet;
-use futures::{StreamExt, stream::BoxStream};
-use tikv_util::stream::try_merge_sorted;
 
-use crate::dfs::{Dfs, EnumerateOptions, Error, FileType, Options, Result, dedup_ids};
+use crate::dfs::{Dfs, Error, FileType, Options, Result};
 
 /// An DFS with an "overlay".
 ///
@@ -140,14 +138,6 @@ impl Dfs for OverlaidFs {
         self.overlay.get_prefix()
     }
 
-    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
-        let layers = [
-            self.base.enumerate(file_type, opts),
-            self.overlay.enumerate(file_type, opts),
-        ];
-        dedup_ids(try_merge_sorted(layers, |id| *id)).boxed()
-    }
-
     fn get_storage_name(&self) -> String {
         self.base.get_storage_name()
     }
@@ -236,50 +226,6 @@ mod tests {
             .unwrap();
         assert_eq!(read_result, create_data);
         assert!(overlay_fs.file_is_modified(FileType::Sst, file_id));
-    }
-
-    #[test]
-    fn test_overlay_enumeration_merges_layers_and_preserves_read_priority() {
-        use futures::TryStreamExt;
-
-        let base = Arc::new(crate::dfs::InMemFs::new());
-        let dir = tempfile::tempdir().unwrap();
-        let overlay = Arc::new(crate::dfs::LocalFs::new(dir.path()));
-        let opts = Options::default().with_type(FileType::RaftLogSegmentMeta);
-        base.get_runtime().block_on(async {
-            for id in [9, 1] {
-                base.create(id, Bytes::from_static(b"base"), opts)
-                    .await
-                    .unwrap();
-            }
-            for id in [2, 1] {
-                overlay
-                    .create(id, Bytes::from_static(b"overlay"), opts)
-                    .await
-                    .unwrap();
-            }
-            base.create(7, Bytes::new(), Options::default())
-                .await
-                .unwrap();
-            // Preexisting overlay files participate even before tracked writes.
-            let fs = OverlaidFs::new(base.clone(), overlay.clone());
-            assert!(fs.modified_files().is_empty());
-            let ids = fs
-                .enumerate(opts.file_type, Default::default())
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
-            assert_eq!(ids, vec![1, 2, 9]);
-            assert_eq!(
-                fs.read_file(1, opts).await.unwrap(),
-                Bytes::from_static(b"overlay")
-            );
-            assert_eq!(
-                fs.read_file(9, opts).await.unwrap(),
-                Bytes::from_static(b"base")
-            );
-            assert_eq!(fs.size(9, opts).await.unwrap(), 4);
-        });
     }
 
     #[test]

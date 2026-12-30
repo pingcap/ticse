@@ -16,16 +16,13 @@ use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
 use http::{StatusCode, Uri};
 use security::HttpClient;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::dfs::{
-    Dfs, EnumerateOptions, FileType, ListObjectContent, MultipartUploadPart, Options,
-};
+use crate::dfs::{Dfs, ListObjectContent, MultipartUploadPart, Options};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
 const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -188,14 +185,6 @@ impl Dfs for RemoteCachedDfs {
         self.inner.get_prefix()
     }
 
-    fn enumerate(
-        &self,
-        file_type: FileType,
-        opts: EnumerateOptions,
-    ) -> BoxStream<'_, crate::dfs::Result<u64>> {
-        self.inner.enumerate(file_type, opts)
-    }
-
     fn list_objects(
         &self,
         start_after: &str,
@@ -249,7 +238,6 @@ impl Dfs for RemoteCachedDfs {
 mod tests {
     use std::{convert::Infallible, net::TcpListener};
 
-    use futures::TryStreamExt;
     use hyper::{
         Body, Response, Server,
         service::{make_service_fn, service_fn},
@@ -297,14 +285,6 @@ mod tests {
                 addr.to_string(),
                 Arc::new(HttpClient::Http(hyper::Client::new())),
                 Duration::from_secs(60),
-            );
-            assert_eq!(
-                cached
-                    .enumerate(FileType::Sst, Default::default())
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap(),
-                vec![file_id]
             );
             let actual = cached.read_file(file_id, Options::default()).await.unwrap();
 

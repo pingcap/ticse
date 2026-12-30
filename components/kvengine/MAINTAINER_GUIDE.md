@@ -1987,7 +1987,7 @@ Why:
 - Keep Raft log segment metadata under one prefix. Each Store writes one
   metadata object per publication, and restore can scan from an inclusive ID
   without listing every hash partition. Segment data stays partitioned to
-  spread traffic. [Dfs::enumerate](src/dfs/mod.rs) returns sorted, unique IDs.
+  spread traffic.
 - File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
   [critical config check](../../src/config.rs) preserves both membership and
   order across restarts. Changing either would remap existing files.
