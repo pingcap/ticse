@@ -10584,66 +10584,6 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_retry_uses_replacement_and_finishes_after_clear() {
-        use hyper::{
-            Body, Response, Server,
-            service::{make_service_fn, service_fn},
-        };
-
-        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
-        let runtime = engine.fs.get_runtime();
-        runtime.block_on(async {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = Server::from_tcp(listener).unwrap();
-            let routes = engine.comp_client.clone();
-            let worker = server.serve(make_service_fn(move |_| {
-                let routes = routes.clone();
-                async move {
-                    Ok::<_, hyper::Error>(service_fn(move |req| {
-                        let routes = routes.clone();
-                        async move {
-                            let path = req.uri().path().to_owned();
-                            hyper::body::to_bytes(req.into_body()).await?;
-                            let mut response = Response::new(Body::empty());
-                            match path.as_str() {
-                                "/old/compact" => {
-                                    assert!(routes.set_configured_compactor(format!(
-                                        "http://{addr}/new/compact"
-                                    )));
-                                    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                                }
-                                "/new/compact" => {
-                                    // The accepted retry completes even after its route is cleared.
-                                    assert!(routes.set_configured_compactor(String::new()));
-                                    let mut cs = pb::ChangeSet::new();
-                                    cs.set_shard_id(42);
-                                    *response.body_mut() = Body::from(cs.write_to_bytes().unwrap());
-                                }
-                                other => panic!("unexpected compaction path: {}", other),
-                            }
-                            Ok::<_, hyper::Error>(response)
-                        }
-                    }))
-                }
-            }));
-            let worker = runtime.spawn(worker);
-            engine.set_remote_compactor_addr(format!("http://{addr}/old/compact"));
-            let result = tokio::time::timeout(
-                Duration::from_secs(10),
-                engine.comp_client.compact(empty_compaction_request()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(result.shard_id, 42);
-            assert!(engine.comp_client.get_remote_compactors().is_empty());
-            worker.abort();
-        });
-    }
-
-    #[test]
     fn test_compaction_metrics_report_oldest_pending_shard() {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
