@@ -1,6 +1,14 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+<<<<<<< HEAD
 use std::sync::atomic::{AtomicU64, Ordering};
+=======
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
 
 use anyhow::bail;
 use bytes::Bytes;
@@ -98,7 +106,45 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
     .unwrap();
 
     let snap = engine.get_snap_access(1).unwrap();
+<<<<<<< HEAD
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
+=======
+    assert_eq!(
+        conflict_txn_file.size()
+            < engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .get_cf(LOCK_CF)
+                .size() as usize,
+        scan_incoming
+    );
+    let (written_key, meta) = snap
+        .get_txn_file_conflict_write(&conflict_txn_file)
+        .unwrap()
+        .unwrap();
+    assert_eq!(written_key, kb.i_to_outer_key(300));
+    assert_eq!(meta.commit_ts, 3001);
+    if scan_incoming {
+        // The 50 misses before the shared lock must yield even when all
+        // lookups complete synchronously. Resume at the next unvisited key.
+        let mut scan = std::pin::pin!(snap.get_txn_file_conflict_lock_async(&conflict_txn_file));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let _guard = tikv_util::task_reschedule::PollRescheduleContextGuard::new(
+                std::time::Instant::now(),
+                Duration::ZERO,
+            );
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+        }
+        let (key, _) = futures::executor::block_on(scan).unwrap().unwrap();
+        assert_eq!(key, kb.i_to_outer_key(300));
+    }
+    let (key, lock) = snap
+        .get_txn_file_conflict_lock(&conflict_txn_file)
+        .unwrap()
+        .unwrap();
+>>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
         Either::Left(lock) => panic!("unexpected non-shared lock: {:?}", lock),
