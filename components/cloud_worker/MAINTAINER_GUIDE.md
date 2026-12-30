@@ -459,8 +459,8 @@ scan ends. The processing gauge counts started tasks until they finish, even
 after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
 including protobuf encoding and local file reads, cannot be preempted.
-Both modes create the deadline before waiting for a permit. ON anchors it to
-`handle_start` and uses the remaining budget through encoding. Unary HTTP DAGs
+Both modes anchor the deadline to the handler start before admission.
+ON uses the remaining budget through encoding. Unary HTTP DAGs
 share one `coprocessor-limiter.wait-timeout` budget across both semaphores
 (default 100 ms, zero for immediate acquisition). Tokio polls acquisition first,
 so a ready permit can win on the expiry poll. If the wait fails, an expired DAG

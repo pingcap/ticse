@@ -1032,7 +1032,7 @@ fn test_worker_close_counts_coprocessor_rejections_after_upload() {
         let unknown_before = remote_cop_outcomes("unknown", "failure");
         let draining_before = remote_cop_failures("draining");
         let request = if batch {
-            worker_analyze_batch(&fixture, false, 1)
+            worker_analyze_batch(&fixture, false, 1, None)
         } else {
             fixture.send(1)
         };
@@ -1233,7 +1233,7 @@ fn test_worker_shutdown_drains_batch_finalizer_without_item_permits() {
                 entered.send(()).unwrap();
                 OperationGate::wait(&paused);
             });
-        let request = worker_analyze_batch(&fixture, serial, 1);
+        let request = worker_analyze_batch(&fixture, serial, 1, None);
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(
             worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
@@ -1261,10 +1261,26 @@ fn test_worker_shutdown_drains_batch_finalizer_without_item_permits() {
     }
 }
 
+#[test]
+fn test_worker_rejects_expired_analyze_batches_before_execution() {
+    let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    for serial in [false, true] {
+        for (value, expected) in [
+            ("0", http::StatusCode::SERVICE_UNAVAILABLE),
+            ("invalid", http::StatusCode::BAD_REQUEST),
+        ] {
+            let task = worker_analyze_batch(&fixture, serial, 1, Some(value));
+            let (status, _) = fixture.runtime.block_on(task).unwrap();
+            assert_eq!(status, expected);
+        }
+    }
+}
+
 fn worker_analyze_batch(
     fixture: &WorkerHttpFixture,
     serial: bool,
     child_count: u32,
+    deadline: Option<&'static str>,
 ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
     let (request, mem, snap) = &fixture.requests[0];
     let mut request = request.clone();
@@ -1308,12 +1324,15 @@ fn worker_analyze_batch(
     }
     let url = format!("http://{}/coprocessor/batch", fixture.worker_config().addr);
     fixture.runtime.spawn(async move {
+        let mut builder = http::Request::post(url);
+        if let Some(ms) = deadline {
+            builder = builder.header(
+                tikv::coprocessor::remote_dispatcher::COP_DEADLINE_HEADER,
+                ms,
+            );
+        }
         let response = hyper::Client::new()
-            .request(
-                http::Request::post(url)
-                    .body(hyper::Body::from(envelope))
-                    .unwrap(),
-            )
+            .request(builder.body(hyper::Body::from(envelope)).unwrap())
             .await
             .unwrap();
         (
@@ -1337,7 +1356,7 @@ fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
         OperationGate::wait(&paused);
     });
     // Two accepted scans fill the limiter; the third item must stay unaccepted.
-    let request = worker_analyze_batch(&fixture, false, 2);
+    let request = worker_analyze_batch(&fixture, false, 2, None);
     for _ in 0..2 {
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     }

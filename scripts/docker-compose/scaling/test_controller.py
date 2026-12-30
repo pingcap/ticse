@@ -99,10 +99,25 @@ class PolicyTests(unittest.TestCase):
                                  (rows[:-1], [])]:
             with patch("controller.time.time", return_value=100), patch("controller.urlopen") as query:
                 query.return_value.__enter__.return_value.read.side_effect = [
-                    json.dumps({"data": {"result": data}}) for data in (gauges, [row("stamp", 99)])
+                    json.dumps({"data": {"result": data}}) for data in ([row("stamp", 99)], gauges, [row("stamp", 99)])
                 ]
                 self.assertEqual(read_metrics("http://localhost", {"a": "id"})[0], expected)
-                self.assertIn(REJECTIONS, query.call_args_list[0][0][0])
+                self.assertIn(REJECTIONS, query.call_args_list[1][0][0])
+
+    def test_recovery_scrape_between_queries_discards_pressure(self):
+        from unittest.mock import patch
+        from controller import METRICS, read_metrics
+
+        def row(name, value):
+            return {"metric": {"instance": "a", "__name__": name}, "value": [100, str(value)]}
+
+        busy = [row("tikv_worker_limiter_" + m, v) for m, v in zip(METRICS, (32, 0, 1))]
+        with patch("controller.time.time", return_value=100), patch("controller.urlopen") as query:
+            query.return_value.__enter__.return_value.read.side_effect = [
+                json.dumps({"data": {"result": data}})
+                for data in ([row("stamp", 94)], busy, [row("stamp", 99)])
+            ]
+            self.assertEqual(read_metrics("http://localhost", {"a": "id"}), ([], []))
 
     def test_stale_metric_holds_replicas(self):
         from unittest.mock import patch
@@ -115,9 +130,33 @@ class PolicyTests(unittest.TestCase):
             "controller.urlopen"
         ) as query:
             query.return_value.__enter__.return_value.read.side_effect = [
-                json.dumps({"data": {"result": data}}) for data in (rows, stamps)
+                json.dumps({"data": {"result": data}}) for data in (stamps, rows, stamps)
             ]
             self.assertEqual(read_metrics("http://localhost", {"a": "id"}), ([], []))
+
+
+    def test_pending_removal_preserves_cooldown(self):
+        from unittest.mock import patch
+        from controller import main
+
+        args, policy = parse_args(["demo", "--apply"])
+        workers = {"a": "one", "b": "two"}
+        idle = [Sample(32, 32, 0, 0)] * 2
+        with patch("controller.parse_args", return_value=(args, policy)), patch(
+            "controller.Compose"
+        ) as compose, patch("controller.read_metrics", return_value=(idle, [300, 300])), patch(
+            "controller.time.monotonic", return_value=300
+        ), patch("controller.time.sleep", side_effect=StopIteration), patch("builtins.print"):
+            policy.observe = lambda *_: 1
+            compose.return_value.workers.return_value = workers
+            compose.return_value.reconcile.side_effect = [None, RuntimeError("pending")]
+            with self.assertRaises(StopIteration):
+                main()
+            compose.return_value.resize.assert_called_once_with(workers, 1)
+        busy = [Sample(32, 0, 1, 0)]
+        self.assertEqual(policy.decide(305, 1, busy), 1)
+        self.assertEqual(policy.decide(310, 1, busy), 1)
+        self.assertEqual(policy.decide(330, 1, busy), 2)
 
 
 class DrainTests(unittest.TestCase):
@@ -147,13 +186,15 @@ class DrainTests(unittest.TestCase):
             docker.assert_not_called()
             self.assertFalse(marker.exists())
             with patch.object(compose, "router_status", side_effect=["available", "idle", "pending", "removed"]):
+                compose.resize(workers, 1)
                 with self.assertRaisesRegex(RuntimeError, "waiting for removal"):
-                    compose.resize(workers, 1)
+                    compose.reconcile()
                 self.assertTrue(marker.exists())
                 compose.reconcile()
                 self.assertFalse(marker.exists())
             self.assertEqual(docker.call_count, 2)
             with patch.object(compose, "router_status", side_effect=["available", "idle", "removed"]):
                 compose.resize(workers, 1)
+                compose.reconcile()
             self.assertEqual(docker.call_count, 4)
             self.assertFalse(marker.exists())

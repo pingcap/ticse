@@ -57,7 +57,7 @@ use tidb_query_datatype::{
 use tikv::{
     coprocessor::{
         Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::decode_remote_cop_request,
+        remote_dispatcher::{COP_DEADLINE_HEADER, decode_remote_cop_request},
     },
     server::config::RpcWorkerTasks,
 };
@@ -223,7 +223,12 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         req.set_data(data);
         req.set_start_ts(start_ts.into_inner());
         req.set_ranges(ranges.clone().into());
-        let (status, _, body) = test.execute_http(&snapshot, req, true);
+        let (status, headers, _) = test.execute_http(&snapshot, req.clone(), true, Some("0"));
+        assert!(!headers.contains_key("x-tikv-coprocessor-busy"));
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        let (status, ..) = test.execute_http(&snapshot, req.clone(), true, Some("invalid"));
+        assert_eq!(status, http::StatusCode::BAD_REQUEST);
+        let (status, _, body) = test.execute_http(&snapshot, req, true, None);
         assert_eq!(
             status,
             http::StatusCode::OK,
@@ -264,7 +269,8 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
     let mut invalid = Request::default();
     invalid.set_tp(-1);
     for accept_pb in [false, true] {
-        let (status, headers, body) = test.execute_http(&snapshot, invalid.clone(), accept_pb);
+        let (status, headers, body) =
+            test.execute_http(&snapshot, invalid.clone(), accept_pb, None);
         assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
         if accept_pb {
             assert_eq!(
@@ -416,6 +422,7 @@ fn test_analyze(#[case] enable_ia: bool) {
 struct RecordingCopProxy {
     url: String,
     request_types: Arc<Mutex<Vec<i64>>>,
+    deadlines: Arc<Mutex<Vec<http::HeaderValue>>>,
 }
 
 impl RecordingCopProxy {
@@ -426,9 +433,12 @@ impl RecordingCopProxy {
         let worker_uri: hyper::Uri = tikv_worker_cop_url(worker_id).parse().unwrap();
         let request_types = Arc::new(Mutex::new(Vec::new()));
 
+        let deadlines = Arc::new(Mutex::new(Vec::new()));
+        let attempts = deadlines.clone();
         let recorded = request_types.clone();
         let client = hyper::Client::new();
         let proxy = service_fn(move |req: hyper::Request<hyper::Body>| {
+            let attempts = attempts.clone();
             let recorded = recorded.clone();
             let client = client.clone();
             let worker_uri = worker_uri.clone();
@@ -440,6 +450,23 @@ impl RecordingCopProxy {
                 cop_request.merge_from_bytes(request_bytes).unwrap();
                 recorded.lock().unwrap().push(cop_request.get_tp());
 
+                if cop_request.get_tp() == REQ_TYPE_DAG {
+                    let first = {
+                        let mut seen = attempts.lock().unwrap();
+                        seen.push(parts.headers[COP_DEADLINE_HEADER].clone());
+                        seen.len() == 1
+                    };
+                    if first {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        return Ok(hyper::Response::builder()
+                            .status(503)
+                            .header("x-tikv-coprocessor-busy", "permits")
+                            .body(hyper::Body::from("busy"))
+                            .unwrap());
+                    }
+                } else {
+                    assert!(parts.headers.contains_key(COP_DEADLINE_HEADER));
+                }
                 parts.uri = worker_uri;
                 parts.headers.remove(http::header::HOST);
                 client
@@ -457,6 +484,7 @@ impl RecordingCopProxy {
         Self {
             url: format!("http://{addr}/coprocessor"),
             request_types,
+            deadlines,
         }
     }
 
@@ -565,6 +593,48 @@ fn test_remote_analyze_counts_unflushed_rows() {
         );
     }
     drop(proxy_runtime);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_remote_dag_retries_share_absolute_deadline(#[case] fairness: bool) {
+    let worker_ids = alloc_node_id_vec(1);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let proxy = RecordingCopProxy::start(&runtime, worker_ids[0]);
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_coprocessor_addr = proxy.url.clone();
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        conf.kvengine.remote_coprocessor_load_aware = false;
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    let mut options = TikvWorkerOptions::default();
+    options.coprocessor_fairness.enabled = fairness;
+    cluster.start_tikv_workers(worker_ids, options);
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    // Force a remote scan and delay the first rejection at the proxy.
+    let table = ProductTable::new();
+    let mut rows = RowCache::new(&table);
+    rows.add_rows(&[(1, Some("a"), 1)]);
+    Insert::new(&mut client, false).execute(rows);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+    let req = DagSelect::from(&table)
+        .key_ranges(vec![range])
+        .start_ts(client.get_ts())
+        .build();
+    let resp = client.simple_cop_request(req);
+    assert!(
+        !resp.has_region_error() && resp.get_other_error().is_empty(),
+        "{:?}",
+        resp
+    );
+    let seen = proxy.deadlines.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], seen[1]);
 }
 
 #[test]
@@ -3288,6 +3358,7 @@ impl<'a> DagTest<'a> {
         snapshot: &DagTestSnapshot,
         mut req: Request,
         accept_protobuf: bool,
+        deadline_ms: Option<&str>,
     ) -> (http::StatusCode, http::HeaderMap, bytes::Bytes) {
         req.set_context(snapshot.ctx.clone());
         // The legacy snapshot fixture returns only routing metadata. Real HTTP
@@ -3307,6 +3378,9 @@ impl<'a> DagTest<'a> {
                 "http://{}/coprocessor",
                 self.cluster.tikv_worker_endpoints()[0]
             ));
+            if let Some(ms) = deadline_ms {
+                builder = builder.header(COP_DEADLINE_HEADER, ms);
+            }
             if accept_protobuf {
                 builder =
                     builder.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);

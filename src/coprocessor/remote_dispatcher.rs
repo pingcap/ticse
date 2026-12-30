@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -83,6 +83,10 @@ pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 /// flow.
 pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
 pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
+
+/// Absolute Unix time in milliseconds shared by all remote HTTP coprocessor
+/// attempts.
+pub const COP_DEADLINE_HEADER: &str = "x-tikv-coprocessor-deadline-ms";
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -222,26 +226,40 @@ fn remote_http_message(status: StatusCode, body: &[u8]) -> String {
     }
 }
 
+/// Translate once per dispatch so every attempt includes prior waits and
+/// transit.
+fn dispatch_deadline_ms(deadline: Deadline) -> Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let remaining = deadline.check().map_err(|_| Error::DeadlineExceeded)?;
+    Ok((now + remaining).as_millis() as u64)
+}
+
 async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
+    deadline_ms: u64,
 ) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
+        .header(COP_DEADLINE_HEADER, deadline_ms)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
         .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
+
     let client = remote_ctx.client.clone();
     remote_ctx
         .runtime
         .spawn(async move {
             tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
+                deadline.check().map_err(|_| Error::DeadlineExceeded)?;
                 let response = client
                     .request(req)
                     .await
@@ -283,12 +301,20 @@ pub async fn remote_handle_request(
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
     deadline: Deadline,
+    deadline_ms: u64,
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
-        .await?
-        .body;
+    let resp_body = remote_request(
+        remote_ctx,
+        &remote_req.worker_url,
+        tag,
+        req_body,
+        deadline,
+        deadline_ms,
+    )
+    .await?
+    .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -308,10 +334,13 @@ pub async fn remote_handle_request_with_retry(
     remote_req: &RemoteRequest,
 ) -> Result<Response> {
     let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let deadline_ms = dispatch_deadline_ms(deadline)?;
     let mut backoff =
         ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
     loop {
-        match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
+        match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline, deadline_ms)
+            .await
+        {
             Ok(resp) => return Ok(resp),
             Err(
                 err @ (Error::RemoteNetwork(_)
@@ -1375,6 +1404,7 @@ impl RemoteDagDispatcher {
     }
 
     async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
+        let deadline_ms = dispatch_deadline_ms(deadline)?;
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
@@ -1404,6 +1434,7 @@ impl RemoteDagDispatcher {
                 &self.tag,
                 req_body.clone(),
                 deadline,
+                deadline_ms,
             );
             let result = if fast_attempt {
                 let retries = &super::metrics::COPR_FAST_RETRY;
@@ -1929,10 +1960,13 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
                 let (request, tag) = (&*request, tag.as_str());
                 let memory_quota = &request.memory_quota;
                 let start_time = Instant::now_coarse();
+                let deadline_ms = dispatch_deadline_ms(request.deadline)?;
                 let result = retry_remote_analyze(tag, request.deadline, move || async move {
                     info!("handle analyze request, {}", tag);
                     let body = request.encode()?;
-                    let response = post_remote_analyze(remote_ctx, worker_url, tag, &body).await?;
+                    let response =
+                        post_remote_analyze(remote_ctx, worker_url, tag, &body, deadline_ms)
+                            .await?;
                     let status = response.status();
                     // The worker reports its own errors as a coprocessor
                     // response with status 500, which goes back to TiDB.
@@ -2021,6 +2055,7 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     let tag = format!("remote Analyze batch [{worker_url}]");
     let (worker_url, tag) = (worker_url.as_str(), tag.as_str());
     let mut dispatched = false;
+    let deadline_ms = dispatch_deadline_ms(top.deadline)?;
     let body = retry_remote_analyze(tag, top.deadline, || {
         // Rebuild only the envelope, not the snapshots, so the worker gets the
         // remaining budget after each backoff. If the quota cannot hold the
@@ -2035,7 +2070,8 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
                 }
                 Err(error) => return Err(error),
             };
-            let response = post_remote_analyze(remote_ctx, worker_url, tag, &envelope).await?;
+            let response =
+                post_remote_analyze(remote_ctx, worker_url, tag, &envelope, deadline_ms).await?;
             match response.status() {
                 StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
                     Ok(Err(AnalyzeBatchFallback::Unsupported))
@@ -2137,10 +2173,12 @@ async fn post_remote_analyze(
     worker_url: &str,
     tag: &str,
     body: &Bytes,
+    deadline_ms: u64,
 ) -> Result<hyper::Response<hyper::Body>> {
     let request = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(worker_url)
+        .header(COP_DEADLINE_HEADER, deadline_ms)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
         .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())

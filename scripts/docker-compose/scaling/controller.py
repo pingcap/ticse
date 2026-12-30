@@ -106,6 +106,15 @@ def read_metrics(url, workers):
 
     expr = '{__name__=~"tikv_worker_limiter_(' + '|'.join(METRICS) + ')",job="coprocessor-worker",type="coprocessor"}'
     expr += ' or ' + REJECTIONS + '{job="coprocessor-worker"}'
+
+    # All three gauges come from one scrape. Select one to avoid duplicate
+    # label sets when timestamp() removes the metric name.
+    stamp_query = 'timestamp(tikv_worker_limiter_global_permits_limit{job="coprocessor-worker",type="coprocessor"})'
+
+    def timestamps():
+        return {r["metric"]["instance"]: float(r["value"][1]) for r in fetch(stamp_query)}
+
+    times = timestamps()
     rows = fetch(expr)
     values = {}
     for row in rows:
@@ -122,10 +131,9 @@ def read_metrics(url, workers):
         expected.add((ip, REJECTIONS))
     if set(values) != expected:
         return [], []
-    # All three gauges come from one scrape. Select one to avoid duplicate
-    # label sets when timestamp() removes the metric name.
-    stamps = fetch('timestamp(tikv_worker_limiter_global_permits_limit{job="coprocessor-worker",type="coprocessor"})')
-    times = {r["metric"]["instance"]: float(r["value"][1]) for r in stamps}
+    # A scrape can commit between instant queries even at a fixed evaluation time.
+    if times != timestamps():
+        return [], []
     if set(times) != set(workers) or any(not 0 <= query_time - t < 15 for t in times.values()):
         return [], []
     samples = [
@@ -187,7 +195,6 @@ class Compose:
                     stopping = True
                     subprocess.run(["docker", "stop", "-t", "60", container], check=True)
                     subprocess.run(["docker", "rm", "-v", container], check=True)
-                    self.reconcile()
                     return
                 time.sleep(1)
             raise RuntimeError("drain timed out")
@@ -237,9 +244,10 @@ def main():
             if args.apply and desired != len(workers):
                 event["action"] = "resize"
                 compose.resize(workers, desired)
-                event.update(completed=time.time(), replicas=len(compose.workers()))
                 policy.last_change = time.monotonic()
                 policy.since.clear()
+                compose.reconcile()
+                event.update(completed=time.time(), replicas=len(compose.workers()))
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
             policy.since.clear()
             policy.rejections = None

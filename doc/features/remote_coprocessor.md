@@ -261,6 +261,14 @@ See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.m
 OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
 responses and the tracker boundary after snapshot construction.
 
+TiKV sends the same absolute Unix deadline in milliseconds in
+`x-tikv-coprocessor-deadline-ms` on every remote HTTP coprocessor attempt, including Analyze batches. Serial batches reserve merge time from the capped budget. Workers
+cap the original timeout by the time left at decode and use a monotonic
+clock thereafter. Hosts must synchronize clocks. A fast worker clock can
+expire a request early and a slow clock can extend work beyond TiKV's wait.
+Older workers ignore the header. Workers retain the original timeout when
+the header is absent and reject malformed or repeated values with HTTP 400.
+
 Single HTTP DAG requests share one `coprocessor-limiter.wait-timeout` budget
 (default `100ms`) across keyspace and global permits. Set `0ms` for immediate
 admission. The wait budget is best effort. A ready permit can win when the
@@ -276,8 +284,8 @@ rejections use the service backoff. All attempts share the dispatch deadline.
 The `response` event of `tikv_coprocessor_permit_retry_total` counts completed
 HTTP exchanges accepted for decoding, including protobuf error responses.
 
-Both modes create the deadline before admission. ON anchors it to the handler
-start and uses the remaining budget through encoding. Queued request types
+Both modes anchor the deadline to the handler start before admission.
+ON uses the remaining budget through encoding. Queued request types
 return HTTP 503 with `wait_timeout` when the permit wait expires.
 After admission, ON reports deadline
 failures, including prefetch timeouts, as HTTP 500 with `process_timeout` and

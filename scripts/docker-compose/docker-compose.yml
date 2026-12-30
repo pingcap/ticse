@@ -192,6 +192,7 @@ services:
       retries: 60
 
   copr-router:
+    environment: *no-proxy-env
     image: golang:1.25-alpine
     command: ["go", "run", "/router.go"]
     volumes:
