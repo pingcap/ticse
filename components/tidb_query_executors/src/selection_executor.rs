@@ -4,6 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use cpu_time::ThreadTime;
 use tidb_query_common::{Result, storage::IntervalRange};
 use tidb_query_datatype::{
     codec::data_type::*,
@@ -11,7 +12,10 @@ use tidb_query_datatype::{
     match_template_evaltype,
 };
 use tidb_query_expr::{ExpressionWorkloadHint, RpnExpression, RpnExpressionBuilder, RpnStackNode};
-use tikv_util::{cooperative_safe_points_active, time::Instant};
+use tikv_util::{
+    cooperative_safe_points_active,
+    time::{monotonic_now, timespec_to_ns},
+};
 use tipb::{Expr, FieldType, Selection};
 
 use crate::interface::*;
@@ -26,37 +30,80 @@ pub struct BatchSelectionExecutor<Src: BatchExecutor> {
 struct Condition {
     expr: RpnExpression,
     chunk_size: usize,
+    use_cpu_time: bool,
 }
 
 impl Condition {
     fn new(expr: RpnExpression, hint: ExpressionWorkloadHint) -> Self {
-        // A single LIKE or REGEXP can be expensive. For other predicates,
-        // amortize RPN evaluation overhead across the initial 32 rows.
-        let chunk_size = if hint.has_heavy_function { 1 } else { 32 };
-        Self { expr, chunk_size }
+        let chunk_size = match hint.heavy_function_count {
+            // Amortize RPN evaluation overhead across 32 rows.
+            0 => 32,
+            // Aim for eight LIKE/REGEXP calls before the first timing sample.
+            // In a single-LIKE benchmark, starting with 8 rows matched the
+            // CPU cost of 16 on short strings and roughly halved the first
+            // poll duration on long strings.
+            // Divide by the calls per row and round down to stay within that
+            // budget. Always process at least one row to make progress.
+            count => (8 / count).max(1),
+        };
+        Self {
+            expr,
+            chunk_size,
+            use_cpu_time: false,
+        }
+    }
+
+    /// Sample both ends of a chunk on the same thread, before the checkpoint.
+    fn sample_time(&self) -> Duration {
+        if self.use_cpu_time {
+            ThreadTime::now().as_duration()
+        } else {
+            Duration::from_nanos(timespec_to_ns(monotonic_now()))
+        }
     }
 
     /// Size the next chunk from synchronous evaluation and filtering time.
     /// Exclude time waiting to resume after a cooperative checkpoint.
     fn observe_chunk(&mut self, rows: usize, elapsed: Duration) {
         const TARGET: Duration = Duration::from_millis(1);
+        const SHRINK_ABOVE: Duration = Duration::from_micros(1500);
         const MAX_GROWTH_FACTOR: usize = 4;
+
+        let used_cpu_time = self.use_cpu_time;
+        // Choose the next chunk's clock even if the chunk size stays the same.
+        // - Use wall time for short chunks to keep timing overhead low. On a Linux
+        //   ARM64 VM, the two reads per chunk cost ~26 ns for wall time and ~295 ns for
+        //   thread CPU time.
+        // - Above 0.5 ms, the extra ~270 ns is small for a similarly costly chunk
+        //   (<0.06%). If CPU contention inflated the wall-time sample, thread CPU time
+        //   excludes time spent waiting to run, giving a more stable estimate of the
+        //   next chunk's evaluation cost.
+        self.use_cpu_time = elapsed > TARGET / 2;
 
         // A short tail may be fast simply because the batch ran out of rows.
         // Grow only when a full chunk takes less than half the target, leaving
         // room for at least twice as many rows at the observed rate.
         let can_grow = rows == self.chunk_size && elapsed < TARGET / 2;
-        // Shrink as soon as any chunk exceeds the target. Even a short tail
-        // has already taken too long between checkpoints. The gap between the
-        // two thresholds avoids resizing back and forth due to timing noise.
-        if elapsed > TARGET || can_grow {
-            // Round sub-microsecond samples up to avoid division by zero.
-            // Cap growth because the next rows may be much more expensive.
-            let estimated_rows =
-                rows * TARGET.as_micros() as usize / elapsed.as_micros().max(1) as usize;
-            self.chunk_size =
-                estimated_rows.clamp(1, (rows * MAX_GROWTH_FACTOR).min(BATCH_MAX_SIZE));
+        // Tolerate small overruns to avoid repeatedly shrinking near the target.
+        // A slow tail can still trigger a reduction.
+        if !can_grow && elapsed <= SHRINK_ABOVE {
+            return;
         }
+
+        // Both directions aim for 1 ms based on the rows actually evaluated.
+        let estimated_rows =
+            rows * TARGET.as_micros() as usize / elapsed.as_micros().max(1) as usize;
+        self.chunk_size = if can_grow {
+            estimated_rows
+                .min(rows * MAX_GROWTH_FACTOR)
+                .min(BATCH_MAX_SIZE)
+        } else if used_cpu_time {
+            estimated_rows.max(1)
+        } else {
+            // A wall-time spike may just be preemption. At most halve the
+            // observed row count until a CPU sample confirms the cost.
+            estimated_rows.max(rows.div_ceil(2))
+        };
     }
 }
 
@@ -146,7 +193,7 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
                     remaining.len()
                 };
                 let (rows, rest) = remaining.split_at(count);
-                let start = chunked.then(Instant::now);
+                let start = chunked.then(|| condition.sample_time());
                 let result = condition.expr.eval_decoded(
                     &mut self.context,
                     self.src.schema(),
@@ -158,7 +205,8 @@ impl<Src: BatchExecutor> BatchSelectionExecutor<Src> {
                 remaining = rest;
 
                 if let Some(start) = start {
-                    condition.observe_chunk(count, start.saturating_elapsed());
+                    let elapsed = condition.sample_time().saturating_sub(start);
+                    condition.observe_chunk(count, elapsed);
                     cooperative_checkpoint().await;
                 }
             }
@@ -277,20 +325,85 @@ mod tests {
     use super::*;
     use crate::util::mock_executor::MockExecutor;
 
-    #[test]
-    fn test_long_or_of_comparisons_starts_with_32_rows() {
+    fn long_or_of_comparisons() -> Expr {
         // Build a balanced OR of 1,024 comparisons.
         let mut predicate = compare_int(ScalarFuncSig::EqInt, 1);
         for _ in 0..10 {
             predicate = or(predicate.clone(), predicate);
         }
-        let exec = BatchSelectionExecutor::new(
+        predicate
+    }
+
+    #[test]
+    fn test_long_or_starts_with_32_rows_and_limits_wall_time_shrink() {
+        let mut exec = BatchSelectionExecutor::new(
             Arc::default(),
             make_src_executor_using_fixture_1(),
-            vec![predicate],
+            vec![long_or_of_comparisons()],
         )
         .unwrap();
-        assert_eq!(exec.conditions[0].chunk_size, 32);
+        let condition = &mut exec.conditions[0];
+        assert_eq!(condition.chunk_size, 32);
+        assert!(!condition.use_cpu_time);
+
+        // The first slow sample may include preemption. The second measures
+        // CPU time and can shrink directly to the 1 ms estimate.
+        condition.observe_chunk(32, Duration::from_millis(8));
+        assert_eq!(condition.chunk_size, 16);
+        assert!(condition.use_cpu_time);
+        condition.observe_chunk(16, Duration::from_millis(8));
+        assert_eq!(condition.chunk_size, 2);
+        assert!(condition.use_cpu_time);
+
+        let (result, yields) = run_with_checkpoints(&mut exec);
+        assert_eq!(result.logical_rows, [2]);
+        assert_eq!(yields, 1);
+    }
+
+    #[test]
+    fn test_chunk_policy_per_condition_with_nested_like_and_regexp() {
+        let eq = long_or_of_comparisons();
+        let text_match = |sig| {
+            ExprDefBuilder::scalar_func(sig, FieldTypeTp::LongLong)
+                .push_child(ExprDefBuilder::constant_bytes(b"abc".to_vec()))
+                .push_child(ExprDefBuilder::constant_bytes(b"abc".to_vec()))
+        };
+        let like = text_match(ScalarFuncSig::LikeSig)
+            .push_child(ExprDefBuilder::constant_int(92))
+            .build();
+        let mut predicate = text_match(ScalarFuncSig::RegexpLikeSig).build();
+        // Each condition has one more heavy function, from zero through nine.
+        let mut predicates = vec![eq.clone(), or(eq, like.clone())];
+        for _ in 2..=9 {
+            predicate = or(predicate, like.clone());
+            predicates.push(predicate.clone());
+        }
+        let mut exec = BatchSelectionExecutor::new(
+            Arc::default(),
+            make_src_executor_using_fixture_1(),
+            predicates,
+        )
+        .unwrap();
+
+        let initial_sizes = [32, 8, 4, 2, 2, 1, 1, 1, 1, 1];
+        assert_eq!(exec.conditions.len(), initial_sizes.len());
+        for (condition, initial) in exec.conditions.iter_mut().zip(initial_sizes) {
+            assert_eq!(condition.chunk_size, initial);
+            assert!(!condition.use_cpu_time);
+
+            condition.observe_chunk(initial, Duration::from_millis(4));
+            assert_eq!(condition.chunk_size, initial.div_ceil(2));
+            assert!(condition.use_cpu_time);
+
+            // A slow tail measured in CPU time can shrink all the way to one.
+            condition.observe_chunk(1, Duration::from_millis(2));
+            assert_eq!(condition.chunk_size, 1);
+            assert!(condition.use_cpu_time);
+            // At exactly half the target, switch back without growing.
+            condition.observe_chunk(1, Duration::from_micros(500));
+            assert_eq!(condition.chunk_size, 1);
+            assert!(!condition.use_cpu_time);
+        }
     }
 
     #[test]
@@ -304,19 +417,27 @@ mod tests {
             (32, 32, 400, 80), // Proportional growth.
             (32, 32, 0, 128),  // At most 4x, even below clock resolution.
             (512, 512, 100, BATCH_MAX_SIZE),
+            (32, 32, 499, 64),
             (32, 32, 500, 32),
+            (32, 32, 501, 32),
             (32, 32, 1000, 32),
+            (32, 32, 1500, 32),
+            (32, 32, 1501, 21),
             (32, 32, 2000, 16),
             (32, 8, 100, 32), // A fast tail cannot justify growth.
+            (32, 8, 1500, 32),
             (32, 8, 2000, 4), // A slow tail still requires shrinking.
+            (32, 7, 8000, 4), // Halve the actual tail length, rounding up.
             (1, 1, 5000, 1),
         ] {
             condition.chunk_size = size;
+            condition.use_cpu_time = false;
             condition.observe_chunk(rows, Duration::from_micros(micros));
             assert_eq!(
                 condition.chunk_size, expected,
                 "size={size}, rows={rows}, micros={micros}"
             );
+            assert_eq!(condition.use_cpu_time, micros > 500);
         }
     }
 
@@ -370,15 +491,20 @@ mod tests {
     }
 
     #[test]
-    fn test_like_yields_between_rows_only_with_cooperative_scheduling() {
+    fn test_like_yields_between_chunks_only_with_cooperative_scheduling() {
+        const ROWS: usize = 9;
         let make_executor = || {
+            // Match once in the first eight rows and once in the tail.
+            let mut values = vec![None; ROWS];
+            values[ROWS - 1] = Some(b"abc".to_vec());
+            values[0] = Some(b"abc".to_vec());
             let src = MockExecutor::new(
                 vec![FieldTypeTp::VarChar.into()],
                 vec![BatchExecuteResult {
                     physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Bytes(
-                        vec![Some(b"abc".to_vec()), None].into(),
+                        values.into(),
                     )]),
-                    logical_rows: vec![1, 0],
+                    logical_rows: (0..ROWS).rev().collect(),
                     warnings: EvalWarnings::default(),
                     is_drained: Ok(BatchExecIsDrain::Drain),
                 }],
@@ -392,15 +518,15 @@ mod tests {
         };
 
         let mut exec = make_executor();
-        assert_eq!(exec.conditions[0].chunk_size, 1);
+        assert_eq!(exec.conditions[0].chunk_size, 8);
         let (result, yields) = run_with_checkpoints(&mut exec);
         assert_eq!(yields, 2);
-        assert_eq!(result.logical_rows, [0]);
+        assert_eq!(result.logical_rows, [ROWS - 1, 0]);
         assert!(result.is_drained.unwrap().stop());
 
         let mut exec = make_executor();
-        let result = futures::FutureExt::now_or_never(exec.next_batch(2)).unwrap();
-        assert_eq!(result.logical_rows, [0]);
+        let result = futures::FutureExt::now_or_never(exec.next_batch(ROWS)).unwrap();
+        assert_eq!(result.logical_rows, [ROWS - 1, 0]);
         assert!(result.is_drained.unwrap().stop());
     }
 
