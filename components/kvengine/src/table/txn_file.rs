@@ -401,55 +401,10 @@ impl TxnFile {
         Some(txn_file_ref)
     }
 
-<<<<<<< HEAD
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
         iter.seek(bound.lower_bound);
         iter.valid() && !bound.less_than_key(iter.key())
-=======
-    /// Test key existence within both bounds without materializing a lock or
-    /// write value.
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
-        Ok(self.find_map_key(bound, |_| Ok(Some(())))?.is_some())
-    }
-
-    /// Visit raw keys in order. Stop at the first match or visitor error,
-    /// without materializing a lock value.
-    #[maybe_async::both]
-    pub(crate) async fn find_map_key<T>(
-        &self,
-        bound: DataBound<'_>,
-        mut visit: impl FnMut(InnerKey<'_>) -> Result<Option<T>>,
-    ) -> Result<Option<T>> {
-        let lower = bound.lower_bound.max(self.lower_bound());
-        let upper = self.upper_bound();
-        if lower >= upper || bound.less_than_key(lower) {
-            return Ok(None);
-        }
-        let first = self
-            .chunks
-            .partition_point(|chunk| chunk.index.biggest() < lower);
-        let mut budget = TxnFileScanBudget::default();
-        for chunk in &self.chunks[first..] {
-            if chunk.index.smallest() >= upper || bound.less_than_key(chunk.index.smallest()) {
-                break;
-            }
-            let mut iter = TxnChunkIterator::new(chunk.clone(), false);
-            iter.seek(lower)?;
-            while iter.valid() {
-                let key = iter.key();
-                if key >= upper || bound.less_than_key(key) {
-                    return Ok(None);
-                }
-                if let Some(result) = visit(key)? {
-                    return Ok(Some(result));
-                }
-                iter.next()?;
-                budget.on_entry().await;
-            }
-        }
-        Ok(None)
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
@@ -472,13 +427,8 @@ impl TxnFile {
                 continue;
             }
             if !chunk
-<<<<<<< HEAD
-                .iter_check_entries(seek_key.take(), bound, checker)
-                .await
-=======
                 .iter_check_entries_with_budget(seek_key.take(), bound, checker, &mut budget)
-                .await?
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+                .await
             {
                 return;
             }
@@ -664,7 +614,7 @@ impl TxnChunk {
         seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
         checker: &mut C,
-    ) -> Result<bool> {
+    ) -> bool {
         self.iter_check_entries_with_budget(
             seek_key,
             bound,
@@ -680,12 +630,8 @@ impl TxnChunk {
         mut seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
         checker: &mut C,
-<<<<<<< HEAD
-    ) -> bool {
-=======
         budget: &mut TxnFileScanBudget,
-    ) -> Result<bool> {
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+    ) -> bool {
         let mut iter = TxnChunkIterator::new(self.clone(), false);
         let start_block = if let Some(key) = seek_key {
             self.index.seek_block(key).saturating_sub(1)

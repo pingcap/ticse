@@ -447,13 +447,9 @@ impl TxnFileCommand {
                 return Ok(Some((key, Either::Left(lock))));
             }
         }
-<<<<<<< HEAD
-        Ok(snap_access.get_txn_file_conflict_lock(self.txn_file()))
-=======
         Ok(snap_access
             .get_txn_file_conflict_lock(self.txn_file())
-            .await?)
->>>>>>> 509de23bc4 (storage: yield during txn-file prewrite scans on fair schedulers (#7675))
+            .await)
     }
 
     #[maybe_async::both]
