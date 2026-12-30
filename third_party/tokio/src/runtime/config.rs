@@ -41,6 +41,9 @@ pub(crate) struct Config {
     /// stop-gap, this unstable option lets users disable the LIFO task.
     pub(crate) disable_lifo_slot: bool,
 
+    /// See `Builder::wake_for_queued_work_only`
+    pub(crate) wake_for_queued_work_only: bool,
+
     /// Random number generator seed to configure runtimes to act in a
     /// deterministic way.
     pub(crate) seed_generator: RngSeedGenerator,

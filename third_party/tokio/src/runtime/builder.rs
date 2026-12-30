@@ -129,6 +129,9 @@ pub struct Builder {
     /// This option should only be exposed as unstable.
     pub(super) disable_lifo_slot: bool,
 
+    /// See `wake_for_queued_work_only`
+    pub(super) wake_for_queued_work_only: bool,
+
     /// Specify a random number generator seed to provide deterministic results
     pub(super) seed_generator: RngSeedGenerator,
 
@@ -332,6 +335,7 @@ impl Builder {
             metrics_poll_count_histogram: HistogramBuilder::default(),
 
             disable_lifo_slot: false,
+            wake_for_queued_work_only: false,
 
             timer_flavor: TimerFlavor::Traditional,
         }
@@ -1181,6 +1185,20 @@ impl Builder {
         self
     }
 
+    /// Not in Tokio itself, see `PATCH.md`: a worker that stops looking for work
+    /// because it found a task wakes another worker only if more work is queued.
+    ///
+    /// Tokio always wakes one, which often finds nothing. But that one then
+    /// waits for I/O events and timers. With this option they can wait until a
+    /// long poll ends although other workers are idle, unless something else
+    /// wakes a worker regularly.
+    ///
+    /// Only for the multi-thread scheduler.
+    pub fn wake_for_queued_work_only(&mut self) -> &mut Self {
+        self.wake_for_queued_work_only = true;
+        self
+    }
+
     cfg_unstable! {
         /// Configure how the runtime responds to an unhandled panic on a
         /// spawned task.
@@ -1662,6 +1680,7 @@ impl Builder {
                 #[cfg(tokio_unstable)]
                 unhandled_panic: self.unhandled_panic.clone(),
                 disable_lifo_slot: self.disable_lifo_slot,
+                wake_for_queued_work_only: self.wake_for_queued_work_only,
                 seed_generator: seed_generator_1,
                 metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
             },
@@ -1844,6 +1863,7 @@ cfg_rt_multi_thread! {
                     #[cfg(tokio_unstable)]
                     unhandled_panic: self.unhandled_panic.clone(),
                     disable_lifo_slot: self.disable_lifo_slot,
+                    wake_for_queued_work_only: self.wake_for_queued_work_only,
                     seed_generator: seed_generator_1,
                     metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
                 },

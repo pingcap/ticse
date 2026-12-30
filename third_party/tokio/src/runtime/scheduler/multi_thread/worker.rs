@@ -1422,7 +1422,13 @@ impl Handle {
         if self.shared.idle.transition_worker_from_searching() {
             // We are the final searching worker. Because work was found, we
             // need to notify another worker.
-            self.notify_parked_local();
+            if self.shared.config.wake_for_queued_work_only {
+                // Nobody was notified of the work that came while we searched,
+                // so do it now if some is queued.
+                self.notify_if_work_pending();
+            } else {
+                self.notify_parked_local();
+            }
         }
     }
 

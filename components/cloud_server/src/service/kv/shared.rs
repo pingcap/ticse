@@ -134,12 +134,15 @@ fn worker_threads(count: usize) -> Builder {
         .worker_threads(count)
         .thread_name("shared-worker")
         .thread_stack_size(STACK_SIZE)
-        .event_interval(EVENT_INTERVAL);
+        .event_interval(EVENT_INTERVAL)
+        // Needs `keep_watching`.
+        .wake_for_queued_work_only();
     threads
 }
 
-/// How often [`keep_watching`] wakes a worker.
-const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How often [`keep_watching`] wakes a worker: the longest that a message waits
+/// for a held worker if another one is idle.
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Makes sure that a worker waits for network messages and timers while another
 /// one is held, until the result is dropped.
@@ -1149,6 +1152,57 @@ mod tests {
         let limit = EVENT_INTERVAL + 2 * BUSY_TASKS;
         assert!(longest <= limit, "noticed after {} runs", longest);
         rt.shutdown_background();
+    }
+
+    /// With [`keep_watching`], a message waits for a held worker only for a
+    /// moment if another worker is idle.
+    #[test]
+    fn test_idle_worker_waits_for_messages_beside_held_ones() {
+        use std::time::{Duration, Instant};
+
+        const HOLD: Duration = Duration::from_millis(200);
+        for held in 1..=3 {
+            let rt = worker_threads(4).enable_all().build().unwrap();
+            let _watch = keep_watching(rt.handle().clone());
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            sender.connect(receiver.local_addr().unwrap()).unwrap();
+            let (seen, received) = std::sync::mpsc::channel();
+            rt.spawn(async move {
+                let receiver = tokio::net::UdpSocket::from_std(receiver).unwrap();
+                while receiver.recv(&mut [0]).await.is_ok() {
+                    seen.send(()).unwrap();
+                }
+            });
+            let mut late = 0;
+            for _ in 0..5 {
+                // The worker that waits for messages goes to sleep last, so it is
+                // the first one to be woken for a task.
+                std::thread::sleep(Duration::from_millis(20));
+                sender.send(&[1]).unwrap();
+                received.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+
+                let (holding, holds) = std::sync::mpsc::channel();
+                for _ in 0..held {
+                    let holding = holding.clone();
+                    rt.spawn(async move {
+                        holding.send(()).unwrap();
+                        std::thread::sleep(HOLD);
+                    });
+                }
+                (0..held).for_each(|_| holds.recv().unwrap());
+                let sent = Instant::now();
+                sender.send(&[1]).unwrap();
+                received.recv().unwrap();
+                late += usize::from(sent.elapsed() > HOLD / 4);
+                std::thread::sleep(HOLD);
+            }
+            // A slow machine may delay one.
+            assert!(late <= 1, "{} of 5 late, {} workers held", late, held);
+            rt.shutdown_background();
+        }
     }
 
     #[test]
