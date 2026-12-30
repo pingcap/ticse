@@ -71,7 +71,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 prost = { version = "0.11" }
-protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
+protobuf = { git = "https://github.com/pingcap/rust-protobuf", rev = "0da991d28a01669db7bf57c036187648b8ff3d97", default-features = false, features = ["with-bytes"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
@@ -174,7 +174,7 @@ percent-encoding = { version = "2" }
 phf_shared = { version = "0.11" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 prost = { version = "0.11" }
-protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
+protobuf = { git = "https://github.com/pingcap/rust-protobuf", rev = "0da991d28a01669db7bf57c036187648b8ff3d97", default-features = false, features = ["with-bytes"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core-274715c4dabd11b0 = { package = "rand_core", version = "0.9", default-features = false, features = ["os_rng", "std"] }
