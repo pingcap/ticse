@@ -1,0 +1,77 @@
+duration = "90s"
+cooldown-duration = "0s"
+stats-print-interval = "1s"
+report-path = "target/yatp-sim/coprocessor.html"
+summary-path = "target/yatp-sim/coprocessor.json"
+
+[read-pool]
+workers = 2
+
+[read-pool.keyspace-fairness]
+enabled = true
+
+[[keyspace-groups]]
+name = "offender"
+prepare.rows = 1024
+prepare.columns = [
+  { name = "category", type = "int" },
+  { name = "body", type = "text", length = 10000 },
+]
+
+[[keyspace-groups.tasks]]
+name = "baseline"
+arrival-mode = "open-loop"
+qps = 250
+concurrency = 4
+coprocessor = '''
+{
+  "type": "limit",
+  "count": 4,
+  "child": {
+    "type": "selection",
+    "condition": { "op": "eq", "column": "category", "terms": 8 },
+    "child": { "type": "table-scan", "rows": 32 }
+  }
+}
+'''
+
+[[keyspace-groups.tasks]]
+name = "burst"
+start-time = "10s"
+duration = "70s"
+arrival-mode = "closed-loop"
+concurrency = 4
+coprocessor = '''
+{
+  "type": "selection",
+  "condition": { "op": "like", "column": "body", "terms": 15 },
+  "child": { "type": "table-scan", "rows": 176 }
+}
+'''
+
+[[keyspace-groups]]
+name = "victim-1"
+prepare.rows = 4096
+prepare.columns = [{ name = "label", type = "text", length = 32 }]
+
+[[keyspace-groups.tasks]]
+name = "baseline"
+arrival-mode = "open-loop"
+qps = 100
+concurrency = 4
+slow-threshold = "10ms"
+coprocessor = '{ "type": "table-scan", "start": 128, "rows": 64 }'
+
+[[keyspace-groups]]
+name = "victim-2"
+prepare.index = "category"
+prepare.rows = 4096
+prepare.columns = [{ name = "category", type = "int" }]
+
+[[keyspace-groups.tasks]]
+name = "baseline"
+arrival-mode = "open-loop"
+qps = 80
+concurrency = 4
+slow-threshold = "10ms"
+coprocessor = '{ "type": "index-scan", "start": 128, "rows": 32 }'

@@ -228,6 +228,11 @@ pub enum FullTextIndexFieldOption {
         #[serde(default)]
         enable_bm25: bool,
     },
+    #[serde(rename = "JAPANESE_V1")]
+    JapaneseV1 {
+        #[serde(default)]
+        enable_bm25: bool,
+    },
     #[serde(rename = "NGRAM_V1")]
     NgramV1 {
         #[serde(default)]
@@ -249,6 +254,7 @@ impl FullTextIndexFieldOption {
             Self::ExactValueV1 { .. } => "EXACT_VALUE_V1",
             Self::StandardV1 { .. } => "STANDARD_V1",
             Self::MultilingualV1 { .. } => "MULTILINGUAL_V1",
+            Self::JapaneseV1 { .. } => "JAPANESE_V1",
             Self::NgramV1 { .. } => "NGRAM_V1",
             Self::PathHierarchyV1 { .. } => "PATH_HIERARCHY_V1",
         }
@@ -260,6 +266,7 @@ impl FullTextIndexFieldOption {
             Self::ExactValueV1 { enable_bm25 }
             | Self::StandardV1 { enable_bm25 }
             | Self::MultilingualV1 { enable_bm25 }
+            | Self::JapaneseV1 { enable_bm25 }
             | Self::NgramV1 { enable_bm25, .. }
             | Self::PathHierarchyV1 { enable_bm25, .. } => *enable_bm25,
         }

@@ -21,6 +21,7 @@ use tikv_util::yatp_pool::{FairCpuBudgetAction, fair_cpu_checkpoint};
 
 use crate::{
     config::{ArrivalMode, Priority, SimulatorConfig, TaskConfig},
+    coprocessor::CopTask,
     metrics::{
         KeyspaceDescriptor, KeyspaceMetricStore, MetricsRecorder, ReportData, TaskDescriptor,
         WorkerCpuTimeSource,
@@ -37,13 +38,13 @@ struct GeneratorEvent {
     runtime_id: usize,
 }
 
-#[derive(Debug)]
 struct TaskRuntime {
     runtime_id: usize,
     /// Configured position used to keep jitter stable when another task is
     /// disabled.
     sample_identity_id: u64,
     keyspace_id: u32,
+    cop: Option<Arc<CopTask>>,
     config: Arc<TaskConfig>,
     start_time: Duration,
     end_time: Duration,
@@ -265,6 +266,12 @@ impl<'a> WorkloadRunner<'a> {
         now: Duration,
         generation_end: Duration,
     ) -> Result<()> {
+        if let Some(error) = completion.error {
+            anyhow::bail!(
+                "coprocessor runtime {} failed: {error}",
+                completion.runtime_id
+            );
+        }
         let should_replace = {
             let runtime = self
                 .runtimes
@@ -462,10 +469,19 @@ impl<'a> WorkloadRunner<'a> {
             task_options =
                 task_options.with_fair_cpu_admission(FairCpuTaskType::DagSelect, Some(deadline));
         }
+        let cop = self.runtimes[runtime_id].cop.clone();
         let spawn_result = self.handle.spawn_with_options(
             async move {
-                let completed = run_task(task_config, identity, cancelled, admit_interval_us).await;
-                result_handle.record(completed);
+                if let Some(cop) = cop {
+                    match cop.run(&cancelled).await {
+                        Ok(completed) => result_handle.record(completed),
+                        Err(err) => result_handle.fail(err),
+                    }
+                } else {
+                    let completed =
+                        run_task(task_config, identity, cancelled, admit_interval_us).await;
+                    result_handle.record(completed);
+                }
             },
             priority,
             keyspace_id,
@@ -560,6 +576,7 @@ fn build_workload_plan(config: &SimulatorConfig) -> Result<WorkloadPlan> {
     let mut next_keyspace_id = 1u64;
     let mut next_sample_identity_id = 0u64;
     for group in &config.keyspace_groups {
+        let cop_tasks = CopTask::prepare_group(group)?;
         for group_instance in 1..=group.count {
             let keyspace_id = u32::try_from(next_keyspace_id).context("keyspace ID overflow")?;
             let keyspace_name = if group.count == 1 {
@@ -573,7 +590,7 @@ fn build_workload_plan(config: &SimulatorConfig) -> Result<WorkloadPlan> {
                 group_name: group.name.clone(),
                 group_instance,
             });
-            for task in &group.tasks {
+            for (task, cop) in group.tasks.iter().zip(&cop_tasks) {
                 let sample_identity_id = next_sample_identity_id;
                 next_sample_identity_id = next_sample_identity_id
                     .checked_add(1)
@@ -606,6 +623,7 @@ fn build_workload_plan(config: &SimulatorConfig) -> Result<WorkloadPlan> {
                     runtime_id,
                     sample_identity_id,
                     keyspace_id,
+                    cop: cop.clone(),
                     config: Arc::new(task.clone()),
                     start_time: task.start_time.0,
                     end_time,
@@ -1103,6 +1121,7 @@ slice-cpu-us = 50
             arrival_mode: ArrivalMode::OpenLoop,
             qps: Some(2.0),
             concurrency: 1,
+            coprocessor: None,
             task_cpu_us: 1,
             task_cpu_jitter_us: 0,
             slice_cpu_us: 1,
@@ -1118,6 +1137,7 @@ slice-cpu-us = 50
             runtime_id: 0,
             sample_identity_id: 0,
             keyspace_id: 1,
+            cop: None,
             config: task,
             start_time: Duration::ZERO,
             end_time: Duration::from_secs(1),
