@@ -256,7 +256,10 @@ pub(crate) fn check_wal_versions(dirs: &[&Path], epoch_rotate_len: usize) -> Res
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let msg = format!("read raft log file {}: {}", path.display(), e);
+                    return Err(std::io::Error::new(e.kind(), msg).into());
+                }
             }
             let mut header = buf.as_slice();
             if header.get_u64_le() != WAL_MAGIC_NUMBER {

@@ -577,6 +577,49 @@ mod tests {
         RfEngine::open(dir_path, &cfg, None, None).unwrap();
     }
 
+    #[test]
+    fn test_wal_version_read_error_has_path() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        // A directory can be opened, but not read as a file.
+        let path = wal_file_path(tmp_dir.path(), 2);
+        fs::create_dir(&path).unwrap();
+        let err = check_wal_versions(&[tmp_dir.path()], 4).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{:?}", err);
+        let msg = err.to_string();
+        assert!(msg.contains(path.to_str().unwrap()), "{}", msg);
+        assert!(msg.contains("directory"), "{}", msg);
+    }
+
+    // The lock does not exclude the process that holds it, so another process
+    // opens the engine: this test again, with the directory in `DIR_ENV`.
+    #[test]
+    fn test_lock_before_reading_wal_files() {
+        const DIR_ENV: &str = "RFENGINE_TEST_LOCKED_DIR";
+        if let Some(dir) = std::env::var_os(DIR_ENV) {
+            let _ = RfEngine::open(Path::new(&dir), &Config::new(128 * 1024), None, None);
+            return;
+        }
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut lock = fslock::LockFile::open(&dir_path.join("LOCK")).unwrap();
+        lock.lock().unwrap();
+        // The process would fail with another error if it read this one.
+        fs::create_dir(wal_file_path(dir_path, 0)).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["load::tests::test_lock_before_reading_wal_files", "--exact"])
+            .arg("--nocapture")
+            .env(DIR_ENV, dir_path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let msg = String::from_utf8_lossy(&output.stderr);
+        assert!(msg.contains("rfengine lock failed"), "{}", msg);
+        // The files of the engine that holds the lock are not touched.
+        assert!(!wal_file_path(dir_path, 1).exists());
+    }
+
     // A file that cannot come from a newer version opens as before.
     #[test]
     fn test_open_with_unwritten_or_older_wal_files() {

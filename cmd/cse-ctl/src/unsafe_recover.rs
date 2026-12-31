@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::panic;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -57,6 +56,16 @@ pub struct UnsafeRecoverArgs {
     #[clap(long)]
     pub skip_wal_sync_dir: bool,
 
+    /// The secondary wal dir of the raft engine.
+    /// This must be set if `wal_secondary_dir` is set in TiKV: the newest raft
+    /// logs can be only there.
+    #[clap(long, required_unless_present = "skip-wal-secondary-dir")]
+    pub wal_secondary_dir: Option<String>,
+
+    /// Confirm that `wal_secondary_dir` is not set in TiKV.
+    #[clap(long, conflicts_with = "wal-secondary-dir")]
+    pub skip_wal_secondary_dir: bool,
+
     /// Filter the region id to operate.
     #[clap(long)]
     pub region: Option<u64>,
@@ -92,18 +101,7 @@ pub struct UnsafeRecoverArgs {
 }
 
 pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
-    let mut cfg = rfengine::RfEngineConfig::default();
-    cfg.lightweight_backup = false;
-    cfg.wal_sync_dir = if !args.skip_wal_sync_dir {
-        // validate `wal_sync_dir` and wal files.
-        if !wal_sync_dir_validate(&PathBuf::from(&args.wal_sync_dir)) {
-            panic!("wal_sync_dir {} not exists", &args.wal_sync_dir);
-        }
-        args.wal_sync_dir
-    } else {
-        String::new()
-    };
-    let rf = rfengine::RfEngine::open(&args.path, &cfg, None, None).unwrap();
+    let rf = open_raft_engine(&args).unwrap();
     if let Some(create_empty) = args.create_empty {
         create_empty_regions(&rf, create_empty, args.commit);
         return;
@@ -192,23 +190,22 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     }
 }
 
-// Validate if the wal_sync_dir and wal files exists.
-fn wal_sync_dir_validate(wal_sync_dir: &Path) -> bool {
-    if wal_sync_dir.to_str().unwrap().is_empty() {
-        return false;
-    }
-    let wal_files = vec![
-        wal_sync_dir.join("0.wal"),
-        wal_sync_dir.join("1.wal"),
-        wal_sync_dir.join("2.wal"),
-        wal_sync_dir.join("3.wal"),
-    ];
-    for wal_file in wal_files {
-        if !wal_file.is_file() {
-            return false;
-        }
-    }
-    true
+// Opens the raft engine with the number of WAL files and the WAL directories
+// that the store uses. With others, the newest raft logs can be missed, and the
+// changes would be based on an old state.
+fn open_raft_engine(args: &UnsafeRecoverArgs) -> rfengine::Result<RfEngine> {
+    let wal_sync_dir = (!args.skip_wal_sync_dir).then(|| args.wal_sync_dir.clone());
+    let wal_secondary_dir = args.wal_secondary_dir.clone();
+    let mut cfg = rfengine::RfEngineConfig::default();
+    cfg.lightweight_backup = false;
+    cfg.epoch_rotate_len = rfengine::existing_wal_file_count(
+        &args.path,
+        wal_sync_dir.as_deref().map(Path::new),
+        wal_secondary_dir.as_deref().map(Path::new),
+    )?;
+    cfg.wal_sync_dir = wal_sync_dir.unwrap_or_default();
+    cfg.wal_secondary_dir = wal_secondary_dir.unwrap_or_default();
+    RfEngine::open(&args.path, &cfg, None, None)
 }
 
 fn parse_stores(stores_str: &str) -> HashSet<u64> {
@@ -339,5 +336,134 @@ impl EmptyRegion {
         let encoded_key = Self::encoded_key(str_key);
         let mut slice = encoded_key.as_slice();
         decode_bytes(&mut slice, false).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use clap::Parser;
+
+    use super::*;
+
+    const PEER_ID: u64 = 2;
+    const REGION_ID: u64 = 1;
+
+    #[derive(Parser)]
+    struct Cmd {
+        #[clap(flatten)]
+        args: UnsafeRecoverArgs,
+    }
+
+    fn parse(dir: &Path, more: &[&str]) -> Result<UnsafeRecoverArgs, clap::Error> {
+        let mut args = vec!["unsafe-recover", "--path", dir.to_str().unwrap()];
+        args.extend_from_slice(more);
+        Cmd::try_parse_from(args).map(|cmd| cmd.args)
+    }
+
+    fn write_state(rf: &RfEngine, val: &[u8]) {
+        let mut wb = WriteBatch::new();
+        wb.set_state(PEER_ID, REGION_ID, 0, b"key", val);
+        rf.write(wb).unwrap();
+    }
+
+    fn assert_refused(args: &UnsafeRecoverArgs, expected: &str) {
+        match open_raft_engine(args) {
+            Err(rfengine::Error::Open(msg)) => assert!(msg.contains(expected), "{}", msg),
+            Err(e) => panic!("unexpected error {:?}", e),
+            Ok(_) => panic!("the raft engine is opened"),
+        }
+    }
+
+    #[test]
+    fn test_open_store_with_more_wal_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path();
+        let sync_dir = dir.join("wal-sync");
+        let sync_arg = sync_dir.to_str().unwrap();
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = sync_arg.to_owned();
+        cfg.epoch_rotate_len = 8;
+        let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
+        write_state(&rf, b"val");
+        drop(rf);
+
+        let args = parse(
+            dir,
+            &["--wal-sync-dir", sync_arg, "--skip-wal-secondary-dir"],
+        )
+        .unwrap();
+        let rf = open_raft_engine(&args).unwrap();
+        assert_eq!(rf.get_state(PEER_ID, b"key").unwrap().chunk(), b"val");
+        drop(rf);
+
+        // The epoch in 4.wal is written by a newer version.
+        let mut newer = fs::read(sync_dir.join("1.wal")).unwrap()[..4096].to_vec();
+        newer[8..16].copy_from_slice(&3u64.to_le_bytes());
+        let wal_4 = sync_dir.join("4.wal");
+        let old = fs::read(&wal_4).unwrap();
+        fs::write(&wal_4, &newer).unwrap();
+        assert_refused(&args, wal_4.to_str().unwrap());
+        fs::write(&wal_4, old).unwrap();
+
+        // The directories do not belong together, or a file is lost.
+        fs::remove_file(sync_dir.join("7.wal")).unwrap();
+        assert_refused(&args, sync_arg);
+        fs::write(sync_dir.join("7.wal"), b"").unwrap();
+        fs::remove_file(dir.join("4.wal")).unwrap();
+        assert_refused(&args, "0.wal to 3.wal");
+    }
+
+    #[test]
+    fn test_open_store_with_newer_secondary_wal() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path();
+        let sync_dir = dir.join("wal-sync");
+        let secondary_dir = dir.join("wal-secondary");
+        let sync_arg = sync_dir.to_str().unwrap();
+        let secondary_arg = secondary_dir.to_str().unwrap();
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.target_file_size = tikv_util::config::ReadableSize::kb(128);
+        cfg.batch_compression_threshold = tikv_util::config::ReadableSize::mb(1);
+        // Keep all data in the WAL files.
+        cfg.disable_compaction = true;
+        cfg.wal_sync_dir = sync_arg.to_owned();
+        cfg.wal_secondary_dir = secondary_arg.to_owned();
+        let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
+        write_state(&rf, b"old");
+        drop(rf);
+        let old_wals: Vec<_> = (0..cfg.epoch_rotate_len)
+            .map(|i| fs::read(sync_dir.join(format!("{}.wal", i))).unwrap())
+            .collect();
+        let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
+        write_state(&rf, &[b'x'; 100 * 1024]);
+        write_state(&rf, &[b'y'; 100 * 1024]);
+        write_state(&rf, b"new");
+        drop(rf);
+        let is_written = |path: PathBuf| fs::read(path).unwrap().iter().any(|b| *b != 0);
+        assert!(is_written(secondary_dir.join("2.wal")));
+        // Only the secondary directory has the epochs after the first.
+        for (i, wal) in old_wals.iter().enumerate() {
+            fs::write(sync_dir.join(format!("{}.wal", i)), wal).unwrap();
+        }
+        assert!(!is_written(sync_dir.join("2.wal")));
+
+        // The operator must say whether there is a secondary directory.
+        let Err(e) = parse(dir, &["--wal-sync-dir", sync_arg]) else {
+            panic!("the secondary directory is not asked for");
+        };
+        assert_eq!(e.kind(), clap::ErrorKind::MissingRequiredArgument);
+        // A wrong directory.
+        let empty_dir = dir.join("empty");
+        fs::create_dir(&empty_dir).unwrap();
+        let empty_arg = empty_dir.to_str().unwrap();
+        let wal_args = ["--wal-sync-dir", sync_arg, "--wal-secondary-dir"];
+        let args = parse(dir, &[&wal_args[..], &[empty_arg]].concat()).unwrap();
+        assert_refused(&args, empty_arg);
+
+        let args = parse(dir, &[&wal_args[..], &[secondary_arg]].concat()).unwrap();
+        let rf = open_raft_engine(&args).unwrap();
+        assert_eq!(rf.get_state(PEER_ID, b"key").unwrap().chunk(), b"new");
     }
 }

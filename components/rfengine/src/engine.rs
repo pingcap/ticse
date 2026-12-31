@@ -269,7 +269,18 @@ impl RfEngineCore {
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
-        // Before anything is written, so that a refused open changes no file.
+        // Lock the rfengine directory to prevent concurrent opening. The lock is
+        // taken before the WAL files are read, and held as long as the engine
+        // lives, so no other process can change them after the check.
+        if !dir.exists() {
+            create_dir_all(dir)?;
+        }
+        let lock = match try_acquire_lock_file(dir)? {
+            Some(lock) => lock,
+            None => panic!("{}", lock_conflict_message(dir)),
+        };
+
+        // Before anything is written, so that a refused open changes no WAL file.
         let wal_dirs: Vec<&Path> = [
             Some(dir),
             wal_sync_dir.as_deref(),
@@ -286,12 +297,6 @@ impl RfEngineCore {
             wal_secondary_dir.as_ref(),
             cfg.epoch_rotate_len,
         )?;
-
-        // Lock the rfengine directory to prevent concurrent opening.
-        let lock = match try_acquire_lock_file(dir)? {
-            Some(lock) => lock,
-            None => panic!("{}", lock_conflict_message(dir)),
-        };
 
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
@@ -1085,6 +1090,54 @@ fn open_wal_files(dir: &Path, epoch_rotate_len: usize) -> Result<()> {
 
 pub(crate) fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
     dir.join(format!("{}.wal", idx))
+}
+
+/// Returns the number of WAL files that the store in `dir` uses, for tools that
+/// open a store without its configuration.
+///
+/// The directories must be the ones the store uses. Layouts that
+/// `RfEngine::open` would read only in part, or would fill with new files, are
+/// refused.
+pub fn existing_wal_file_count(
+    dir: &Path,
+    wal_sync_dir: Option<&Path>,
+    wal_secondary_dir: Option<&Path>,
+) -> Result<usize> {
+    let count = crate::config::wal_file_count(dir);
+    if !(MIN_EPOCH_ROTATE_LEN..=MAX_EPOCH_ROTATE_LEN).contains(&count) {
+        return Err(Error::Open(format!(
+            "{} has {} raft log files that are numbered from 0 without a gap, expect {} to {}",
+            dir.display(),
+            count,
+            MIN_EPOCH_ROTATE_LEN,
+            MAX_EPOCH_ROTATE_LEN,
+        )));
+    }
+    for wal_dir in [Some(dir), wal_sync_dir, wal_secondary_dir]
+        .iter()
+        .flatten()
+    {
+        let found: Vec<usize> = (0..MAX_EPOCH_ROTATE_LEN)
+            .filter(|idx| wal_file_path(wal_dir, *idx).is_file())
+            .collect();
+        // The secondary writer creates a file when it first needs it, so files
+        // can be missing there.
+        let complete = if Some(*wal_dir) == wal_secondary_dir {
+            !found.is_empty()
+        } else {
+            found.len() >= count
+        };
+        if !complete || found.iter().any(|idx| *idx >= count) {
+            return Err(Error::Open(format!(
+                "the store in {} uses the raft log files 0.wal to {}.wal, but {} has the files {:?}",
+                dir.display(),
+                count - 1,
+                wal_dir.display(),
+                found,
+            )));
+        }
+    }
+    Ok(count)
 }
 
 fn all_wal_files_exists(dir: &Path, epoch_rotate_len: usize) -> bool {
