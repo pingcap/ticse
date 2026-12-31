@@ -49,7 +49,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv_util::{buffer_vec::BufferVec, info};
-use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
+use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo, TableScan};
 use txn_types::{Key, TsSet};
 
 // Dedicated buffers do not occupy offsets in Schema::columns.
@@ -106,10 +106,7 @@ impl ColumnarScanner {
                     .and_then(|index| schema.columns.get(index))
                     .ok_or_else(|| other_err!("Invalid columnar output offset"))?,
             };
-            let tp = FieldTypeTp::from_i32(column.get_tp())
-                .ok_or_else(|| other_err!("Invalid columnar field type"))?;
-            let eval_type = box_try!(EvalType::try_from(tp));
-            eval_types.push(eval_type);
+            eval_types.push(column_eval_type(column)?);
         }
         Ok(eval_types)
     }
@@ -309,20 +306,49 @@ fn new_lazy_batch_columns(
     columns
 }
 
-fn get_output_offsets(table_scan: &TableScan) -> Vec<i32> {
-    let mut output_offsets = vec![];
+fn column_eval_type(column: &ColumnInfo) -> Result<EvalType> {
+    let tp = FieldTypeTp::from_i32(column.get_tp())
+        .ok_or_else(|| other_err!("Invalid columnar field type"))?;
+    Ok(box_try!(EvalType::try_from(tp)))
+}
+
+// Resolve the request before readers use its field types to size their buffers.
+fn resolve_output_offsets(table_scan: &TableScan, schema: &Schema) -> Result<Vec<i32>> {
+    let mut output_offsets = Vec::with_capacity(table_scan.get_columns().len());
     let mut col_offset = 0;
     for col in table_scan.get_columns() {
-        if is_version_column(col.get_column_id()) {
-            output_offsets.push(VERSION_OUTPUT_OFFSET);
-        } else if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
-            output_offsets.push(HANDLE_OUTPUT_OFFSET);
+        let id = col.get_column_id();
+        let (offset, dedicated) = if is_version_column(id) {
+            (VERSION_OUTPUT_OFFSET, &schema.version_column)
+        } else if id == HANDLE_COL_ID as i64 || col.get_pk_handle() {
+            (HANDLE_OUTPUT_OFFSET, &schema.handle_column)
         } else {
+            // Block::new skips the physical handle when allocating ordinary columns.
+            if id == schema.handle_column.get_column_id() {
+                return Err(other_err!("Missing pk_handle for columnar handle {}", id));
+            }
+            if FieldTypeTp::from_i32(col.get_tp()).is_none() {
+                return Err(other_err!("Invalid columnar field type"));
+            }
             output_offsets.push(col_offset);
             col_offset += 1;
+            continue;
+        };
+        // The executor advertises the request type, but the dedicated buffer
+        // produces vectors using the table schema.
+        let requested = column_eval_type(col)?;
+        let resolved = column_eval_type(dedicated)?;
+        if requested != resolved {
+            return Err(other_err!(
+                "Columnar projection for column {} requests {} but the reader returns {}",
+                id,
+                requested,
+                resolved
+            ));
         }
+        output_offsets.push(offset);
     }
-    output_offsets
+    Ok(output_offsets)
 }
 
 // Due to the discarding of column_id in the vector index, the value assigned to
@@ -377,15 +403,7 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
 
-    // Readers use the requested field types to size their buffers before
-    // ColumnarScanner can check the final projection.
-    if schema
-        .columns
-        .iter()
-        .any(|column| FieldTypeTp::from_i32(column.get_tp()).is_none())
-    {
-        return Err(other_err!("Invalid columnar field type"));
-    }
+    let output_offsets = resolve_output_offsets(table_scan, &schema)?;
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
@@ -456,7 +474,7 @@ fn build_columnar_scanner_internal(
         )?;
         return ColumnarScanner::new(
             reader,
-            get_output_offsets(table_scan),
+            output_offsets,
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
@@ -481,7 +499,7 @@ fn build_columnar_scanner_internal(
             .map(|r| {
                 ColumnarScanner::new(
                     r,
-                    get_output_offsets(table_scan),
+                    output_offsets,
                     keyspace_id,
                     key_range.start.clone(),
                     (start_handle, end_handle),
@@ -511,7 +529,7 @@ fn build_columnar_scanner_internal(
     )? {
         return ColumnarScanner::new(
             Box::new(r),
-            get_output_offsets(table_scan),
+            output_offsets,
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
@@ -529,7 +547,7 @@ fn build_columnar_scanner_internal(
     )? {
         Some(r) => ColumnarScanner::new(
             r,
-            get_output_offsets(table_scan),
+            output_offsets,
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
@@ -637,7 +655,6 @@ mod tests {
         FieldTypeAccessor,
         codec::{Datum, data_type::ScalarValue, datum},
     };
-    use tipb::ColumnInfo;
 
     use super::*;
 
@@ -797,7 +814,8 @@ mod tests {
             table
                 .get_cf(WRITE_CF)
                 .put_batch(&mut writes, None, WRITE_CF);
-            let mut scanner = scanner_for_table(&schema, &table, get_output_offsets(&scan));
+            let offsets = resolve_output_offsets(&scan, &schema).unwrap();
+            let mut scanner = scanner_for_table(&schema, &table, offsets);
             let (batch, drained) = block_on(scanner.scan(8));
             assert!(!drained.unwrap());
             assert_eq!(batch.rows_len(), versions.len());
