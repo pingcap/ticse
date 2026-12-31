@@ -205,6 +205,13 @@ pub fn catch_cop_panic<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> thr
     })
 }
 
+/// Restore the fatal hook for a failure that requires a restart, even inside
+/// a coprocessor request. This does not set the persistent panic mark.
+#[cold]
+pub fn with_fatal_panic<T>(f: impl FnOnce() -> T) -> T {
+    COP_PANIC_RECOVERY.sync_scope(false, f)
+}
+
 #[inline]
 fn async_task_context_is_active() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
@@ -753,7 +760,7 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         }
     }));
     alloc::set_alloc_error_hook(|layout| {
-        COP_PANIC_RECOVERY.sync_scope(false, || {
+        with_fatal_panic(|| {
             panic!("memory allocation of {} bytes failed", layout.size());
         });
     })

@@ -173,7 +173,7 @@ impl BlockIterator {
         self.val_addr
             .len()
             .checked_sub(self.user_meta_len as usize)
-            .expect("block value is shorter than user metadata")
+            .unwrap_or_else(|| storage_panic!("block value is shorter than user metadata"))
     }
 
     pub(super) fn value(&self) -> Value {
@@ -183,7 +183,10 @@ impl BlockIterator {
 
     fn load_entries(&mut self) {
         let mut data = self.b.clone();
-        assert_eq!(data.get_u32_le(), BLOCK_FORMAT_V1);
+        let format = data.get_u32_le();
+        if format != BLOCK_FORMAT_V1 {
+            storage_panic!("unexpected SST block format {}", format);
+        }
         self.num_entries = data.get_u32_le() as usize;
         self.entry_offs = data.slice(..self.num_entries * mem::size_of::<u32>());
         data.advance(self.entry_offs.len());

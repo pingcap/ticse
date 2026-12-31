@@ -162,7 +162,9 @@ impl SsTable {
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter().expect("load filter");
+            let filter = self
+                .get_filter()
+                .unwrap_or_else(|e| storage_panic!("load filter: {:?}", e));
             if !filter.contains(&key_hash) {
                 return Ok(table::Value::new());
             }
@@ -1450,7 +1452,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_filter()
-            .unwrap_or_else(|| unreachable!("filter cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("filter cache key resolved to another item type")))
     }
 
     #[cfg(test)]
@@ -1477,7 +1479,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_index()
-            .unwrap_or_else(|| unreachable!("index cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("index cache key resolved to another item type")))
     }
 
     pub fn try_get_with(
@@ -1496,9 +1498,9 @@ impl BlockCache {
             }),
             Self::None => return init(),
         };
-        Ok(res?
-            .into_raw_block()
-            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
+        Ok(res?.into_raw_block().unwrap_or_else(|| {
+            storage_panic!("data block cache key resolved to non-block metadata")
+        }))
     }
 
     pub fn weighted_size(&self) -> u64 {
@@ -2561,6 +2563,36 @@ mod tests {
         let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
+    }
+
+    #[test]
+    fn test_cop_corrupt_sst_requires_restart() {
+        const DIR: &str = "TIKV_TEST_CORRUPT_SST_DIR";
+        if let Ok(dir) = std::env::var(DIR) {
+            let file = file::LocalFile::open(1, new_filename(1, Path::new(&dir))).unwrap();
+            let table =
+                SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
+            let mut iter = table.new_iterator(false, false);
+            tikv_util::set_panic_hook(false, &dir);
+            tikv_util::set_current_region_thread_local(42);
+            let _ = tikv_util::catch_cop_panic(std::panic::AssertUnwindSafe(|| iter.rewind()));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = new_filename(1, dir.path());
+        let file = build_test_table_file(&generate_key_values("key", 2), ReadMode::Sync);
+        let mut bytes = file.mmap2().unwrap().to_vec();
+        bytes[0] ^= 1; // Corrupt the first data block's checksum.
+        std::fs::write(&path, bytes).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("test_cop_corrupt_sst_requires_restart")
+            .env(DIR, dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!path.exists());
+        assert!(tikv_util::panic_region_file_path(dir.path(), 42).exists());
+        assert!(!tikv_util::panic_mark_file_exists(dir.path()));
     }
 
     #[test]

@@ -2279,12 +2279,12 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
 /// Builds the combined response the store forwards from one worker batch's
 /// outcomes: each `Err` becomes an in-response error for its item, and
 /// mergeable children are merged into the top. No deadline bounds the merge,
-/// because the items have already done their scans. This is the worker's only
-/// entry into the `batch` module.
+/// because the items have already done their scans. An `Err` here means the
+/// entire batch was discarded and must count as a failed request.
 pub async fn finalize_remote_cop_batch(
     top: Result<RemoteCopBatchOutput>,
     children: Vec<(u64, Result<RemoteCopBatchOutput>)>,
-) -> TracedResponse {
+) -> Result<TracedResponse> {
     let or_error = |output: Result<RemoteCopBatchOutput>| {
         output
             .map(|output| output.output)
@@ -3927,7 +3927,7 @@ mod tests {
             snap,
         ))
         .unwrap();
-        let merged = block_on(finalize_remote_cop_batch(Ok(output), Vec::new()));
+        let merged = block_on(finalize_remote_cop_batch(Ok(output), Vec::new())).unwrap();
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
         assert_eq!(parse_collector(merged.get_data()).get_count(), 1);

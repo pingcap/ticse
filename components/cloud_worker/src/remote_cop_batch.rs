@@ -94,10 +94,6 @@ impl BatchRequestOutcomeGuard {
             succeeded: false,
         }
     }
-
-    fn succeed(&mut self) {
-        self.succeeded = true;
-    }
 }
 
 impl Drop for BatchRequestOutcomeGuard {
@@ -745,17 +741,20 @@ async fn try_execute_remote_coprocessor_batch(
     let finalize = TrackedFuture::new(async move {
         let _top_tracker = top_tracker;
         fail::fail_point!("worker_cop_batch_before_finalize");
-        let response = finalize_remote_cop_batch(top, children).await;
+        let merged = finalize_remote_cop_batch(top, children).await;
+        // Keep the protobuf error response even when no item survived the merge.
+        let succeeded = merged.is_ok();
+        let response = merged.unwrap_or_else(|e| tikv::coprocessor::make_error_response(e).into());
         let response_bytes = remote_batch_response_data_bytes(&response);
         let response = make_coprocessor_response(&response, &memory_limiter).map_err(|error| {
             BatchHttpError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{error:?}"))
                 .with_reason(RemoteCopFailureType::response_encode_error)
         })?;
-        Ok::<_, BatchHttpError>((response_bytes, response))
+        Ok::<_, BatchHttpError>((response_bytes, response, succeeded))
     })
     .in_resource_metering_tag(ctx.resource_tag_factory.new_tag(&top_context));
     clear_tls_tracker_token();
-    let (response_bytes, response) = finalize.await?;
+    let (response_bytes, response, succeeded) = finalize.await?;
     // One request duration per batch, covering the items, merge, and encode,
     // so the histogram keeps counting HTTP requests.
     let handle_duration = started_at.saturating_elapsed();
@@ -768,7 +767,10 @@ async fn try_execute_remote_coprocessor_batch(
     );
     REMOTE_ANALYZE_REQ_COUNTER.inc();
     REMOTE_ANALYZE_RESP_SIZE.inc_by(response_bytes);
-    request_outcome.succeed();
+    request_outcome.succeeded = succeeded;
+    if !succeeded {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+    }
     Ok(response)
 }
 
