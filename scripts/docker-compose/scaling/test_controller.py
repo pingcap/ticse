@@ -135,7 +135,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(read_metrics("http://localhost", {"a": "id"}), ([], []))
 
 
-    def test_pending_removal_preserves_cooldown(self):
+    def test_failed_post_resize_read_preserves_cooldown(self):
         from unittest.mock import patch
         from controller import main
 
@@ -148,8 +148,7 @@ class PolicyTests(unittest.TestCase):
             "controller.time.monotonic", return_value=300
         ), patch("controller.time.sleep", side_effect=StopIteration), patch("builtins.print"):
             policy.observe = lambda *_: 1
-            compose.return_value.workers.return_value = workers
-            compose.return_value.reconcile.side_effect = [None, RuntimeError("pending")]
+            compose.return_value.workers.side_effect = [workers, RuntimeError("cannot read replicas")]
             with self.assertRaises(StopIteration):
                 main()
             compose.return_value.resize.assert_called_once_with(workers, 1)
@@ -159,42 +158,75 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.decide(330, 1, busy), 2)
 
 
-class DrainTests(unittest.TestCase):
-    def test_resize_marker_lifetime(self):
-        from tempfile import TemporaryDirectory
-        from pathlib import Path
+class ResizeTests(unittest.TestCase):
+    def setUp(self):
         from unittest.mock import patch
         from controller import Compose
 
-        with TemporaryDirectory() as tmp, patch("controller.ROOT", Path(tmp)), patch(
-            "controller.time.sleep"
-        ), patch("controller.subprocess.run") as docker:
-            directory = Path(tmp) / "scaling"
-            directory.mkdir()
-            marker = directory / "drain-10.0.0.2"
-            workers = {"10.0.0.1:19000": "a", "10.0.0.2:19000": "b"}
-            compose = Compose("test")
-            for statuses in [["unsafe"], ["available", "busy", "unsafe"]]:
-                with patch.object(compose, "router_status", side_effect=statuses):
-                    with self.assertRaisesRegex(RuntimeError, "ready peer"):
-                        compose.resize(workers, 1)
-                docker.assert_not_called()
-                self.assertFalse(marker.exists())
-            with patch.object(compose, "router_status", side_effect=["available"] + ["busy"] * 60):
-                with self.assertRaisesRegex(RuntimeError, "drain timed out"):
-                    compose.resize(workers, 1)
-            docker.assert_not_called()
-            self.assertFalse(marker.exists())
-            with patch.object(compose, "router_status", side_effect=["available", "idle", "pending", "removed"]):
-                compose.resize(workers, 1)
-                with self.assertRaisesRegex(RuntimeError, "waiting for removal"):
-                    compose.reconcile()
-                self.assertTrue(marker.exists())
-                compose.reconcile()
-                self.assertFalse(marker.exists())
-            self.assertEqual(docker.call_count, 2)
-            with patch.object(compose, "router_status", side_effect=["available", "idle", "removed"]):
-                compose.resize(workers, 1)
-                compose.reconcile()
-            self.assertEqual(docker.call_count, 4)
-            self.assertFalse(marker.exists())
+        self.compose = Compose("test")
+        self.workers = {"10.0.0.1:19000": "peer", "10.0.0.2:19000": "target"}
+        self.probe = ("exec", "-T", "copr-router", "wget", "-T", "3", "-t", "1",
+                      "-qO", "/dev/null", "http://10.0.0.1:19000/readyz")
+        compose_run = patch.object(self.compose, "run")
+        docker_run = patch("controller.subprocess.run")
+        self.addCleanup(compose_run.stop)
+        self.addCleanup(docker_run.stop)
+        self.compose_run = compose_run.start()
+        self.docker = docker_run.start()
+
+    def test_scale_in_checks_ready_peer_then_stops_and_removes_worker(self):
+        from unittest.mock import Mock, call
+
+        operations = Mock()
+        operations.attach_mock(self.compose_run, "probe")
+        operations.attach_mock(self.docker, "docker")
+        self.compose.resize(self.workers, 1)
+        self.assertEqual(operations.mock_calls, [
+            call.probe(*self.probe),
+            call.docker(["docker", "stop", "-t", "60", "target"], check=True),
+            call.docker(["docker", "rm", "-v", "target"], check=True),
+        ])
+
+    def test_scale_in_holds_without_ready_peer(self):
+        from subprocess import CalledProcessError
+
+        self.compose_run.side_effect = CalledProcessError(1, self.probe)
+        with self.assertRaisesRegex(RuntimeError, "no ready peer"):
+            self.compose.resize(self.workers, 1)
+        self.compose_run.assert_called_once_with(*self.probe)
+        self.docker.assert_not_called()
+
+    def test_scale_in_does_not_remove_worker_when_stop_fails(self):
+        from subprocess import CalledProcessError
+
+        stop = ["docker", "stop", "-t", "60", "target"]
+        self.docker.side_effect = CalledProcessError(1, stop)
+        with self.assertRaises(CalledProcessError):
+            self.compose.resize(self.workers, 1)
+        self.docker.assert_called_once_with(stop, check=True)
+
+    def test_stopped_worker_blocks_scaling_even_with_a_healthy_status(self):
+        from unittest.mock import patch
+
+        self.compose_run.return_value = "target"
+        stopped = {"Id": "target", "State": {"Running": False, "Health": {"Status": "healthy"}}}
+        with patch("controller.subprocess.check_output", return_value=json.dumps([stopped])):
+            with self.assertRaisesRegex(RuntimeError, "waiting for removal of stopped worker target"):
+                self.compose.workers()
+
+    def test_scale_up_respects_running_router_capacity(self):
+        from unittest.mock import call
+
+        self.compose_run.return_value = "2"
+        workers = {"10.0.0.1:19000": "peer"}
+        slots = call("exec", "-T", "copr-router", "printenv", "COPR_ROUTER_SLOTS")
+        with self.assertRaisesRegex(RuntimeError, "exceed the 2 HAProxy slots"):
+            self.compose.resize(workers, 3)
+        self.assertEqual(self.compose_run.call_args_list, [slots])
+        self.compose_run.reset_mock()
+        self.compose.resize(workers, 2)
+        self.assertEqual(self.compose_run.call_args_list, [
+            slots,
+            call("up", "-d", "--no-deps", "--no-recreate", "--wait",
+                 "--scale", "copr-worker=2", "copr-worker"),
+        ])

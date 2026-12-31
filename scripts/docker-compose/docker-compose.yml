@@ -192,12 +192,12 @@ services:
       retries: 60
 
   copr-router:
-    environment: *no-proxy-env
-    image: golang:1.25-alpine
-    command: ["go", "run", "/router.go"]
+    image: haproxy:3.2-alpine
+    environment:
+      <<: *no-proxy-env
+      COPR_ROUTER_SLOTS: ${COPR_ROUTER_SLOTS:-32}
     volumes:
-      - ./scaling/router.go:/router.go:ro
-      - ./scaling:/control:ro
+      - ./scaling/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:
       copr-worker:
         condition: service_healthy

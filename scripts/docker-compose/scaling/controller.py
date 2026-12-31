@@ -151,56 +151,43 @@ class Compose:
         return subprocess.check_output(self.cmd + list(args), cwd=ROOT, text=True).strip()
 
     def workers(self):
-        ids = self.run("ps", "--all", "-q", "copr-worker").split()
+        ids = self.run("ps", "--all", "--no-trunc", "-q", "copr-worker").split()
         if not ids:
             raise RuntimeError("empty worker pool")
         containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
         workers = {}
         for container in containers:
-            if container["State"]["Health"]["Status"] != "healthy":
+            state = container["State"]
+            if not state["Running"]:
+                raise RuntimeError(f"waiting for removal of stopped worker {container['Id']}")
+            if state["Health"]["Status"] != "healthy":
                 raise RuntimeError("waiting for healthy replicas")
             network, = container["NetworkSettings"]["Networks"].values()
             workers[network["IPAddress"] + ":19000"] = container["Id"]
         return workers
 
-    def router_status(self, route, ip):
-        return self.run("exec", "-T", "copr-router", "wget", "-T", "3", "-t", "1",
-                        "-qO-", f"http://127.0.0.1:19000/{route}/{ip}")
-
-    def reconcile(self):
-        for marker in (ROOT / "scaling").glob("drain-*"):
-            ip = marker.name[len("drain-"):]
-            if self.router_status("removed", ip) != "removed":
-                raise RuntimeError(f"waiting for removal of {ip}")
-            marker.unlink(missing_ok=True)
+    def worker_ready(self, address):
+        try:
+            self.run("exec", "-T", "copr-router", "wget", "-T", "3", "-t", "1",
+                     "-qO", "/dev/null", f"http://{address}/readyz")
+        except subprocess.CalledProcessError:
+            return False
+        return True
 
     def resize(self, workers, desired):
         if desired > len(workers):
+            slots = int(self.run("exec", "-T", "copr-router", "printenv", "COPR_ROUTER_SLOTS"))
+            if desired > slots:
+                raise RuntimeError(f"{desired} workers exceed the {slots} HAProxy slots")
             self.run("up", "-d", "--no-deps", "--no-recreate", "--wait",
                      "--scale", f"copr-worker={desired}", "copr-worker")
             return
+
         address, container = next(reversed(workers.items()))
-        ip = address.split(":")[0]
-        marker = ROOT / "scaling" / ("drain-" + ip)
-        if self.router_status("idle", ip) != "available":
+        if not any(peer != address and self.worker_ready(peer) for peer in workers):
             raise RuntimeError("no ready peer for scale-in")
-        marker.touch(exist_ok=False)
-        stopping = False
-        try:
-            for _ in range(60):
-                status = self.router_status("idle", ip)
-                if status == "unsafe":
-                    raise RuntimeError("lost ready peer during drain")
-                if status == "idle":
-                    stopping = True
-                    subprocess.run(["docker", "stop", "-t", "60", container], check=True)
-                    subprocess.run(["docker", "rm", "-v", container], check=True)
-                    return
-                time.sleep(1)
-            raise RuntimeError("drain timed out")
-        finally:
-            if not stopping:
-                marker.unlink(missing_ok=True)
+        subprocess.run(["docker", "stop", "-t", "60", container], check=True)
+        subprocess.run(["docker", "rm", "-v", container], check=True)
 
 
 def parse_args(argv=None):
@@ -231,8 +218,6 @@ def main():
     while True:
         event = dict(time=time.time(), action="hold")
         try:
-            if args.apply:
-                compose.reconcile()
             workers = compose.workers()
             samples, stamps = read_metrics(args.prometheus, workers)
             desired = policy.observe(workers, samples, stamps)
@@ -246,9 +231,8 @@ def main():
                 compose.resize(workers, desired)
                 policy.last_change = time.monotonic()
                 policy.since.clear()
-                compose.reconcile()
                 event.update(completed=time.time(), replicas=len(compose.workers()))
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, KeyError) as error:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
             policy.since.clear()
             policy.rejections = None
             event["error"] = str(error)

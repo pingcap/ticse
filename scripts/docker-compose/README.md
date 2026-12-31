@@ -242,9 +242,11 @@ The compose file also clears inherited proxy variables and sets `NO_PROXY`/`no_p
 ## Coprocessor routing and scaling
 
 The default stack starts one coprocessor worker. Each TiKV sends remote DAGs
-through the internal `copr-router:19000` endpoint. The router runs Go source
-using `golang:1.25-alpine`, so allow time for the image pull and compilation
-at startup. TiKV waits until at least one healthy worker accepts traffic.
+through the internal `copr-router:19000` endpoint.
+HAProxy discovers replicas through Docker DNS and distributes requests across
+ready workers. TiKV waits until at least one worker passes the router's health
+check. The router has 32 replica slots by default. Set `COPR_ROUTER_SLOTS` before
+starting Compose to support a larger pool.
 Each replica has a private data volume and writes logs to its container filesystem.
 
 Run from `scripts/docker-compose` with the local image built above.
@@ -270,12 +272,19 @@ Omit --apply for dry runs. Every five seconds the policy measures utilization
 as one minus total available permits divided by total capacity. It scales up
 after five seconds across distinct scrapes at 80% utilization or 50% of workers with an exhausted keyspace.
 It scales down after five minutes below 40% with no exhausted keyspaces
-and stable capacity rejection counters. The
-controller drains one worker at a time and waits 30 seconds between changes. Start with one worker and use `--decision-log decisions.jsonl` to record samples and scaling decisions.
+and stable capacity rejection counters. The controller changes the replica
+count by one and waits 30 seconds between changes. Start with one worker and use
+`--decision-log decisions.jsonl` to record samples and scaling decisions.
 Use --help for overrides. Stop the controller before running docker compose down.
 
-The proxy probes worker `/readyz` and returns an unmarked 503 on upstream failure.
-The controller waits for the proxy to see the drain marker and finish active
-requests. After removal it retries discovery until the old IP disappears.
-If shutdown fails, check the container and finish removing it before restarting
-scaling. Keep one controller per checkout because projects share drain markers.
+HAProxy probes worker `/readyz` and returns an unmarked 503 when no worker can
+serve a request or the upstream fails before responding. Worker responses retain
+their status and busy header.
+
+Before scaling in, the controller checks that another worker is ready, then
+stops the selected worker with a 60-second grace period and removes it. The
+worker lets admitted requests finish and fails readiness while shutting down.
+Requests routed to it before HAProxy observes the change can receive a
+retryable 503. Docker forcibly stops the container if the grace period expires.
+Run one controller per Compose project. If a stopped worker remains after a
+failed removal, remove that container before scaling resumes.
