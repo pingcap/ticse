@@ -896,9 +896,6 @@ backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
 
-<<<<<<< HEAD
-Offline packing reuses the startup-resolved legacy master key from `BrContext`.
-=======
 `PUT /api/v1/x/task/pack_backup/<id>?pack_mode=online_snapshot` accepts a JSON
 body containing `{"keyspaces":["ks1","ks2"]}` so thousand-keyspace requests do
 not depend on URI length limits. Parameters are parsed from the query first.
@@ -949,7 +946,8 @@ retain the normal unpack path. The eligibility check runs on a blocking worker
 once and transfers the validated manifest into restore without cloning or
 rechecking its file references. Scheduling DFS GC separately from online packing
 is the caller's responsibility.
->>>>>>> 71740aa9b3 (native_br: support multi-keyspaces online pack backup (#6832))
+
+Offline packing reuses the startup-resolved legacy master key from `BrContext`.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
