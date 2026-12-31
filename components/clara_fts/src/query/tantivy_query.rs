@@ -183,8 +183,8 @@ pub(crate) fn lower_match_expr_query(
     let mut bm25_terms = metadata.bm25_terms.into_iter().collect::<Vec<_>>();
     bm25_terms.sort_unstable();
 
-    // Scored terms and phrases request the token total for each field
-    // passed to Bm25Weight::for_terms.
+    // Both scored TermQuery and PhraseQuery use Bm25Weight::for_terms,
+    // which reads the token total for the terms' field.
     //
     // When adding a query type, collect all BM25 terms used by either
     // indexed search or single-document evaluation. If a field needs a
