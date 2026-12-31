@@ -24,7 +24,8 @@
 //! A program can ask for one selector after all
 //! ([`super::WorkerConfig::shared_selector`]). One idle worker waits in it,
 //! the others park, and a transport task runs on the worker that saw its
-//! edge, so there is no owner to wake.
+//! edge, so there is no owner to wake. The worker that leaves the selector
+//! with work wakes one of the others to take its place.
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -63,6 +64,8 @@ pub(super) struct Netpoll {
     shared: bool,
     /// A worker waits in it, with the driver.
     occupied: AtomicBool,
+    /// Who sees to it that somebody waits in a shared one.
+    pub(super) watch: Watch,
     registry: Registry,
     interrupt: mio::Waker,
     entries: Mutex<HashMap<Token, Arc<Entry>>>,
@@ -78,6 +81,85 @@ pub(super) struct Netpoll {
     /// latencies (`TIDB_GOROUTINE_SCHED_LATENCY`).
     zero_polls: std::sync::atomic::AtomicU64,
     waiting_polls: std::sync::atomic::AtomicU64,
+}
+
+/// A worker is responsible for a shared selector while it is idle and awake,
+/// in the selector or on its way there: from its wake, or from when it ran out
+/// of work, until it sleeps beside the selector or has seen to it that another
+/// one is responsible ([`super::Workers::fill_selector`]). While a worker
+/// sleeps and a socket waits, somebody has to be.
+pub(super) struct Watch {
+    responsible: AtomicUsize,
+    /// [`super::unwatched`]
+    pub(super) unwatched: std::sync::atomic::AtomicU64,
+    /// When a sleeping worker was woken to take the place in the selector
+    /// ([`super::nanotime`]); 0 while somebody is there.
+    handover_since: std::sync::atomic::AtomicU64,
+    /// [`super::selector_handovers`]: four for each power of two nanoseconds.
+    handovers: [std::sync::atomic::AtomicU64; HANDOVER_BUCKETS],
+}
+
+const HANDOVER_BUCKETS: usize = 144;
+
+impl Watch {
+    fn new() -> Self {
+        Self {
+            responsible: AtomicUsize::new(0),
+            unwatched: std::sync::atomic::AtomicU64::new(0),
+            handover_since: std::sync::atomic::AtomicU64::new(0),
+            handovers: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    pub(super) fn responsible(&self) {
+        self.responsible.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn not_responsible(&self) {
+        self.responsible.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn nobody(&self) -> bool {
+        self.responsible.load(Ordering::SeqCst) == 0
+    }
+
+    /// The first wake counts if the woken worker finds work and passes it on.
+    pub(super) fn begin_handover(&self) {
+        let _ = self.handover_since.compare_exchange(0, super::nanotime(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub(super) fn cancel_handover(&self) {
+        self.handover_since.store(0, Ordering::Relaxed);
+    }
+
+    fn end_handover(&self) {
+        if self.handover_since.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let since = self.handover_since.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            let bucket = handover_bucket(super::nanotime().saturating_sub(since));
+            self.handovers[bucket].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn handovers(&self) -> Vec<(Duration, u64)> {
+        let counts = self.handovers.iter().map(|count| count.load(Ordering::Relaxed)).enumerate();
+        counts.filter(|&(_, count)| count != 0).map(|(bucket, count)| (handover_bound(bucket), count)).collect()
+    }
+}
+
+/// Its power of two and the two bits below the first.
+fn handover_bucket(ns: u64) -> usize {
+    let ns = ns.max(4);
+    let power = ns.ilog2();
+    let bucket = (power as usize - 2) * 4 + (ns >> (power - 2)) as usize - 4;
+    bucket.min(HANDOVER_BUCKETS - 1)
+}
+
+/// The first time above bucket `bucket`.
+fn handover_bound(bucket: usize) -> Duration {
+    Duration::from_nanos((bucket as u64 % 4 + 5) << (bucket / 4))
 }
 
 /// Every worker's poll counts since the last call: (zero-time, waiting).
@@ -126,6 +208,7 @@ impl Netpoll {
         Ok(Self {
             shared,
             occupied: AtomicBool::new(false),
+            watch: Watch::new(),
             registry,
             interrupt,
             entries: Mutex::default(),
@@ -171,6 +254,15 @@ impl Netpoll {
         }
     }
 
+    pub(super) fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// A worker waits in it, for a shared one.
+    pub(super) fn occupied(&self) -> bool {
+        self.occupied.load(Ordering::SeqCst)
+    }
+
     /// When another worker or sysmon last polled a shared selector; 0 for a
     /// worker's own.
     pub(super) fn polled_by_any(&self) -> u64 {
@@ -209,6 +301,7 @@ impl Netpoll {
         }
         if blocking {
             self.occupied.store(true, Ordering::SeqCst);
+            self.watch.end_handover();
             parking.state.store(super::POLLING, Ordering::SeqCst);
         }
         if !blocking || !parking.pending.load(Ordering::SeqCst) {
@@ -329,9 +422,24 @@ impl Direction {
         if self.state.load(Ordering::Acquire) != EMPTY {
             return;
         }
-        let waiting = &netpoll(self.owner).waiting;
+        let net = netpoll(self.owner);
+        let waiting = &net.waiting;
+        // Idle workers sleep beside a shared selector while no socket waits.
+        // For the first one that does, this sees to it that one of them goes
+        // there; later ones find somebody responsible for it.
+        let maybe_first = net.shared && waiting.load(Ordering::SeqCst) == 0;
+        if maybe_first {
+            net.watch.responsible();
+        }
         // Publish the count first so a simultaneous dispatch can consume it.
-        waiting.fetch_add(1, Ordering::SeqCst);
+        let first = waiting.fetch_add(1, Ordering::SeqCst) == 0;
+        if net.shared && (first || maybe_first) {
+            super::workers().fill_selector(net);
+        }
+        if maybe_first {
+            net.watch.not_responsible();
+            super::workers().check_watch(net);
+        }
         if self
             .state
             .compare_exchange(EMPTY, ARMED, Ordering::AcqRel, Ordering::Acquire)
@@ -340,15 +448,15 @@ impl Direction {
             waiting.fetch_sub(1, Ordering::SeqCst);
             return;
         }
+        if net.shared {
+            return;
+        }
         // The owner enters its selector at its next idle turn. Armed from
         // another thread (a transport task an idle worker took, a dial from
         // outside the scheduler), it may be parked with no socket to wait
-        // for: wake it so that turn comes. Any worker's turn will do for a
-        // shared selector, so for one that arms it here nobody is woken.
+        // for: wake it so that turn comes.
         let owner = &super::workers().shared[self.owner];
-        let armed_by_its_poller = super::WORKER
-            .with(|worker| worker.get().is_some_and(|local| owner.net.shared || Arc::ptr_eq(&local.shared, owner)));
-        if !armed_by_its_poller {
+        if !super::WORKER.with(|worker| worker.get().is_some_and(|local| Arc::ptr_eq(&local.shared, owner))) {
             owner.wake_worker();
         }
     }
@@ -753,6 +861,16 @@ mod tests {
         let holder = hold(true);
         assert!(net.turn(true).is_none());
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn a_handover_is_counted_below_its_bound() {
+        for ns in (0..200).chain((8..36).flat_map(|power| [(1 << power) - 1, 1 << power, 3 << (power - 1)])) {
+            let bucket = handover_bucket(ns);
+            let bound = |bucket| u64::try_from(handover_bound(bucket).as_nanos()).unwrap();
+            assert!(ns < bound(bucket), "{ns} in {bucket} below {}", bound(bucket));
+            assert!(bucket == 0 || ns >= bound(bucket - 1), "{ns} in {bucket}");
+        }
     }
 
     #[test]

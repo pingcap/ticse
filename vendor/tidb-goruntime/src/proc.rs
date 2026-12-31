@@ -1529,6 +1529,9 @@ struct Parking {
     state: AtomicU8,
     pending: AtomicBool,
     thread: std::thread::Thread,
+    /// It sleeps beside a shared selector. Whoever ends the sleep clears this
+    /// and makes the worker responsible ([`netpoll::Watch`]).
+    asleep: AtomicBool,
 }
 
 impl Parking {
@@ -1537,9 +1540,36 @@ impl Parking {
         if !self.pending.swap(true, Ordering::SeqCst) {
             match self.state.load(Ordering::SeqCst) {
                 POLLING => net.interrupt(),
-                PARKED => self.thread.unpark(),
+                PARKED => {
+                    self.end_sleep(net);
+                    self.thread.unpark();
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// The worker is about to sleep on its permit, unless it was woken. (A
+    /// waker that comes later sees `asleep`.)
+    fn fall_asleep(&self, workers: &Workers, net: &netpoll::Netpoll) -> bool {
+        if !net.is_shared() {
+            return !self.pending.load(Ordering::SeqCst);
+        }
+        self.asleep.store(true, Ordering::SeqCst);
+        let sleeps = !self.pending.load(Ordering::SeqCst);
+        if sleeps || !self.asleep.swap(false, Ordering::SeqCst) {
+            // To sleep, or the waker has counted this worker once more.
+            net.watch.not_responsible();
+        }
+        if sleeps {
+            workers.check_watch(net);
+        }
+        sleeps
+    }
+
+    fn end_sleep(&self, net: &netpoll::Netpoll) {
+        if self.asleep.swap(false, Ordering::SeqCst) {
+            net.watch.responsible();
         }
     }
 }
@@ -1549,6 +1579,7 @@ fn run_worker(shared: Arc<Shared>) {
         state: AtomicU8::new(RUNNING_WORKER),
         pending: AtomicBool::new(false),
         thread: std::thread::current(),
+        asleep: AtomicBool::new(false),
     };
     let _ = shared.thread.set(WorkerThread { cpu: ThreadCpu::current(), parking });
     WORKER.with(|worker| {
@@ -1566,6 +1597,7 @@ fn run_worker(shared: Arc<Shared>) {
             goroutines_first: Cell::new(0),
             backlog: Cell::new((0, 0)),
             idle_since: Cell::new(0),
+            was_idle: Cell::new(false),
             inject_spare: RefCell::new(VecDeque::new()),
             unstarted_spare: RefCell::new(VecDeque::new()),
             shared,
@@ -2025,11 +2057,12 @@ impl Shared {
             return;
         }
         self.thief_woken_at.store(now, Ordering::Relaxed);
-        if let Some(thief) = workers()
-            .shared
-            .iter()
-            .find(|worker| !std::ptr::eq(Arc::as_ptr(worker), self) && worker.idle.load(Ordering::Acquire))
-        {
+        let idle = || workers().shared.iter().filter(|worker| {
+            !std::ptr::eq(Arc::as_ptr(worker), self) && worker.idle.load(Ordering::Acquire)
+        });
+        // The one in a shared selector stays there if another can go.
+        let beside = self.net.is_shared().then(|| idle().find(|worker| worker.parked())).flatten();
+        if let Some(thief) = beside.or_else(|| idle().next()) {
             thief.wake_worker();
         }
     }
@@ -2040,6 +2073,18 @@ impl Shared {
         if let Some(thread) = self.thread.get() {
             thread.parking.wake(&self.net);
         }
+    }
+
+    /// The worker sleeps on its thread's permit, or is about to.
+    fn parked(&self) -> bool {
+        self.thread.get().is_some_and(|thread| thread.parking.state.load(Ordering::SeqCst) == PARKED)
+    }
+
+    /// The worker sleeps on its thread's permit and nobody woke it.
+    fn left_asleep(&self) -> bool {
+        self.thread.get().is_some_and(|thread| {
+            thread.parking.asleep.load(Ordering::SeqCst) && !thread.parking.pending.load(Ordering::SeqCst)
+        })
     }
 }
 
@@ -2070,6 +2115,9 @@ struct LocalSched {
     /// When the worker last ran out of goroutines ([`nanotime`]), while it
     /// spins for more; zero once it runs one again.
     idle_since: Cell<u64>,
+    /// The worker went to sleep, or was about to, since it last had work: it
+    /// answers for a shared selector ([`Workers::fill_selector`]).
+    was_idle: Cell<bool>,
     /// The inject queue's other buffer ([`Self::drain_injected`]).
     inject_spare: RefCell<VecDeque<Inject>>,
     /// The unstarted queue's other buffer
@@ -2539,13 +2587,20 @@ pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
     });
 }
 
-/// How often the last worker parked with a socket to wait for in a shared
-/// selector ([`WorkerConfig::shared_selector`]) and nobody in it, so that only
-/// sysmon would see its edge. The scheduler never does that on its own; a
-/// program can check it. A socket that a thread outside the scheduler waits
-/// for may count although it wakes a worker.
-pub fn unwatched_parks() -> u64 {
-    if WORKERS_CREATED.load(Ordering::Acquire) { workers().unwatched.load(Ordering::Relaxed) } else { 0 }
+/// How often a worker slept and a socket waited while nobody was in the shared
+/// selector ([`WorkerConfig::shared_selector`]) nor on the way to it. Only
+/// sysmon would have seen an edge then. The scheduler does not let that
+/// happen; a program can check it.
+pub fn unwatched() -> u64 {
+    if WORKERS_CREATED.load(Ordering::Acquire) { workers().shared[0].net.watch.unwatched.load(Ordering::Relaxed) } else { 0 }
+}
+
+/// How long it took from the wake of a sleeping worker, because the one in the
+/// shared selector had left it, until a worker was in it again: (upper bound,
+/// how many up to it and above the one before), without the empty ones. It
+/// includes the wait for a core.
+pub fn selector_handovers() -> Vec<(std::time::Duration, u64)> {
+    if WORKERS_CREATED.load(Ordering::Acquire) { workers().shared[0].net.watch.handovers() } else { Vec::new() }
 }
 
 /// The calling worker polls the shared selector.
@@ -2559,6 +2614,35 @@ impl Workers {
     /// The worker that last polled a shared selector.
     fn last_poller(&self) -> &Arc<Shared> {
         &self.shared[self.poller.load(Ordering::Relaxed)]
+    }
+
+    /// An idle worker sleeps beside a shared selector only while another one
+    /// sleeps in it. So a worker that was idle and has work now, and one that
+    /// waits for the first socket, call this: if nobody is in the selector, a
+    /// sleeping worker takes the place, or passes it on in turn if it finds
+    /// work first. Without this, the sleeping one would learn of the sockets
+    /// from sysmon only, and a worker that something holds, or that the
+    /// kernel took off its core, would hold all of them.
+    fn fill_selector(&self, net: &netpoll::Netpoll) {
+        if net.occupied() {
+            return;
+        }
+        let next = net.waiting().then(|| self.shared.iter().find(|worker| worker.parked())).flatten();
+        if let Some(next) = next {
+            net.watch.begin_handover();
+            next.wake_worker();
+        } else {
+            // Every worker has work, and the next idle one goes there; or no
+            // socket waits.
+            net.watch.cancel_handover();
+        }
+    }
+
+    /// Counts a sleeping worker that nobody watches the sockets for.
+    fn check_watch(&self, net: &netpoll::Netpoll) {
+        if net.watch.nobody() && net.waiting() && !net.occupied() && self.shared.iter().any(|worker| worker.left_asleep()) {
+            net.watch.unwatched.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Go `findRunnable`'s network poll by an idle P, for the workers that
@@ -2650,6 +2734,11 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         }
         if g.is_some() || runnable.is_some() {
             sched.idle_since.set(0);
+            if sched.was_idle.replace(false) && shared.net.is_shared() {
+                workers.fill_selector(&shared.net);
+                shared.net.watch.not_responsible();
+                workers.check_watch(&shared.net);
+            }
             io_turn = g.is_some();
             if let Some(g) = g {
                 sched.note_pick();
@@ -2674,6 +2763,9 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             }
             Spin::Park => {}
         }
+        if !sched.was_idle.replace(true) && shared.net.is_shared() {
+            shared.net.watch.responsible();
+        }
         shared.idle.store(true, Ordering::SeqCst);
         parking.state.store(PARKED, Ordering::SeqCst);
         if !parking.pending.load(Ordering::SeqCst)
@@ -2684,16 +2776,12 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             // With a socket to wait for, sleep in the selector: the kernel
             // wakes this thread for its own sockets. Without one, park.
             let polled = shared.net.waiting() && shared.net.poll(wait, parking);
-            if !polled && !parking.pending.load(Ordering::SeqCst) {
-                let last = workers.watching.fetch_sub(1, Ordering::SeqCst) == 1;
-                if last && shared.net.waiting() {
-                    workers.unwatched.fetch_add(1, Ordering::Relaxed);
-                }
+            if !polled && parking.fall_asleep(workers, &shared.net) {
                 match wait {
                     Some(wait) => std::thread::park_timeout(wait),
                     None => std::thread::park(),
                 }
-                workers.watching.fetch_add(1, Ordering::SeqCst);
+                parking.end_sleep(&shared.net);
             }
             last_poll = nanotime();
         }
@@ -2958,11 +3046,6 @@ struct Workers {
     next_io: AtomicUsize,
     /// The worker that last polled a shared selector.
     poller: AtomicUsize,
-    /// Workers that run or wait in a selector, and so not those parked on
-    /// their thread's permit.
-    watching: AtomicUsize,
-    /// [`unwatched_parks`].
-    unwatched: AtomicU64,
     shared: Vec<Arc<Shared>>,
     /// Workers spinning for work now (Go `sched.nmspinning`).
     spinning: AtomicUsize,
@@ -3104,8 +3187,6 @@ fn workers() -> &'static Workers {
         Workers {
             next_io: AtomicUsize::new(0),
             poller: AtomicUsize::new(0),
-            watching: AtomicUsize::new(shared.len()),
-            unwatched: AtomicU64::new(0),
             shared,
             spinning: AtomicUsize::new(0),
         }
@@ -5148,6 +5229,7 @@ mod tests {
             state: AtomicU8::new(RUNNING_WORKER),
             pending: AtomicBool::new(false),
             thread: std::thread::current(),
+            asleep: AtomicBool::new(false),
         };
         let net = netpoll::Netpoll::new(false).unwrap();
         parking.wake(&net);

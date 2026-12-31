@@ -131,9 +131,15 @@ lazy_static::lazy_static! {
         &["reason"]
     )
     .unwrap();
-    static ref UNWATCHED_PARKS: prometheus::IntGauge = prometheus::register_int_gauge!(
-        "tikv_shared_worker_unwatched_parks",
-        "How often the last shared worker went to sleep and nothing watched the open sockets"
+    static ref UNWATCHED: prometheus::IntGauge = prometheus::register_int_gauge!(
+        "tikv_shared_worker_unwatched",
+        "How often a shared worker slept while nobody watched the open sockets or was about to"
+    )
+    .unwrap();
+    static ref HANDOVERS: prometheus::IntGaugeVec = prometheus::register_int_gauge_vec!(
+        "tikv_shared_worker_handovers",
+        "How often it took this long (at most, in nanoseconds) until a woken shared worker watched the open sockets",
+        &["ns"]
     )
     .unwrap();
 }
@@ -686,12 +692,17 @@ fn on_worker(
 /// How often [`watch_parks`] reports.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Reports what must stay zero: a request then waits up to 10 ms until the
-/// scheduler's monitor sees it.
-async fn watch_parks() {
+/// Reports how the shared workers watch the open sockets. The first count must
+/// stay zero: a request then waits until the scheduler's monitor sees it, 10 ms
+/// or more.
+async fn report_watch() {
     loop {
         sleep_until(std::time::Instant::now() + REPORT_INTERVAL).await;
-        UNWATCHED_PARKS.set(proc::unwatched_parks() as i64);
+        UNWATCHED.set(proc::unwatched() as i64);
+        for (at_most, count) in proc::selector_handovers() {
+            let at_most = at_most.as_nanos().to_string();
+            HANDOVERS.with_label_values(&[&at_most]).set(count as i64);
+        }
     }
 }
 
@@ -1064,7 +1075,7 @@ impl SharedWorkers {
                 info!("shared workers started"; "count" => workers);
                 if parts.iter().any(|(_, moves)| *moves) {
                     worker.start_connection(Work::Network, watch_timers());
-                    worker.start_connection(Work::Network, watch_parks());
+                    worker.start_connection(Work::Network, report_watch());
                 }
                 for (part, moves) in parts {
                     if moves {
