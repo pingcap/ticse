@@ -4075,6 +4075,10 @@ impl ConfigController {
         let incoming = self.get_current();
         let mut updated = incoming.clone();
         updated.update(diff)?;
+        // Before `validate`, which takes the shared workers off for a limit.
+        incoming
+            .server
+            .check_online_memory_quota(updated.server.grpc_memory_pool_quota)?;
         updated.adjust_cpu_limited_worker_counts();
         // Other config values might still be adjusted in `validate`.
         updated.validate()?;
@@ -6119,6 +6123,57 @@ mod tests {
         assert_eq!(cap, ReadableSize::mb(32));
         cfg.server.end_point_memory_quota = ReadableSize::mb(32);
         assert_eq!(cfg_controller.get_current(), cfg);
+    }
+
+    /// Shared workers can't keep to a limit on gRPC's memory, so no running
+    /// store takes one. It stays as it was.
+    #[test]
+    fn test_no_online_memory_quota_with_shared_workers() {
+        for workers in [0, 1] {
+            let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+            cfg.server.shared_worker_count = workers;
+            cfg.validate().unwrap();
+            let controller = ConfigController::new(cfg.clone());
+            let server = Arc::new(VersionTrack::new(cfg.server.clone()));
+            let admission =
+                TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+            let rpc_worker = RpcWorkerRuntimeConfig::new(
+                &cfg.server.rpc_worker,
+                cfg.readpool.unified.max_thread_count,
+            );
+            controller.register(
+                Module::Server,
+                Box::new(ServerConfigManager::new(
+                    server.clone(),
+                    ResourceQuota::new(None),
+                    admission,
+                    rpc_worker,
+                    Box::new(DummyCfgMgr),
+                )),
+            );
+            let mut limited = cfg.clone();
+            limited.server.grpc_memory_pool_quota = ReadableSize::gb(32);
+            let result = controller.update_config("server.grpc-memory-pool-quota", "32GB");
+            if workers == 0 {
+                result.unwrap();
+                assert_eq!(controller.get_current(), limited);
+                continue;
+            }
+            let err = result.unwrap_err().to_string();
+            for name in ["grpc-memory-pool-quota", "shared-worker-count", "restart"] {
+                assert!(err.contains(name), "{}", err);
+            }
+            assert_eq!(controller.get_current(), cfg);
+            assert!(!server.value().limits_grpc_memory());
+            // A reload of the file finds it too, and works after the refusal.
+            let reload = |cfg: &TikvConfig| controller.lock_updates().reload(cfg, vec![]);
+            assert!(matches!(
+                reload(&limited),
+                Err(ReloadError::RestartRequired(_))
+            ));
+            assert_eq!(controller.get_current(), cfg);
+            reload(&cfg).unwrap();
+        }
     }
 
     #[test]

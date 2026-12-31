@@ -29,7 +29,7 @@ use std::{
     os::{fd::AsRawFd, unix::net::UnixStream},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -705,20 +705,30 @@ fn on_worker(
 }
 
 /// Sets what the shared threads are, before the first one starts. They belong
-/// to the process: a second store in it finds them as they are.
-fn configure_workers() {
-    let configured = proc::configure_workers(proc::WorkerConfig {
-        // One selector for all workers: whichever is idle sees that a socket is
-        // ready, and no socket waits for a worker that the system took off its
-        // CPU.
-        shared_selector: true,
-        // They run what the apply pool and the read pool do on their threads.
-        stack_size: Some(STACK_SIZE),
-        ..Default::default()
+/// to the process: a second store in it uses them as they are. Fails if
+/// something else configured or started them before: apply could then run on
+/// too small a stack, or a socket wait for one particular worker.
+fn configure_workers() -> io::Result<()> {
+    static OURS: OnceLock<bool> = OnceLock::new();
+    let ours = *OURS.get_or_init(|| {
+        proc::configure_workers(proc::WorkerConfig {
+            // One selector for all workers: whichever is idle sees that a socket is
+            // ready, and no socket waits for a worker that the system took off its
+            // CPU.
+            shared_selector: true,
+            // They run what the apply pool and the read pool do on their threads.
+            stack_size: Some(STACK_SIZE),
+            ..Default::default()
+        })
+        .is_ok()
     });
-    if let Err(err) = configured {
-        warn!("the shared workers keep the settings they have"; "err" => %err);
+    if ours {
+        return Ok(());
     }
+    Err(io::Error::other(
+        "the goroutine workers of this process already run with other settings than \
+        server.shared-worker-count needs",
+    ))
 }
 
 /// How often [`report_watch`] reports.
@@ -1032,6 +1042,7 @@ impl SharedWorkers {
         let Some(plan) = Plan::new(cfg)? else {
             return Ok(None);
         };
+        configure_workers()?;
         let Plan {
             workers,
             socket,
@@ -1107,7 +1118,6 @@ impl SharedWorkers {
                     return;
                 }
                 thread_group::set_properties(store.clone());
-                configure_workers();
                 proc::set_gomaxprocs(workers);
                 let (cancel, shutdown) = watch::channel(false);
                 let worker = Worker {
@@ -1185,7 +1195,7 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(10);
 
     fn worker() -> (watch::Sender<bool>, Worker) {
-        configure_workers();
+        configure_workers().unwrap();
         let (cancel, stop) = watch::channel(false);
         (cancel, Worker { store: None, stop })
     }
@@ -1259,6 +1269,33 @@ mod tests {
                 size
             }
         }
+    }
+
+    /// The store must not start on workers that something else configured. In a
+    /// process of its own, since the settings belong to the process.
+    #[test]
+    fn test_workers_with_other_settings_are_refused() {
+        const CHILD: &str = "TIKV_TEST_CONFIGURED_WORKERS";
+        if std::env::var_os(CHILD).is_some() {
+            proc::configure_workers(proc::WorkerConfig::default()).unwrap();
+            for _store in 0..2 {
+                let err = configure_workers().unwrap_err().to_string();
+                assert!(err.contains("server.shared-worker-count"), "{}", err);
+            }
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&name, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && printed.contains("1 passed"),
+            "{:?}",
+            output
+        );
     }
 
     /// Apply and reads get the stack that they have on their own threads.

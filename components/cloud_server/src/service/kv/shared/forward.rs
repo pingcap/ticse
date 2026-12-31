@@ -553,7 +553,7 @@ mod tests {
         let server = Arc::new(Mutex::new(Some(server)));
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        configure_workers();
+        configure_workers().unwrap();
         let (_stop, stopped) = watch::channel(false);
         let worker = Worker {
             store: None,

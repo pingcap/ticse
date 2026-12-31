@@ -618,6 +618,20 @@ impl Config {
         self.grpc_memory_pool_quota.0 < DEFAULT_GRPC_MEMORY_POOL_QUOTA
     }
 
+    /// Refuses a limit on gRPC's memory while the store runs shared workers,
+    /// which cannot keep to it.
+    pub fn check_online_memory_quota(&self, quota: ReadableSize) -> Result<()> {
+        if self.shared_worker_count > 0 && quota.0 < DEFAULT_GRPC_MEMORY_POOL_QUOTA {
+            return Err(box_err!(
+                "server.grpc-memory-pool-quota cannot limit a running store with \
+                server.shared-worker-count = {}, since only gRPC keeps to it. Set it in the \
+                configuration file and restart the store, which then runs no shared workers",
+                self.shared_worker_count
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn heavy_load_wait_duration(&self) -> Duration {
         self.heavy_load_wait_duration
@@ -835,14 +849,6 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
-            let cfg = self.config.value();
-            if cfg.shared_worker_count > 0 && cfg.limits_grpc_memory() {
-                warn!(
-                    "server.grpc-memory-pool-quota limits the shared workers of \
-                    server.shared-worker-count only after a restart, which then runs none";
-                    "quota" => ?mem_quota,
-                );
-            }
         }
         if let Some(online_config::ConfigValue::Bool(enabled)) =
             c.get("enable_txn_protocol_admission")
@@ -896,7 +902,17 @@ impl ConfigManager for ServerConfigManager {
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
         // Changes are published to the shared config or to atomics, which
         // consumers read on use. `snap_max_*` have no readers either way.
-        change.clone()
+        let mut change = change.clone();
+        if let Some(quota) = change.get("grpc_memory_pool_quota") {
+            let quota = self
+                .config
+                .value()
+                .check_online_memory_quota(quota.clone().into());
+            if quota.is_err() {
+                change.remove("grpc_memory_pool_quota");
+            }
+        }
+        change
     }
 }
 
