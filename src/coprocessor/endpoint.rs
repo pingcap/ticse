@@ -8796,6 +8796,18 @@ mod tests {
 
     #[test]
     fn test_remote_checksum_keeps_selected_worker_for_retry() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now_ms = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        // Allow for the resolution of the coarse monotonic clock.
+        let check_deadline = |start: u64, budget_ms: u64, deadline: u64| {
+            assert!((start + budget_ms - 100..=now_ms() + budget_ms + 100).contains(&deadline));
+        };
         let mut response = coppb::Response::default();
         response.set_data(vec![9]);
         let dedicated = ScriptedWorker::start(
@@ -8821,6 +8833,8 @@ mod tests {
         let mut request = coppb::Request::default();
         request.set_tp(REQ_TYPE_CHECKSUM);
         request.set_data(ChecksumRequest::default().write_to_bytes().unwrap());
+        request.mut_context().set_max_execution_duration_ms(10_000);
+        let start = now_ms();
         let in_flight = endpoint.parse_and_handle_unary_request(request.clone(), None);
         config
             .update(|cfg| {
@@ -8830,11 +8844,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(block_on(in_flight).get_data(), &[9]);
-        assert_eq!(dedicated.bodies("/coprocessor").len(), 2);
+        let deadlines = dedicated.deadlines_ms("/coprocessor");
+        assert_eq!(deadlines.len(), 2);
+        assert_eq!(deadlines[0], deadlines[1]);
+        check_deadline(start, 10_000, deadlines[0]);
         assert!(ordinary.bodies("/coprocessor").is_empty());
+
+        // A longer client budget must still respect the five-minute dispatch cap.
+        request.mut_context().set_max_execution_duration_ms(600_000);
+        let start = now_ms();
         let next = block_on(endpoint.parse_and_handle_unary_request(request, None));
         assert_eq!(next.get_data(), &[10]);
-        assert_eq!(ordinary.bodies("/coprocessor").len(), 1);
+        let deadlines = ordinary.deadlines_ms("/coprocessor");
+        assert_eq!(deadlines.len(), 1);
+        check_deadline(start, 300_000, deadlines[0]);
+    }
+
+    #[test]
+    fn test_remote_checksum_deadline_expires_during_backoff() {
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::SERVICE_UNAVAILABLE, b"busy".to_vec()),
+                (http::StatusCode::OK, vec![]),
+            ],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_CHECKSUM);
+        request.set_data(ChecksumRequest::default().write_to_bytes().unwrap());
+        // The first service backoff is at least one second.
+        request.mut_context().set_max_execution_duration_ms(500);
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(tikv_util::deadline::is_deadline_exceeded_busy_error(
+            response.get_region_error()
+        ));
+        assert_eq!(worker.bodies("/coprocessor").len(), 1);
     }
 
     #[test]

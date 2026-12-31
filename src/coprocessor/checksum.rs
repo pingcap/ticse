@@ -34,6 +34,7 @@ pub struct ChecksumContext {
     scanner: RangesScanner<TikvStorage<CloudStore>, ApiV1>,
     remote_ctx: Option<RemoteContext>,
     remote_req: RemoteRequest,
+    deadline: Deadline,
     remote_exec_details: Option<ExecDetailsV2>,
 }
 
@@ -98,6 +99,7 @@ impl ChecksumContext {
             scanner,
             remote_ctx,
             remote_req,
+            deadline: req_ctx.deadline,
             remote_exec_details: None,
         })
     }
@@ -158,7 +160,14 @@ impl RequestHandler for ChecksumContext {
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
         let ret = if let Some(remote_ctx) = &self.remote_ctx {
-            remote_handle_request_with_retry("checksum", &tag, remote_ctx, &self.remote_req).await
+            remote_handle_request_with_retry(
+                "checksum",
+                &tag,
+                remote_ctx,
+                &self.remote_req,
+                self.deadline,
+            )
+            .await
             // Do not fallback to local if remote checksum failed. Or else it
             // may cause server overloaded.
         } else {

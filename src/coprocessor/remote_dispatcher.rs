@@ -362,17 +362,26 @@ fn decode_remote_response_with_tag(resp_body: &[u8], tag: &str) -> Result<Respon
     Ok(resp)
 }
 
+/// Retry a remote request within both the original request budget and the
+/// dispatch cap, sharing one absolute deadline across all HTTP attempts.
 pub async fn remote_handle_request_with_retry(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
+    request_deadline: Deadline,
 ) -> Result<Response> {
-    let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let cap = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let deadline = if request_deadline.inner() < cap.inner() {
+        request_deadline
+    } else {
+        cap
+    };
     let deadline_ms = dispatch_deadline_ms(deadline)?;
     let mut backoff =
         ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
     loop {
+        deadline.check()?;
         match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline, deadline_ms)
             .await
         {
@@ -382,12 +391,12 @@ pub async fn remote_handle_request_with_retry(
                 | Error::RemoteServiceUnavailable(_)
                 | Error::RemotePermitExhausted),
             ) => {
-                if deadline.check().is_err() {
-                    warn!("{}:{}: deadline is exceeded", tag, req_type);
-                    return Err(err);
-                }
-
+                let remaining = deadline.check()?;
                 if let Ok(delay) = backoff.next_delay() {
+                    if delay >= remaining {
+                        sleep_async(remaining).await;
+                        return Err(Error::DeadlineExceeded);
+                    }
                     sleep_async(delay).await;
                 } else {
                     warn!("{}:{}: retry limit exceeded", tag, req_type; "backoff" => ?backoff);
