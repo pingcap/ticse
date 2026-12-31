@@ -1387,7 +1387,7 @@ fn test_worker_batch_merge_panic_records_one_failed_request() {
     let failures = remote_cop_outcomes("analyze", "failure");
     let errors = remote_cop_failures("process_error");
     let guard = FailpointGuard::new().cfg("coprocessor_batch_after_merge", "panic");
-    let request = worker_analyze_batch(&fixture, false, 1);
+    let request = worker_analyze_batch(&fixture, false, 1, None);
     let (status, body) = fixture.runtime.block_on(request).unwrap();
     drop(guard);
     assert_eq!(status, http::StatusCode::OK);
@@ -1399,7 +1399,7 @@ fn test_worker_batch_merge_panic_records_one_failed_request() {
     assert_eq!(remote_cop_outcomes("analyze", "success"), successes);
     assert_eq!(remote_cop_outcomes("analyze", "failure"), failures + 1.0);
     assert_eq!(remote_cop_failures("process_error"), errors + 1.0);
-    fixture.finish(worker_analyze_batch(&fixture, false, 1));
+    fixture.finish(worker_analyze_batch(&fixture, false, 1, None));
 }
 
 #[test]
