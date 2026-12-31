@@ -582,7 +582,7 @@ UNIT_TEST_PACKAGES := \
 	tikv tikv_util file_system kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
-	native_br load_data cloud_encryption \
+	native_br dfs_gc load_data cloud_encryption \
 	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
