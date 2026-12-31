@@ -33,7 +33,7 @@ mod expr;
 mod tantivy_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
-    FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator, FtsWordOptions,
+    FtsMatchOptions, FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator,
     parse_match_exprs,
 };
 

@@ -15,6 +15,47 @@
 use super::*;
 
 #[test]
+fn test_validates_match_options_by_value() -> Result<()> {
+    use serde_json::json;
+    use tipb::ScalarFuncSig::{FtsMatchPhrase, FtsMatchPrefix, FtsMatchWord};
+
+    let fields = || vec![field_ref(101, "STANDARD_V1")];
+    let parse = |sig, options| {
+        let info = match_info_with_options(sig, "rust search", fields(), options);
+        parse_match_exprs(info.get_match_expr())
+    };
+    for (sig, options) in [
+        (FtsMatchWord, json!({"slop": 0})),
+        (
+            FtsMatchPhrase,
+            json!({"distance": 0, "transpositions": false, "last_as_prefix": false}),
+        ),
+    ] {
+        let leaf = match_leaf(sig, "inherit", "rust search", fields());
+        assert_eq!(parse(sig, options)?, parse_match_exprs(&[leaf])?);
+    }
+
+    for (sig, options) in [
+        (FtsMatchPhrase, json!({"slop": null})),
+        (FtsMatchWord, json!({"distance": null})),
+        (FtsMatchWord, json!({"transpositions": null})),
+        (FtsMatchPhrase, json!({"slop": -1})),
+        (FtsMatchPhrase, json!({"slop": 1.5})),
+        (FtsMatchPhrase, json!({"slop": 4294967296_u64})),
+        (FtsMatchPhrase, json!({"last_as_prefix": true})),
+        (FtsMatchPhrase, json!({"operator": "AND"})),
+        (FtsMatchPhrase, json!({"distance": 1})),
+        (FtsMatchPhrase, json!({"transpositions": true})),
+        (FtsMatchWord, json!({"slop": 1})),
+        (FtsMatchPrefix, json!({})),
+        (FtsMatchPrefix, json!({"slop": 1})),
+    ] {
+        assert!(parse(sig, options.clone()).is_err(), "{sig:?} {options}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_phrase_matches_in_index_and_single_document() -> Result<()> {
     let layout = crate::IndexLayout::from_field_names(["0", "1"]);
     let fields = [

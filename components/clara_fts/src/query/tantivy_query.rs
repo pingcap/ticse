@@ -15,8 +15,8 @@ use tantivy::{
 };
 
 use super::{
-    FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator,
-    FtsWordOptions, QueryDocumentField,
+    FtsMatchExpr, FtsMatchExprKind, FtsMatchOptions, FtsMatchPredicate, FtsMatchType, FtsScoreMode,
+    FtsWordOperator, QueryDocumentField,
 };
 use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
 
@@ -297,20 +297,21 @@ fn lower_field_match(
                 err,
             )
         })?;
-    if matches!(
-        predicate.match_type,
-        FtsMatchType::Word(options) if options.distance > 0 || options.last_as_prefix
-    ) && matches!(
-        analyzer_type,
-        FullTextAnalyzerType::FtsAnalyzerNgramV1 | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
-    ) {
+    let options = predicate.match_options;
+    if (options.distance > 0 || options.last_as_prefix)
+        && matches!(
+            analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerNgramV1
+                | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        )
+    {
         bail!(
             "FtsMatchWord distance and last_as_prefix are not supported for {} on column {}",
             logical_index_field_name(&resolved.index_field)?,
             resolved.index_field.get_col_id()
         );
     }
-    if matches!(predicate.match_type, FtsMatchType::Phrase { .. }) {
+    if predicate.match_type == FtsMatchType::Phrase {
         if !matches!(
             analyzer_type,
             FullTextAnalyzerType::FtsAnalyzerStandardV1
@@ -404,7 +405,7 @@ fn lower_term(
 
 fn lower_word_term(
     term: Term,
-    options: FtsWordOptions,
+    options: FtsMatchOptions,
     is_last: bool,
     record_option: IndexRecordOption,
     score_contributes: bool,
@@ -438,9 +439,9 @@ fn lower_exact_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let FtsMatchType::Word(options) = predicate.match_type else {
+    if predicate.match_type != FtsMatchType::Word {
         bail!("exact fields only support exact word matching");
-    };
+    }
     let field = resolved.field_layout.field();
     if field_type == crate::PhysicalFieldType::Text {
         let text = predicate.query.as_str().ok_or_else(|| {
@@ -452,7 +453,7 @@ fn lower_exact_field_match(
         let term = Term::from_field_text(field, text);
         return lower_word_term(
             term,
-            options,
+            predicate.match_options,
             true,
             IndexRecordOption::Basic,
             score_contributes,
@@ -467,7 +468,7 @@ fn lower_exact_field_match(
             resolved.index_field.get_col_id()
         );
     }
-    if options != FtsWordOptions::default() {
+    if predicate.match_options != FtsMatchOptions::default() {
         bail!(
             "FtsMatchWord on non-text EXACT column {} requires default match_options",
             resolved.index_field.get_col_id()
@@ -577,8 +578,9 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
+    let options = predicate.match_options;
     match predicate.match_type {
-        FtsMatchType::Phrase { slop } => {
+        FtsMatchType::Phrase => {
             let mut analyzer = query_text_analyzer(index_field)?;
             let mut stream = analyzer.token_stream(query_text);
             let mut terms = Vec::new();
@@ -600,10 +602,10 @@ fn lower_non_path_field_match(
                     .extend(terms.iter().map(|(_, term)| term.clone()));
             }
             Ok(LoweredQuery::Query(Box::new(
-                PhraseQuery::new_with_offset_and_slop(terms, slop),
+                PhraseQuery::new_with_offset_and_slop(terms, options.slop),
             )))
         }
-        FtsMatchType::Word(options) => {
+        FtsMatchType::Word => {
             let analyzed_terms =
                 analyzed_query_terms(index_field, query_text, options.last_as_prefix)?;
             if analyzed_terms.is_empty() {
