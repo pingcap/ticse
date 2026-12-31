@@ -21,6 +21,30 @@ use super::{
     expr::{RpnExpression, RpnExpressionNode},
 };
 
+/// Static information used to size the first chunk of rows for evaluation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpressionWorkloadHint {
+    /// Whether the expression contains a LIKE or REGEXP function.
+    pub has_heavy_function: bool,
+}
+
+/// Identify functions that can be expensive even for a single row.
+#[inline]
+fn is_heavy_function(sig: tipb::ScalarFuncSig) -> bool {
+    use tipb::ScalarFuncSig;
+
+    matches!(
+        sig,
+        ScalarFuncSig::LikeSig
+            | ScalarFuncSig::RegexpSig
+            | ScalarFuncSig::RegexpUtf8Sig
+            | ScalarFuncSig::RegexpLikeSig
+            | ScalarFuncSig::RegexpSubstrSig
+            | ScalarFuncSig::RegexpInStrSig
+            | ScalarFuncSig::RegexpReplaceSig
+    )
+}
+
 /// Helper to build an `RpnExpression`.
 #[derive(Debug)]
 pub struct RpnExpressionBuilder(Vec<RpnExpressionNode>);
@@ -95,6 +119,32 @@ impl RpnExpressionBuilder {
             max_columns,
         )?;
         Ok(RpnExpression::from(expr_nodes))
+    }
+
+    /// Builds the expression and collects its workload hint in the same
+    /// traversal.
+    pub fn build_with_workload_hint(
+        tree_node: Expr,
+        ctx: &mut EvalContext,
+        max_columns: usize,
+    ) -> Result<(RpnExpression, ExpressionWorkloadHint)> {
+        let workload_hint = std::cell::Cell::new(ExpressionWorkloadHint::default());
+        let mut expr_nodes = Vec::new();
+        append_rpn_nodes_recursively(
+            tree_node,
+            &mut expr_nodes,
+            ctx,
+            |node| {
+                if is_heavy_function(node.get_sig()) {
+                    workload_hint.set(ExpressionWorkloadHint {
+                        has_heavy_function: true,
+                    });
+                }
+                super::super::map_expr_node_to_rpn_func(node)
+            },
+            max_columns,
+        )?;
+        Ok((RpnExpression::from(expr_nodes), workload_hint.get()))
     }
 
     /// Only used in tests, with a customized function mapper.
@@ -520,6 +570,36 @@ mod tests {
     use tipb_helper::ExprDefBuilder;
 
     use super::*;
+
+    #[test]
+    fn test_workload_hint_detects_nested_like_and_regexp() {
+        let int = FieldTypeTp::LongLong;
+        let eq = || {
+            ExprDefBuilder::scalar_func(ScalarFuncSig::EqInt, int)
+                .push_child(ExprDefBuilder::column_ref(0, int))
+                .push_child(ExprDefBuilder::constant_int(1))
+        };
+        let text_match = |sig| {
+            ExprDefBuilder::scalar_func(sig, int)
+                .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::VarChar))
+                .push_child(ExprDefBuilder::constant_bytes(b"abc".to_vec()))
+        };
+        let like = text_match(ScalarFuncSig::LikeSig).push_child(ExprDefBuilder::constant_int(92));
+        let regexp = text_match(ScalarFuncSig::RegexpLikeSig);
+        for (left, heavy) in [(like, true), (regexp, true), (eq(), false)] {
+            let tree = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, int)
+                .push_child(left)
+                .push_child(eq())
+                .build();
+            let (_, hint) = RpnExpressionBuilder::build_with_workload_hint(
+                tree,
+                &mut EvalContext::default(),
+                2,
+            )
+            .unwrap();
+            assert_eq!(hint.has_heavy_function, heavy);
+        }
+    }
 
     /// An RPN function for test. It accepts 1 int argument, returns float.
     #[rpn_fn(nullable)]

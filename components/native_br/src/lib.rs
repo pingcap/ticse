@@ -31,6 +31,7 @@ pub mod online_snapshot;
 pub mod packed_reader;
 pub mod packing;
 pub mod pd_meta;
+pub mod raft_log_backup;
 pub mod restore;
 pub mod restore_keyspace;
 mod tiflash;

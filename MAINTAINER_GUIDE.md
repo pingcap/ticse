@@ -1317,6 +1317,12 @@ Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
 - Reproduce CDC workflows when changing merged_engine or replication_worker.
 - Validate backup and restore flows when changing rfengine or native_br.
+- Random Raft-log backup workloads keep a fixed subset of source keyspaces
+  across export lifecycle events so ordinary workloads drive data evolution.
+  Capture the reference state and manifest cutoff under an exclusive keyspace
+  lock, then retain a shared lock through publication: writes can continue while
+  in-place restore and destroy range stay excluded. Keep historical reference
+  states bounded and restore admission separate from source event scheduling.
 
 ## 19. Reading map and companion docs
 

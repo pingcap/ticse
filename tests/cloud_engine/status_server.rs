@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io;
+use std::{io, time::Duration};
 
 use bytes::Bytes;
 use http::StatusCode;
@@ -20,7 +20,7 @@ use hyper::{Body, Client, Request};
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, ServerClusterBuilder};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     logger::get_log_level,
@@ -28,6 +28,38 @@ use tikv_util::{
 };
 
 use crate::{alloc_node_id, i_to_key, i_to_val};
+
+#[test]
+fn test_status_and_worker_listeners_only_serve_http1() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {})
+        .pd_server_cnt(1)
+        .tikv_worker_cnt(1)
+        .build_ext();
+    let status = cluster.status_addr(node_id);
+    let worker = cluster.tikv_worker_endpoints().pop().unwrap();
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let http1 = Client::new();
+        let http2 = Client::builder().http2_only(true).build_http::<Body>();
+        for url in [
+            format!("http://{status}/status"),
+            format!("http://{worker}/healthz"),
+        ] {
+            // Plain TCP has no ALPN. Reject HTTP/2 prior knowledge at the listener.
+            let uri = url.parse::<http::Uri>().unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), http2.get(uri.clone()))
+                .await
+                .expect("HTTP/2 connection did not terminate");
+            result.expect_err("listener accepted HTTP/2");
+
+            let response = http1.get(uri).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            assert_eq!(response.version(), http::Version::HTTP_11);
+        }
+    });
+}
 
 #[test]
 fn test_status_server_rejects_malformed_protobuf_without_stopping_node() {
@@ -366,8 +398,8 @@ fn test_dfs_gc_inventory_includes_published_export_only_on_versioned_request() {
     export.nop_after_index = meta.data_sequence;
     let snapshot = export.mut_initial_snapshot();
     snapshot.index = meta.data_sequence;
-    snapshot.mut_in_segment().segment_meta_id = 101;
-    snapshot.mut_in_segment().index = 2;
+    snapshot.segment_meta_id = 101;
+    snapshot.ordinal = 2;
     let file_id = 123456789;
     export.dependency_objects.push(rfenginepb::FileDependency {
         file_type: kvengine::dfs::FileType::Sst as u32,

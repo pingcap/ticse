@@ -10,7 +10,7 @@ pub mod test_util;
 
 pub use self::{
     expr::{RpnExpression, RpnExpressionNode},
-    expr_builder::RpnExpressionBuilder,
+    expr_builder::{ExpressionWorkloadHint, RpnExpressionBuilder},
     expr_eval::{BATCH_MAX_SIZE, RpnStackNode},
     function::{RpnFnCallExtra, RpnFnMeta},
 };

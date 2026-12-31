@@ -25,7 +25,7 @@ use futures::{StreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use kvenginepb::PackedBackup;
 use protobuf::Message;
-use rfenginepb::{InitialSnapshot, RaftLogBackupMeta};
+use rfenginepb::{InitialSnapshotRef, RaftLogBackupMeta};
 use rfstore::store::{
     DfsGcSnapshot, collect_dfs_gc_export_files, dfs_gc_change_set_sst_ids, dfs_gc_snapshot_sst_ids,
     raft_log_backup::format::SegmentMeta,
@@ -147,10 +147,17 @@ impl RetainedRootCollector {
                     .list(&start_after, Some(prefix), Some(LIST_PAGE_SIZE))
                     .await?;
                 check_page_progress(&start_after, has_more, next_start_after.as_deref())?;
-                let mut reads =
-                    stream::iter(objects.into_iter().filter(|o| o.key.ends_with(".meta")))
-                        .map(|object| CachedManifest::load(dfs, cluster_id, prefix, object, cached))
-                        .buffer_unordered(concurrency.get());
+                let mut reads = stream::iter(objects.into_iter().filter(|o| {
+                    // Restore accepts arbitrary Raft-log backup names. Only
+                    // packed backup manifests require the .meta suffix.
+                    if prefix == RAFT_LOG_PREFIX {
+                        !o.key.ends_with('/')
+                    } else {
+                        o.key.ends_with(".meta")
+                    }
+                }))
+                .map(|object| CachedManifest::load(dfs, cluster_id, prefix, object, cached))
+                .buffer_unordered(concurrency.get());
                 while let Some(result) = reads.next().await {
                     let (key, manifest) = result?;
                     roots.extend(manifest.roots.objects.iter().cloned());
@@ -213,26 +220,28 @@ fn checked_file_type(value: u32) -> Result<FileType> {
 fn raft_log_roots(dfs: &dyn Dfs, cluster_id: u64, key: &str, data: &[u8]) -> Result<ManifestRoots> {
     let meta: RaftLogBackupMeta = protobuf::parse_from_bytes(data)
         .map_err(|err| invalid(format!("invalid Raft-log manifest: {err}")))?;
-    // Field 5 is the optional segment listing upper bound. GC resolves
-    // snapshot objects directly and does not need to scan the log history.
-    for (number, values) in meta.get_unknown_fields() {
-        if number != 5 || values.varint.len() != 1 || values.iter().count() != 1 {
-            return Err(invalid("unsupported Raft-log manifest fields"));
-        }
-    }
-    if meta.cluster_id != cluster_id
-        || meta.backup_ts == 0
+    known_fields(&meta)?;
+    if meta.version != RaftLogBackupMeta::VERSION
+        || meta.cluster_id != cluster_id
         || meta.regions.is_empty()
-        || !key.ends_with(&format!("/{:016X}.meta", meta.backup_ts))
     {
         return Err(invalid(
-            "invalid Raft-log manifest identity or empty Region inventory",
+            "invalid Raft-log manifest version, cluster or empty Region inventory",
         ));
+    }
+    // For scheduled backups the file name also identifies the backup TSO.
+    if key.ends_with(".meta") && !key.ends_with(&format!("/{:016X}.meta", meta.backup_ts)) {
+        return Err(invalid("Raft-log manifest timestamp mismatch"));
     }
     let mut files = BTreeSet::new();
     let mut snapshots = Vec::new();
     for region in &meta.regions {
         known_fields(region)?;
+        if region.get_state().get_initial_snapshot().segment_meta_id
+            >= meta.segment_meta_id_upper_bound
+        {
+            return Err(invalid("snapshot segment outside manifest upper bound"));
+        }
         collect_dfs_gc_export_files(
             region.region_id,
             region.get_state(),
@@ -245,18 +254,6 @@ fn raft_log_roots(dfs: &dyn Dfs, cluster_id: u64, key: &str, data: &[u8]) -> Res
         objects: files.into_iter().map(|id| local_sst(dfs, id)).collect(),
         snapshots,
     })
-}
-
-fn add_snapshot_roots(
-    dfs: &dyn Dfs,
-    region_id: u64,
-    snapshot: &InitialSnapshot,
-    roots: &mut HashSet<RetainedSstObject>,
-) -> Result<()> {
-    let ids = dfs_gc_snapshot_sst_ids(region_id, snapshot)
-        .map_err(|err| invalid(format!("Region {region_id} snapshot: {err}")))?;
-    roots.extend(ids.into_iter().map(|id| local_sst(dfs, id)));
-    Ok(())
 }
 
 /// Store replicas and successive backups often point at the same snapshot.
@@ -281,21 +278,22 @@ async fn resolve_snapshots(
     while let Some((id, refs, segment)) = reads.next().await {
         let segment = segment.map_err(|err| invalid(format!("segment {id}: {err}")))?;
         for reference in refs {
-            let mut snapshot = InitialSnapshot::new();
-            snapshot.index = reference.index;
-            let position = snapshot.mut_in_segment();
-            position.segment_meta_id = id;
-            position.index = reference.ordinal;
+            let snapshot = InitialSnapshotRef {
+                index: reference.index,
+                segment_meta_id: id,
+                ordinal: reference.ordinal,
+                ..Default::default()
+            };
             let selected = segment
                 .resolve_snapshot(&snapshot)
                 .map_err(|err| invalid(format!("segment {id}: {err}")))?;
-            if selected.index != reference.index {
-                return Err(invalid(format!(
-                    "segment {id} snapshot index mismatch for Region {}",
+            let ids = dfs_gc_snapshot_sst_ids(reference.region_id, selected).map_err(|err| {
+                invalid(format!(
+                    "segment {id}, Region {}: {err}",
                     reference.region_id
-                )));
-            }
-            add_snapshot_roots(dfs, reference.region_id, selected, roots)?;
+                ))
+            })?;
+            roots.extend(ids.into_iter().map(|id| local_sst(dfs, id)));
         }
     }
     Ok(())
@@ -446,6 +444,8 @@ mod tests {
             raft_log_roots(&dfs, 7, key, &meta.write_to_bytes().unwrap())
         };
         let mut meta = RaftLogBackupMeta::new();
+        meta.version = RaftLogBackupMeta::VERSION;
+        meta.segment_meta_id_upper_bound = 11;
         meta.cluster_id = 7;
         meta.backup_ts = 100;
         let mut region = rfenginepb::RegionMeta::new();
@@ -454,13 +454,15 @@ mod tests {
         state.exported_index = 5;
         state.nop_after_index = 5;
         state.mut_initial_snapshot().index = 5;
-        state
-            .mut_initial_snapshot()
-            .mut_in_segment()
-            .segment_meta_id = 1;
+        state.mut_initial_snapshot().segment_meta_id = 1;
         meta.regions.push(region);
-        meta.mut_unknown_fields().add_varint(5, 11);
         assert_eq!(parse(&meta).unwrap().snapshots.len(), 1);
+        meta.version += 1;
+        parse(&meta).unwrap_err();
+        meta.version = RaftLogBackupMeta::VERSION;
+        meta.segment_meta_id_upper_bound = 1;
+        parse(&meta).unwrap_err();
+        meta.segment_meta_id_upper_bound = 11;
         meta.cluster_id = 8;
         parse(&meta).unwrap_err();
         meta.cluster_id = 7;
@@ -477,7 +479,7 @@ mod tests {
             });
         parse(&meta).unwrap_err();
         meta.regions[0].mut_state().dependency_objects.clear();
-        meta.mut_unknown_fields().add_varint(6, 1);
+        meta.mut_unknown_fields().add_varint(7, 1);
         parse(&meta).unwrap_err();
     }
 

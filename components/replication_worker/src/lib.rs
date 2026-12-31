@@ -40,6 +40,7 @@ pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use http::StatusCode;
+pub use kube::new_kube_client;
 use kvengine::{
     LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF,
     table::{InnerKey, OwnedInnerKey},

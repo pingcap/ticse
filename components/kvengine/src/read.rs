@@ -74,7 +74,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
-        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT, TxnFileScanBudget},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -855,53 +855,44 @@ impl SnapAccessCore {
         }
     }
 
-    #[maybe_async::both]
-    async fn fetch_blob(&self, blob_ref: BlobRef) -> table::Result<Vec<u8>> {
-        let blob_table = self
-            .data
-            .blob_tbl_map
-            .get_by_ref(&blob_ref)
-            .ok_or_else(|| {
-                table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
-            })?;
-        blob_table
-            .get_by_ref(&blob_ref, &mut Vec::new(), self.encryption_key.clone())
-            .await
+    fn resolve_item_blob(&self, item: &mut Item<'_>) -> table::Result<()> {
+        if item.val.is_blob_ref() {
+            let blob_ref = BlobRef::try_deserialize(item.val.get_value())?;
+            let table = self
+                .data
+                .blob_tbl_map
+                .get_by_ref(&blob_ref)
+                .ok_or_else(|| {
+                    table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
+                })?;
+            let blob = table.get_by_ref(&blob_ref, &mut Vec::new(), self.encryption_key.clone())?;
+            item.val.fill_in_blob(item.owned_blob.insert(blob));
+        }
+        Ok(())
     }
 
-    /// get an Item by key. Caller need to call is_some() before get_value.
-    /// We don't return Option because we may need AccessPath even if the item
-    /// is none.
-    #[maybe_async::both]
-    pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
+    /// Reads the visible item and records the access path even on a miss.
+    /// Returns `Error::NotReady` for a cold SST or blob range.
+    pub fn get(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
         let start = Instant::now();
-        let mut version = version;
-        if version == 0 {
-            version = u64::MAX;
-        }
-
-        let inner_key = InnerKey::from_outer_key(key);
+        let version = if version == 0 { u64::MAX } else { version };
         let mut item = Item::new();
-        item.owned_val = Some(vec![]);
-        item.val = self
-            .get_value(
-                cf,
-                inner_key,
-                version,
-                &mut item.path,
-                item.owned_val.as_mut().unwrap(),
-                &self.data.lock_txn_files,
-            )
-            .await?;
-        if item.val.is_blob_ref() {
-            item.owned_blob = Some(
-                self.fetch_blob(BlobRef::try_deserialize(item.val.get_value())?)
-                    .await?,
-            );
-            item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
-        }
+        item.val = self.get_value(
+            cf,
+            InnerKey::from_outer_key(key),
+            version,
+            &mut item.path,
+            item.owned_val.insert(Vec::new()),
+            &self.data.lock_txn_files,
+        )?;
+        self.resolve_item_blob(&mut item)?;
         ENGINE_GET_DURATION.observe(start.saturating_elapsed_secs());
         Ok(item)
+    }
+
+    /// Retries the point read after filling a missing SST or blob range.
+    pub async fn get_async(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
+        table::with_not_ready_retry(|| self.get(cf, key, version)).await
     }
 
     pub fn get_non_txn_file_lock(&self, key: &[u8]) -> table::Result<Item<'_>> {
@@ -919,8 +910,7 @@ impl SnapAccessCore {
         Ok(item)
     }
 
-    #[maybe_async::both]
-    async fn get_value(
+    fn get_value(
         &self,
         cf: usize,
         inner_key: InnerKey<'_>,
@@ -929,7 +919,6 @@ impl SnapAccessCore {
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
     ) -> table::Result<table::Value> {
-        self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
                 if txn_file.version() > version {
@@ -969,33 +958,13 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            #[allow(clippy::if_same_then_else)]
-            let v = if cf == WRITE_CF {
-                lh.get(inner_key, version, key_hash, out_val_owner).await
-            } else {
-                lh.get(inner_key, version, key_hash, out_val_owner)
-            }?;
+            let v = lh.get(inner_key, version, key_hash, out_val_owner)?;
             path.ln += 1;
             if v.is_valid() {
                 return Ok(v);
             }
         }
         Ok(table::Value::new())
-    }
-
-    #[maybe_async::both]
-    pub async fn multi_get(
-        &self,
-        cf: usize,
-        keys: &[Vec<u8>],
-        version: u64,
-    ) -> table::Result<Vec<Item<'_>>> {
-        let mut items = Vec::with_capacity(keys.len());
-        for key in keys {
-            let item = self.get(cf, key, version).await?;
-            items.push(item);
-        }
-        Ok(items)
     }
 
     pub fn set_managed_ts(&mut self, managed_ts: u64) {
@@ -1895,48 +1864,54 @@ impl SnapAccessCore {
         self.data.schema_file.clone()
     }
 
-    #[maybe_async::both]
-    pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
-        let inner_key = InnerKey::from_outer_key(key);
+    /// Reads the newest item if its version is strictly above the threshold.
+    pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<Item<'_>> {
         let mut item = Item::new();
-        item.owned_val = Some(vec![]);
-        item.val = self
-            .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
-            .await?;
-        if item.val.is_blob_ref() {
-            item.owned_blob = Some(
-                self.fetch_blob(BlobRef::try_deserialize(item.val.get_value())?)
-                    .await?,
-            );
-            item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
-        }
+        item.val = self.get_newer_val(
+            cf,
+            InnerKey::from_outer_key(key),
+            version,
+            item.owned_val.insert(Vec::new()),
+        )?;
+        self.resolve_item_blob(&mut item)?;
         Ok(item)
     }
 
-    /// Returns whether `key` has a version newer than `version`.
-    ///
-    /// This metadata-only probe deliberately leaves blob references unresolved.
-    /// Callers that only need version existence must not pay the object-store
-    /// IO or failure cost of materializing an invisible blob value.
-    #[maybe_async::both]
-    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<bool> {
-        let inner_key = InnerKey::from_outer_key(key);
-        let mut value_owner = vec![];
+    /// Retries the newer-version lookup after filling a missing SST or blob
+    /// range.
+    pub async fn get_newer_async(
+        &self,
+        cf: usize,
+        key: &[u8],
+        version: u64,
+    ) -> table::Result<Item<'_>> {
+        table::with_not_ready_retry(|| self.get_newer(cf, key, version)).await
+    }
+
+    /// Checks for a newer version without resolving its blob reference.
+    pub fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<bool> {
         Ok(self
-            .get_newer_val(cf, inner_key, version, &mut value_owner)
-            .await?
+            .get_newer_val(cf, InnerKey::from_outer_key(key), version, &mut Vec::new())?
             .is_valid())
     }
 
-    #[maybe_async::both]
-    async fn get_newer_val(
+    /// Checks for a newer version, filling only the SST data needed to find it.
+    pub async fn has_newer_async(
+        &self,
+        cf: usize,
+        key: &[u8],
+        version: u64,
+    ) -> table::Result<bool> {
+        table::with_not_ready_retry(|| self.has_newer(cf, key, version)).await
+    }
+
+    fn get_newer_val(
         &self,
         cf: usize,
         inner_key: InnerKey<'_>,
         version: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Result<table::Value> {
-        self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
@@ -1955,9 +1930,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh
-                .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await?;
+            let v = lh.get_newer(inner_key, version, key_hash, out_val_owner)?;
             if v.is_valid() {
                 return Ok(v);
             }
@@ -1965,33 +1938,43 @@ impl SnapAccessCore {
         Ok(table::Value::new())
     }
 
-    #[maybe_async::both]
-    pub async fn has_data_in_prefix<'a>(&'a self, mut prefix: &'a [u8]) -> table::Result<bool> {
-        self.check_sync(WRITE_CF).await;
-        let keyspace_prefix = self.data.keyspace_prefix();
-
-        let min_off = std::cmp::min(prefix.len(), keyspace_prefix.len());
-        if min_off > 0 {
-            if prefix[0..min_off] != keyspace_prefix[0..min_off] {
-                return Ok(false);
-            }
-            if prefix.len() < keyspace_prefix.len() {
-                // If prefix is less than keyspace_prefix_len, the data in shard always have
-                // `keyspace_prefix`, just update prefix to keyspace_prefix.
-                prefix = keyspace_prefix;
-            }
-        }
-
-        let inner_prefix = InnerKey::from_outer_key(prefix);
-        if self.deleting_prefixes.cover_prefix(inner_prefix) {
+    /// Checks for a visible write-CF key with the given outer prefix.
+    /// Returns `Error::NotReady` if the probe needs a cold range.
+    pub fn has_data_in_prefix(&self, prefix: &[u8]) -> table::Result<bool> {
+        let Some((mut iter, prefix)) = self.prefix_probe(prefix) else {
             return Ok(false);
-        }
-        let mut it = self.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-        it.seek(prefix).await?;
-        if !it.valid() {
+        };
+        iter.seek(prefix)?;
+        Ok(iter.valid_for_prefix(prefix))
+    }
+
+    /// Retains the iterator across fills so a cold block does not restart
+    /// the scan over skipped keys.
+    pub async fn has_data_in_prefix_async(&self, prefix: &[u8]) -> table::Result<bool> {
+        let Some((mut iter, prefix)) = self.prefix_probe(prefix) else {
             return Ok(false);
+        };
+        iter.seek_async(prefix).await?;
+        Ok(iter.valid_for_prefix(prefix))
+    }
+
+    fn prefix_probe<'a>(&'a self, prefix: &'a [u8]) -> Option<(Iterator, &'a [u8])> {
+        let keyspace = self.data.keyspace_prefix();
+        let prefix = if prefix.is_empty() || prefix.starts_with(keyspace) {
+            prefix
+        } else if keyspace.starts_with(prefix) {
+            keyspace
+        } else {
+            return None;
+        };
+        if self
+            .deleting_prefixes
+            .cover_prefix(InnerKey::from_outer_key(prefix))
+        {
+            return None;
         }
-        Ok(it.key().starts_with(prefix))
+        let iter = self.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
+        Some((iter, prefix))
     }
 
     pub fn has_unloaded_tables(&self) -> bool {
@@ -2032,23 +2015,6 @@ impl SnapAccessCore {
         iter.seek(txn_file.smallest().max(self.data.inner_start()))
     }
 
-    async fn seek_txn_file_async(
-        &self,
-        iter: &mut dyn table::Iterator,
-        txn_file: &TxnFile,
-    ) -> table::Result<()> {
-        let key = txn_file.smallest().max(self.data.inner_start());
-        table::with_not_ready_retry(|| iter.seek(key)).await
-    }
-
-    fn next_txn_file(iter: &mut dyn table::Iterator) -> table::Result<()> {
-        iter.next()
-    }
-
-    async fn next_txn_file_async(iter: &mut dyn table::Iterator) -> table::Result<()> {
-        table::with_not_ready_retry(|| iter.next()).await
-    }
-
     fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'a> {
         if txn_file.biggest() < self.data.inner_end() {
             buf.extend_from_slice(txn_file.biggest().deref());
@@ -2059,9 +2025,27 @@ impl SnapAccessCore {
         }
     }
 
+    /// Finds the first conflicting lock by scanning the smaller side.
     pub fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
+    ) -> table::Result<Option<(Vec<u8>, LockOrSharedLocks)>> {
+        TxnFileScanBudget::run_sync(|budget| self.scan_txn_file_locks(txn_file, budget))
+    }
+
+    /// Checks for conflicting locks with cooperative scan checkpoints.
+    pub async fn get_txn_file_conflict_lock_async(
+        &self,
+        txn_file: &TxnFile,
+    ) -> table::Result<Option<(Vec<u8>, LockOrSharedLocks)>> {
+        self.scan_txn_file_locks(txn_file, TxnFileScanBudget::cooperative())
+            .await
+    }
+
+    async fn scan_txn_file_locks(
+        &self,
+        txn_file: &TxnFile,
+        mut budget: TxnFileScanBudget,
     ) -> table::Result<Option<(Vec<u8>, LockOrSharedLocks)>> {
         if txn_file.is_empty() {
             return Ok(None);
@@ -2071,8 +2055,8 @@ impl SnapAccessCore {
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
             let bounds = DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false);
-            return Ok(txn_file
-                .find_map_key(bounds, |txn_file_key| {
+            return txn_file
+                .find_map_key(bounds, budget, |txn_file_key| {
                     let mut val = vec![];
                     let version = self.get_mem_table_snap_version().into_inner();
                     let lock_val = self.get_value(
@@ -2092,12 +2076,11 @@ impl SnapAccessCore {
                     }
                     Ok(None)
                 })
-                .expect("failed to read txn file keys for lock conflict check"));
+                .await;
         }
         let mut lock_iter =
             self.new_table_iterator(LOCK_CF, false, true, Some(txn_file.start_ts()));
-        self.seek_txn_file(lock_iter.as_mut(), txn_file)
-            .expect("read table iterator");
+        self.seek_txn_file(lock_iter.as_mut(), txn_file)?;
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         while lock_iter.valid() {
@@ -2112,58 +2095,79 @@ impl SnapAccessCore {
                 key.extend_from_slice(lock_iter.key().as_ref());
                 return Ok(Some((key, conflict_lock)));
             }
-            lock_iter.next().expect("read table iterator");
+            lock_iter.next()?;
+            budget.on_entry().await;
         }
         Ok(None)
     }
 
-    // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
-    // These writes are not seen by clients and should be considered as conflicts.
-    // Ref: `SnapAccessCore::get_newer`.
-    #[maybe_async::both]
-    pub async fn get_txn_file_conflict_write(
+    /// Finds a write committed after the incoming transaction started.
+    pub fn get_txn_file_conflict_write(
         &self,
         txn_file: &TxnFile,
     ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
-        self.check_sync(WRITE_CF).await;
         if txn_file.is_empty() {
             return Ok(None);
         }
-        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
-        self.seek_txn_file(write_iter.as_mut(), txn_file)
-            .await
-            .expect("read table iterator");
-        let mut upper_bound_buf = vec![];
-        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
-        while write_iter.valid() {
-            if write_iter.key() >= upper_bound {
-                break;
+        let mut iter = self.new_delta_write_iterator(txn_file.start_ts());
+        self.seek_txn_file(iter.as_mut(), txn_file)?;
+        let mut buf = vec![];
+        let upper = self.get_upper_bound(&mut buf, txn_file);
+        while iter.valid() && iter.key() < upper {
+            if let Some(conflict) = self.check_txn_file_write(txn_file, iter.as_ref())? {
+                return Ok(Some(conflict));
             }
-            if !table::is_deleted(write_iter.meta()) && txn_file.contains_key(write_iter.key())? {
-                let write_iter_val = write_iter.value();
-                debug_assert!(
-                    !write_iter_val.user_meta().is_empty(),
-                    "write_iter_val: {:?}",
-                    write_iter_val,
-                );
-                let um = UserMeta::from_slice(write_iter_val.user_meta());
-                if um.commit_ts > txn_file.start_ts() {
-                    // Return outer key.
-                    let mut key = self.data.keyspace_prefix().to_vec();
-                    key.extend_from_slice(write_iter.key().as_ref());
-                    return Ok(Some((key, um)));
-                }
-            }
-            Self::next_txn_file(write_iter.as_mut())
-                .await
-                .expect("read table iterator");
+            iter.next()?;
         }
-        self.get_txn_file_extra_cf_conflict_write(txn_file)
+        TxnFileScanBudget::run_sync(|budget| {
+            self.get_txn_file_extra_cf_conflict_write(txn_file, budget)
+        })
     }
 
-    fn get_txn_file_extra_cf_conflict_write(
+    /// Retries only the interrupted movement. A scan may cross many cold
+    /// blocks before reaching a conflicting key.
+    pub async fn get_txn_file_conflict_write_async(
         &self,
         txn_file: &TxnFile,
+    ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
+        if txn_file.is_empty() {
+            return Ok(None);
+        }
+        let mut iter = self.new_delta_write_iterator(txn_file.start_ts());
+        let mut budget = TxnFileScanBudget::cooperative();
+        table::with_not_ready_retry(|| self.seek_txn_file(iter.as_mut(), txn_file)).await?;
+        let mut buf = vec![];
+        let upper = self.get_upper_bound(&mut buf, txn_file);
+        while iter.valid() && iter.key() < upper {
+            if let Some(conflict) = self.check_txn_file_write(txn_file, iter.as_ref())? {
+                return Ok(Some(conflict));
+            }
+            table::with_not_ready_retry(|| iter.next()).await?;
+            budget.on_entry().await;
+        }
+        self.get_txn_file_extra_cf_conflict_write(txn_file, TxnFileScanBudget::cooperative())
+            .await
+    }
+
+    fn check_txn_file_write(
+        &self,
+        txn_file: &TxnFile,
+        iter: &dyn table::Iterator,
+    ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
+        if table::is_deleted(iter.meta()) || !txn_file.contains_key(iter.key())? {
+            return Ok(None);
+        }
+        let value = iter.value();
+        debug_assert!(!value.user_meta().is_empty(), "write_iter_val: {:?}", value);
+        let meta = UserMeta::from_slice(value.user_meta());
+        Ok((meta.commit_ts > txn_file.start_ts())
+            .then(|| (self.data.to_outer_key(iter.key()), meta)))
+    }
+
+    async fn get_txn_file_extra_cf_conflict_write(
+        &self,
+        txn_file: &TxnFile,
+        mut budget: TxnFileScanBudget,
     ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
         self.check_sync(EXTRA_CF);
         let mut stats = TsFilterStats::default();
@@ -2183,30 +2187,32 @@ impl SnapAccessCore {
             .max(txn_file.lower_bound())
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
-        iter.seek(lower_bound).expect("read table iterator");
+        iter.seek(lower_bound)?;
         while iter.valid() {
+            // Count tombstones and side data skipped by the early continues.
+            budget.on_entry().await;
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
-                iter.next().expect("read table iterator");
+                iter.next()?;
                 continue;
             }
             if status_key.len() < U64_SIZE {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                iter.next().expect("read table iterator");
+                iter.next()?;
                 continue;
             }
             let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
             let meta = value.user_meta();
             if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                iter.next().expect("read table iterator");
+                iter.next()?;
                 continue;
             }
             let user_meta = UserMeta::from_slice(meta);
             if user_meta.start_ts != !start_ts_suffix.get_u64() {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                iter.next().expect("read table iterator");
+                iter.next()?;
                 continue;
             }
             let raw_key = InnerKey::from_inner_buf(raw_key);
@@ -2221,21 +2227,31 @@ impl SnapAccessCore {
                 outer_key.extend_from_slice(raw_key.as_ref());
                 return Ok(Some((outer_key, user_meta)));
             }
-            iter.next().expect("read table iterator");
+            iter.next()?;
         }
         Ok(None)
     }
 
-    #[maybe_async::both]
-    pub async fn check_txn_file_constraint(
+    /// Returns the first constraint key already visible at `read_ts`.
+    pub fn check_txn_file_constraint(
         &self,
         txn_file: &TxnFile,
         read_ts: u64,
-    ) -> table::Result<Option<Vec<u8> /* already_exist_key */>> {
-        self.check_sync(WRITE_CF).await;
+    ) -> table::Result<Option<Vec<u8>>> {
+        let mut checker = TxnFileConstraintChecker::new(self, read_ts);
+        txn_file.iter_check_entries(self.data.data_bound(), &mut checker)?;
+        Ok(checker.already_exist_key)
+    }
+
+    /// Fills cold ranges while checking the current constraint entry.
+    pub async fn check_txn_file_constraint_async(
+        &self,
+        txn_file: &TxnFile,
+        read_ts: u64,
+    ) -> table::Result<Option<Vec<u8>>> {
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
-            .iter_check_entries(self.data.data_bound(), &mut checker)
+            .iter_check_entries_async(self.data.data_bound(), &mut checker)
             .await?;
         Ok(checker.already_exist_key)
     }
@@ -3239,16 +3255,11 @@ impl SnapAccessCore {
         None
     }
 
-    // To ensure that async `SnapAccess` must be called by async methods.
-    // The checking in `IaFile` may be not reached when the block has been
-    // loaded.
+    // Only for operations that require a local CF even on a cache hit.
     #[inline]
     fn check_sync(&self, cf: usize) {
         debug_assert!(self.is_cf_sync(cf));
     }
-
-    #[inline]
-    async fn check_sync_async(&self, _: usize) {}
 }
 
 struct ExtraCfPrefixBound {
@@ -5914,48 +5925,38 @@ pub enum TableRef<'a> {
 /// To check that the key already exists or not.
 struct TxnFileConstraintChecker<'a> {
     already_exist_key: Option<Vec<u8>>,
-    item: Item<'a>,
+    value_owner: Vec<u8>,
     snap: &'a SnapAccessCore,
     read_ts: u64,
 }
 
 impl<'a> TxnFileConstraintChecker<'a> {
     fn new(snap: &'a SnapAccessCore, read_ts: u64) -> Self {
-        let mut item = Item::new();
-        item.owned_val = Some(vec![]);
         Self {
             already_exist_key: None,
-            item,
+            value_owner: vec![],
             snap,
             read_ts,
         }
     }
 }
 
-#[maybe_async::async_trait]
 impl EntryChecker for TxnFileConstraintChecker<'_> {
     fn should_check(&self, entry: &TxnChunkIterator) -> table::Result<bool> {
         Ok(matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST))
     }
 
-    #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> table::Result<bool> {
+    fn check(&mut self, entry: &TxnChunkIterator) -> table::Result<bool> {
         let key = entry.key();
-        self.item.path = AccessPath::default();
-        self.item.val = self
-            .snap
-            .get_value(
-                WRITE_CF,
-                key,
-                self.read_ts,
-                &mut self.item.path,
-                self.item.owned_val.as_mut().unwrap(),
-                &[],
-            )
-            .await?;
-        // Blob value is not needed here.
-
-        if self.item.value_len() > 0 {
+        let val = self.snap.get_value(
+            WRITE_CF,
+            key,
+            self.read_ts,
+            &mut AccessPath::default(),
+            &mut self.value_owner,
+            &[],
+        )?;
+        if val.value_len() > 0 {
             let outer_key = self.snap.data.to_outer_key(key);
             self.already_exist_key = Some(outer_key);
             return Ok(false); // Return false to stop iteration.

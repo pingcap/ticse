@@ -21,7 +21,7 @@ use kvengine::{ShardMeta, dfs::FileType, util::TxnFileRefPropertyHelper};
 use kvproto::raft_cmdpb::RaftCmdRequest;
 use protobuf::Message;
 use raft_proto::eraftpb::EntryType;
-use rfenginepb::{InitialSnapshot, RaftLogBackupRegionState};
+use rfenginepb::{InitialSnapshot, InitialSnapshotRef, RaftLogBackupRegionState};
 use serde::{Deserialize, Serialize};
 use tikv_util::box_err;
 
@@ -53,13 +53,11 @@ pub struct DfsGcSnapshot {
 
 impl DfsGcSnapshot {
     /// Captures the snapshot identity and its position for deferred resolution.
-    fn new(region_id: u64, snapshot: &InitialSnapshot) -> Result<Self> {
-        let pos = snapshot.get_in_segment();
+    fn new(region_id: u64, snapshot: &InitialSnapshotRef) -> Result<Self> {
         if region_id == 0
             || snapshot.index == 0
-            || pos.segment_meta_id == 0
+            || snapshot.segment_meta_id == 0
             || snapshot.get_unknown_fields().iter().next().is_some()
-            || pos.get_unknown_fields().iter().next().is_some()
         {
             return Err(box_err!(
                 "invalid DFS GC snapshot reference for region {}",
@@ -68,14 +66,14 @@ impl DfsGcSnapshot {
         }
         Ok(Self {
             region_id,
-            segment_meta_id: pos.segment_meta_id,
-            ordinal: pos.index,
+            segment_meta_id: snapshot.segment_meta_id,
+            ordinal: snapshot.ordinal,
             index: snapshot.index,
         })
     }
 }
 
-/// Collects row SSTs from an inline or resolved initial snapshot. Validate
+/// Collects row SSTs from a resolved initial snapshot. Validate
 /// identity before trusting the layout, including the persisted parent chain.
 pub fn dfs_gc_snapshot_sst_ids(region_id: u64, snapshot: &InitialSnapshot) -> Result<Vec<u64>> {
     let (region, cs) = decode_snap_data(snapshot.get_snapshot_data())?;
@@ -244,17 +242,18 @@ pub fn collect_dfs_gc_export_files(
     snapshots: &mut Vec<DfsGcSnapshot>,
 ) -> Result<()> {
     let snapshot = export.get_initial_snapshot();
-    if snapshot.index > export.replay_index()
-        || export.replay_index() > export.exported_index
-        || export.get_unknown_fields().iter().next().is_some()
-    {
+    // A snapshot beyond the replay target covers the restore without a tail.
+    if snapshot.index > export.exported_index || export.replay_index() > export.exported_index {
         return Err(box_err!("invalid DFS GC export for region {}", region_id));
     }
-    if snapshot.has_snapshot_data() {
-        files.extend(dfs_gc_snapshot_sst_ids(region_id, snapshot)?);
-    } else {
-        snapshots.push(DfsGcSnapshot::new(region_id, snapshot)?);
+    // Newer writers include estimated_size (uint64 field 6). It carries no
+    // references. Reject all other unknown fields and unexpected wire types.
+    for (number, values) in export.get_unknown_fields() {
+        if number != 6 || values.varint.len() != 1 || values.iter().count() != 1 {
+            return Err(box_err!("unsupported DFS GC export field {}", number));
+        }
     }
+    snapshots.push(DfsGcSnapshot::new(region_id, snapshot)?);
     for dep in &export.dependency_objects {
         if dep.file_id == 0 || dep.get_unknown_fields().iter().next().is_some() {
             return Err(box_err!(
@@ -430,9 +429,14 @@ mod tests {
             nop_after_index: meta.data_sequence,
             ..Default::default()
         };
-        let snapshot = export.mut_initial_snapshot();
-        snapshot.index = meta.data_sequence;
-        snapshot.set_snapshot_data(encode_snap_data(&region, &cs));
+        let snapshot = InitialSnapshot {
+            index: meta.data_sequence,
+            snapshot_data: encode_snap_data(&region, &cs),
+            ..Default::default()
+        };
+        let reference = export.mut_initial_snapshot();
+        reference.index = snapshot.index;
+        reference.segment_meta_id = 17;
         export.dependency_objects.push(rfenginepb::FileDependency {
             file_id: 53,
             file_type: FileType::Sst as u32,
@@ -449,9 +453,65 @@ mod tests {
         engines.raft.write(wb).unwrap();
 
         let roots = collect_dfs_gc_file_ids(&engines.raft, &engines.kv).unwrap();
-        assert!(roots.snapshots.is_empty());
         let files = &roots.files.iter().find(|(id, _)| *id == 1).unwrap().1;
-        assert_eq!(files, &[51, 52, 53]);
+        assert_eq!(files, &[53]);
+        // The Store returns the location. The worker resolves the snapshot
+        // and extracts both the Region's layout and the initial-flush parent.
+        assert_eq!(
+            roots.snapshots,
+            [DfsGcSnapshot {
+                region_id: 1,
+                segment_meta_id: 17,
+                ordinal: 0,
+                index: snapshot.index,
+            }]
+        );
+        assert_eq!(dfs_gc_snapshot_sst_ids(1, &snapshot).unwrap(), [51, 52]);
+    }
+
+    #[test]
+    fn test_collect_export_bounds_snapshot_and_replay_independently() {
+        let mut export = RaftLogBackupRegionState {
+            exported_index: 10,
+            nop_after_index: 8,
+            ..Default::default()
+        };
+        export.mut_initial_snapshot().index = 10;
+        export.mut_initial_snapshot().segment_meta_id = 17;
+        let mut snapshots = Vec::new();
+        collect_dfs_gc_export_files(1, &export, &mut BTreeSet::new(), &mut snapshots).unwrap();
+        assert_eq!(snapshots[0].index, 10);
+
+        export.nop_after_index = 11;
+        collect_dfs_gc_export_files(1, &export, &mut BTreeSet::new(), &mut snapshots).unwrap_err();
+        export.nop_after_index = 8;
+        export.mut_initial_snapshot().index = 11;
+        collect_dfs_gc_export_files(1, &export, &mut BTreeSet::new(), &mut snapshots).unwrap_err();
+    }
+
+    #[test]
+    fn test_collect_export_allows_only_estimated_size_as_an_extra_field() {
+        let mut export = RaftLogBackupRegionState {
+            exported_index: 10,
+            nop_after_index: 9,
+            ..Default::default()
+        };
+        export.mut_initial_snapshot().index = 5;
+        export.mut_initial_snapshot().segment_meta_id = 17;
+        let collect = |export: &RaftLogBackupRegionState| {
+            collect_dfs_gc_export_files(1, export, &mut BTreeSet::new(), &mut Vec::new())
+        };
+        export.mut_unknown_fields().add_varint(6, 1234);
+        collect(&export).unwrap();
+
+        let mut unexpected = export.clone();
+        unexpected.mut_unknown_fields().add_varint(7, 1);
+        collect(&unexpected).unwrap_err();
+        let mut duplicate = export.clone();
+        duplicate.mut_unknown_fields().add_varint(6, 1234);
+        collect(&duplicate).unwrap_err();
+        export.mut_unknown_fields().add_fixed64(6, 1234);
+        collect(&export).unwrap_err();
     }
 
     #[test]
@@ -470,8 +530,8 @@ mod tests {
         };
         let snapshot = export.mut_initial_snapshot();
         snapshot.index = base;
-        snapshot.mut_in_segment().segment_meta_id = 17;
-        snapshot.mut_in_segment().index = 3;
+        snapshot.segment_meta_id = 17;
+        snapshot.ordinal = 3;
         meta.set_raft_log_backup_region_state(base, export);
 
         // Export still needs the flush even after local recovery moved past it.
@@ -485,7 +545,7 @@ mod tests {
                 id: 62,
                 ..Default::default()
             });
-        let history = History::new(&region, base + 1, RAFT_INIT_LOG_TERM)
+        let history = History::new(engines.kv.get_dfs(), &region, base + 1, RAFT_INIT_LOG_TERM)
             .change_set(&flush)
             .change_set(&ingest);
         flush.mut_flush().mut_l0_create().id = 63;
@@ -559,7 +619,7 @@ mod tests {
         export.nop_after_index = base;
         let snapshot = export.mut_initial_snapshot();
         snapshot.index = base;
-        snapshot.mut_in_segment().segment_meta_id = 17;
+        snapshot.segment_meta_id = 17;
         let reference = DfsGcSnapshot::new(1, snapshot).unwrap();
 
         let mut builder = rlog::CustomBuilder::new();

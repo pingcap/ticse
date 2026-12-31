@@ -476,7 +476,7 @@ pub fn set_tls_feature_gate(feature_gate: FeatureGate) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         sync::{Arc, mpsc},
         thread,
@@ -693,7 +693,19 @@ mod tests {
 
     #[test]
     fn test_scheduler_keyspace_fairness_checkpoint_yields_to_waiting_tenant() {
-        let pool = new_fair_pool("sched-fair-checkpoint", 100);
+        assert_yields_to_waiting_tenant(
+            "sched-fair-checkpoint",
+            tikv_util::cooperative_checkpoint(),
+        );
+    }
+
+    /// Run work in an expired first poll with another tenant queued on the
+    /// only worker. The other tenant must run before the work completes.
+    pub fn assert_yields_to_waiting_tenant(
+        name: &str,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let pool = new_fair_pool(name, 100);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
@@ -707,7 +719,7 @@ mod tests {
                 while start.elapsed() < Duration::from_millis(1) {
                     std::hint::spin_loop();
                 }
-                tikv_util::cooperative_checkpoint().await;
+                work.await;
                 tx.send(1).unwrap();
             },
             CommandPri::Normal,

@@ -7,11 +7,8 @@ edition = "2018"
 publish = false
 
 [features]
-default = ["is_sync", "is_async"]
 protobuf-codec = ["protobuf/bytes"]
 testexport = []
-is_sync = ["maybe-async/is_sync"]
-is_async = ["maybe-async/is_async"]
 failpoints = ["fail/failpoints"]
 debug-trace-ia-segments = []
 debug-trace-mem-table = []
@@ -72,7 +69,6 @@ lazy_static = { workspace = true }
 libc = { workspace = true }
 log_wrappers = { workspace = true }
 lz4 = { workspace = true }
-maybe-async = { workspace = true }
 memmap2 = { workspace = true }
 nix = { workspace = true }
 num_cpus = { workspace = true }

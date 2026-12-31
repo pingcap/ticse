@@ -24,7 +24,7 @@ checks committed entries still needed for recovery or export, including
 publication commands awaiting preprocessing. Without the response header
 `x-cse-dfs-gc-roots: 2` and both inventories, GC skips the round.
 
-For Raft-log PITR, TiBR scans every retained `.meta` under `raft_log_backup/`,
+For Raft-log PITR, TiBR scans all retained manifests under `raft_log_backup/`,
 including keyspace subdirectories. Each Region protects its initial snapshot,
 parent layouts and all SST dependencies. A dependency's index records its last
 use, so earlier replay targets can still need it. TiBR groups snapshot

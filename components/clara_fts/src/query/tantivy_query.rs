@@ -590,6 +590,7 @@ fn query_text_analyzer(index_field: &FullTextIndexFieldDef) -> Result<TextAnalyz
         }
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok(crate::standard_v1()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok(crate::multilingual_v1()),
+        FullTextAnalyzerType::FtsAnalyzerJapaneseV1 => Ok(crate::japanese_v1()),
         FullTextAnalyzerType::FtsAnalyzerNgramV1 => {
             Ok(crate::NgramV1Spec::from_option(option.get_ngram())?.query_analyzer())
         }
@@ -617,6 +618,7 @@ fn logical_index_field_name(index_field: &FullTextIndexFieldDef) -> Result<&'sta
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1"),
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1"),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1"),
+        FullTextAnalyzerType::FtsAnalyzerJapaneseV1 => Ok("JAPANESE_V1"),
         FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok("NGRAM_V1"),
         FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1 => Ok("PATH_HIERARCHY_V1"),
         FullTextAnalyzerType::FtsAnalyzerUnspecified => {

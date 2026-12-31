@@ -438,7 +438,10 @@ async fn test_raft_log_roots_protect_live_and_retained_snapshots_and_dependencie
     let mut segment = RaftLogSegmentMeta::new();
     segment.initial_snapshots.push(initial_snapshot(1, 11));
     segment.initial_snapshots.push(initial_snapshot(1, 12));
+    segment.initial_snapshots.push(initial_snapshot(3, 14));
     let mut manifest = RaftLogBackupMeta::new();
+    manifest.version = RaftLogBackupMeta::VERSION;
+    manifest.segment_meta_id_upper_bound = 102;
     manifest.cluster_id = 7;
     manifest.backup_ts = 100;
     let mut region = rfenginepb::RegionMeta::new();
@@ -448,8 +451,8 @@ async fn test_raft_log_roots_protect_live_and_retained_snapshots_and_dependencie
     state.nop_after_index = 7;
     let snapshot = state.mut_initial_snapshot();
     snapshot.index = 5;
-    snapshot.mut_in_segment().segment_meta_id = 101;
-    snapshot.mut_in_segment().index = 1;
+    snapshot.segment_meta_id = 101;
+    snapshot.ordinal = 1;
     // A file can also be needed before its recorded last use.
     state.dependency_objects.push(rfenginepb::FileDependency {
         file_type: FileType::Sst as u32,
@@ -462,9 +465,10 @@ async fn test_raft_log_roots_protect_live_and_retained_snapshots_and_dependencie
     region.region_id = 3;
     region.mut_state().exported_index = 5;
     region.mut_state().nop_after_index = 5;
-    region
-        .mut_state()
-        .set_initial_snapshot(initial_snapshot(3, 14));
+    let snapshot = region.mut_state().mut_initial_snapshot();
+    snapshot.index = 5;
+    snapshot.segment_meta_id = 101;
+    snapshot.ordinal = 2;
     manifest.regions.push(region);
 
     let dfs = Arc::new(TestDfs {
