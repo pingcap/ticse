@@ -1201,6 +1201,12 @@ Additional notes.
 - Import threads use IO type tagging to isolate IO metrics.
 - A periodic tick shrinks importer state to control memory usage.
 
+Cleanup trust boundary.
+- `ClearFiles.prefix` is RPC input; only the import root is derived from Store
+  configuration. Filesystem confinement belongs in `SstImporter::remove_dir`,
+  so direct RPC callers and restore clients share the same boundary. Cleanup
+  must preserve the import root and every path outside it.
+
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
 These are started during register_services.
