@@ -7,6 +7,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use api_version::ApiV2;
@@ -20,10 +21,14 @@ use xorf::{BinaryFuse8, Filter};
 use super::{builder::*, iterator::TableIterator};
 use crate::{
     ia::types::FileSegmentIdent,
-    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
+    metrics::{
+        elapsed_secs, ENGINE_SST_CRYPT_DURATION_STATIC, ENGINE_SST_FILTER_CACHE_ACCESS,
+        ENGINE_SST_FILTER_CACHE_HIT, ENGINE_SST_FILTER_GET_DURATION, ENGINE_SST_FILTER_LOCAL_LOAD,
+        ENGINE_SST_FILTER_LOCAL_LOAD_DURATION,
+    },
     next_version, next_version_async,
     table::{
-        file::{File, TtlCache},
+        file::{CacheGetOutcome, File, TtlCache},
         table::{Iterator, Result},
         *,
     },
@@ -615,13 +620,32 @@ impl SsTableCore {
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get(|| {
+        ENGINE_SST_FILTER_CACHE_ACCESS.inc();
+        let get_start = Instant::now();
+        let mut load_duration_secs = None;
+        let (filter, outcome) = self
+            .filter
+            .get_with_outcome(|| {
+                let start = Instant::now();
                 let filter_data = self.read_filter_data_from_file()?;
                 let filter = self.decode_filter(&filter_data)?;
+                load_duration_secs = Some(elapsed_secs(start));
                 Ok(filter)
             })
-            .expect("load filter")
+            .expect("load filter");
+        ENGINE_SST_FILTER_GET_DURATION.observe(elapsed_secs(get_start));
+        match outcome {
+            CacheGetOutcome::Hit => {
+                ENGINE_SST_FILTER_CACHE_HIT.inc();
+            }
+            CacheGetOutcome::Filled => {
+                ENGINE_SST_FILTER_LOCAL_LOAD.inc();
+                if let Some(duration_secs) = load_duration_secs {
+                    ENGINE_SST_FILTER_LOCAL_LOAD_DURATION.observe(duration_secs);
+                }
+            }
+        }
+        filter
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {

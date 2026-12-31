@@ -308,6 +308,12 @@ pub struct TtlCache<T> {
     data: Mutex<Option<Arc<T>>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheGetOutcome {
+    Hit,
+    Filled,
+}
+
 impl<T> Default for TtlCache<T> {
     fn default() -> Self {
         Self {
@@ -327,14 +333,24 @@ impl<T> TtlCache<T> {
     }
 
     pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
+        self.get_with_outcome(init).map(|(value, _)| value)
+    }
+
+    pub fn get_with_outcome(
+        &self,
+        init: impl FnOnce() -> table::Result<T>,
+    ) -> table::Result<(Arc<T>, CacheGetOutcome)> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
         let mut guard = self.data.lock().unwrap();
-        if guard.is_none() {
+        let outcome = if guard.is_none() {
             let data = init()?;
             *guard = Some(Arc::new(data));
-        }
-        Ok(guard.as_ref().unwrap().clone())
+            CacheGetOutcome::Filled
+        } else {
+            CacheGetOutcome::Hit
+        };
+        Ok((guard.as_ref().unwrap().clone(), outcome))
     }
 
     pub fn expire(&self, dur_secs: u64) {
@@ -358,7 +374,7 @@ impl<T> TtlCache<T> {
 mod tests {
     use std::{intrinsics::black_box, ops::Deref, time::Duration};
 
-    use crate::table::file::TtlCache;
+    use crate::table::file::{CacheGetOutcome, TtlCache};
 
     #[test]
     fn test_ttl_cache() {
@@ -372,6 +388,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         cache.expire(1);
         assert!(!cache.is_loaded());
+    }
+
+    #[test]
+    fn test_ttl_cache_get_with_outcome() {
+        let cache: TtlCache<Vec<u8>> = TtlCache::default();
+        let (data, outcome) = cache
+            .get_with_outcome(|| Ok::<_, crate::table::Error>(vec![1, 2, 3, 4]))
+            .unwrap();
+        assert_eq!(data.deref(), &[1, 2, 3, 4]);
+        assert_eq!(outcome, CacheGetOutcome::Filled);
+
+        let (data, outcome) = cache
+            .get_with_outcome(|| Ok::<_, crate::table::Error>(vec![5, 6, 7, 8]))
+            .unwrap();
+        assert_eq!(data.deref(), &[1, 2, 3, 4]);
+        assert_eq!(outcome, CacheGetOutcome::Hit);
     }
 
     #[bench]
