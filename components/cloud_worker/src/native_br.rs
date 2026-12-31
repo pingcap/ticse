@@ -2474,13 +2474,6 @@ pub mod v1x {
                 restore.max_throughput,
                 restore.id,
             );
-            Self::instant_backup_before_restore(
-                br_cx,
-                cfg.native_br.instant_backup_timeout.0,
-                reporter.as_ref(),
-            )
-            .await?;
-
             let working_path = br_cx.working_path(restore.id);
             let context = br_cx.clone();
             let restored = spawn_blocking(move || {

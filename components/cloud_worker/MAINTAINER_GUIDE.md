@@ -1241,24 +1241,17 @@ The key correctness points are in the restore state machine.
   including its logical bits. The lookup time is a restore cutoff only.
   Raft-log packing uses the worker's PD and DFS and rejects storage overrides.
 
-A PiTR request can select:
-- An existing incremental backup after the target time.
-- An instant backup if no later backup exists.
+Direct Raft-log restore uses the named manifest for replay. Deployments using
+Raft-log backup normally disable lightweight backup, so a lightweight instant
+backup before restore would usually be a no-op. Keep this path
+independent of the lightweight backup worker. OnlineSnapshot also skips instant
+backup and enters the restore pipeline with captured leader snapshots.
 
-When instant backup is taken:
-- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
-  instant backup to protect data written after the selected backup.
-- Restore skips this backup only when every non-tombstone TiKV store reports
-  that its DFS worker is disabled. PiTR is already unavailable in this state,
-  so the extra backup provides no recovery guarantee.
-- Mixed or unknown DFS-worker state does not qualify for skipping; restore
-  keeps the conservative instant-backup behavior.
-- A PiTR request with no later incremental backup still needs an instant backup
-  as its restore source and fails if all DFS workers are disabled.
-
-OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
-reconstruction, then enters the shared native BR pipeline with captured leader
-snapshots.
+Lightweight PiTR selects an incremental backup after the target time or takes
+an instant backup if none exists. The latter requires active DFS workers.
+For restores that protect newer writes with an instant backup, including
+packed restore, skip that step only when every non-tombstone TiKV store reports
+its DFS worker disabled. Mixed or unknown states keep the protection.
 
 ### Restore task state machine
 
@@ -1316,8 +1309,8 @@ Why persistence is needed:
 Main steps (simplified):
 1. Resolve source and target keyspace names through the PD HTTP control
    endpoint.
-2. Query each TiKV's DFS-worker status and run instant backup unless every
-   worker is disabled.
+2. For paths that use lightweight backup, check DFS-worker status before
+   taking the protective instant backup.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
    - `BrContext` injects the startup-resolved master key into the restore
