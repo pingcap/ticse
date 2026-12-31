@@ -2101,7 +2101,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
 pub struct ColumnarCompactReader {
     src: Box<dyn ColumnarReader>,
     level: u32,
-    safe_ts: u64,
+    safe_ts: Option<u64>,
     filter: ColumnarFilter,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
@@ -2116,6 +2116,20 @@ impl ColumnarCompactReader {
         level: u32,
         schema: &Schema,
         safe_ts: u64,
+    ) -> ColumnarCompactReader {
+        Self::new_inner(src, level, schema, Some(safe_ts))
+    }
+
+    /// Rewrites a single file without MVCC pruning or tombstone removal.
+    pub fn new_without_gc(src: Box<dyn ColumnarReader>, schema: &Schema) -> ColumnarCompactReader {
+        Self::new_inner(src, 0, schema, None)
+    }
+
+    fn new_inner(
+        src: Box<dyn ColumnarReader>,
+        level: u32,
+        schema: &Schema,
+        safe_ts: Option<u64>,
     ) -> ColumnarCompactReader {
         ColumnarCompactReader {
             src,
@@ -2200,7 +2214,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.filter.finish_range(i);
                     break;
                 }
-                if version <= self.safe_ts {
+                if self.safe_ts.is_some_and(|safe_ts| version <= safe_ts) {
                     self.reached_safe_ts_boundary = true;
                     if self.level == 2 && block.versions.is_null(i) {
                         // For bottommost level compaction, a tombstone <= safe_ts can be dropped.
@@ -2230,7 +2244,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.filter.finish_range(i);
                     break;
                 }
-                if version <= self.safe_ts {
+                if self.safe_ts.is_some_and(|safe_ts| version <= safe_ts) {
                     self.reached_safe_ts_boundary = true;
                     if self.level == 2 && block.versions.is_null(i) {
                         // For bottommost level compaction, a tombstone <= safe_ts can be dropped.
@@ -7024,6 +7038,30 @@ pub mod tests {
                 );
             }
         }
+    }
+
+    #[rstest]
+    #[case::int(false)]
+    #[case::common(true)]
+    fn test_compact_reader_without_gc_preserves_tombstones_in_range(#[case] common: bool) {
+        let schema = new_schema(1, common);
+        let rows = [
+            (1, 200, Some(1)),
+            (7, 200, None),
+            (7, 100, Some(10)),
+            (9, 200, Some(9)),
+        ];
+        let file = split_l2_file(1, &schema, &rows);
+        let reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
+        let mut compact = ColumnarCompactReader::new_without_gc(Box::new(reader), &schema);
+        if common {
+            block_on(compact.set_handle_range(&i_to_common_handle(7), &i_to_common_handle(9)))
+                .unwrap();
+        } else {
+            block_on(compact.set_int_handle_range(7, Some(9))).unwrap();
+        }
+        let kept = block_on(compact.read_all());
+        assert!(kept.eq(&split_l2_block(&schema, &rows[1..3])));
     }
 
     #[test]
