@@ -331,7 +331,7 @@ pub(super) fn expect_or_not_ready<T>(meta: Result<T>, what: &str) -> Result<T> {
         Err(Error::NotReady(range)) => Err(Error::NotReady(
             range.with_origin(FillOrigin::CurrentSstBlock),
         )),
-        meta => Ok(meta.expect(what)),
+        meta => Ok(meta.unwrap_or_else(|e| storage_panic!("{}: {:?}", what, e))),
     }
 }
 
@@ -1437,7 +1437,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_filter()
-            .unwrap_or_else(|| unreachable!("filter cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("filter cache key resolved to another item type")))
     }
 
     #[cfg(test)]
@@ -1464,7 +1464,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_index()
-            .unwrap_or_else(|| unreachable!("index cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("index cache key resolved to another item type")))
     }
 
     pub fn try_get_with(
@@ -1483,9 +1483,9 @@ impl BlockCache {
             }),
             Self::None => return init(),
         };
-        Ok(res?
-            .into_raw_block()
-            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
+        Ok(res?.into_raw_block().unwrap_or_else(|| {
+            storage_panic!("data block cache key resolved to non-block metadata")
+        }))
     }
 
     pub fn weighted_size(&self) -> u64 {
@@ -2548,6 +2548,36 @@ mod tests {
         let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
+    }
+
+    #[test]
+    fn test_cop_corrupt_sst_requires_restart() {
+        let file = build_test_table_file(&generate_key_values("key", 2), ReadMode::Sync);
+        table::tests::check_corrupt_read("test_cop_corrupt_sst_requires_restart", &*file, |file| {
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let _ = table.new_iterator(false, false).rewind();
+        });
+    }
+
+    /// The iterator loads the index with its first move, inside the request.
+    #[test]
+    fn test_cop_corrupt_index_requires_restart() {
+        use std::os::unix::fs::FileExt;
+
+        let file = build_test_table_file(&generate_key_values("key", 2), ReadMode::Sync);
+        table::tests::check_corrupt_read(
+            "test_cop_corrupt_index_requires_restart",
+            &*file,
+            |file| {
+                let path = file.path().unwrap().to_owned();
+                let table =
+                    SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+                let disk = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                let index = table.start_off + table.footer.index_offset as u64;
+                disk.write_all_at(&[0xff; 8], index).unwrap();
+                let _ = table.new_iterator(false, false).rewind();
+            },
+        );
     }
 
     #[test]

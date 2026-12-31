@@ -1404,7 +1404,9 @@ impl SnapAccessCore {
         }
         snap.blob_id_map = self.data.blob_tbl_map.id_map.clone();
         for (k, v) in self.data.blob_tbl_map.files.iter() {
-            assert_eq!(k, &v.id());
+            if *k != v.id() {
+                storage_panic!("blob table key {} does not match file ID {}", k, v.id());
+            }
             count += 1;
             // FIXME: Overlap check
             snap.mut_blob_creates().push(v.to_blob_create());

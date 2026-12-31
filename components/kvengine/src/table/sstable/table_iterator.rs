@@ -132,7 +132,7 @@ impl TableIterator {
             Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
                 not_ready.with_origin(FillOrigin::CurrentSstBlock),
             )),
-            Err(err) => panic!(
+            Err(err) => storage_panic!(
                 "failed to load block: {:?}, file: {}, block: {:?}",
                 err,
                 self.t.id(),
@@ -237,12 +237,21 @@ impl TableIterator {
         if !self.old_bi.is_loaded() || old_b_pos != self.old_b_pos {
             self.set_old_block(&old_idx, old_b_pos)?;
         }
-        self.old_bi
-            .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-        assert!(self.old_bi.valid());
-        assert!(self.bi.old_version() == self.old_bi.version());
+        self.seek_old_entry();
         self.iter_state = IterState::OldVersion;
         Ok(())
+    }
+
+    fn seek_old_entry(&mut self) {
+        self.old_bi
+            .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
+        if !self.old_bi.valid() || self.bi.old_version() != self.old_bi.version() {
+            storage_panic!(
+                "inconsistent old-version block {} in SST {}",
+                self.old_b_pos,
+                self.t.id()
+            );
+        }
     }
 
     /// Changes the direction used by subsequent navigation calls.
@@ -291,10 +300,8 @@ impl table::Iterator for TableIterator {
                 // Revisiting a key may leave the old cursor on a later version.
                 // All history for this key is in the loaded block.
                 if self.old_bi.version() != self.bi.old_version() {
-                    self.old_bi
-                        .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
+                    self.seek_old_entry();
                 }
-                assert_eq!(self.bi.old_version(), self.old_bi.version(), "{:?}", self);
             } else {
                 // Check the successor before advancing so exhaustion retains
                 // the last value without decoding and restoring another entry.
@@ -314,7 +321,7 @@ impl table::Iterator for TableIterator {
             Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
                 not_ready.with_origin(FillOrigin::OldSstBlock),
             )),
-            Err(err) => panic!(
+            Err(err) => storage_panic!(
                 "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.valid={}",
                 err,
                 self.t.id(),

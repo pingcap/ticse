@@ -113,10 +113,10 @@ impl FilledReads {
         let bytes = match (loaded, not_ready.origin) {
             (Ok(bytes), _) => bytes,
             (Err(err), FillOrigin::CurrentSstBlock) => {
-                panic!("failed to load block: {}, {:?}", err, not_ready)
+                storage_panic!("failed to load block: {}, {:?}", err, not_ready)
             }
             (Err(err), FillOrigin::OldSstBlock) => {
-                panic!("failed to seek old-version block: {}, {:?}", err, not_ready)
+                storage_panic!("failed to seek old-version block: {}, {:?}", err, not_ready)
             }
             (Err(err), FillOrigin::Value) => return Err(err),
         };
