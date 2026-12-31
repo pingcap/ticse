@@ -561,7 +561,6 @@ futures-util = { version = "0.3.1", features = [
 ], default-features = false }
 fuzz-targets = { path = "fuzz/targets", default-features = true }
 fxhash = { version = "0.2.1", default-features = true }
-gag = { version = "1.0", default-features = true }
 getset = { version = "0.1", default-features = true }
 glob = { version = "0.3", default-features = true }
 heck = { version = "0.3", default-features = true }

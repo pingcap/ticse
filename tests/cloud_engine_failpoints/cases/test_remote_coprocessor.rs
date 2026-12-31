@@ -1308,6 +1308,28 @@ fn worker_analyze_batch(
 }
 
 #[test]
+fn test_worker_batch_merge_panic_records_one_failed_request() {
+    let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let successes = remote_cop_outcomes("analyze", "success");
+    let failures = remote_cop_outcomes("analyze", "failure");
+    let errors = remote_cop_failures("process_error");
+    let guard = FailpointGuard::new().cfg("coprocessor_batch_after_merge", "panic");
+    let request = worker_analyze_batch(&fixture, false, 1);
+    let (status, body) = fixture.runtime.block_on(request).unwrap();
+    drop(guard);
+    assert_eq!(status, http::StatusCode::OK);
+    let mut response = kvproto::coprocessor::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    assert_eq!(response.get_other_error(), "coprocessor request panicked");
+    assert!(response.get_data().is_empty());
+    assert!(response.get_batch_responses().is_empty());
+    assert_eq!(remote_cop_outcomes("analyze", "success"), successes);
+    assert_eq!(remote_cop_outcomes("analyze", "failure"), failures + 1.0);
+    assert_eq!(remote_cop_failures("process_error"), errors + 1.0);
+    fixture.finish(worker_analyze_batch(&fixture, false, 1));
+}
+
+#[test]
 fn test_worker_close_rejects_batch_waiter_without_aborting_accepted_items() {
     use std::sync::mpsc;
 
