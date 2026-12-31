@@ -961,8 +961,10 @@ Operational guidance:
 - `cse-ctl unsafe-recover` opens a store without its configuration. It takes the
   number of WAL files from the directories (`existing_wal_file_count`) and refuses
   a layout that it would read only in part. It cannot see whether a store has a
-  secondary directory, so the operator must pass `--wal-secondary-dir` or
-  `--skip-wal-secondary-dir`.
+  sync or a secondary directory, so for each the operator must pass the path or
+  the skip flag. A directory whose batches differ from those of the store, or that
+  has no batch in common with it, is refused (`check_wal_dirs_of_one_store`):
+  opening the engine would copy WAL files between the directories.
 
 ### `cli_mode`, `disable_compaction`, and `max_batch_size`
 

@@ -3,15 +3,19 @@
 
 use std::{
     collections::VecDeque,
+    fs::File,
+    io::{BufReader, ErrorKind, Read},
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
 
+use bytes::Bytes;
 use tikv_util::{debug, info, warn};
 
 use crate::{
     manifest::{Manifest, PeerFile},
     service_worker::ServiceTask,
+    write_batch::PeerBatch,
     *,
 };
 
@@ -225,6 +229,154 @@ pub(crate) fn wal_exists(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> 
 
 pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> bool {
     wal_exists(dir, epoch_id, epoch_rotate_len) && !wal_exists(dir, epoch_id + 1, epoch_rotate_len)
+}
+
+/// Checks that the WAL directories hold the raft logs of one store, for tools
+/// that take the directories from an operator.
+///
+/// WAL files do not name their store. But the writers of a store write the same
+/// batches to every directory, so two directories of a store have the same
+/// batches in the epochs that both have. `RfEngine::open` does not check this:
+/// it takes the newest epochs and copies them over the files in the other
+/// directories.
+///
+/// Must be called before the engine is opened. It changes no file.
+pub fn check_wal_dirs_of_one_store(
+    dir: &Path,
+    wal_sync_dir: Option<&Path>,
+    wal_secondary_dir: Option<&Path>,
+    epoch_rotate_len: usize,
+) -> Result<()> {
+    let dirs: Vec<&Path> = [Some(dir), wal_sync_dir, wal_secondary_dir]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    check_wal_versions(&dirs, epoch_rotate_len)?;
+    for (i, wal_dir) in dirs.iter().enumerate().skip(1) {
+        let mut shared = false;
+        let mut has_batch = false;
+        for other in &dirs[..i] {
+            if wal_dir.canonicalize()? == other.canonicalize()? {
+                return Err(Error::Open(format!(
+                    "{} and {} are the same directory",
+                    other.display(),
+                    wal_dir.display(),
+                )));
+            }
+            for idx in 0..epoch_rotate_len {
+                let mut wal = WalBatches::open(wal_dir, idx, epoch_rotate_len)?;
+                let mut other_wal = WalBatches::open(other, idx, epoch_rotate_len)?;
+                let same_epoch = wal.epoch_id == other_wal.epoch_id;
+                loop {
+                    let offset = wal.offset();
+                    let (batch, other_batch) = (wal.next()?, other_wal.next()?);
+                    has_batch |= batch.is_some() || other_batch.is_some();
+                    let (Some(batch), Some(other_batch)) = (batch, other_batch) else {
+                        break;
+                    };
+                    if !same_epoch {
+                        break;
+                    }
+                    if !is_same_batch(&batch, &other_batch) {
+                        return Err(Error::Open(format!(
+                            "{} and {} have different raft logs in {}.wal, epoch {}, offset {}: \
+                             they do not belong to the same store",
+                            other.display(),
+                            wal_dir.display(),
+                            idx,
+                            wal.epoch_id,
+                            offset,
+                        )));
+                    }
+                    shared = true;
+                }
+            }
+        }
+        if has_batch && !shared {
+            return Err(Error::Open(format!(
+                "{} has no raft logs in common with the store in {}, \
+                 so it cannot be confirmed that it belongs to this store",
+                wal_dir.display(),
+                dir.display(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The readable batches of a WAL file, up to the first that is not complete.
+struct WalBatches {
+    // 0 if the file has no epoch.
+    epoch_id: u32,
+    iter: Option<WalIterator<BufReader<File>>>,
+}
+
+impl WalBatches {
+    fn open(dir: &Path, idx: usize, epoch_rotate_len: usize) -> Result<Self> {
+        let none = Self {
+            epoch_id: 0,
+            iter: None,
+        };
+        let mut buf = vec![0u8; WalHeader::len()];
+        let mut file = match File::open(wal_file_path(dir, idx)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(none),
+            Err(e) => return Err(e.into()),
+        };
+        match file.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(none),
+            Err(e) => return Err(e.into()),
+        }
+        let Ok(WalHeader { epoch_id, .. }) = WalHeader::decode(&buf) else {
+            return Ok(none);
+        };
+        if epoch_id as usize % epoch_rotate_len != idx {
+            return Ok(none);
+        }
+        let offset = WalHeader::len() as u64;
+        let iter = WalIterator::new_from_reader(BufReader::new(file), epoch_id, offset);
+        Ok(Self {
+            epoch_id,
+            iter: Some(iter),
+        })
+    }
+
+    fn offset(&self) -> u64 {
+        self.iter.as_ref().map_or(0, |iter| iter.offset)
+    }
+
+    fn next(&mut self) -> Result<Option<Bytes>> {
+        let Some(iter) = &mut self.iter else {
+            return Ok(None);
+        };
+        match iter.read_batch() {
+            Ok(batch) if !batch.is_empty() => Ok(Some(batch)),
+            // The end, or a batch that was not written completely.
+            Ok(_) | Err(Error::Eof) | Err(Error::Corruption { .. }) => {
+                self.iter = None;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// The peers in a batch have no order: it changes when the async WAL is written
+// again from the sync WAL.
+fn is_same_batch(a: &Bytes, b: &Bytes) -> bool {
+    fn peer_batches(mut batch: &[u8]) -> Vec<&[u8]> {
+        let mut peers = vec![];
+        while !batch.is_empty() {
+            let (peer, rest) = batch.split_at(PeerBatch::decode(batch).encoded_len());
+            peers.push(peer);
+            batch = rest;
+        }
+        peers.sort_unstable();
+        peers
+    }
+    a == b || (a.len() == b.len() && peer_batches(a) == peer_batches(b))
 }
 
 /// Given a list of rlog files and an offload epoch, return an iterator over
@@ -618,6 +770,77 @@ mod tests {
         assert!(msg.contains("rfengine lock failed"), "{}", msg);
         // The files of the engine that holds the lock are not touched.
         assert!(!wal_file_path(dir_path, 1).exists());
+    }
+
+    #[test]
+    fn test_wal_dirs_of_one_store() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let sync_path = dir_path.join("wal-sync");
+        let secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(128 * 1024);
+        cfg.wal_sync_dir = sync_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary_path.to_str().unwrap().to_owned();
+        let rotate_len = cfg.epoch_rotate_len;
+        let check = || {
+            check_wal_dirs_of_one_store(
+                dir_path,
+                Some(&sync_path),
+                Some(&secondary_path),
+                rotate_len,
+            )
+        };
+        let assert_refused = |expected: &str| match check() {
+            Err(Error::Open(msg)) => assert!(msg.contains(expected), "{}", msg),
+            res => panic!("unexpected result {:?}", res),
+        };
+
+        // Nothing is written yet.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        check().unwrap();
+        for idx in 1..=3 {
+            let mut wb = WriteBatch::new();
+            for peer_id in 1..=20 {
+                wb.append_raft_log(peer_id, peer_id, 1, &make_log_data(idx, 128));
+            }
+            engine.write(wb).unwrap();
+        }
+        engine.stop_worker(true);
+        drop(engine);
+        check().unwrap();
+
+        // The async WAL lost its batches, and gets them again from the sync WAL.
+        let async_wal = wal_file_name(dir_path, 1, rotate_len);
+        let sync_wal = wal_file_name(&sync_path, 1, rotate_len);
+        let first_batch = WalHeader::len() as u64;
+        let file = OpenOptions::new().write(true).open(&async_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], first_batch)
+            .unwrap();
+        assert_refused("no raft logs in common");
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        engine.stop_worker(true);
+        drop(engine);
+        // The same batches, with the peers in another order.
+        assert!(fs::read(&async_wal).unwrap() != fs::read(&sync_wal).unwrap());
+        check().unwrap();
+
+        // A directory that is one batch behind.
+        let secondary_wal = wal_file_name(&secondary_path, 1, rotate_len);
+        let mut it = WalIterator::new(&secondary_path, 1, rotate_len).unwrap();
+        let mut offsets = vec![first_batch];
+        it.iterate_batch(|_, offset| offsets.push(offset)).unwrap();
+        assert_eq!(offsets.len(), 4);
+        let file = OpenOptions::new().write(true).open(&secondary_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offsets[2])
+            .unwrap();
+        check().unwrap();
+
+        // The first batch is the same, the second is not.
+        let wal = fs::read(&sync_wal).unwrap();
+        let third = &wal[offsets[2] as usize..offsets[3] as usize];
+        file.write_all_at(third, offsets[1]).unwrap();
+        assert_refused("they do not belong to the same store");
     }
 
     // A file that cannot come from a newer version opens as before.

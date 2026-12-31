@@ -46,20 +46,27 @@ pub struct UnsafeRecoverArgs {
     pub path: PathBuf,
 
     /// The sync wal dir of the raft engine.
-    /// This must be set because `wal_sync_dir` is enabled in
-    /// TiKV.
-    #[clap(long)]
-    pub wal_sync_dir: String,
+    /// This must be set if `wal_sync_dir` is set in TiKV: the newest raft logs
+    /// can be only there.
+    #[clap(
+        long,
+        required_unless_present = "skip-wal-sync-dir",
+        forbid_empty_values = true
+    )]
+    pub wal_sync_dir: Option<String>,
 
-    /// Skip the check of `wal_sync_dir`.
-    /// This is useful when the `wal_sync_dir` is not set in TiKV.
-    #[clap(long)]
+    /// Confirm that `wal_sync_dir` is not set in TiKV.
+    #[clap(long, conflicts_with = "wal-sync-dir")]
     pub skip_wal_sync_dir: bool,
 
     /// The secondary wal dir of the raft engine.
     /// This must be set if `wal_secondary_dir` is set in TiKV: the newest raft
     /// logs can be only there.
-    #[clap(long, required_unless_present = "skip-wal-secondary-dir")]
+    #[clap(
+        long,
+        required_unless_present = "skip-wal-secondary-dir",
+        forbid_empty_values = true
+    )]
     pub wal_secondary_dir: Option<String>,
 
     /// Confirm that `wal_secondary_dir` is not set in TiKV.
@@ -192,19 +199,27 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
 
 // Opens the raft engine with the number of WAL files and the WAL directories
 // that the store uses. With others, the newest raft logs can be missed, and the
-// changes would be based on an old state.
+// changes would be based on an old state. With a directory of another store,
+// the engine would copy the raft logs of one store over those of the other,
+// even without `--commit`.
 fn open_raft_engine(args: &UnsafeRecoverArgs) -> rfengine::Result<RfEngine> {
-    let wal_sync_dir = (!args.skip_wal_sync_dir).then(|| args.wal_sync_dir.clone());
-    let wal_secondary_dir = args.wal_secondary_dir.clone();
+    let wal_sync_dir = args.wal_sync_dir.as_deref();
+    let wal_secondary_dir = args.wal_secondary_dir.as_deref();
     let mut cfg = rfengine::RfEngineConfig::default();
     cfg.lightweight_backup = false;
     cfg.epoch_rotate_len = rfengine::existing_wal_file_count(
         &args.path,
-        wal_sync_dir.as_deref().map(Path::new),
-        wal_secondary_dir.as_deref().map(Path::new),
+        wal_sync_dir.map(Path::new),
+        wal_secondary_dir.map(Path::new),
     )?;
-    cfg.wal_sync_dir = wal_sync_dir.unwrap_or_default();
-    cfg.wal_secondary_dir = wal_secondary_dir.unwrap_or_default();
+    rfengine::load::check_wal_dirs_of_one_store(
+        &args.path,
+        wal_sync_dir.map(Path::new),
+        wal_secondary_dir.map(Path::new),
+        cfg.epoch_rotate_len,
+    )?;
+    cfg.wal_sync_dir = wal_sync_dir.unwrap_or_default().to_owned();
+    cfg.wal_secondary_dir = wal_secondary_dir.unwrap_or_default().to_owned();
     RfEngine::open(&args.path, &cfg, None, None)
 }
 
@@ -383,6 +398,7 @@ mod tests {
         let sync_dir = dir.join("wal-sync");
         let sync_arg = sync_dir.to_str().unwrap();
         let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.target_file_size = tikv_util::config::ReadableSize::kb(128);
         cfg.wal_sync_dir = sync_arg.to_owned();
         cfg.epoch_rotate_len = 8;
         let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
@@ -426,8 +442,6 @@ mod tests {
         let mut cfg = rfengine::RfEngineConfig::default();
         cfg.target_file_size = tikv_util::config::ReadableSize::kb(128);
         cfg.batch_compression_threshold = tikv_util::config::ReadableSize::mb(1);
-        // Keep all data in the WAL files.
-        cfg.disable_compaction = true;
         cfg.wal_sync_dir = sync_arg.to_owned();
         cfg.wal_secondary_dir = secondary_arg.to_owned();
         let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
@@ -465,5 +479,94 @@ mod tests {
         let args = parse(dir, &[&wal_args[..], &[secondary_arg]].concat()).unwrap();
         let rf = open_raft_engine(&args).unwrap();
         assert_eq!(rf.get_state(PEER_ID, b"key").unwrap().chunk(), b"new");
+    }
+
+    // `None` for a file that does not exist.
+    fn read_wals(dir: &Path) -> Vec<Option<Vec<u8>>> {
+        (0..4)
+            .map(|i| fs::read(dir.join(format!("{}.wal", i))).ok())
+            .collect()
+    }
+
+    // A store with the directories `wal-sync` and `wal-secondary`, and data up to
+    // the epoch.
+    fn create_store(dir: &Path, name: &[u8], epoch: u8) {
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.target_file_size = tikv_util::config::ReadableSize::kb(128);
+        cfg.batch_compression_threshold = tikv_util::config::ReadableSize::mb(1);
+        cfg.wal_sync_dir = dir.join("wal-sync").to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = dir.join("wal-secondary").to_str().unwrap().to_owned();
+        let rf = RfEngine::open(dir, &cfg, None, None).unwrap();
+        write_state(&rf, name);
+        for i in 1..=epoch {
+            write_state(&rf, &[i; 100 * 1024]);
+        }
+        write_state(&rf, name);
+    }
+
+    #[test]
+    fn test_refuse_wal_dir_of_another_store() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let store = tmp_dir.path().join("store");
+        let other = tmp_dir.path().join("other");
+        create_store(&store, b"store", 1);
+        create_store(&other, b"other", 2);
+        // The other store is ahead.
+        assert!(!store.join("wal-secondary/2.wal").exists());
+        assert!(other.join("wal-secondary/2.wal").exists());
+        let path = |dir: &Path, name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (sync, secondary) = (path(&store, "wal-sync"), path(&store, "wal-secondary"));
+        let (other_sync, other_secondary) =
+            (path(&other, "wal-sync"), path(&other, "wal-secondary"));
+        let open_args = |sync: &str, secondary: &str| {
+            let args = ["--wal-sync-dir", sync, "--wal-secondary-dir", secondary];
+            parse(&store, &args).unwrap()
+        };
+        let dirs = [
+            &store,
+            &store.join("wal-sync"),
+            &store.join("wal-secondary"),
+        ];
+        let other_dirs = [&other.join("wal-sync"), &other.join("wal-secondary")];
+        let read_all = || -> Vec<_> {
+            let dirs = dirs.iter().chain(&other_dirs);
+            dirs.map(|dir| read_wals(dir)).collect()
+        };
+        let before = read_all();
+
+        for (sync, secondary, refused) in [
+            (&sync, &other_secondary, &other_secondary),
+            (&other_sync, &secondary, &other_sync),
+            (&other_sync, &other_secondary, &other_sync),
+        ] {
+            assert_refused(&open_args(sync, secondary), refused);
+        }
+        assert_refused(&open_args(&sync, &sync), "are the same directory");
+        assert!(before == read_all());
+
+        let rf = open_raft_engine(&open_args(&sync, &secondary)).unwrap();
+        assert_eq!(rf.get_state(PEER_ID, b"key").unwrap().chunk(), b"store");
+    }
+
+    #[test]
+    fn test_refuse_empty_wal_dir_args() {
+        let dir = Path::new("/raft");
+        let assert_error = |args: &[&str], kind| match parse(dir, args) {
+            Err(e) => assert_eq!(e.kind(), kind, "{:?}", args),
+            Ok(_) => panic!("{:?} are accepted", args),
+        };
+        let (sync, secondary) = ("--wal-sync-dir", "--wal-secondary-dir");
+        let (skip_sync, skip_secondary) = ("--skip-wal-sync-dir", "--skip-wal-secondary-dir");
+        for args in [[sync, "", secondary, "/b"], [sync, "/a", secondary, ""]] {
+            assert_error(&args, clap::ErrorKind::EmptyValue);
+        }
+        assert_error(&[skip_secondary], clap::ErrorKind::MissingRequiredArgument);
+        assert_error(&[skip_sync], clap::ErrorKind::MissingRequiredArgument);
+        assert_error(
+            &[sync, "/a", skip_sync, skip_secondary],
+            clap::ErrorKind::ArgumentConflict,
+        );
+        let args = parse(dir, &[skip_sync, skip_secondary]).unwrap();
+        assert!(args.wal_sync_dir.is_none() && args.wal_secondary_dir.is_none());
     }
 }
