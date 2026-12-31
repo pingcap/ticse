@@ -497,6 +497,57 @@ class DashboardContractsTest(unittest.TestCase):
             )
         )
 
+    def test_coprocessor_capacity_is_per_worker(self):
+        panels = {
+            "Coprocessor Global Permits": [
+                "tikv_worker_limiter_global_permits_limit",
+                "tikv_worker_limiter_global_available_permits",
+            ],
+            "Coprocessor Exhausted Keyspaces": [
+                "tikv_worker_limiter_exhausted_keyspaces",
+            ],
+            "Coprocessor Capacity Rejections": [
+                "tikv_worker_coprocessor_capacity_rejections_total",
+            ],
+        }
+        for path, selector in (
+            (DETAILS_JSON, 'job=~"coprocessor-worker"'),
+            (SERVERLESS_WORKER_JSON, 'container="cop-worker"'),
+        ):
+            row = find_row(load_dashboard(path), "Cloud Worker Service")
+            for title, metrics in panels.items():
+                with self.subTest(dashboard=path.name, panel=title):
+                    panel = find_graph_panel(row, title)
+                    expressions = target_expressions(panel)
+                    self.assertEqual(len(expressions), len(metrics))
+                    self.assertEqual(panel["nullPointMode"], "null")
+                    for expr, metric in zip(expressions, metrics):
+                        self.assertIn(metric, expr)
+                        self.assertIn(selector, expr)
+                        self.assertIn('instance=~"$worker_instance"', expr)
+                        self.assertNotIn("${instance:regex}", expr)
+                        self.assertIn("by (instance)", expr)
+                        if metric.endswith("_total"):
+                            self.assertIn("sum(rate(", expr)
+                            self.assertNotIn('type="coprocessor"', expr)
+                        else:
+                            self.assertIn('type="coprocessor"', expr)
+                            self.assertIn("max(", expr)
+                            self.assertNotIn("rate(", expr)
+
+    def test_fast_retries_group_by_event_on_tikv(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path.name):
+                row = find_row(load_dashboard(path), "Coprocessor Detail")
+                panel = find_graph_panel(row, "Remote Copr Fast Retries")
+                (expr,) = target_expressions(panel)
+                self.assertIn("tikv_coprocessor_permit_retry_total", expr)
+                self.assertIn("sum(rate(", expr)
+                self.assertIn("by (event, $additional_groupby)", expr)
+                self.assertIn('instance=~"${instance:regex}"', expr)
+                self.assertNotIn("worker_instance", expr)
+                self.assertEqual(panel["nullPointMode"], "null")
+
     def test_worker_sync_ia_reads_show_cumulative_totals_per_instance(self):
         for path, process_selector in (
             (DETAILS_JSON, 'job=~"coprocessor-worker"'),
