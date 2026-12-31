@@ -1188,7 +1188,6 @@ async fn handle_remote_coprocessor(
         outcome.record_failure(RemoteCopFailureType::black_list);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
     }
-    let dag = cop_req.get_tp() == REQ_TYPE_DAG;
     let deadline = match coprocessor_deadline(
         &parts.headers,
         cop_ctx.get_max_execution_duration_ms(),
@@ -1197,7 +1196,6 @@ async fn handle_remote_coprocessor(
         Ok(deadline) => deadline,
         Err(message) => return http_response!(StatusCode::BAD_REQUEST, message),
     };
-    let permit_timeout = deadline.check().unwrap_or_default();
     let res = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
@@ -1207,34 +1205,32 @@ async fn handle_remote_coprocessor(
                 accept_pb,
             );
         }
-        // A zero-duration timeout can still grant a ready permit. Reject an
-        // expired request before checking worker capacity.
-        _ = std::future::ready(()), if permit_timeout.is_zero() => {
-            return coprocessor_execution_error_response(
-                ExecutionError::Deadline,
-                &outcome,
-                accept_pb,
-            );
-        }
-        res = tokio::time::timeout(permit_timeout, async {
-            if dag {
-                ctx.coprocessor_limiter.acquire_dag_permit(keyspace_id).await
-            } else {
-                ctx.coprocessor_limiter.acquire_permit(keyspace_id).await
-            }
-        }) => res,
+        res = async {
+            // Tokio can grant a ready permit even when its timer has expired.
+            let permit_timeout = deadline.check().map_err(|_| ExecutionError::Deadline)?;
+            tokio::time::timeout(permit_timeout, async {
+                if cop_req.get_tp() == REQ_TYPE_DAG {
+                    ctx.coprocessor_limiter.acquire_dag_permit(keyspace_id).await
+                } else {
+                    ctx.coprocessor_limiter.acquire_permit(keyspace_id).await
+                }
+            })
+            .await
+            .map_err(|_| ExecutionError::Deadline)
+        } => match res {
+            Ok(res) => res,
+            Err(err) => return coprocessor_execution_error_response(err, &outcome, accept_pb),
+        },
     };
+    if res.is_ok() {
+        fail::fail_point!("worker_cop_after_permit");
+    }
+    // A ready permit or a capacity rejection can race the request timer.
+    if !matches!(res, Err(PermitError::Closed)) && deadline.check().is_err() {
+        return coprocessor_execution_error_response(ExecutionError::Deadline, &outcome, accept_pb);
+    }
     match res {
-        Ok(Ok(permit)) => {
-            // Acquisition can win the expiry poll even after the request deadline.
-            fail::fail_point!("worker_cop_after_permit");
-            if deadline.check().is_err() {
-                return coprocessor_execution_error_response(
-                    ExecutionError::Deadline,
-                    &outcome,
-                    accept_pb,
-                );
-            }
+        Ok(permit) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1298,7 +1294,7 @@ async fn handle_remote_coprocessor(
                         err @ ExecutionError::Pool(
                             tikv::read_pool::ReadPoolError::UnifiedReadPoolFull,
                         ),
-                    ) if dag => {
+                    ) => {
                         fail::fail_point!("worker_cop_pool_full");
                         let err = if deadline.check().is_err() {
                             ExecutionError::Deadline
@@ -1318,34 +1314,18 @@ async fn handle_remote_coprocessor(
                 }
             }
         }
-        Ok(Err(PermitError::Closed)) => {
+        Err(PermitError::Closed) => {
             outcome.record_failure(RemoteCopFailureType::draining);
             http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
         }
-        // Both timers can fire on the same poll. The request deadline wins.
-        Err(_) | Ok(Err(PermitError::QueueFull)) if dag && deadline.check().is_err() => {
-            coprocessor_execution_error_response(ExecutionError::Deadline, &outcome, accept_pb)
-        }
-        Ok(Err(PermitError::QueueFull)) if dag => {
+        Err(PermitError::QueueFull) => {
             outcome.record_failure(RemoteCopFailureType::queue_full);
             coprocessor_capacity_rejection("coprocessor permits exhausted")
-        }
-        Ok(Err(PermitError::QueueFull)) => {
-            outcome.record_failure(RemoteCopFailureType::queue_full);
-            http_response!(
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "coprocessor request wait queue is full"
-            )
-        }
-        Err(_) => {
-            // Timeout
-            outcome.record_failure(RemoteCopFailureType::wait_timeout);
-            http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
         }
     }
 }
 
-/// Mark DAG admission failures that occur before the request can run.
+/// Mark unary admission failures caused by capacity exhaustion.
 fn coprocessor_capacity_rejection(
     message: impl Into<Body>,
 ) -> hyper::Result<hyper::Response<Body>> {
@@ -1395,12 +1375,10 @@ fn coprocessor_execution_error_response(
     };
     outcome.record_failure(reason);
     fail::fail_point!("worker_cop_after_record_execution_error");
-    if outcome.request_type == RemoteCopRequestType::Dag
-        && matches!(
-            err,
-            ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull)
-        )
-    {
+    if matches!(
+        err,
+        ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull)
+    ) {
         return coprocessor_capacity_rejection(err.to_string());
     }
     http_response!(status, err.to_string())
@@ -2192,26 +2170,32 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_unavailable_marks_only_dag_capacity_rejections() {
-        let outcome = RemoteCopOutcomeRecorder::new(RemoteCopRequestType::Dag, true);
-        let err = ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull);
-        let message = err.to_string();
-        let rejections = crate::metrics::COP_CAPACITY_REJECTIONS.get();
-        let failures = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get();
-        let response = coprocessor_execution_error_response(err, &outcome, true).unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["x-tikv-coprocessor-busy"], "permits");
-        let body =
-            futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
-        assert_eq!(body.as_ref(), message.as_bytes());
-        assert_eq!(
-            crate::metrics::COP_CAPACITY_REJECTIONS.get(),
-            rejections + 1
-        );
-        assert_eq!(
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
-            failures + 1
-        );
+    fn test_pool_unavailable_marks_capacity_rejections_for_all_request_types() {
+        for request_type in [
+            RemoteCopRequestType::Dag,
+            RemoteCopRequestType::Analyze,
+            RemoteCopRequestType::Checksum,
+        ] {
+            let outcome = RemoteCopOutcomeRecorder::new(request_type, true);
+            let err = ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull);
+            let message = err.to_string();
+            let rejections = crate::metrics::COP_CAPACITY_REJECTIONS.get();
+            let failures = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get();
+            let response = coprocessor_execution_error_response(err, &outcome, true).unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["x-tikv-coprocessor-busy"], "permits");
+            let body =
+                futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+            assert_eq!(body.as_ref(), message.as_bytes());
+            assert_eq!(
+                crate::metrics::COP_CAPACITY_REJECTIONS.get(),
+                rejections + 1
+            );
+            assert_eq!(
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
+                failures + 1
+            );
+        }
 
         for (err, counter) in [
             (
@@ -2221,10 +2205,6 @@ mod tests {
             (
                 ExecutionError::Cancelled,
                 &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.cancelled,
-            ),
-            (
-                ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull),
-                &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full,
             ),
         ] {
             let failures = REMOTE_COPR_REQUESTS_COUNTER_VEC.unknown.failure.get();

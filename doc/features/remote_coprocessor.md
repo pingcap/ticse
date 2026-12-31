@@ -271,27 +271,24 @@ the header is absent and reject malformed or repeated values with HTTP 400.
 
 Single HTTP DAG requests share one `coprocessor-limiter.wait-timeout` budget
 (default `100ms`) across keyspace and global permits. Set `0ms` for immediate
-admission. The wait budget is best effort. A ready permit can win when the
-timer is also ready. If a DAG permit wait fails, request expiry takes precedence
-over a capacity rejection.
+admission. Other unary requests wait up to the request deadline.
 With fairness enabled, the pool also checks its per-keyspace task limit before
-enqueueing. If any check fails due to exhaustion, the worker releases acquired
-permits and returns
-HTTP 503 with `x-tikv-coprocessor-busy: permits` before execution. Only this
-response allows TiKV to retry a DAG twice with 0–10 ms jitter against the
-configured service. Backend selection depends on the load balancer. Further
-rejections use the service backoff. All attempts share the dispatch deadline.
+enqueueing. Request expiry takes precedence over saturation. For any unary
+request type, a capacity rejection returns HTTP 503 with
+`x-tikv-coprocessor-busy: permits`. TiKV can fast-retry a DAG twice with
+0–10 ms jitter against the configured service after receiving this marker.
+Backend selection depends on the load balancer. Further DAG rejections and
+rejections for other request types use service backoff. All attempts share the
+dispatch deadline.
 The `cancelled` event counts fast attempts the dispatcher stopped awaiting.
 The `response` event of `tikv_coprocessor_permit_retry_total` counts completed
 HTTP exchanges accepted for decoding, including protobuf error responses.
 
-Both modes anchor the deadline to the handler start before admission.
-ON uses the remaining budget through encoding. Queued request types
-return HTTP 503 with `wait_timeout` when the permit wait expires.
-Both modes report unary request expiry immediately before execution as HTTP 500 with
-`process_timeout` and protobuf `server_is_busy` when requested. ON also uses
-this response for queued execution and prefetch expiry. ON request statistics include snapshot
-IA reads, while OFF starts tracking after snapshot construction.
+Both modes report unary request expiry during admission or immediately before
+execution as HTTP 500 with `process_timeout` and protobuf `server_is_busy` when
+requested. ON also uses this response for queued execution and prefetch expiry.
+ON carries the deadline through encoding and includes snapshot IA reads in
+request statistics. OFF starts tracking after snapshot construction.
 
 Validation requires a time slice of 100-100000 microseconds, precharge at most
 1000000 microseconds and more than one task per keyspace. Any nonzero or nonfinite

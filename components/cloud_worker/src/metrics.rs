@@ -26,7 +26,6 @@ make_static_metric! {
     pub label_enum RemoteCopFailureType {
         queue_full,
         draining,
-        wait_timeout,
         black_list,
         memory_limiter,
         body_read_timeout,
@@ -109,7 +108,7 @@ lazy_static! {
         });
 
     pub static ref COP_CAPACITY_REJECTIONS: IntCounter = register_int_counter!(
-        "tikv_worker_coprocessor_capacity_rejections_total", "DAG requests rejected before execution"
+        "tikv_worker_coprocessor_capacity_rejections_total", "Unary coprocessor requests rejected by capacity before execution"
     ).unwrap();
 
     pub static ref UPLOAD_RESERVED_BYTES: IntGaugeVec = register_int_gauge_vec!(

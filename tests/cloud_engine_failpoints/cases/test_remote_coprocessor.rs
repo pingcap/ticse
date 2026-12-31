@@ -30,8 +30,8 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{codec::table::encode_row_key, expr::EvalContext};
-use tikv::coprocessor::REQ_TYPE_DAG;
-use tikv_util::config::ReadableSize;
+use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
+use tikv_util::{config::ReadableSize, deadline::is_deadline_exceeded_busy_error};
 
 use crate::cases::FailpointGuard;
 
@@ -315,12 +315,13 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         5,
         || format!("expected two fair tasks, got {}", running()),
     );
-    // An expired request must fail before the full pool can report saturation.
+    let request_types = [REQ_TYPE_DAG, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM];
+    // An expired request skips permit acquisition even when permits are ready.
     {
-        use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM};
-
-        let _expired = FailpointGuard::new().cfg("deadline_check_fail", "return");
-        for tp in [REQ_TYPE_DAG, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM] {
+        let _expired = FailpointGuard::new()
+            .cfg("deadline_check_fail", "return")
+            .cfg("worker_cop_after_permit", "panic");
+        for tp in request_types {
             let (parts, _) = runtime.block_on(send_request(tp, 30_000));
             assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
             assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
@@ -329,21 +330,30 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
     // Expiry during pool submission takes precedence over a capacity retry.
     {
         let _guard = FailpointGuard::new().cfg("worker_cop_pool_full", "sleep(150)");
-        let before = remote_cop_failures("queue_full");
-        let (parts, _) = runtime.block_on(send(100));
-        assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
-        assert_eq!(remote_cop_failures("queue_full"), before);
+        let queue_full = remote_cop_failures("queue_full");
+        for tp in request_types {
+            let timeouts = remote_cop_failures("process_timeout");
+            let (parts, body) = runtime.block_on(send_request(tp, 100));
+            assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
+            let mut response = kvproto::coprocessor::Response::default();
+            response.merge_from_bytes(&body).unwrap();
+            assert!(is_deadline_exceeded_busy_error(response.get_region_error()));
+            assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+        }
+        assert_eq!(remote_cop_failures("queue_full"), queue_full);
     }
-    // A full keyspace returns retryable HTTP 503 without entering execution.
-    let (parts, body) = runtime.block_on(send(30_000));
-    assert_eq!(
-        parts.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
-    assert_eq!(parts.headers["x-tikv-coprocessor-busy"], "permits");
+    // A full keyspace reports saturation for every unary request type.
+    for tp in request_types {
+        let (parts, body) = runtime.block_on(send_request(tp, 30_000));
+        assert_eq!(
+            parts.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(parts.headers["x-tikv-coprocessor-busy"], "permits");
+    }
     assert_eq!(polls.load(Ordering::SeqCst), 1);
     sleep(Duration::from_millis(150));
     release_tx.send(()).unwrap();
@@ -2047,6 +2057,29 @@ fn test_http_worker_permits_cover_response_encoding() {
                 worker_gauge("tikv_unified_read_pool_running_tasks"),
                 if fairness { 2.0 } else { 0.0 }
             );
+            // Expired requests release their wait before either encoder finishes.
+            let (request, mem, snap) = &fixture.requests[(waiting_keyspace - 1) as usize];
+            for tp in [REQ_TYPE_DAG, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM] {
+                let mut request = request.clone();
+                request.set_tp(tp);
+                request.mut_context().set_max_execution_duration_ms(100);
+                let body = tikv::coprocessor::remote_dispatcher::encode_remote_cop_request(
+                    &request.write_to_bytes().unwrap(),
+                    mem,
+                    snap,
+                );
+                let timeouts = remote_cop_failures("process_timeout");
+                let (status, body) = fixture
+                    .runtime
+                    .block_on(fixture.send_body(hyper::Body::from(body), true))
+                    .unwrap();
+                assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+                let mut response = kvproto::coprocessor::Response::default();
+                response.merge_from_bytes(&body).unwrap();
+                assert!(is_deadline_exceeded_busy_error(response.get_region_error()));
+                assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+            }
+
             let waiting = fixture.send(waiting_keyspace);
             must_wait(
                 || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
