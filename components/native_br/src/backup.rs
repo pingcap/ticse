@@ -151,7 +151,6 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
     }
 }
 
-<<<<<<< HEAD
 fn update_legacy_service_safe_point(
     pd_client: &dyn PdClient,
     safepoint: u64,
@@ -170,24 +169,6 @@ fn init_legacy_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
             Ok(()) => {
                 info!("backup service safe point pinned"; "safepoint" => safe_point);
                 return Ok(safe_point);
-=======
-/// Selects a backup timestamp safe across TSO groups, with legacy PD fallback.
-pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    block_on(get_backup_ts_async(pd_client))
-}
-
-/// Asynchronously selects the minimum timestamp across TSO groups. Falls back
-/// to ordinary TSO allocation only when PD does not implement GetMinTS.
-pub async fn get_backup_ts_async(pd_client: &dyn PdClient) -> Result<u64> {
-    match pd_client.get_min_tso().await {
-        Ok(ts) => Ok(ts.into_inner()),
-        Err(e) => {
-            if pd_client::grpc_error_is_unimplemented(&e) {
-                info!("get_min_tso is unimplemented, fall back to get_tso");
-                Ok(pd_client.get_tso().await?.into_inner())
-            } else {
-                Err(e.into())
->>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             }
             Err(pd_client::Error::UnsafeServiceGcSafePoint {
                 requested,
@@ -245,13 +226,20 @@ pub fn is_unsafe_backup_ts(err: &Error) -> bool {
     )
 }
 
+/// Selects a backup timestamp safe across TSO groups, with legacy PD fallback.
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    let ts = match block_on(pd_client.get_min_tso()) {
+    block_on(get_backup_ts_async(pd_client))
+}
+
+/// Asynchronously selects the minimum timestamp across TSO groups. Falls back
+/// to ordinary TSO allocation only when PD does not implement GetMinTS.
+pub async fn get_backup_ts_async(pd_client: &dyn PdClient) -> Result<u64> {
+    let ts = match pd_client.get_min_tso().await {
         Ok(ts) => ts.into_inner(),
         Err(e) => {
             if pd_client::grpc_error_is_unimplemented(&e) {
                 info!("get_min_tso is unimplemented, fall back to get_tso");
-                block_on(pd_client.get_tso())?.into_inner()
+                pd_client.get_tso().await?.into_inner()
             } else {
                 return Err(e.into());
             }
