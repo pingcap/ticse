@@ -294,6 +294,35 @@ impl ConcurrencyManager {
             }
         }
 
+        self.publish_max_ts(new_ts, error_source);
+        Ok(())
+    }
+
+    /// Check against a caller-supplied clock plus the current drift allowance.
+    /// Async callers can retry with a fresh TSO without entering the
+    /// synchronous PD check or applying the internal invalid-timestamp
+    /// policy.
+    pub fn update_max_ts_with_clock(
+        &self,
+        new_ts: TimeStamp,
+        now: TimeStamp,
+        source: impl ValueDisplay,
+    ) -> Result<(), InvalidMaxTsUpdate> {
+        if new_ts.is_max() {
+            return Ok(());
+        }
+        let limit = self.limit_with_drift(now);
+        if new_ts > limit {
+            return Err(InvalidMaxTsUpdate {
+                attempted_ts: new_ts,
+                limit,
+            });
+        }
+        self.publish_max_ts(new_ts, source);
+        Ok(())
+    }
+
+    fn publish_max_ts(&self, new_ts: TimeStamp, error_source: impl ValueDisplay) {
         let old_max_ts =
             TimeStamp::new(self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst));
         MAX_TS_GAUGE.set(old_max_ts.into_inner().max(new_ts.into_inner()) as i64);
@@ -308,8 +337,6 @@ impl ConcurrencyManager {
                 "source" => format!("{}", error_source)
             );
         }
-
-        Ok(())
     }
 
     // new_ts is greater than limit, or the approximate limit.
@@ -378,20 +405,27 @@ impl ConcurrencyManager {
         }
 
         match self.action_on_invalid_max_ts_update.load() {
-            ActionOnInvalidMaxTs::Panic if tso_confirmed => {
+            ActionOnInvalidMaxTs::Panic if tso_confirmed => tikv_util::with_fatal_panic(|| {
                 panic!(
                     "invalid max_ts update: {} exceeds the limit {}, source={}",
                     new_ts,
                     limit.limit.into_inner(),
                     source
-                );
-            }
+                )
+            }),
             ActionOnInvalidMaxTs::Error if tso_confirmed => Err(InvalidMaxTsUpdate {
                 attempted_ts: new_ts,
                 limit: limit.limit,
             }),
             _ => Ok(()),
         }
+    }
+
+    fn limit_with_drift(&self, ts: TimeStamp) -> TimeStamp {
+        TimeStamp::compose(
+            ts.physical() + self.max_ts_drift_allowance_ms.load(Ordering::SeqCst),
+            ts.logical(),
+        )
     }
 
     /// Set the maximum allowed value for max_ts updates.
@@ -411,10 +445,7 @@ impl ConcurrencyManager {
             return;
         }
 
-        let limit = TimeStamp::compose(
-            ts_from_tso.physical() + self.max_ts_drift_allowance_ms.load(Ordering::SeqCst),
-            ts_from_tso.logical(),
-        );
+        let limit = self.limit_with_drift(ts_from_tso);
 
         loop {
             let current = self.max_ts_limit.load();

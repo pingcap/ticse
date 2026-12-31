@@ -22,7 +22,6 @@ dfs_gc = { workspace = true }
 encryption_conf_change = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }
-flate2 = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 grpcio = { workspace = true }
@@ -77,6 +76,7 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 engine_traits = { workspace = true }
+flate2 = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 rand = "0.8.3"
 tempfile = { workspace = true }

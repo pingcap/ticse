@@ -17,11 +17,41 @@ use crate::config::LogLevel;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
+// Bound the time spent holding the process-wide profiler well within the timer
+// wheel's range.
+const MAX_CPU_PROFILE_SECONDS: u64 = 300;
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[allow(dead_code)]
 struct LogLevelRequest {
     pub log_level: LogLevel,
+}
+
+/// Validates the CPU profiler's timer parameters for both HTTP frontends.
+/// Captures default to 10 seconds and may last up to five minutes.
+pub fn parse_cpu_profile_query(query: &str) -> Result<(Instant, i32), String> {
+    let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let seconds = params
+        .get("seconds")
+        .map_or(Ok(10), |v| v.parse::<u64>())
+        .map_err(|e| e.to_string())?;
+    if seconds > MAX_CPU_PROFILE_SECONDS {
+        return Err("seconds is too large".to_owned());
+    }
+    // Use 99 Hz by default to avoid synchronizing with periodic work.
+    let frequency = params
+        .get("frequency")
+        .map_or(Ok(99), |v| v.parse::<i32>())
+        .map_err(|e| e.to_string())?;
+    // pprof divides by the frequency when setting up the sampling timer.
+    if !(1..=1000).contains(&frequency) {
+        return Err("frequency must be between 1 and 1000 Hz".to_owned());
+    }
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(seconds))
+        .ok_or_else(|| "seconds is too large".to_owned())?;
+    Ok((deadline, frequency))
 }
 
 pub struct StatusServer<E, R> {
@@ -35,31 +65,16 @@ where
     R: 'static + Send,
 {
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-        let seconds: u64 = match query_pairs.get("seconds") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 10,
-        };
-
-        let frequency: i32 = match query_pairs.get("frequency") {
-            Some(val) => match val.parse() {
-                Ok(val) => val,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            },
-            None => 99, /* Default frequency of sampling. 99Hz to avoid coincide with special
-                         * periods */
+        let (deadline, frequency) = match parse_cpu_profile_query(req.uri().query().unwrap_or("")) {
+            Ok(params) => params,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
         };
 
         let prototype_content_type: hyper::http::HeaderValue =
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        let timer = GLOBAL_TIMER_HANDLE.delay(Instant::now() + Duration::from_secs(seconds));
+        let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
                 .await

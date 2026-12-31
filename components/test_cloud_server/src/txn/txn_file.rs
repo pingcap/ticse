@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{error::Error, fmt, mem, sync::Arc};
+use std::{error::Error, fmt, mem, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -40,6 +40,10 @@ pub struct TxnFileHelper {
 }
 
 impl TxnFileHelper {
+    pub(crate) fn set_retry_timeout(&mut self, retry_timeout: Duration) {
+        self.cli.set_timeout(Duration::from_secs(3), retry_timeout);
+    }
+
     pub fn new(
         max_chunk_size: usize,
         tikv_worker_endpoints: Vec<String>,

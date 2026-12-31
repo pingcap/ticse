@@ -1,11 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-        mpsc::Sender,
-    },
+    sync::{Arc, OnceLock, mpsc::Sender},
     time::{Duration, Instant},
 };
 
@@ -13,16 +9,13 @@ use tikv::read_pool::{TaskDispatchProfile, TaskPollProfile, YatpPollEventTracker
 
 use crate::metrics::{SlowPollReport, SlowTaskReport, TaskPollMetrics};
 
-const TASK_RESULT_UNKNOWN: u8 = 0;
-const TASK_RESULT_CANCELLED: u8 = 1;
-const TASK_RESULT_COMPLETED: u8 = 2;
-
 /// Completion delivered to the workload controller after the task's final poll
 /// has been observed.
 #[derive(Debug)]
 pub struct TaskCompletion {
     pub runtime_id: usize,
     pub completed: bool,
+    pub error: Option<String>,
     pub latency: Duration,
     pub slow_task: Option<SlowTaskReport>,
 }
@@ -31,17 +24,16 @@ pub struct TaskCompletion {
 /// completed or was cancelled.
 #[derive(Clone, Debug)]
 pub struct TaskResultHandle {
-    result: Arc<AtomicU8>,
+    result: Arc<OnceLock<Result<bool, String>>>,
 }
 
 impl TaskResultHandle {
     pub fn record(&self, completed: bool) {
-        let result = if completed {
-            TASK_RESULT_COMPLETED
-        } else {
-            TASK_RESULT_CANCELLED
-        };
-        self.result.store(result, Ordering::Release);
+        let _ = self.result.set(Ok(completed));
+    }
+
+    pub fn fail(&self, error: anyhow::Error) {
+        let _ = self.result.set(Err(format!("{error:#}")));
     }
 }
 
@@ -63,7 +55,7 @@ impl TaskObservers {
         completion_tx: Sender<TaskCompletion>,
         task_poll_metrics: TaskPollMetrics,
     ) -> Self {
-        let task_result = Arc::new(AtomicU8::new(TASK_RESULT_UNKNOWN));
+        let task_result = Arc::new(OnceLock::new());
         let poll_tracker = Box::new(TaskPollObserver {
             task_id,
             runtime_id,
@@ -123,7 +115,7 @@ pub struct TaskPollObserver {
     submitted_at: Instant,
     slow_threshold: Duration,
     completion_tx: Option<Sender<TaskCompletion>>,
-    task_result: Arc<AtomicU8>,
+    task_result: Arc<OnceLock<Result<bool, String>>>,
     task_poll_metrics: TaskPollMetrics,
     pending_poll: Option<PendingPoll>,
     last_poll_end: Option<Instant>,
@@ -241,7 +233,11 @@ impl TaskPollObserver {
         let Some(completion_tx) = self.completion_tx.take() else {
             return;
         };
-        let completed = self.task_result.load(Ordering::Acquire) == TASK_RESULT_COMPLETED;
+        let (completed, error) = match self.task_result.get() {
+            Some(Ok(completed)) => (*completed, None),
+            Some(Err(error)) => (false, Some(error.clone())),
+            None => (false, None),
+        };
         let latency = observed_at.saturating_duration_since(self.submitted_at);
         let slow_task = (completed
             && self.slow_threshold > Duration::ZERO
@@ -263,6 +259,7 @@ impl TaskPollObserver {
         let _ = completion_tx.send(TaskCompletion {
             runtime_id: self.runtime_id,
             completed,
+            error,
             latency,
             slow_task,
         });

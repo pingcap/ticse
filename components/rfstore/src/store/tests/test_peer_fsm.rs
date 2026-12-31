@@ -108,10 +108,15 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         nop_after_index: exported_index,
         ..Default::default()
     };
-    state.set_initial_snapshot(exporting::new_initial_snapshot(
-        &region,
-        fsm.peer.get_store().shard_meta.as_ref().unwrap(),
-    ));
+    let snapshot = state.mut_initial_snapshot();
+    snapshot.index = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .data_sequence;
+    snapshot.segment_meta_id = exported_index;
     fsm.peer
         .mut_store()
         .shard_meta
@@ -3448,6 +3453,14 @@ fn test_maintenance_tick_active_resolve_skips_without_eligible_work() {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
 
+    fsm.peer.raft_group.raft.state = Leader;
+    raft_ctx.cfg.txn_file_lock_active_resolve.threshold = ReadableDuration::millis(1);
+    tick_peer(&mut fsm, &mut raft_ctx);
+    resolve_receiver
+        .recv_timeout(TASK_RECV_TIMEOUT)
+        .unwrap()
+        .unwrap();
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -4518,7 +4531,7 @@ fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
         };
         let snapshot = state.mut_initial_snapshot();
         snapshot.index = snapshot_index;
-        snapshot.mut_in_segment().segment_meta_id = covered;
+        snapshot.segment_meta_id = covered;
         state
     };
     let apply = |fsm: &mut PeerFsm, previous_revision, next, index| {

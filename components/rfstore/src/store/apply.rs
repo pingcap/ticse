@@ -3799,14 +3799,12 @@ struct CollectPessimisticLockChecker {
     locks: Vec<Vec<u8>>,
 }
 
-#[maybe_async::async_trait]
 impl EntryChecker for CollectPessimisticLockChecker {
     fn should_check(&self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
         Ok(entry.pessimistic_action()? == PessimisticAction::DoCheck)
     }
 
-    #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+    fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
         self.locks.push(entry.key().to_vec());
         Ok(true)
     }

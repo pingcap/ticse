@@ -78,6 +78,7 @@ fn legacy_tokenizer_name_to_analyzer_type(tokenizer_name: &str) -> Result<FullTe
         "EXACT_VALUE_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerExactValueV1),
         "STANDARD_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerStandardV1),
         "MULTILINGUAL_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerMultilingualV1),
+        "JAPANESE_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerJapaneseV1),
         "NGRAM_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerNgramV1),
         "PATH_HIERARCHY_V1" => Ok(FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1),
         _ => bail!("unsupported tokenizer {}", tokenizer_name),
@@ -96,6 +97,7 @@ pub(crate) fn text_tokenizer_name(
         FullTextAnalyzerType::FtsAnalyzerExactValueV1 => Ok("EXACT_VALUE_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerStandardV1 => Ok("STANDARD_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerMultilingualV1 => Ok("MULTILINGUAL_V1".to_string()),
+        FullTextAnalyzerType::FtsAnalyzerJapaneseV1 => Ok("JAPANESE_V1".to_string()),
         FullTextAnalyzerType::FtsAnalyzerNgramV1 => Ok(format!("NGRAM_V1_FIELD_{field_idx}")),
         // The tokenizer name is persisted in the Tantivy schema. A field-
         // local name lets one index register different delimiters without

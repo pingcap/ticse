@@ -483,7 +483,9 @@ impl ReadPoolSubmission {
         let memory_quota_guard = Arc::clone(&self.memory_quota_guard);
         // Send outside the tag: the send can poll the waiting future on this
         // thread, and that future can attach its own tag.
-        let future = future
+        // Recover inside the read-pool task so both unary and Analyze batch
+        // requests still deliver their error and release the memory charge.
+        let future = CatchCopPanic(future)
             .in_resource_metering_tag(self.resource_tag)
             .map(move |result| {
                 sync_read_pool_metrics_to_current_tracker(true);
