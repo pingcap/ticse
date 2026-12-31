@@ -321,6 +321,11 @@ based on size or policy.
 11. Response is serialized and returned in bounded chunks. The final chunk is
     copied so a small transport-held tail cannot retain the complete allocation.
 
+The early TopN decoder and query execution each have a panic guard.
+A recovered panic counts as one `process_error`. The protobuf response carries
+a fixed `other_error` so TiKV does not retry it as a transport failure.
+The hook samples diagnostics. Each recovery increments the critical error counter.
+
 ### Why this design
 
 - The request carries snapshot deltas from TiKV to avoid

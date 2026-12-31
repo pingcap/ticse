@@ -12,6 +12,12 @@
 #[cfg(test)]
 extern crate test;
 
+// A restart releases shared state, including open handles to unlinked SSTs.
+// Only enter the fatal scope on failure, never on the read fast path.
+macro_rules! storage_panic {
+    ($($arg:tt)*) => { tikv_util::with_fatal_panic(|| panic!($($arg)*)) };
+}
+
 pub mod apply;
 pub mod codecutil;
 pub mod compaction;

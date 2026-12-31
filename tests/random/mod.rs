@@ -791,6 +791,15 @@ where
 }
 
 pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, timeout: Duration) {
+    // A successful retry can hide a recovered coprocessor panic.
+    assert_eq!(
+        tikv_util::metrics::CRITICAL_ERROR
+            .with_label_values(&["coprocessor_panic"])
+            .get(),
+        0,
+        "unexpected coprocessor panic"
+    );
+
     let mut success_shards = HashSet::new();
     try_wait_result(
         || {
