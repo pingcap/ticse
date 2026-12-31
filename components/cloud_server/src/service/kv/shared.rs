@@ -68,7 +68,7 @@ use tikv_util::{
     future::poll_future_notify,
     poll_watch::{Work, watch, watch_timers},
     sys::thread::StdThreadBuildWrapper,
-    task_timer::{set_thread_timers, timeout},
+    task_timer::{set_thread_timers, sleep_until, timeout},
     thread_group::{self, GroupProperties},
     time::Instant,
 };
@@ -129,6 +129,11 @@ lazy_static::lazy_static! {
         "tikv_shared_worker_closed_connections_total",
         "Clients' connections that the shared workers closed because of what the client did",
         &["reason"]
+    )
+    .unwrap();
+    static ref UNWATCHED_PARKS: prometheus::IntGauge = prometheus::register_int_gauge!(
+        "tikv_shared_worker_unwatched_parks",
+        "How often the last shared worker went to sleep and nothing watched the open sockets"
     )
     .unwrap();
 }
@@ -643,17 +648,6 @@ impl Worker {
         self.start(false, self.connection(work, task));
     }
 
-    /// The same for a client's connection. Its requests start beside it.
-    fn start_client(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let task = self.connection(Work::Network, task);
-        if goroutine::wanted() {
-            count_one("goroutine", "connection");
-            goroutine::start_connection(on_worker(self.store.clone(), task));
-            return;
-        }
-        self.start(false, task);
-    }
-
     fn connection(
         &self,
         work: Work,
@@ -689,10 +683,22 @@ fn on_worker(
     })
 }
 
-/// Runs a read of a client's batch: beside its connection if that is a
-/// goroutine, and else at once.
+/// How often [`watch_parks`] reports.
+const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Reports what must stay zero: a request then waits up to 10 ms until the
+/// scheduler's monitor sees it.
+async fn watch_parks() {
+    loop {
+        sleep_until(std::time::Instant::now() + REPORT_INTERVAL).await;
+        UNWATCHED_PARKS.set(proc::unwatched_parks() as i64);
+    }
+}
+
+/// Runs a read of a client's batch: on a goroutine if requests have their own,
+/// and else at once.
 pub(crate) fn start_read(read: impl Future<Output = ()> + Send + 'static) {
-    if goroutine::is_current() {
+    if goroutine::wanted() {
         count_one("goroutine", "batched_read");
         let read = watch(Work::Network, tikv_util::init_task_local(read));
         goroutine::start_request(on_worker(thread_group::current_properties(), read));
@@ -844,7 +850,7 @@ fn listen<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
             forwarder: listener.forwarder.clone(),
             refused: None,
         };
-        listener.worker.start_client(async move {
+        listener.worker.start_connection(Work::Network, async move {
             match proc::TcpStream::from_std(socket) {
                 Ok(socket) => admit(socket, tls, reads).await,
                 Err(err) => warn!("can't use a client's socket"; "peer" => %peer, "err" => %err),
@@ -1031,6 +1037,14 @@ impl SharedWorkers {
                     return;
                 }
                 thread_group::set_properties(store.clone());
+                // One selector for all workers: whichever is idle sees that a
+                // socket is ready, and no socket waits for a worker that the
+                // system took off its CPU. It fails if another store of this
+                // process did it before.
+                let _ = proc::configure_workers(proc::WorkerConfig {
+                    shared_selector: true,
+                    ..Default::default()
+                });
                 proc::set_gomaxprocs(workers);
                 let (cancel, shutdown) = watch::channel(false);
                 let worker = Worker {
@@ -1050,6 +1064,7 @@ impl SharedWorkers {
                 info!("shared workers started"; "count" => workers);
                 if parts.iter().any(|(_, moves)| *moves) {
                     worker.start_connection(Work::Network, watch_timers());
+                    worker.start_connection(Work::Network, watch_parks());
                 }
                 for (part, moves) in parts {
                     if moves {
@@ -1097,7 +1112,7 @@ impl Drop for SharedWorkers {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use tikv_util::{poll_watch::in_request_task, task_timer::sleep_until};
+    use tikv_util::poll_watch::in_request_task;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -1139,7 +1154,7 @@ mod tests {
             client.set_read_timeout(Some(LIMIT)).unwrap();
             let (socket, _) = listener.accept().unwrap();
             let mut socket = proc::TcpStream::from_std(socket).unwrap();
-            worker.start_client(async move {
+            worker.start_connection(Work::Network, async move {
                 while let Ok(byte) = socket.read_u8().await {
                     socket.write_u8(byte).await.unwrap();
                     thread::sleep(hold);

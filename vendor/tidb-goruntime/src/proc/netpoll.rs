@@ -20,6 +20,11 @@
 //! thread wakes for every socket event where Go has one (its polling M runs
 //! the goroutine itself). A selector whose worker is held by a goroutine is
 //! polled by sysmon, as Go's sysmon polls the network after 10 ms.
+//!
+//! A program can ask for one selector after all
+//! ([`super::WorkerConfig::shared_selector`]). One idle worker waits in it,
+//! the others park, and a transport task runs on the worker that saw its
+//! edge, so there is no owner to wake.
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -54,6 +59,10 @@ struct Driver {
 
 pub(super) struct Netpoll {
     driver: Mutex<Driver>,
+    /// It serves every worker, not one.
+    shared: bool,
+    /// A worker waits in it, with the driver.
+    occupied: AtomicBool,
     registry: Registry,
     interrupt: mio::Waker,
     entries: Mutex<HashMap<Token, Arc<Entry>>>,
@@ -96,7 +105,7 @@ fn registering_worker() -> usize {
 }
 
 impl Netpoll {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(super) fn new(shared: bool) -> io::Result<Self> {
         let poll = mio::Poll::new()?;
         let registry = poll.registry().try_clone()?;
         let interrupt = mio::Waker::new(&registry, BREAK)?;
@@ -115,6 +124,8 @@ impl Netpoll {
             fd
         };
         Ok(Self {
+            shared,
+            occupied: AtomicBool::new(false),
             registry,
             interrupt,
             entries: Mutex::default(),
@@ -160,14 +171,44 @@ impl Netpoll {
         }
     }
 
-    /// The owning worker's poll. Publish the wait and recheck pending work
-    /// *after* acquiring the driver so a wake cannot go to the wrong
-    /// parking primitive. A busy worker only ever takes a zero-time turn.
-    /// (The lock is contended only by sysmon's zero-time poll.)
+    /// When another worker or sysmon last polled a shared selector; 0 for a
+    /// worker's own.
+    pub(super) fn polled_by_any(&self) -> u64 {
+        if self.shared { self.polled_at.load(Ordering::Relaxed) } else { 0 }
+    }
+
+    /// The driver for a worker's poll; `None` if another worker has it and
+    /// this one need not poll. (The lock of a worker's own selector is
+    /// contended only by zero-time polls on its behalf.)
+    fn turn(&self, blocking: bool) -> Option<parking_lot::MutexGuard<'_, Driver>> {
+        if !self.shared {
+            return Some(self.driver.lock());
+        }
+        loop {
+            if let Some(driver) = self.driver.try_lock() {
+                return Some(driver);
+            }
+            if !blocking || self.occupied.load(Ordering::SeqCst) {
+                return None;
+            }
+            // A zero-time poll has it, perhaps sysmon's. It is over at once,
+            // and with every worker parked nobody would watch the sockets.
+            std::thread::yield_now();
+        }
+    }
+
+    /// A worker's poll: whether it had the selector. Publish the wait and
+    /// recheck pending work *after* acquiring the driver so a wake cannot go
+    /// to the wrong parking primitive. A busy worker only ever takes a
+    /// zero-time turn.
     pub(super) fn poll(&self, wait: Option<Duration>, parking: &super::Parking) -> bool {
-        let mut driver = self.driver.lock();
         let blocking = wait != Some(Duration::ZERO);
+        let Some(mut driver) = self.turn(blocking) else { return false };
+        if self.shared {
+            super::note_poller();
+        }
         if blocking {
+            self.occupied.store(true, Ordering::SeqCst);
             parking.state.store(super::POLLING, Ordering::SeqCst);
         }
         if !blocking || !parking.pending.load(Ordering::SeqCst) {
@@ -175,6 +216,7 @@ impl Netpoll {
         }
         if blocking {
             parking.state.store(super::RUNNING_WORKER, Ordering::SeqCst);
+            self.occupied.store(false, Ordering::SeqCst);
         }
         true
     }
@@ -301,9 +343,12 @@ impl Direction {
         // The owner enters its selector at its next idle turn. Armed from
         // another thread (a transport task an idle worker took, a dial from
         // outside the scheduler), it may be parked with no socket to wait
-        // for: wake it so that turn comes.
+        // for: wake it so that turn comes. Any worker's turn will do for a
+        // shared selector, so for one that arms it here nobody is woken.
         let owner = &super::workers().shared[self.owner];
-        if !super::WORKER.with(|worker| worker.get().is_some_and(|local| Arc::ptr_eq(&local.shared, owner))) {
+        let armed_by_its_poller = super::WORKER
+            .with(|worker| worker.get().is_some_and(|local| owner.net.shared || Arc::ptr_eq(&local.shared, owner)));
+        if !armed_by_its_poller {
             owner.wake_worker();
         }
     }
@@ -681,6 +726,33 @@ mod tests {
         .unwrap();
         assert_eq!(owner, worker);
         drop(late.join().unwrap());
+    }
+
+    /// An idle worker leaves a shared selector to the worker that waits in
+    /// it, but not to a zero-time poll, after which nobody might look.
+    #[test]
+    fn an_idle_worker_takes_the_shared_selector_after_a_short_poll() {
+        let net = Arc::new(Netpoll::new(true).unwrap());
+        let hold = |occupied: bool| {
+            let (held, holds) = mpsc::channel();
+            let net = Arc::clone(&net);
+            let holder = std::thread::spawn(move || {
+                let _driver = net.driver.lock();
+                net.occupied.store(occupied, Ordering::SeqCst);
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                net.occupied.store(false, Ordering::SeqCst);
+            });
+            holds.recv().unwrap();
+            holder
+        };
+        let holder = hold(false);
+        assert!(net.turn(false).is_none(), "a busy worker does not wait for it");
+        assert!(net.turn(true).is_some());
+        holder.join().unwrap();
+        let holder = hold(true);
+        assert!(net.turn(true).is_none());
+        holder.join().unwrap();
     }
 
     #[test]

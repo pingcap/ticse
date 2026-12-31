@@ -1098,6 +1098,7 @@ mod config;
 mod netpoll;
 mod timer_heap;
 
+pub use config::{configure_workers, AlreadyConfigured, WorkerConfig};
 pub use netpoll::{Fd, TcpStream};
 
 /// One caller's wait for a name's addresses.
@@ -1385,8 +1386,9 @@ struct Shared {
     /// The worker's position among [`Workers::shared`].
     index: usize,
     /// The worker's socket selector: it blocks here while idle with a
-    /// socket to wait for (see [`netpoll`]).
-    net: netpoll::Netpoll,
+    /// socket to wait for (see [`netpoll`]). All workers have the same one if
+    /// the program asked for that ([`WorkerConfig::shared_selector`]).
+    net: Arc<netpoll::Netpoll>,
     /// Send futures prefer this worker, even when woken by another poller.
     io: IoQueue,
     timers: Arc<Timers>,
@@ -1463,15 +1465,19 @@ struct Unstarted {
 /// `runnext` for ~3 us; a goroutine here cannot move once it runs, so the
 /// window is longer: a short statement's helpers start on its worker within
 /// it, and only work that queues behind a busy worker moves.
+/// [`WorkerConfig::steal_after`] and `TIDB_GOROUTINE_STEAL_US` set another.
 const STEAL_AFTER_NS: u64 = 100_000;
 
-/// [`STEAL_AFTER_NS`], raised by tests that check where a helper runs (an
-/// OS scheduling delay of the caller's thread would otherwise let an idle
-/// worker take it, as designed).
-static STEAL_AFTER: AtomicU64 = AtomicU64::new(STEAL_AFTER_NS);
+/// [`steal_after_ns`] for tests that check where a helper runs (an OS
+/// scheduling delay of the caller's thread would otherwise let an idle
+/// worker take it, as designed); zero leaves the configured time.
+static STEAL_AFTER: AtomicU64 = AtomicU64::new(0);
 
 fn steal_after_ns() -> u64 {
-    STEAL_AFTER.load(Ordering::Relaxed)
+    match STEAL_AFTER.load(Ordering::Relaxed) {
+        0 => config::tunables().steal_after_ns,
+        pinned => pinned,
+    }
 }
 
 /// What sysmon reads of a worker thread.
@@ -2007,11 +2013,14 @@ impl Shared {
                 .is_some_and(|front| now.saturating_sub(front.queued_at) >= wait_ns)
     }
 
-    /// Go `wakep`: an unstarted goroutine or I/O task waited [`STEAL_AFTER_NS`], so
-    /// one idle worker is woken to take it (at most once per window).
+    /// Go `wakep`: an unstarted goroutine waited [`steal_after_ns`], or an I/O
+    /// task [`STEAL_AFTER_NS`], so one idle worker is woken to take it (at most
+    /// once per window, the shorter of the two).
     fn wake_thief(&self, now: u64) {
-        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
-            || !self.starving(now, steal_after_ns())
+        let steal_after = steal_after_ns();
+        let window = steal_after.min(STEAL_AFTER_NS);
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < window
+            || !self.starving(now, steal_after)
         {
             return;
         }
@@ -2486,7 +2495,12 @@ fn spawn_transport(
 /// Prefer the creating worker on every wake so related transport tasks
 /// run beside their caller. Unlike a goroutine, a Send future can still
 /// move when its worker is busy, including after its first poll.
+/// With a shared selector no worker is a task's own: it is
+/// [`spawn_io_shared`].
 pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
+    if config::tunables().shared_selector {
+        return spawn_io_shared(future);
+    }
     let home = home_worker();
     spawn_transport(future, move |runnable| {
             home.io.push(runnable);
@@ -2504,7 +2518,9 @@ pub fn spawn_io(future: impl Future<Output = ()> + Send + 'static) {
 /// it with no hand-off to another thread and a reply is handled where the
 /// socket was polled. [`spawn_io`] instead keeps a task beside the worker
 /// that created it, which suits a connection made for that worker alone.
-/// A wake from a thread that is no worker goes to the creating worker.
+/// A wake from a thread that is no worker goes to the creating worker, or
+/// with a shared selector to the worker that polled it last, which is the
+/// most likely to be awake or in the selector.
 pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
     let home = home_worker();
     spawn_transport(future, move |runnable| {
@@ -2515,14 +2531,36 @@ pub fn spawn_io_shared(future: impl Future<Output = ()> + Send + 'static) {
                     sched.transport_readied();
                 }
                 None => {
-                    home.io.push(runnable);
-                    home.wake_worker();
+                    let to = if config::tunables().shared_selector { workers().last_poller() } else { &home };
+                    to.io.push(runnable);
+                    to.wake_worker();
                 }
             }
     });
 }
 
+/// How often the last worker parked with a socket to wait for in a shared
+/// selector ([`WorkerConfig::shared_selector`]) and nobody in it, so that only
+/// sysmon would see its edge. The scheduler never does that on its own; a
+/// program can check it. A socket that a thread outside the scheduler waits
+/// for may count although it wakes a worker.
+pub fn unwatched_parks() -> u64 {
+    if WORKERS_CREATED.load(Ordering::Acquire) { workers().unwatched.load(Ordering::Relaxed) } else { 0 }
+}
+
+/// The calling worker polls the shared selector.
+fn note_poller() {
+    if let Some(index) = WORKER.with(|worker| worker.get().map(|local| local.shared.index)) {
+        workers().poller.store(index, Ordering::Relaxed);
+    }
+}
+
 impl Workers {
+    /// The worker that last polled a shared selector.
+    fn last_poller(&self) -> &Arc<Shared> {
+        &self.shared[self.poller.load(Ordering::Relaxed)]
+    }
+
     /// Go `findRunnable`'s network poll by an idle P, for the workers that
     /// cannot poll now: each one that is running a goroutine, has a socket
     /// waiting and has not polled for [`thief_poll_after_ns`] gets a
@@ -2574,7 +2612,7 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
         shared.timers.fire(recent);
         if shared.net.waiting() {
             let now = if recent != 0 { recent } else { nanotime() };
-            if now.saturating_sub(last_poll) >= net_slice_ns() {
+            if now.saturating_sub(last_poll.max(shared.net.polled_by_any())) >= net_slice_ns() {
                 shared.net.poll(Some(std::time::Duration::ZERO), parking);
                 last_poll = now;
             }
@@ -2647,10 +2685,15 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             // wakes this thread for its own sockets. Without one, park.
             let polled = shared.net.waiting() && shared.net.poll(wait, parking);
             if !polled && !parking.pending.load(Ordering::SeqCst) {
+                let last = workers.watching.fetch_sub(1, Ordering::SeqCst) == 1;
+                if last && shared.net.waiting() {
+                    workers.unwatched.fetch_add(1, Ordering::Relaxed);
+                }
                 match wait {
                     Some(wait) => std::thread::park_timeout(wait),
                     None => std::thread::park(),
                 }
+                workers.watching.fetch_add(1, Ordering::SeqCst);
             }
             last_poll = nanotime();
         }
@@ -2913,6 +2956,13 @@ impl Dedicated {
 /// The workers (Go's Ps), started on first use.
 struct Workers {
     next_io: AtomicUsize,
+    /// The worker that last polled a shared selector.
+    poller: AtomicUsize,
+    /// Workers that run or wait in a selector, and so not those parked on
+    /// their thread's permit.
+    watching: AtomicUsize,
+    /// [`unwatched_parks`].
+    unwatched: AtomicU64,
     shared: Vec<Arc<Shared>>,
     /// Workers spinning for work now (Go `sched.nmspinning`).
     spinning: AtomicUsize,
@@ -2996,11 +3046,17 @@ fn workers() -> &'static Workers {
     static WORKERS: OnceLock<Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
         WORKERS_CREATED.store(true, Ordering::Release);
-        let shared = (0..gomaxprocs())
+        let config = config::worker_config();
+        let shared_net = config::tunables()
+            .shared_selector
+            .then(|| Arc::new(netpoll::Netpoll::new(true).expect("the workers' socket selector")));
+        let shared: Vec<_> = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
                     index,
-                    net: netpoll::Netpoll::new().expect("a worker's socket selector"),
+                    net: shared_net.clone().unwrap_or_else(|| {
+                        Arc::new(netpoll::Netpoll::new(false).expect("a worker's socket selector"))
+                    }),
                     io: IoQueue::default(),
                     timers: Arc::default(),
                     inject: Mutex::new(VecDeque::new()),
@@ -3024,9 +3080,18 @@ fn workers() -> &'static Workers {
                     netpoll: AtomicBool::new(false),
                 });
                 let worker = Arc::clone(&shared);
-                std::thread::Builder::new()
-                    .name(format!("goroutine-worker-{index}"))
-                    .spawn(move || run_worker(worker))
+                let name = config.thread_name.as_deref().unwrap_or("goroutine-worker");
+                let mut thread = std::thread::Builder::new().name(format!("{name}-{index}"));
+                if let Some(size) = config.stack_size {
+                    thread = thread.stack_size(size);
+                }
+                thread
+                    .spawn(move || {
+                        if let Some(start) = &config.on_thread_start {
+                            start();
+                        }
+                        run_worker(worker);
+                    })
                     .expect("goroutine worker thread");
                 shared
             })
@@ -3036,7 +3101,14 @@ fn workers() -> &'static Workers {
             .name("goroutine-sysmon".to_owned())
             .spawn(move || sysmon(&watched))
             .expect("goroutine sysmon thread");
-        Workers { shared, next_io: AtomicUsize::new(0), spinning: AtomicUsize::new(0) }
+        Workers {
+            next_io: AtomicUsize::new(0),
+            poller: AtomicUsize::new(0),
+            watching: AtomicUsize::new(shared.len()),
+            unwatched: AtomicU64::new(0),
+            shared,
+            spinning: AtomicUsize::new(0),
+        }
     })
 }
 
@@ -3450,25 +3522,25 @@ where
 /// waiting on it): no result slot is built and handed back. A panic ends
 /// the goroutine, after the panic hook reported it, as it does for a
 /// [`JoinHandle`] that was dropped.
+///
+/// A task that a worker polls ([`spawn_io`]) starts it on that worker too: a
+/// connection's task has just read the request that the goroutine serves. Any
+/// other thread has no worker, and [`spawn`] chooses one.
 #[track_caller]
 pub fn go_detached<F>(stack_bytes: usize, f: F) -> std::io::Result<()>
 where
     F: FnOnce() + Send + 'static,
 {
-    if !is_goroutine() {
+    let Some(shared) = WORKER.with(|worker| worker.get().map(|local| Arc::clone(&local.shared))) else {
         return spawn(stack_bytes, f).map(drop);
-    }
+    };
     let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         let _ = catch_unwind(AssertUnwindSafe(f));
     });
-    let spawned_at = Location::caller();
-    let priority = priority() as u8;
-    WORKER.with(|worker| {
-        let shared = &worker.get().expect("a goroutine runs on a worker").shared;
-        let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
-        shared.runq_len.store(runq.len(), Ordering::Release);
-    });
+    let (spawned_at, priority) = (Location::caller(), priority() as u8);
+    let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    runq.push_back(Unstarted { job, stack_bytes, spawned_at, priority, queued_at: nanotime() });
+    shared.runq_len.store(runq.len(), Ordering::Release);
     Ok(())
 }
 
@@ -3932,6 +4004,25 @@ mod tests {
         .join()
         .unwrap();
         assert!(threads.len() > 1, "four 30 ms helpers ran on one worker");
+    }
+
+    /// A goroutine that a transport task starts runs on the worker that polls
+    /// the task, which is not always the one with the fewest goroutines.
+    #[test]
+    fn a_task_starts_a_detached_goroutine_on_its_own_worker() {
+        let index = || WORKER.with(|worker| worker.get().map(|local| local.shared.index)).unwrap();
+        let mut here = 0;
+        for _ in 0..200 {
+            let (sent, received) = std::sync::mpsc::channel();
+            spawn_io(async move {
+                let task = index();
+                go_detached(STACK, move || sent.send((task, index())).unwrap()).unwrap();
+            });
+            let (task, goroutine) = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            here += usize::from(task == goroutine);
+        }
+        // An idle worker may take one that waited.
+        assert!(here >= 180, "{here} of 200 goroutines ran on the worker of their task");
     }
 
     /// Go `go f()` with nothing joining it: a detached goroutine (from
@@ -5058,7 +5149,7 @@ mod tests {
             pending: AtomicBool::new(false),
             thread: std::thread::current(),
         };
-        let net = netpoll::Netpoll::new().unwrap();
+        let net = netpoll::Netpoll::new(false).unwrap();
         parking.wake(&net);
         parking.wake(&net);
         parking.state.store(PARKED, Ordering::SeqCst);
