@@ -233,7 +233,7 @@ sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 
 # Pin the test merge of pingcap/tantivy#14 on top of the fuzzy prefix fix (#15).
 # Return to cse-0.22.1 once it includes both fixes.
-tantivy = { git = "https://github.com/pingcap/tantivy.git", rev = "085639c059f26183e72729e69916941588f0b89f" }
+tantivy = { git = "https://github.com/pingcap/tantivy.git", rev = "3edb37dbcc52bbea02e3e449873c4315a6762fdc" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }
