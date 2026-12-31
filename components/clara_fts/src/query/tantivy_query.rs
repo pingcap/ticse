@@ -20,6 +20,11 @@ use super::{
 };
 use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
 
+// Tantivy retains one DFA per fuzzy or prefix WORD term. At edit distance 2,
+// mixed-script samples with levenshtein_automata 0.2.1 needed about 14 MiB of
+// transition tables at 72 bytes and over 17 MiB at 80.
+const MAX_WORD_AUTOMATON_INPUT_BYTES: usize = 72;
+
 #[derive(Clone)]
 struct ResolvedMatchField {
     field_layout: crate::SingleFieldLayout,
@@ -132,6 +137,8 @@ struct LoweringMetadata {
     document_fields: HashMap<Field, QueryDocumentField>,
     /// Terms whose document frequencies may be requested by BM25 scorers.
     bm25_terms: HashSet<Term>,
+    /// Total across all WORD leaves and resolved fields, including filters.
+    word_automaton_input_bytes: usize,
 }
 
 impl LoweringMetadata {
@@ -382,23 +389,26 @@ fn lower_word_term(
     record_option: IndexRecordOption,
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
-) -> LoweredQuery {
-    // Automaton queries have constant scores and never request BM25 statistics.
-    if is_last && options.last_as_prefix {
-        LoweredQuery::Query(Box::new(FuzzyTermQuery::new_prefix(
-            term,
-            options.distance,
-            options.transpositions,
-        )))
-    } else if options.distance > 0 {
-        LoweredQuery::Query(Box::new(FuzzyTermQuery::new(
-            term,
-            options.distance,
-            options.transpositions,
-        )))
-    } else {
-        lower_term(term, record_option, score_contributes, metadata)
+) -> Result<LoweredQuery> {
+    let prefix = is_last && options.last_as_prefix;
+    if options.distance == 0 && !prefix {
+        return Ok(lower_term(term, record_option, score_contributes, metadata));
     }
+
+    // Charge the analyzed UTF-8 bytes plus one per DFA, even for empty EXACT text.
+    super::expr::charge_budget(
+        &mut metadata.word_automaton_input_bytes,
+        term.serialized_value_bytes().len() + 1,
+        MAX_WORD_AUTOMATON_INPUT_BYTES,
+        "fuzzy/prefix WORD input size (UTF-8 bytes + 1 per term per field)",
+    )?;
+    // Automaton queries have constant scores and never request BM25 statistics.
+    let query = if prefix {
+        FuzzyTermQuery::new_prefix(term, options.distance, options.transpositions)
+    } else {
+        FuzzyTermQuery::new(term, options.distance, options.transpositions)
+    };
+    Ok(LoweredQuery::Query(Box::new(query)))
 }
 
 fn lower_exact_field_match(
@@ -420,14 +430,14 @@ fn lower_exact_field_match(
             )
         })?;
         let term = Term::from_field_text(field, text);
-        return Ok(lower_word_term(
+        return lower_word_term(
             term,
             predicate.word_options,
             true,
             IndexRecordOption::Basic,
             score_contributes,
             metadata,
-        ));
+        );
     }
 
     // TiDB pushes down each non-text EXACT equality as a single-field leaf.
@@ -568,7 +578,7 @@ fn lower_non_path_field_match(
                         metadata,
                     )
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             let require_all = match options.operator {
                 Some(FtsWordOperator::And) => true,
                 Some(FtsWordOperator::Or) => false,

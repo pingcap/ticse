@@ -231,7 +231,13 @@ impl ParseBudget {
     }
 }
 
-fn charge_budget(total: &mut usize, amount: usize, limit: usize, name: &str) -> Result<()> {
+/// Enforces a cumulative limit while parsing or lowering a match expression.
+pub(super) fn charge_budget(
+    total: &mut usize,
+    amount: usize,
+    limit: usize,
+    name: &str,
+) -> Result<()> {
     let next = total
         .checked_add(amount)
         .ok_or_else(|| anyhow!("FTS match_expr {} overflow", name))?;

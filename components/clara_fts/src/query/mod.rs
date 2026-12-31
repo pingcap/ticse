@@ -1200,6 +1200,34 @@ mod tests {
     }
 
     #[test]
+    fn test_word_automaton_budget_counts_analyzed_terms_per_field() -> Result<()> {
+        use serde_json::json;
+
+        let layout = crate::IndexLayout::from_field_names(["0", "1", "2"]);
+        let fields = [101, 202, 303].map(|id| standard_index_field(id, true));
+        let build = |text: &str, options| {
+            let refs = fields
+                .iter()
+                .map(|field| field_ref(field.get_col_id(), "STANDARD_V1"))
+                .collect();
+            let mut info = word_info(text, refs, options);
+            info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+            Query::new_with_index_layout(info, &fields, &layout)
+        };
+
+        // Three distinct fuzzy terms cost 6 + 9 + 9 bytes in each of three fields.
+        let text = "cloud database recovery RECOVERY";
+        build(text, json!({"distance":1}))?;
+        // A repeated final prefix is distinct. With distance zero only it is charged.
+        build(text, json!({"last_as_prefix":true}))?;
+        let err = build(text, json!({"distance":1,"last_as_prefix":true}))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("exceeds limit 72"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn test_word_options_validate_metadata_and_every_field() {
         use serde_json::json;
 

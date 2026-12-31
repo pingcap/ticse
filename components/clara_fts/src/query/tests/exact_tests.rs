@@ -57,6 +57,39 @@ fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
 }
 
 #[test]
+fn test_word_automaton_budget_counts_exact_utf8_bytes_across_roots() -> Result<()> {
+    use serde_json::json;
+
+    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let fields = [exact_index_field(101, true)];
+    let word =
+        |text: &str, options| word_info(text, vec![field_ref(101, "EXACT_VALUE_V1")], options);
+    let build = |info| Query::new_with_index_layout(info, &fields, &layout);
+
+    // 71 UTF-8 bytes plus one per automaton exactly fills the budget.
+    let text = format!("{}ab", "界".repeat(23));
+    let mut info = word(&text, json!({"distance":2,"last_as_prefix":true}));
+    build(info.clone())?;
+
+    // Even an empty prefix in a separate filter subtree needs its own DFA.
+    let empty = word("", json!({"last_as_prefix":true}));
+    let mut filter = logical_or(
+        empty.get_match_expr()[0].clone(),
+        exact_match_leaf("inherit", "abc", vec![field_ref(101, "EXACT_VALUE_V1")]),
+    );
+    filter.set_val(br#"{"version":1,"score_mode":"filter"}"#.to_vec());
+    info.mut_match_expr().push(filter);
+    let err = build(info).err().unwrap();
+    assert!(err.to_string().contains("73 exceeds limit 72"), "{err}");
+
+    let longer = format!("{text}c");
+    build(word(&longer, json!({})))?;
+    let err = build(word(&longer, json!({"distance":1}))).err().unwrap();
+    assert!(err.to_string().contains("73 exceeds limit 72"), "{err}");
+    Ok(())
+}
+
+#[test]
 fn test_word_options_treat_exact_text_as_one_literal_token() -> Result<()> {
     use serde_json::json;
     let layout = crate::IndexLayout::from_field_names(["0", "1"]);
