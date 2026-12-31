@@ -962,22 +962,24 @@ impl<E: Engine> Endpoint<E> {
         worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
-        dispatch_api_version!(
-            api_version,
-            {
-                self.parse_request_and_check_memory_locks_impl::<API>(
-                    req,
-                    peer,
-                    is_streaming,
-                    dag_paging,
-                    max_resp_size,
-                    worker_addr,
-                )
-            },
-            Err(box_err!(
-                "API V3 is not supported on the cloud-engine branch"
-            ))
-        )
+        catch_cop_panic(|| {
+            dispatch_api_version!(
+                api_version,
+                {
+                    self.parse_request_and_check_memory_locks_impl::<API>(
+                        req,
+                        peer,
+                        is_streaming,
+                        dag_paging,
+                        max_resp_size,
+                        worker_addr,
+                    )
+                },
+                Err(box_err!(
+                    "API V3 is not supported on the cloud-engine branch"
+                ))
+            )
+        })?
     }
 
     /// Parse the raw `Request` to create `RequestHandlerBuilder` and
@@ -1947,7 +1949,9 @@ impl<E: Engine> Endpoint<E> {
         });
         let fair_global_cpu_gate_active =
             self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
-        let future = Self::handle_unary_request_impl(
+        // Catch inside the read-pool task so it can still send the error
+        // and release its memory charge after discarding the handler.
+        let future = CatchCopPanic(Self::handle_unary_request_impl(
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -1962,7 +1966,7 @@ impl<E: Engine> Endpoint<E> {
             keyspace_read_limiter,
             resource_dry_run,
             resource_debug,
-        )
+        ))
         .in_resource_metering_tag(resource_tag)
         .map(|res| {
             sync_read_pool_metrics_to_current_tracker(true);
@@ -2641,23 +2645,26 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     snap: S,
 ) -> Result<RemoteCopResult> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
-    let api_version = req.get_context().get_api_version();
-    dispatch_api_version!(
-        api_version,
-        {
-            parse_request_and_handle_remote_cop_impl::<S, API>(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                snap,
-            )
-            .await
-        },
-        Err(box_err!(
-            "API V3 is not supported on the cloud-engine branch"
-        ))
-    )
+    CatchCopPanic(async move {
+        let api_version = req.get_context().get_api_version();
+        dispatch_api_version!(
+            api_version,
+            {
+                parse_request_and_handle_remote_cop_impl::<S, API>(
+                    req,
+                    peer,
+                    max_handle_duration,
+                    max_resp_size,
+                    snap,
+                )
+                .await
+            },
+            Err(box_err!(
+                "API V3 is not supported on the cloud-engine branch"
+            ))
+        )
+    })
+    .await
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
@@ -3192,6 +3199,10 @@ macro_rules! make_error_response_common {
                 ));
                 $resp.set_region_error(errorpb);
             }
+            Error::Panicked => {
+                $tag = "panic";
+                $resp.set_other_error($e.to_string());
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -3278,7 +3289,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             ));
             resp.set_region_error(errorpb);
         }
-        Error::Other(_) => {
+        Error::Panicked | Error::Other(_) => {
             tag = "other";
             resp.set_other_error(e.to_string());
         }
@@ -3624,6 +3635,156 @@ mod tests {
             Arc::new(SecurityManager::default()),
         );
         (endpoint, read_pool)
+    }
+
+    #[test]
+    fn test_analyze_parse_panic_returns_top_and_child_errors() {
+        let (endpoint, _pool) = build_endpoint_with_unified_yatp(false, 2);
+        let mut request = make_batch_dag_request(1, kvrpcpb::CommandPri::Normal, 0);
+        request.set_tp(REQ_TYPE_ANALYZE);
+        // The local parser currently panics for this unsupported Analyze type.
+        let mut analyze = AnalyzeReq::default();
+        analyze.set_tp(AnalyzeType::TypeSampleIndex);
+        request.set_data(analyze.write_to_bytes().unwrap());
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert_eq!(response.get_other_error(), "coprocessor request panicked");
+        let child = &response.get_batch_responses()[0];
+        assert_eq!(child.get_task_id(), 42);
+        assert_eq!(child.get_other_error(), response.get_other_error());
+    }
+
+    #[test]
+    fn test_cop_panic_discards_handler_and_releases_read_pool_quota() {
+        struct PanickingHandler(Arc<AtomicBool>);
+
+        #[async_trait]
+        impl RequestHandler for PanickingHandler {
+            async fn handle_request(&mut self) -> Result<HandlerOutput> {
+                yatp::task::future::reschedule().await;
+                panic!("private evaluation details");
+            }
+
+            fn collect_scan_statistics(&mut self, _: &mut Statistics) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (copr, _pool) = build_endpoint_with_unified_yatp(false, 2);
+        let token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::default()));
+        set_tls_tracker_token(token);
+        defer!({
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(token);
+        });
+        let collected = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&collected);
+        let mut build = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+            panic!("private builder details")
+        }));
+        build.req_tag = ReqTag::checksum_table;
+        let mut execute = ParseCopRequestResult::default_for_test(Box::new(move |_, _| {
+            Ok(PanickingHandler(flag).into_boxed())
+        }));
+        execute.req_tag = ReqTag::analyze_full_sampling;
+        for request in [build, execute] {
+            let result = block_on(copr.handle_unary_request(request));
+            let response = make_error_response(result.err().unwrap());
+            assert_eq!(response.get_other_error(), "coprocessor request panicked");
+            assert!(!response.has_region_error());
+            assert!(!response.get_can_be_cached());
+            assert!(response.get_data().is_empty());
+        }
+        assert!(!collected.load(Ordering::SeqCst));
+
+        // A subsequent task must succeed even after a panic on a later poll.
+        let mut next = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+            Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+        }));
+        next.req_tag = ReqTag::select;
+        block_on(copr.handle_unary_request(next)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while copr.memory_quota.in_use() != 0 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    #[test]
+    fn test_remote_cop_panic_during_storage_access_returns_request_error() {
+        use engine_traits::{CfName, IterOptions, ReadOptions};
+        use txn_types::Value;
+
+        #[derive(Clone)]
+        struct PanickingSnapshot(Arc<AtomicBool>);
+
+        impl Snapshot for PanickingSnapshot {
+            type Iter = tikv_kv::BTreeEngineIterator;
+            type Ext<'a> = tikv_kv::DummySnapshotExt;
+
+            fn get(&self, _: &Key) -> tikv_kv::Result<Option<Value>> {
+                unreachable!()
+            }
+
+            fn get_cf(&self, _: CfName, _: &Key) -> tikv_kv::Result<Option<Value>> {
+                unreachable!()
+            }
+
+            fn get_cf_opt(
+                &self,
+                _: ReadOptions,
+                _: CfName,
+                _: &Key,
+            ) -> tikv_kv::Result<Option<Value>> {
+                unreachable!()
+            }
+
+            fn iter(&self, _: CfName, _: IterOptions) -> tikv_kv::Result<Self::Iter> {
+                unreachable!()
+            }
+
+            fn ext(&self) -> Self::Ext<'_> {
+                tikv_kv::DummySnapshotExt
+            }
+
+            fn get_kvengine_snap(&self) -> Option<&SnapAccess> {
+                self.0.store(true, Ordering::SeqCst);
+                panic!("private storage details");
+            }
+        }
+
+        let mut request = make_batch_dag_request(1, kvrpcpb::CommandPri::Normal, 0);
+        request.clear_tasks();
+        let token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::default()));
+        set_tls_tracker_token(token);
+        defer!({
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(token);
+        });
+        let mut db9 = Db9DagRequest::default();
+        db9.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        let mut analyze = AnalyzeReq::default();
+        analyze.set_tp(AnalyzeType::TypeFullSampling);
+        let checksum = ChecksumRequest::default().write_to_bytes().unwrap();
+        for (tp, data) in [
+            (REQ_TYPE_DAG, request.take_data()),
+            (REQ_TYPE_DB9_DAG, db9.write_to_bytes().unwrap()),
+            (REQ_TYPE_CHECKSUM, checksum),
+            (REQ_TYPE_ANALYZE, analyze.write_to_bytes().unwrap()),
+        ] {
+            request.set_tp(tp);
+            request.set_data(data);
+            let accessed = Arc::new(AtomicBool::new(false));
+            let result = block_on(parse_request_and_handle_remote_cop(
+                request.clone(),
+                None,
+                Duration::from_secs(5),
+                1024,
+                PanickingSnapshot(Arc::clone(&accessed)),
+            ));
+            assert!(accessed.load(Ordering::SeqCst), "request type {}", tp);
+            assert!(matches!(result, Err(Error::Panicked)));
+        }
     }
 
     #[test]

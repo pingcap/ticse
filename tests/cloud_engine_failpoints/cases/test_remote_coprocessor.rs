@@ -979,6 +979,32 @@ fn worker_probe_status(
 }
 
 #[test]
+fn test_worker_dag_panic_records_one_failed_request() {
+    let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let successes = remote_cop_outcomes("dag", "success");
+    let failures = remote_cop_outcomes("dag", "failure");
+    let errors = remote_cop_failures("process_error");
+
+    // Panic in the DAG runner after worker admission and snapshot reconstruction.
+    let guard = FailpointGuard::new().cfg("copr_batch_initial_size", "panic");
+    let request = fixture.send_with_accept(1, true);
+    let (status, body) = fixture.runtime.block_on(request).unwrap();
+    drop(guard);
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = kvproto::coprocessor::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    assert_eq!(response.get_other_error(), "coprocessor request panicked");
+    assert!(!response.has_region_error());
+    assert!(response.get_data().is_empty());
+    assert_eq!(remote_cop_outcomes("dag", "success"), successes);
+    assert_eq!(remote_cop_outcomes("dag", "failure"), failures + 1.0);
+    assert_eq!(remote_cop_failures("process_error"), errors + 1.0);
+
+    // The same worker must still serve the next request.
+    fixture.finish(fixture.send(1));
+}
+
+#[test]
 fn test_worker_close_rejects_reused_http_connection_and_drains_unary() {
     use std::sync::mpsc;
 

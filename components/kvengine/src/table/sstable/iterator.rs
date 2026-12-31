@@ -3,7 +3,6 @@
 
 use std::{fmt, mem, ops::Deref, sync::Arc};
 
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 
@@ -11,7 +10,7 @@ use super::SsTable;
 use crate::table::{
     InnerKey, Iterator, LocalAddr, search,
     sstable::{BLOCK_FORMAT_V1, Index},
-    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+    table::{self, Value, is_old_version, truncated_entry},
 };
 
 #[derive(Default)]
@@ -75,11 +74,20 @@ impl BlockIterator {
 
     fn load_entries(&mut self) {
         let mut data = self.b.clone();
-        assert_eq!(data.get_u32_le(), BLOCK_FORMAT_V1);
-        self.num_entries = data.get_u32_le() as usize;
-        self.entry_offs = data.slice(..self.num_entries * mem::size_of::<u32>());
-        data.advance(self.entry_offs.len());
-        let common_prefix_len = data.get_u16_le() as usize;
+        let format = data.try_get_u32_le().unwrap_or_else(truncated_entry);
+        if format != BLOCK_FORMAT_V1 {
+            storage_panic!("unexpected SST block format {}", format);
+        }
+        self.num_entries = data.try_get_u32_le().unwrap_or_else(truncated_entry) as usize;
+        let offsets_len = self.num_entries * mem::size_of::<u32>();
+        if offsets_len > data.len() {
+            storage_panic!("truncated SST block offsets");
+        }
+        self.entry_offs = data.split_to(offsets_len);
+        let common_prefix_len = data.try_get_u16_le().unwrap_or_else(truncated_entry) as usize;
+        if common_prefix_len > data.len() {
+            storage_panic!("truncated SST block prefix");
+        }
         let common_prefix_off = self.b.len() - data.len();
         let entries_data_off = common_prefix_off + common_prefix_len;
         self.common_prefix_addr = LocalAddr::new(common_prefix_off, entries_data_off);
@@ -157,32 +165,19 @@ impl BlockIterator {
             return;
         }
         self.err = None;
-        let cur_entry_addr = self.get_entry_addr(i as usize);
-        let entry_data = cur_entry_addr.get(self.b.chunk());
-
-        let diff_key_len = LittleEndian::read_u16(entry_data) as usize;
-        let diff_key_start = cur_entry_addr.start + 2;
-        self.diff_key_addr = LocalAddr::new(diff_key_start, diff_key_start + diff_key_len);
-        let mut field_off = 2 + diff_key_len;
-        self.meta = entry_data[field_off];
-        field_off += 1;
-        {
-            let version = Value::get_version(&entry_data[field_off..]);
-            self.ver = version;
-            field_off += VALUE_VERSION_LEN;
-        }
-        if is_old_version(self.meta) {
-            let version = Value::get_version(&entry_data[field_off..]);
-            self.old_ver = version;
-            field_off += VALUE_VERSION_LEN;
+        let addr = self.get_entry_addr(i as usize);
+        let (suffix, mut fields) = addr.split_entry(&self.b);
+        let key_start = addr.start + 2;
+        self.diff_key_addr = LocalAddr::new(key_start, key_start + suffix.len());
+        self.meta = fields.try_get_u8().unwrap_or_else(truncated_entry);
+        self.ver = fields.try_get_u64_le().unwrap_or_else(truncated_entry);
+        self.old_ver = if is_old_version(self.meta) {
+            fields.try_get_u64_le().unwrap_or_else(truncated_entry)
         } else {
-            self.old_ver = 0;
-        }
-        self.user_meta_len = entry_data[field_off];
-        field_off += 1;
-        let val_start = cur_entry_addr.start + field_off;
-        let val_end = cur_entry_addr.end;
-        self.val_addr = LocalAddr::new(val_start, val_end);
+            0
+        };
+        self.user_meta_len = fields.try_get_u8().unwrap_or_else(truncated_entry);
+        self.val_addr = LocalAddr::new(addr.end - fields.len(), addr.end);
     }
 
     fn next(&mut self) {
@@ -284,12 +279,12 @@ impl TableIterator {
             )
             .await
             .unwrap_or_else(|err| {
-                panic!(
+                storage_panic!(
                     "failed to load block: {:?}, file: {}, block: {:?}",
                     err,
                     self.t.id(),
                     self.b_pos
-                );
+                )
             });
         self.bi.set_block(block);
         true
@@ -540,10 +535,19 @@ impl TableIterator {
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
-        assert!(self.old_bi.err.is_none());
-        assert!(self.bi.old_ver == self.old_bi.ver);
+        self.check_old_version();
         self.iter_state = IterState::OldVersion;
         None
+    }
+
+    fn check_old_version(&self) {
+        if self.old_bi.err.is_some() || self.bi.old_ver != self.old_bi.ver {
+            storage_panic!(
+                "inconsistent old-version block {} in SST {}",
+                self.old_b_pos,
+                self.t.id()
+            );
+        }
     }
 
     pub fn set_reversed(&mut self, reversed: bool) {
@@ -589,7 +593,7 @@ impl table::Iterator for TableIterator {
                 // If it's the first time call, and the key is the same,
                 // the old version key must be iterated by a previous key, we should not call
                 // next.
-                assert_eq!(self.bi.old_ver, self.old_bi.ver, "{:?}", self);
+                self.check_old_version();
             } else {
                 // It's the successive call of next_version, we need to move to the next
                 // version.
@@ -607,23 +611,21 @@ impl table::Iterator for TableIterator {
             return true;
         }
         self.err = self.seek_old_block().await;
-        // Same fail-stop rule as set_block, for the old-version block. A
-        // load_old_block error reaches here as self.err, and this assert
-        // panics on it instead of continuing. The old-version path has no
-        // error channel either, so continuing would silently drop the older
-        // version and return a wrong result.
-        assert!(
-            self.err.is_none(),
-            "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
-            self.err,
-            self.t.id(),
-            self.key(),
-            self.b_pos,
-            self.old_b_pos,
-            self.bi.old_ver,
-            self.old_bi.ver,
-            self.old_bi.err,
-        );
+        // This iterator has no error channel. Treating a failed read as EOF
+        // would silently drop a version.
+        if let Some(err) = &self.err {
+            storage_panic!(
+                "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
+                err,
+                self.t.id(),
+                self.key(),
+                self.b_pos,
+                self.old_b_pos,
+                self.bi.old_ver,
+                self.old_bi.ver,
+                self.old_bi.err,
+            );
+        }
         true
     }
 

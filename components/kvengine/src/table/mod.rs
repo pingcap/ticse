@@ -28,3 +28,37 @@ pub struct EncryptionProperty {
     pub encrypted_data_key: Vec<u8>,
     pub method: u8,
 }
+
+/// Verify in a child process that reading a corrupt local file inside a
+/// coprocessor guard unlinks the file and terminates the process.
+#[cfg(test)]
+pub(crate) fn check_corrupt_read(
+    test: &str,
+    source: &dyn file::File,
+    read: impl FnOnce(std::sync::Arc<dyn file::File>),
+) {
+    const DIR: &str = "TIKV_TEST_CORRUPT_FILE_DIR";
+    if let Ok(dir) = std::env::var(DIR) {
+        let path = std::path::Path::new(&dir).join("table");
+        let file = std::sync::Arc::new(file::LocalFile::open(source.id(), path).unwrap());
+        tikv_util::set_panic_hook(false, &dir);
+        tikv_util::set_current_region_thread_local(42);
+        let _ = tikv_util::catch_cop_panic(std::panic::AssertUnwindSafe(|| read(file)));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("table");
+    let mut bytes = source.mmap2().unwrap().to_vec();
+    // Leave the metadata intact so the file can still be opened.
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(test)
+        .env(DIR, dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!path.exists());
+    assert!(tikv_util::panic_region_file_path(dir.path(), 42).exists());
+    assert!(!tikv_util::panic_mark_file_exists(dir.path()));
+}
