@@ -249,6 +249,7 @@ impl Engine {
         let mut data = shard.get_data();
         let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
+        mem_tbl.begin_write(snap_version);
         for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
                 .get_cf(cf)
@@ -354,6 +355,7 @@ impl Engine {
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
+        fail::fail_point!("kvengine_before_publish_write_sequence");
         store_u64(&shard.write_sequence, wb.sequence);
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();

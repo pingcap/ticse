@@ -1,5 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    sync::{Mutex, mpsc},
+    time::Duration,
+};
+
 use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
@@ -27,6 +32,7 @@ mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
 mod test_rpc_worker;
+mod test_snapshot_cache;
 mod test_snapshot_read_index;
 mod test_split_region;
 mod test_transaction;
@@ -117,6 +123,25 @@ impl Drop for FailpointGuard {
             fail::remove(name);
         }
     }
+}
+
+fn pause_once(name: &'static str) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, FailpointGuard) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    let resume_rx = Mutex::new(Some(resume_rx));
+    let guard = FailpointGuard::new().cfg_callback(name, move || {
+        let Some(resume_rx) = resume_rx.lock().unwrap().take() else {
+            return;
+        };
+        if entered_tx.send(()).is_ok() {
+            // Dropping the sender also releases the worker on test failure.
+            match resume_rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out resuming {}", name),
+            }
+        }
+    });
+    (entered_rx, resume_tx, guard)
 }
 
 pub(crate) fn cfg_notify_once(name: &'static str) -> (Receiver<Sender<()>>, FailpointGuard) {

@@ -644,9 +644,18 @@ pub struct SnapAccessCore {
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
-        let meta_seq = shard.get_meta_sequence();
-        let write_sequence = shard.get_write_sequence();
-        let data = shard.get_data();
+        let (meta_seq, write_sequence, data) = loop {
+            let meta_seq = shard.get_meta_sequence();
+            let write_sequence = shard.get_write_sequence();
+            fail::fail_point!("kvengine_snapshot_after_read_write_sequence");
+            let data = shard.get_data();
+            // A memtable switch follows write-sequence publication. Pairing
+            // the old sequence with a fresh generation's zero write marker
+            // would incorrectly allow a cache hit.
+            if write_sequence == shard.get_write_sequence() {
+                break (meta_seq, write_sequence, data);
+            }
+        };
         // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
         // tables require the async read path too.
         let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
@@ -1286,6 +1295,14 @@ impl SnapAccessCore {
 
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
+    }
+
+    /// Check the captured generation after scanning locks. A switch may
+    /// already have installed an empty writable memtable on the shard.
+    pub fn has_memtable_write_started_after_snapshot(&self) -> bool {
+        self.data
+            .get_writable_mem_table()
+            .has_write_started_after(self.get_mem_table_snap_version())
     }
 
     pub fn get_mem_table_snap_version(&self) -> SnapVersion {
