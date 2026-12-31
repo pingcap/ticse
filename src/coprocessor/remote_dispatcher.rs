@@ -90,6 +90,11 @@ pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
 /// attempts.
 pub const COP_DEADLINE_HEADER: &str = "x-tikv-coprocessor-deadline-ms";
 
+/// Identifies the cause of a remote coprocessor HTTP 503 response.
+pub const COP_BUSY_HEADER: &str = "x-tikv-coprocessor-busy";
+/// Pre-execution capacity rejection eligible for a fast DAG retry.
+pub const COP_BUSY_PERMITS: &str = "permits";
+
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -236,8 +241,8 @@ fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
 fn is_permit_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
     status == StatusCode::SERVICE_UNAVAILABLE
         && headers
-            .get("x-tikv-coprocessor-busy")
-            .is_some_and(|value| value == "permits")
+            .get(COP_BUSY_HEADER)
+            .is_some_and(|value| value == COP_BUSY_PERMITS)
 }
 
 /// TiDB treats an empty `other_error` as success, so a bodyless proxy error
@@ -2736,7 +2741,9 @@ mod tests {
         let mut headers = HeaderMap::new();
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         assert!(!is_permit_rejection(unavailable, &headers));
-        headers.insert("x-tikv-coprocessor-busy", "permits".parse().unwrap());
+        headers.insert(COP_BUSY_HEADER, "other".parse().unwrap());
+        assert!(!is_permit_rejection(unavailable, &headers));
+        headers.insert(COP_BUSY_HEADER, COP_BUSY_PERMITS.parse().unwrap());
         assert!(!is_permit_rejection(
             StatusCode::INTERNAL_SERVER_ERROR,
             &headers

@@ -57,7 +57,9 @@ use tidb_query_datatype::{
 use tikv::{
     coprocessor::{
         Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-        remote_dispatcher::{COP_DEADLINE_HEADER, decode_remote_cop_request},
+        remote_dispatcher::{
+            COP_BUSY_HEADER, COP_BUSY_PERMITS, COP_DEADLINE_HEADER, decode_remote_cop_request,
+        },
     },
     server::config::RpcWorkerTasks,
 };
@@ -224,7 +226,7 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         req.set_start_ts(start_ts.into_inner());
         req.set_ranges(ranges.clone().into());
         let (status, headers, _) = test.execute_http(&snapshot, req.clone(), true, Some("0"));
-        assert!(!headers.contains_key("x-tikv-coprocessor-busy"));
+        assert!(!headers.contains_key(COP_BUSY_HEADER));
         assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
         let (status, ..) = test.execute_http(&snapshot, req.clone(), true, Some("invalid"));
         assert_eq!(status, http::StatusCode::BAD_REQUEST);
@@ -460,7 +462,7 @@ impl RecordingCopProxy {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         return Ok(hyper::Response::builder()
                             .status(503)
-                            .header("x-tikv-coprocessor-busy", "permits")
+                            .header(COP_BUSY_HEADER, COP_BUSY_PERMITS)
                             .body(hyper::Body::from("busy"))
                             .unwrap());
                     }

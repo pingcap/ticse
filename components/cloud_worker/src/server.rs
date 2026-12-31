@@ -63,8 +63,8 @@ use tikv::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
         remote_dispatcher::{
-            COP_DEADLINE_HEADER, COP_READ_BYTES_HEADER, COP_READ_KEYS_HEADER,
-            decode_remote_cop_request, large_topn_paging_size,
+            COP_BUSY_HEADER, COP_BUSY_PERMITS, COP_DEADLINE_HEADER, COP_READ_BYTES_HEADER,
+            COP_READ_KEYS_HEADER, decode_remote_cop_request, large_topn_paging_size,
         },
     },
     server::status_server::StatusServer,
@@ -1332,7 +1332,7 @@ fn coprocessor_capacity_rejection(
     crate::metrics::COP_CAPACITY_REJECTIONS.inc();
     Ok(hyper::Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("x-tikv-coprocessor-busy", "permits")
+        .header(COP_BUSY_HEADER, COP_BUSY_PERMITS)
         .body(message.into())
         .unwrap())
 }
@@ -2206,7 +2206,7 @@ mod tests {
             let failures = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get();
             let response = coprocessor_execution_error_response(err, &outcome, true).unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()["x-tikv-coprocessor-busy"], "permits");
+            assert_eq!(response.headers()[COP_BUSY_HEADER], COP_BUSY_PERMITS);
             let body =
                 futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
             assert_eq!(body.as_ref(), message.as_bytes());
@@ -2238,7 +2238,7 @@ mod tests {
             let outcome = RemoteCopOutcomeRecorder::new(RemoteCopRequestType::Unknown, false);
             let response = coprocessor_execution_error_response(err, &outcome, false).unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(!response.headers().contains_key("x-tikv-coprocessor-busy"));
+            assert!(!response.headers().contains_key(COP_BUSY_HEADER));
             let body =
                 futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
             assert_eq!(body.as_ref(), message.as_bytes());

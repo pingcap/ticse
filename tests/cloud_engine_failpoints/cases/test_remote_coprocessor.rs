@@ -30,7 +30,10 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{codec::table::encode_row_key, expr::EvalContext};
-use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
+use tikv::coprocessor::{
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+    remote_dispatcher::{COP_BUSY_HEADER, COP_BUSY_PERMITS},
+};
 use tikv_util::{config::ReadableSize, deadline::is_deadline_exceeded_busy_error};
 
 use crate::cases::FailpointGuard;
@@ -324,7 +327,7 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         for tp in request_types {
             let (parts, _) = runtime.block_on(send_request(tp, 30_000));
             assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
+            assert!(!parts.headers.contains_key(COP_BUSY_HEADER));
         }
     }
     // Expiry during pool submission takes precedence over a capacity retry.
@@ -335,7 +338,7 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
             let timeouts = remote_cop_failures("process_timeout");
             let (parts, body) = runtime.block_on(send_request(tp, 100));
             assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(!parts.headers.contains_key("x-tikv-coprocessor-busy"));
+            assert!(!parts.headers.contains_key(COP_BUSY_HEADER));
             let mut response = kvproto::coprocessor::Response::default();
             response.merge_from_bytes(&body).unwrap();
             assert!(is_deadline_exceeded_busy_error(response.get_region_error()));
@@ -352,7 +355,7 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
             "{}",
             String::from_utf8_lossy(&body)
         );
-        assert_eq!(parts.headers["x-tikv-coprocessor-busy"], "permits");
+        assert_eq!(parts.headers[COP_BUSY_HEADER], COP_BUSY_PERMITS);
     }
     assert_eq!(polls.load(Ordering::SeqCst), 1);
     sleep(Duration::from_millis(150));
