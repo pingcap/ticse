@@ -4,6 +4,15 @@ use kvproto::kvrpcpb::WriteConflictReason;
 // #[PerformanceCriticalPath]
 use txn_types::{Key, LockType, OldValue, PessimisticLock, TimeStamp, Value, Write, WriteType};
 
+#[cfg(feature = "testexport")]
+pub fn acquire_pessimistic_lock_failpoint_name(key: &Key, start_ts: TimeStamp) -> String {
+    format!(
+        "acquire_pessimistic_lock_{}_{}",
+        start_ts.into_inner(),
+        hex::encode(key.as_encoded())
+    )
+}
+
 use crate::storage::{
     mvcc::{
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
@@ -53,6 +62,13 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     lock_only_if_exists: bool,
     allow_lock_with_conflict: bool,
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+    #[cfg(feature = "testexport")]
+    {
+        let failpoint = acquire_pessimistic_lock_failpoint_name(&key, reader.start_ts);
+        fail_point!(&failpoint, |err| Err(
+            crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
+        ));
+    }
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));

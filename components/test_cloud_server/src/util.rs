@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, mem, str::FromStr, time::Duration};
+use std::{fmt, mem, str::FromStr, thread, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
@@ -19,7 +19,10 @@ use rfstore::store::RegionIdVer;
 use schema::schema::StorageClass;
 use test_pd_client::TestPdClient;
 use tidb_query_datatype::{codec::table::TABLE_PREFIX, Collation, FieldTypeTp};
-use tikv::storage::mvcc::Key;
+use tikv::storage::{
+    kv::{Engine, Error as KvError, ErrorInner as KvErrorInner, SnapContext, Snapshot},
+    mvcc::{CloudReader, Error as MvccError, Key, Lock},
+};
 use tikv_util::{
     codec::bytes::{decode_bytes, encode_bytes},
     time::Instant,
@@ -181,6 +184,106 @@ impl RawRegion {
             && self.epoch == other.epoch
             && self.get_leader().id == other.get_leader().id
     }
+}
+
+/// Number of attempts `scan_locks_from_storage` makes before giving up, and the
+/// delay between them.
+const SCAN_LOCKS_ATTEMPTS: usize = 10;
+const SCAN_LOCKS_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug)]
+enum ScanLocksFromStorageError {
+    NoLeader,
+    Snapshot(KvError),
+    NoKvEngineSnapshot,
+    Scan(MvccError),
+}
+
+impl ScanLocksFromStorageError {
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::NoLeader => true,
+            Self::Snapshot(err) => match err.0.as_ref() {
+                KvErrorInner::Request(header) => header.has_not_leader(),
+                KvErrorInner::Timeout(_) => true,
+                _ => false,
+            },
+            Self::NoKvEngineSnapshot | Self::Scan(_) => false,
+        }
+    }
+}
+
+/// Scans the locks that are persisted in storage for `region`.
+///
+/// A region can be without a leader for a moment, for example when a loaded
+/// machine makes a cluster re-elect, and the snapshot request then fails with a
+/// `not_leader` error. That is transient and unrelated to what the callers
+/// check, so retry a few times and report the last error only if all attempts
+/// fail.
+pub fn scan_locks_from_storage(
+    cluster: &crate::cluster::ServerCluster,
+    region: &RawRegion,
+    start_key: Option<&[u8]>,
+    end_key: Option<&[u8]>,
+    limit: usize,
+) -> (Vec<(Key, Lock)>, bool) {
+    for attempt in 0..SCAN_LOCKS_ATTEMPTS {
+        match try_scan_locks_from_storage(cluster, region, start_key, end_key, limit) {
+            Ok(res) => return res,
+            Err(err) => {
+                if !err.is_retryable() || attempt + 1 == SCAN_LOCKS_ATTEMPTS {
+                    panic!(
+                        "failed to scan persisted locks of region {}: {:?}",
+                        region.id, err
+                    );
+                }
+                thread::sleep(SCAN_LOCKS_RETRY_INTERVAL);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn try_scan_locks_from_storage(
+    cluster: &crate::cluster::ServerCluster,
+    region: &RawRegion,
+    start_key: Option<&[u8]>,
+    end_key: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<(Key, Lock)>, bool), ScanLocksFromStorageError> {
+    let leader = cluster
+        .leader_of_region(region.id)
+        .ok_or(ScanLocksFromStorageError::NoLeader)?;
+    let mut raftkv = cluster
+        .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
+        .unwrap();
+    let snap_ctx = SnapContext {
+        pb_ctx: &kvrpcpb::Context {
+            region_id: region.id,
+            region_epoch: Some(region.epoch.clone()).into(),
+            peer: Some(leader.clone()).into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let snapshot = raftkv
+        .snapshot(snap_ctx)
+        .map_err(ScanLocksFromStorageError::Snapshot)?;
+    let mut reader = CloudReader::new(
+        snapshot
+            .get_kvengine_snap()
+            .ok_or(ScanLocksFromStorageError::NoKvEngineSnapshot)?
+            .clone(),
+        false,
+    );
+    reader
+        .scan_locks_from_storage(
+            start_key.map(Key::from_raw).as_ref(),
+            end_key.map(Key::from_raw).as_ref(),
+            |_| true,
+            limit,
+        )
+        .map_err(ScanLocksFromStorageError::Scan)
 }
 
 impl pd_client::util::RegionLike for RawRegion {

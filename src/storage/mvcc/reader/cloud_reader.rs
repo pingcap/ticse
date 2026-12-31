@@ -1,13 +1,15 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 use bytes::Bytes;
 use kvengine::{table::InnerKey, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
+use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
     config::{current_extra_cf_scan_mode, ExtraCfScanMode},
+    kv::Error as KvError,
     mvcc::{
         metrics::{
             EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
@@ -16,6 +18,14 @@ use crate::storage::{
         Result, TxnCommitRecord,
     },
 };
+
+/// Context for scanning in-memory pessimistic locks.
+#[derive(Clone)]
+pub struct InMemoryLockContext {
+    pub txn_ext: Arc<TxnExt>,
+    pub term: u64,
+    pub version: u64,
+}
 
 #[derive(Debug)]
 pub(crate) struct LockSourceProbe {
@@ -739,23 +749,11 @@ impl CloudReader {
         Ok(OldValue::None)
     }
 
-    /// Scan locks that satisfies `filter(lock)` returns true, from the given
-    /// start key `start`. At most `limit` locks will be returned. If
-    /// `limit` is set to `0`, it means unlimited.
-    ///
-    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
-    /// there MAY be remaining locks that can be scanned.
-    pub fn scan_locks<F>(
+    fn create_lock_iter_on_range(
         &mut self,
         start: Option<&Key>,
         end: Option<&Key>,
-        filter: F,
-        limit: usize,
-    ) -> Result<(Vec<(Key, Lock)>, bool)>
-    where
-        F: Fn(&Lock) -> bool,
-    {
-        let mut locks = vec![];
+    ) -> Result<kvengine::read::Iterator> {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
@@ -772,28 +770,168 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        Ok(lock_iter)
+    }
+
+    /// Scan locks that satisfies `filter(lock)` returns true, from the given
+    /// start key `start`. At most `limit` locks will be returned. If
+    /// `limit` is set to `0`, it means unlimited.
+    ///
+    /// Note: This only scans locks persisted in storage (LOCK_CF), not
+    /// in-memory pessimistic locks. Use `SnapshotReader::scan_locks` for
+    /// scanning both.
+    ///
+    /// The return type is `(locks, is_remain)`. `is_remain` indicates whether
+    /// there MAY be remaining locks that can be scanned.
+    pub fn scan_locks_from_storage<F>(
+        &mut self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, Lock)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let mut locks = vec![];
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
+            self.statistics.lock.flow_stats.read_keys += 1;
+            self.statistics.lock.flow_stats.read_bytes += key.len();
             if let Some(end) = end {
                 if key >= *end {
                     return Ok((locks, false));
                 }
             }
             let val = lock_iter.val();
-            self.statistics.lock.next += 1;
-            self.statistics.lock.flow_stats.read_keys += 1;
             self.statistics.lock.flow_stats.read_bytes += val.len();
-            self.statistics.lock.processed_keys += 1;
             let lock = Lock::parse(val)?;
             if filter(&lock) {
+                self.statistics.lock.processed_keys += 1;
                 locks.push((key, lock));
                 if limit > 0 && locks.len() == limit {
                     return Ok((locks, true));
                 }
             }
             lock_iter.next();
+            self.statistics.lock.next += 1;
         }
         Ok((locks, false))
+    }
+
+    /// Scans locks from both storage and optionally in-memory pessimistic
+    /// locks.
+    pub fn scan_locks<F>(
+        &mut self,
+        in_memory_lock_ctx: Option<InMemoryLockContext>,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> Result<(Vec<(Key, Lock)>, bool)>
+    where
+        F: Fn(&Lock) -> bool,
+    {
+        let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
+            Some(ctx) => {
+                let locks = ctx.txn_ext.pessimistic_locks.read();
+                locks
+                    .check_term_version_status(ctx.term, ctx.version)
+                    .map_err(KvError::from)?;
+
+                // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
+                // The filter is adapted to work with PessimisticLock by converting to Lock.
+                locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
+            }
+            None => (Vec::new(), false),
+        };
+
+        if memory_locks.is_empty() {
+            return self.scan_locks_from_storage(start, end, filter, limit);
+        }
+
+        let mut lock_iter = self.create_lock_iter_on_range(start, end)?;
+        let mut storage_iteration_finished = false;
+        let mut next_pair_from_storage = || -> Result<Option<(Key, Lock)>> {
+            // In case the next key is greater than `end`, the flag avoid parsing and
+            // comparing more than once.
+            if storage_iteration_finished {
+                return Ok(None);
+            }
+
+            while lock_iter.valid() {
+                let key = Key::from_raw(lock_iter.key());
+                self.statistics.lock.flow_stats.read_keys += 1;
+                self.statistics.lock.flow_stats.read_bytes += key.len();
+
+                if let Some(end) = end
+                    && key >= *end
+                {
+                    storage_iteration_finished = true;
+                    return Ok(None);
+                }
+
+                let val = lock_iter.val();
+                let lock = Lock::parse(val)?;
+                self.statistics.lock.flow_stats.read_bytes += val.len();
+
+                // The initial state of the iterator is on the first element, and we don't call
+                // `next` before retrieving the value; instead, it should be called before
+                // returning.
+                lock_iter.next();
+                self.statistics.lock.next += 1;
+
+                if filter(&lock) {
+                    self.statistics.lock.processed_keys += 1;
+                    return Ok(Some((key, lock)));
+                }
+            }
+            storage_iteration_finished = true;
+            Ok(None)
+        };
+
+        let mut locks: Vec<(Key, Lock)> = Vec::with_capacity(limit.min(memory_locks.len()));
+        let mut memory_iter = memory_locks.into_iter();
+        let mut memory_pair = memory_iter.next();
+        let mut storage_pair = next_pair_from_storage()?;
+
+        let has_remain = loop {
+            let next_key = match (memory_pair.as_ref(), storage_pair.as_ref()) {
+                (Some((memory_key, _)), Some((storage_key, _))) => {
+                    if storage_key <= memory_key {
+                        let next_key = storage_pair.take().unwrap();
+                        storage_pair = next_pair_from_storage()?;
+                        next_key
+                    } else {
+                        let next_key = memory_pair.take().unwrap();
+                        memory_pair = memory_iter.next();
+                        next_key
+                    }
+                }
+                (Some(_), None) => {
+                    let next_key = memory_pair.take().unwrap();
+                    memory_pair = memory_iter.next();
+                    next_key
+                }
+                (None, Some(_)) => {
+                    let next_key = storage_pair.take().unwrap();
+                    storage_pair = next_pair_from_storage()?;
+                    next_key
+                }
+                (None, None) => break memory_has_remain,
+            };
+            // The same key could exist in both memory and storage when there is ongoing
+            // leader transfer, split or merge on this region. In this case, duplicated
+            // keys should be ignored.
+            if locks.is_empty() || locks.last().unwrap().0 != next_key.0 {
+                locks.push(next_key);
+            }
+            if limit > 0 && locks.len() >= limit {
+                break memory_pair.is_some() || storage_pair.is_some() || memory_has_remain;
+            }
+        };
+        Ok((locks, has_remain))
     }
 
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
