@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     mem,
     pin::Pin,
@@ -21,7 +21,7 @@ use kvproto::{kvrpcpb::CommandPri, pdpb::QueryKind};
 use pd_client::{Feature, FeatureGate, keyspace::to_keyspace_name};
 use pin_project::pin_project;
 use prometheus::local::*;
-use raftstore::store::WriteStats;
+use raftstore::store::{RegionPeerId, WriteStats};
 use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
@@ -49,13 +49,15 @@ pub struct SchedLocalMetrics {
 }
 
 thread_local! {
-    static TLS_SCHED_METRICS: RefCell<SchedLocalMetrics> = RefCell::new(
-        SchedLocalMetrics {
+    static TLS_SCHED_METRICS_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    static TLS_SCHED_METRICS: RefCell<SchedLocalMetrics> = {
+        TLS_SCHED_METRICS_INITIALIZED.set(true);
+        RefCell::new(SchedLocalMetrics {
             local_scan_details: HashMap::default(),
             command_keyread_histogram_vec: KV_COMMAND_KEYREAD_HISTOGRAM_VEC.local(),
-            local_write_stats:WriteStats::default(),
-        }
-    );
+            local_write_stats: WriteStats::default(),
+        })
+    };
 
     static TLS_FEATURE_GATE: RefCell<FeatureGate> = RefCell::new(latest_feature_gate());
 
@@ -389,6 +391,11 @@ pub fn tls_collect_scan_details(cmd: &'static str, stats: &Statistics) {
     });
 }
 
+/// Checks whether this thread has collected scheduler metrics.
+pub(crate) fn tls_metrics_initialized() -> bool {
+    TLS_SCHED_METRICS_INITIALIZED.get()
+}
+
 pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     TLS_SCHED_METRICS.with(|m| {
         let mut m = m.borrow_mut();
@@ -412,10 +419,10 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     });
 }
 
-pub fn tls_collect_query(region_id: u64, kind: QueryKind) {
+pub fn tls_collect_query(peer: RegionPeerId, kind: QueryKind) {
     TLS_SCHED_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        m.local_write_stats.add_query_num(region_id, kind);
+        m.local_write_stats.add_query_num(peer, kind);
     });
 }
 
@@ -1044,7 +1051,7 @@ pub mod tests {
                 let mut stats = Statistics::default();
                 stats.lock.get = 1;
                 tls_collect_scan_details(TEST_CMD, &stats);
-                tls_collect_query(1, QueryKind::Commit);
+                tls_collect_query(RegionPeerId::new(1, 2), QueryKind::Commit);
                 tx.send(()).unwrap();
             },
             CommandPri::Normal,

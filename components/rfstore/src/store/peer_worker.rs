@@ -776,7 +776,7 @@ impl RaftWorker {
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-                source: SplitSource::Load,
+                source: SplitSource::Load { .. },
                 ..
             }) => {
                 LOAD_BASE_SPLIT_EVENT.split_failed.inc();

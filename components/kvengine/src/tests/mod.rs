@@ -2106,7 +2106,7 @@ fn test_approx_split_rejects_inconsistent_keyspace_metadata() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[test]
@@ -2154,7 +2154,7 @@ fn test_approx_split_rejects_multi_keyspace_range() {
     ]);
     shard.set_data_opt(builder.build(), false);
 
-    assert!(shard.approx_split(&[], &[]).unwrap().is_none());
+    assert!(shard.approx_split(&[], &[]).is_none());
 }
 
 #[rstest]
@@ -2187,7 +2187,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
@@ -2228,7 +2227,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
         .unwrap()
-        .unwrap()
     {
         ApproxSplitKey::Block(key) => assert_eq!(
             key.into_encoded(),
@@ -2252,7 +2250,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 
@@ -2269,7 +2266,6 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(500))
-            .unwrap()
             .is_none()
     );
 }
@@ -2296,7 +2292,7 @@ fn test_approx_split_does_not_return_range_start() {
     shard.set_data_opt(builder.build(), false);
 
     let start = outer_key(100);
-    match shard.approx_split(&start, &outer_key(120)).unwrap() {
+    match shard.approx_split(&start, &outer_key(120)) {
         None => {}
         Some(ApproxSplitKey::Sst(key) | ApproxSplitKey::Block(key)) => {
             assert_ne!(key.to_raw().unwrap(), start);
@@ -2328,7 +2324,6 @@ fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(200))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {
@@ -2366,7 +2361,6 @@ fn test_approx_split_returns_none_when_no_in_span_block() {
     assert!(
         shard
             .approx_split(&outer_key(100), &outer_key(200))
-            .unwrap()
             .is_none()
     );
 }
@@ -2398,7 +2392,6 @@ fn test_approx_split_finds_smaller_sst_within_index_budget() {
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
     let key = shard
         .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 2, u64::MAX)
-        .unwrap()
         .expect("smaller SST should still be tried within budget");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2441,7 +2434,6 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
             1,
             small.current_index_size(),
         )
-        .unwrap()
         .expect("oversized SST must not consume the only file-load slot");
     match key {
         ApproxSplitKey::Block(_) => {}
@@ -2453,9 +2445,8 @@ fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
 fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("hot-span block must take priority over the Region SST start");
     };
@@ -2468,9 +2459,8 @@ fn test_approx_split_region_fallback_reuses_loaded_indexes() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[20, 450]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Block(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Block(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("a block outside the hot span should keep the Region splitable");
     };
@@ -2486,9 +2476,8 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();
     let (engine, shard) = approx_split_two_write_ssts(&[20, 50], &[300, 400]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);
-    let Some(ApproxSplitKey::Sst(key)) = shard
-        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
-        .unwrap()
+    let Some(ApproxSplitKey::Sst(key)) =
+        shard.approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
     else {
         panic!("Region SST metadata should provide the last-resort key");
     };
@@ -2499,7 +2488,6 @@ fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
     assert!(
         shard
             .approx_split_with_region_fallback(&outer_key(700), &outer_key(800))
-            .unwrap()
             .is_none()
     );
 }
@@ -2513,7 +2501,6 @@ fn test_approx_split_does_not_read_index_beyond_file_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2531,7 +2518,6 @@ fn test_approx_split_failed_index_load_consumes_budget() {
     assert!(
         shard
             .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
-            .unwrap()
             .is_none()
     );
     assert_eq!(
@@ -2562,7 +2548,6 @@ fn test_approx_split_uses_loaded_l0() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Sst(key) => assert_eq!(
@@ -2602,7 +2587,6 @@ fn test_approx_split_uses_ia_sst_index() {
 
     match shard
         .approx_split(&outer_key(100), &outer_key(500))
-        .unwrap()
         .unwrap()
     {
         ApproxSplitKey::Block(key) => {

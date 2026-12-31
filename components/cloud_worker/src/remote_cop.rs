@@ -434,6 +434,8 @@ mod tests {
             total_keys: 5,
             processed_bytes: 7,
             total_bytes: 11,
+            read_keys: 3,
+            read_bytes: 7,
         });
 
         assert_eq!(processed.get() - processed_before, 3);

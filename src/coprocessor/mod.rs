@@ -59,7 +59,9 @@ use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tikv_util::{
+    codec::bytes::encode_bytes_maybe_empty, deadline::Deadline, memory::HeapSize, time::Duration,
+};
 use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
@@ -233,6 +235,9 @@ pub struct ReqContextInner {
     /// Whether the request is a descending scan (only applicable to DAG)
     pub is_desc_scan: Option<bool>,
 
+    /// Whether the DAG starts with a TableScan over integer row handles.
+    pub(crate) is_int_handle_table_scan: bool,
+
     /// The transaction start_ts of the request
     pub txn_start_ts: TimeStamp,
 
@@ -284,27 +289,23 @@ impl ReqContextInner {
         cache_match_version: Option<u64>,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
-        let mut deadline_duration = max_handle_duration;
-        if context.max_execution_duration_ms > 0 {
-            deadline_duration = Duration::from_millis(context.max_execution_duration_ms);
-        }
+        let deadline_duration = match context.get_max_execution_duration_ms() {
+            0 => max_handle_duration,
+            ms => Duration::from_millis(ms),
+        };
         let deadline = Deadline::from_now(deadline_duration);
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
-        let lower_bound = match ranges.first().as_ref() {
-            Some(range) => range.start.clone(),
-            None => vec![],
-        };
-        let upper_bound = match ranges.last().as_ref() {
-            Some(range) => range.end.clone(),
-            None => vec![],
-        };
+        let (lower_bound, upper_bound) = raw_key_span(&ranges)
+            .map(|(start, end)| (start.to_vec(), end.to_vec()))
+            .unwrap_or_default();
         Self::check_ranges(&context, txn_start_ts, &ranges);
         Self {
             context,
             deadline,
             peer,
             is_desc_scan,
+            is_int_handle_table_scan: false,
             txn_start_ts,
             ranges,
             bypass_locks,
@@ -343,6 +344,23 @@ impl ReqContextInner {
             }
         }
     }
+}
+
+/// Returns the ascending raw outer-key span `(min_start, max_end)` across
+/// `ranges`, where an empty `end` denotes an unbounded upper endpoint.
+fn raw_key_span(ranges: &[coppb::KeyRange]) -> Option<(&[u8], &[u8])> {
+    let (first, remaining) = ranges.split_first()?;
+    let mut start = first.get_start();
+    let mut end = first.get_end();
+    for range in remaining {
+        start = start.min(range.get_start());
+        let next_end = range.get_end();
+        // An empty end is unbounded and therefore greater than every finite end.
+        if !end.is_empty() && (next_end.is_empty() || next_end > end) {
+            end = next_end;
+        }
+    }
+    Some((start, end))
 }
 
 /// ReqContext provides the context for the coprocessor request.
@@ -397,6 +415,26 @@ impl ReqContext {
 
     pub fn build_task_id(&self) -> u64 {
         build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
+    }
+
+    /// Returns the ascending raw outer-key span across the request's ranges.
+    #[inline]
+    pub(crate) fn raw_key_span(&self) -> Option<(&[u8], &[u8])> {
+        (!self.ranges.is_empty())
+            .then_some((self.lower_bound.as_slice(), self.upper_bound.as_slice()))
+    }
+
+    /// Returns the non-empty ascending data-encoded outer-key span across the
+    /// request's ranges, preserving an empty upper bound as unbounded.
+    #[inline]
+    pub(crate) fn encoded_key_span(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (start, end) = self.raw_key_span()?;
+        (end.is_empty() || start < end).then(|| {
+            (
+                encode_bytes_maybe_empty(start),
+                encode_bytes_maybe_empty(end),
+            )
+        })
     }
 }
 
@@ -538,5 +576,52 @@ mod tests {
         inner.deadline = ctx.deadline;
         // test ReqContextInner::new and ReqContext::new should match
         assert_eq!(ctx.0.as_ref().clone(), inner);
+    }
+
+    pub(super) fn req_ctx(
+        context: kvrpcpb::Context,
+        ranges: &[(&[u8], &[u8])],
+        descending: bool,
+    ) -> ReqContext {
+        let ranges = ranges
+            .iter()
+            .map(|&(start, end)| coppb::KeyRange {
+                start: start.to_vec(),
+                end: end.to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        ReqContext::new(
+            context,
+            ranges,
+            Duration::from_secs(1),
+            None,
+            Some(descending),
+            TimeStamp::max(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_req_ctx_raw_key_span_handles_empty_unordered_and_unbounded() {
+        type Span<'a> = (&'a [u8], &'a [u8]);
+        let cases: &[(&[Span<'_>], Option<Span<'_>>)] = &[
+            (&[], None),
+            (&[(b"m", b"z"), (b"a", b"d")], Some((b"a", b"z"))),
+            (&[(b"a", b""), (b"m", b"z")], Some((b"a", b""))),
+        ];
+        for &(ranges, expected) in cases {
+            let ctx = req_ctx(Default::default(), ranges, false);
+            assert_eq!(ctx.raw_key_span(), expected);
+            assert_eq!(
+                ctx.encoded_key_span(),
+                expected.map(|(s, e)| (encode_bytes_maybe_empty(s), encode_bytes_maybe_empty(e)))
+            );
+        }
+        assert_eq!(
+            req_ctx(Default::default(), &[(b"k", b"k")], false).encoded_key_span(),
+            None
+        );
     }
 }

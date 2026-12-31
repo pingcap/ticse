@@ -1068,8 +1068,8 @@ mod tests {
                 .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
                 .unwrap();
             for (tag, record) in &records.records {
-                assert_eq!(tag.region_id, 42);
-                assert_eq!(tag.extra_attachment.as_slice(), b"fair-task-tag");
+                assert_eq!(tag.region_id(), 42);
+                assert_eq!(tag.extra_attachment().as_slice(), b"fair-task-tag");
                 read_keys += record.read_keys;
             }
         }

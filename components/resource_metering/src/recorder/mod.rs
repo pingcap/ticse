@@ -360,7 +360,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        TagInfos,
+        ReadCpuTag, TagInfos,
         recorder::localstorage::{LocalStorage, LocalStorageRef},
     };
 
@@ -386,13 +386,13 @@ mod tests {
             records: &mut RawRecords,
             _thread_stores: &mut HashMap<Pid, LocalStorage>,
         ) {
-            let tag = Arc::new(TagInfos {
-                store_id: 0,
-                region_id: 0,
-                peer_id: 0,
-                raw_key_ranges: vec![],
-                extra_attachment: [1].to_vec().into(),
-            });
+            let tag = Arc::new(TagInfos::new(
+                0,
+                0,
+                0,
+                ReadCpuTag::Excluded,
+                [1].to_vec().into(),
+            ));
             records.records.entry(tag).or_default().cpu_time = 2;
         }
 
@@ -471,7 +471,7 @@ mod tests {
         let records = { collector.records.lock().unwrap().take().unwrap() };
         assert_eq!(records.records.len(), 1);
         assert_eq!(
-            &records.records.keys().next().unwrap().extra_attachment,
+            records.records.keys().next().unwrap().extra_attachment(),
             &Arc::new([1].to_vec())
         );
 
@@ -536,7 +536,7 @@ mod tests {
         let records = { collector1.records.lock().unwrap().take().unwrap() };
         assert_eq!(records.records.len(), 1);
         assert_eq!(
-            &records.records.keys().next().unwrap().extra_attachment,
+            records.records.keys().next().unwrap().extra_attachment(),
             &Arc::new([1].to_vec())
         );
         assert_eq!(records, {
@@ -591,7 +591,7 @@ mod tests {
         let records = { collector1.records.lock().unwrap().take().unwrap() };
         assert_eq!(records.records.len(), 1);
         assert_eq!(
-            &records.records.keys().next().unwrap().extra_attachment,
+            records.records.keys().next().unwrap().extra_attachment(),
             &Arc::new([1].to_vec())
         );
         assert_eq!(records, {

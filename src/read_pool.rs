@@ -48,7 +48,11 @@ use yatp::{
 use self::metrics::*;
 use crate::{
     config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
-    storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+    storage::{
+        kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+        metrics::set_tls_has_read_stats_ticker,
+        txn::sched_pool,
+    },
 };
 
 // the duration to check auto-scale unified-thread-pool's thread
@@ -1718,6 +1722,10 @@ impl<R: FlowStatsReporter> ReporterTicker<R> {
     fn flush_metrics_on_tick(&mut self) {
         crate::storage::metrics::tls_flush(&self.reporter);
         crate::coprocessor::metrics::tls_flush(&self.reporter);
+        // SchedulerPool::Merged runs scheduler tasks on unified-read-pool threads.
+        if sched_pool::tls_metrics_initialized() {
+            sched_pool::tls_flush(&self.reporter);
+        }
     }
 }
 
@@ -1815,6 +1823,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_io_type(IoType::ForegroundRead);
+            set_tls_has_read_stats_ticker(true);
         })
         .before_stop(|| unsafe {
             destroy_tls_engine::<E>();
@@ -1918,6 +1927,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_reporter_ticker(ticker.clone());
+            set_tls_has_read_stats_ticker(true);
             tikv_util::thread_group::set_properties(props.clone());
             tikv_util::sys::thread::add_thread_name_to_map();
         })
@@ -2466,7 +2476,7 @@ mod tests {
     use api_version::api_v2::DEFAULT_KEYSPACE_ID;
     use futures::{channel::oneshot, executor::block_on};
     use kvproto::pdpb::QueryKind;
-    use raftstore::store::{ReadStats, WriteStats};
+    use raftstore::store::{ReadStats, RegionPeerId, WriteStats};
     use tikv_util::{
         fairness::FairnessRecorder, task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
         yatp_pool::KeyspaceGroupKey,
@@ -5315,7 +5325,11 @@ mod tests {
             let completed = completed.clone();
             let res = handle.spawn(
                 async move {
-                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
+                    crate::storage::metrics::tls_collect_query_count(
+                        RegionPeerId::new(1, 2),
+                        QueryKind::Get,
+                        1,
+                    );
                     let start = Instant::now();
                     while start.elapsed() < Duration::from_millis(WORK_MS) {
                         std::hint::spin_loop();
@@ -5360,9 +5374,10 @@ mod tests {
         };
 
         let read_reports = Arc::new(AtomicUsize::new(0));
+        let write_reports = Arc::new(AtomicUsize::new(0));
         let reporter = CountingReporter {
             read_reports: read_reports.clone(),
-            write_reports: Arc::new(AtomicUsize::new(0)),
+            write_reports: write_reports.clone(),
         };
         let completed = Arc::new(AtomicUsize::new(0));
 
@@ -5374,7 +5389,14 @@ mod tests {
             let completed = completed.clone();
             let res = handle.spawn(
                 async move {
-                    crate::storage::metrics::tls_collect_query_count(1, QueryKind::Get, 1);
+                    assert!(crate::storage::metrics::tls_has_read_stats_ticker());
+                    sched_pool::tls_collect_query(RegionPeerId::new(1, 2), QueryKind::Commit);
+                    assert!(sched_pool::tls_metrics_initialized());
+                    crate::storage::metrics::tls_collect_query_count(
+                        RegionPeerId::new(1, 2),
+                        QueryKind::Get,
+                        1,
+                    );
                     let start = Instant::now();
                     let work_duration =
                         Duration::from_millis(BASE_WORK_MS.saturating_mul(task_id as u64 + 1));
@@ -5393,15 +5415,17 @@ mod tests {
         let wait_start = Instant::now();
         loop {
             let reports = read_reports.load(Ordering::SeqCst);
+            let writes = write_reports.load(Ordering::SeqCst);
             let completed_tasks = completed.load(Ordering::SeqCst);
-            if reports > 0 && completed_tasks < TASK_COUNT {
+            if reports > 0 && writes > 0 && completed_tasks < TASK_COUNT {
                 break;
             }
             assert!(
                 wait_start.elapsed() < TICK_WAIT_TIMEOUT,
-                "report count: {}, completed tasks: {}",
+                "read reports: {}, write reports: {}, completed tasks: {}",
                 reports,
-                completed_tasks
+                writes,
+                completed_tasks,
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -5576,5 +5600,25 @@ mod tests {
         }
 
         assert_eq!(runner.cur_thread_count, core_thread_count);
+    }
+
+    #[test]
+    fn test_yatp_read_pool_disables_inline_sync_read_stats_take() {
+        use crate::storage::metrics;
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        block_on(pool.handle().spawn_handle(
+            async { assert!(metrics::tls_has_read_stats_ticker()) },
+            CommandPri::Normal,
+            DEFAULT_KEYSPACE_ID,
+            1,
+        ))
+        .unwrap();
     }
 }

@@ -90,7 +90,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
         peer::{
             ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
@@ -254,11 +254,6 @@ fn decide_bucket_split(
     bucket_meta: Option<&BucketMeta>,
     raw_range: &KeyRange,
 ) -> BucketSplitDecision {
-    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
-    {
-        return BucketSplitDecision::NoCandidate;
-    }
-
     // A range recorded before the PD refresh may no longer overlap this
     // Region. Reject it before selecting from current buckets or SSTs.
     let Some((start, end)) = intersect_raw_range(region, raw_range) else {
@@ -289,18 +284,14 @@ fn decide_bucket_split(
 
     // The first and last entries are Region bounds, not split candidates.
     let internal_keys = &keys[1..keys.len() - 1];
-    if end.is_empty() || start < end {
-        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
-        let last = if end.is_empty() {
-            internal_keys.len()
-        } else {
-            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
-        };
-        if first < last {
-            return BucketSplitDecision::SplitKey(
-                internal_keys[first + (last - first) / 2].clone(),
-            );
-        }
+    let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+    let last = if end.is_empty() {
+        internal_keys.len()
+    } else {
+        internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+    };
+    if first < last {
+        return BucketSplitDecision::SplitKey(internal_keys[first + (last - first) / 2].clone());
     }
 
     // No bucket key sits inside the hot span. Try SST metadata in that span
@@ -319,6 +310,9 @@ fn check_sst_for_encoded_range(
     else {
         return BucketSplitDecision::NoCandidate;
     };
+    if resource_metering::is_raw_point_range(&start_key, &end_key) {
+        return BucketSplitDecision::NoCandidate;
+    }
     BucketSplitDecision::CheckSst {
         start_key,
         end_key,
@@ -826,10 +820,11 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let source = if cmd.is_inline_mvcc() {
-                        ProposalSource::InlineMvcc
-                    } else {
-                        ProposalSource::Other
+                    let source = match cmd.kind {
+                        RaftCommandKind::Default => ProposalSource::Other,
+                        RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                        RaftCommandKind::SizeSplit => ProposalSource::SizeSplit,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                     };
                     self.propose_raft_command_impl(
                         cmd.request,
@@ -897,10 +892,11 @@ impl<'a> PeerMsgHandler<'a> {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
             }
             CasualMessage::HalfSplitKeyRange {
+                peer_id,
                 region_epoch,
                 key_range,
             } => {
-                self.on_schedule_half_split_key_range(region_epoch, key_range);
+                self.on_schedule_half_split_key_range(peer_id, region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -2396,6 +2392,22 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
+        let global = &self.ctx.global;
+        if source == ProposalSource::LoadSplit && global.importer.get_mode() == SwitchMode::Import {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+        if matches!(
+            source,
+            ProposalSource::LoadSplit | ProposalSource::SizeSplit
+        ) && global.split_validator.is_disabled(self.region_id())
+        {
+            cb.invoke_with_response(message_error(
+                "skip auto split because auto split is disabled",
+            ));
+            return;
+        }
+
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
@@ -2505,11 +2517,21 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn on_schedule_half_split_key_range(
         &mut self,
+        peer_id: u64,
         region_epoch: RegionEpoch,
         key_range: KeyRange,
     ) {
         let region_id = self.region_id();
         info!("on half split key range"; "region_id" => region_id);
+        if peer_id != self.fsm.peer_id() {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+        if self.ctx.global.importer.get_mode() == SwitchMode::Import {
+            debug!("skip half split key range during import mode"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             warn!("not leader, skip half split key range"; "region_id" => region_id);
@@ -2520,6 +2542,11 @@ impl<'a> PeerMsgHandler<'a> {
         let region = self.fsm.peer.region();
         if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
             warn!("receive a stale half split key range message"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
+        if self.ctx.global.split_validator.is_disabled(region_id) {
             LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
             return;
         }
@@ -2540,7 +2567,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region_epoch,
                     vec![split_key],
                     Callback::None,
-                    SplitSource::Load,
+                    SplitSource::Load { peer_id },
                 );
             }
             BucketSplitDecision::CheckSst {
@@ -2549,8 +2576,9 @@ impl<'a> PeerMsgHandler<'a> {
                 fallback_key,
             } => {
                 CHECK_SPLIT_COUNTER.all.inc();
-                let task = SplitCheckTask::ApproximateHalfSplit {
+                let task = SplitCheckTask {
                     region_id,
+                    peer_id,
                     region_epoch,
                     start_key,
                     end_key,
@@ -2625,13 +2653,6 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return false;
             }
-            if self.ctx.cfg.region_split_keys < 10 {
-                // For some tests to be effective, we need to split tiny regions.
-                // But tiny region only has mem-table, get_suggest_split_key will return None.
-                // So we handle it specially.
-                self.split_by_iterate(shard);
-                return true;
-            }
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
@@ -2640,6 +2661,25 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.fsm.peer.update_buckets(self.ctx) {
                     self.fsm.peer.heartbeat_pd(self.ctx, false);
                 }
+            }
+            if self.ctx.cfg.region_split_keys >= 10 {
+                raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM
+                    .observe(estimated_size as f64);
+                raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
+                    .observe(estimated_entries as f64);
+            }
+            if self
+                .ctx
+                .global
+                .split_validator
+                .is_disabled(self.region_id())
+            {
+                return false;
+            }
+            if self.ctx.cfg.region_split_keys < 10 {
+                // Tiny test regions can have only a memtable and no suggested split key.
+                self.split_by_iterate(shard);
+                return true;
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -2655,10 +2695,6 @@ impl<'a> PeerMsgHandler<'a> {
                 region_max_entries =
                     (region_max_entries as f64 * keyspace_config.split_size_factor) as u64;
             }
-            raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
-            raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
-                .observe(estimated_entries as f64);
-
             let table_count = shard.get_columnar_table_ids().len();
             let max_tables_threshold = fail::eval("max_columnar_tables_threshold", |t| {
                 t.and_then(|s: String| s.parse::<usize>().ok())
@@ -2803,8 +2839,29 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         source: SplitSource,
     ) {
-        let is_load_split = source == SplitSource::Load;
-        let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
+        let is_load_split = matches!(source, SplitSource::Load { .. });
+        let mut validation_result = match source {
+            SplitSource::Load { peer_id } if peer_id != self.fsm.peer_id() => {
+                Err(box_err!("load-based split target peer was replaced"))
+            }
+            SplitSource::Load { .. }
+                if self.ctx.global.importer.get_mode() == SwitchMode::Import =>
+            {
+                Err(box_err!("skip load-based split during import mode"))
+            }
+            SplitSource::Load { .. }
+                if self
+                    .ctx
+                    .global
+                    .split_validator
+                    .is_disabled(self.region_id()) =>
+            {
+                Err(box_err!(
+                    "skip load-based split because auto split is disabled"
+                ))
+            }
+            _ => self.validate_split_region(&region_epoch, &split_keys),
+        };
         if validation_result.is_ok() && is_load_split {
             validation_result = split_keys.iter().try_for_each(|key| {
                 _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
@@ -2837,7 +2894,7 @@ impl<'a> PeerMsgHandler<'a> {
         // requests are admin splits and must not be blocked by PD's auto-split
         // disable signal, which applies to Size/Load automatic split only.
         let reason = match &source {
-            SplitSource::Load => SplitReason::Load,
+            SplitSource::Load { .. } => SplitReason::Load,
             SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
         };
         let task = PdTask::AskBatchSplit {
@@ -5128,7 +5185,7 @@ mod tests {
         let (region, buckets) = region_with_buckets(&keys);
 
         assert_eq!(
-            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
         assert_eq!(
@@ -5137,6 +5194,12 @@ mod tests {
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"z")),
+            BucketSplitDecision::NoCandidate
+        );
+        let keys = [b"e", b"m", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"a", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
     }

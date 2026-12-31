@@ -23,7 +23,7 @@ use ::tracker::{
     get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
-use api_version::{KvFormat, dispatch_api_version};
+use api_version::{ApiV2, KvFormat, dispatch_api_version};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use futures::{
@@ -57,19 +57,21 @@ use resource_control::{
     ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceMeteringTag, ResourceTagFactory, StreamExt, record_logical_read_bytes,
-    record_network_in_bytes, record_network_out_bytes,
+    FutureExt, ReadCpuTag, ResourceMeteringTag, ResourceTagFactory, StreamExt, TagInfos,
+    is_raw_point_range, record_logical_read_bytes, record_network_in_bytes,
+    record_network_out_bytes,
 };
 use security::SecurityManager;
 use tidb_query_common::{
     error::StorageError,
     execute_stats::ExecSummary,
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
+    util::is_point,
 };
+use tidb_query_datatype::codec::table::{RECORD_ROW_KEY_LEN, check_record_key};
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
-    codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
     deadline::{set_deadline_exceeded_busy_error, timeout_at},
@@ -119,6 +121,56 @@ use crate::{
         txn::CloudStore,
     },
 };
+
+/// Retains key ranges only for user reads with load-based split enabled.
+fn new_cop_resource_tag(
+    req_ctx: &ReqContext,
+    req_tag: ReqTag,
+    load_based_split_enabled: bool,
+) -> TagInfos {
+    let read_cpu_tag = if load_based_split_enabled && is_user_read_req(req_tag) {
+        match (req_ctx.raw_key_span(), req_ctx.ranges.as_slice()) {
+            (None, _) => ReadCpuTag::Excluded,
+            (Some((start, end)), [range])
+                if is_raw_point_range(start, end)
+                    || (req_ctx.is_int_handle_table_scan && is_int_handle_point(range)) =>
+            {
+                ReadCpuTag::Point
+            }
+            (Some((start, end)), _) => ReadCpuTag::Span(start.into(), end.into()),
+        }
+    } else {
+        ReadCpuTag::Excluded
+    };
+    TagInfos::from_rpc_context_with_read_cpu_tag(&req_ctx.context, read_cpu_tag)
+}
+
+fn check_bucket_version(buckets: &pd_client::BucketMeta, req_ctx: &ReqContext) -> Result<()> {
+    if buckets.version <= req_ctx.context.buckets_version {
+        return Ok(());
+    }
+    // Only return `BucketVersionNotMatch` when the request spans multiple buckets.
+    let Some((lower, upper)) = req_ctx.encoded_key_span() else {
+        return Ok(());
+    };
+    if buckets.span_count(&lower, &upper) > 1 {
+        let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+        bucket_not_match.set_version(buckets.version);
+        bucket_not_match.set_keys(buckets.keys.clone().into());
+        let mut err = errorpb::Error::default();
+        err.set_bucket_version_not_match(bucket_not_match);
+        return Err(Error::Region(err));
+    }
+    Ok(())
+}
+
+fn is_int_handle_point(range: &coppb::KeyRange) -> bool {
+    let start = range.get_start();
+    let row_key = ApiV2::get_keyspace_prefix(start).map_or(start, |prefix| &start[prefix.len()..]);
+    row_key.len() == RECORD_ROW_KEY_LEN
+        && check_record_key(row_key).is_ok()
+        && is_point(range, true)
+}
 
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
@@ -1040,10 +1092,13 @@ impl<E: Engine> Endpoint<E> {
                 box_try!(dag.merge_from(&mut input));
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
-                if let Some(scan) = dag.get_executors().iter().next() {
+                let mut is_int_handle_table_scan = false;
+                if let Some(scan) = dag.get_executors().first() {
                     table_scan = scan.get_tp() == ExecType::TypeTableScan;
                     if table_scan {
-                        is_desc_scan = scan.get_tbl_scan().get_desc();
+                        let table_scan = scan.get_tbl_scan();
+                        is_desc_scan = table_scan.get_desc();
+                        is_int_handle_table_scan = table_scan.get_primary_column_ids().is_empty();
                     } else {
                         is_desc_scan = scan.get_idx_scan().get_desc();
                     }
@@ -1072,7 +1127,7 @@ impl<E: Engine> Endpoint<E> {
                             .is_some()
                     })
                     .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
-                req_ctx = ReqContext::new(
+                let mut dag_ctx = ReqContextInner::new(
                     context,
                     ranges,
                     self.max_handle_duration,
@@ -1082,6 +1137,8 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
+                dag_ctx.is_int_handle_table_scan = is_int_handle_table_scan;
+                req_ctx = dag_ctx.into();
                 let scan_limiter = self.build_scan_limiter(&req_ctx);
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
@@ -1597,20 +1654,7 @@ impl<E: Engine> Endpoint<E> {
 
         // Check if the buckets version is latest.
         if let Some(ref buckets) = latest_buckets {
-            if buckets.version > tracker.req_ctx.context.buckets_version {
-                // check if the request has large range, we don't need to return error if the
-                // range is small.
-                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                    bucket_not_match.set_version(buckets.version);
-                    bucket_not_match.set_keys(buckets.keys.clone().into());
-                    let mut err = errorpb::Error::default();
-                    err.set_bucket_version_not_match(bucket_not_match);
-                    return Err(Error::Region(err));
-                }
-            }
+            check_bucket_version(buckets, &tracker.req_ctx)?;
         }
         // When snapshot is retrieved, deadline may exceed.
         tracker.on_snapshot_finished();
@@ -1881,22 +1925,14 @@ impl<E: Engine> Endpoint<E> {
         )
         .unwrap_or(task_id);
         let request_deadline = req_ctx.deadline.to_std_instant();
-        let raw_key_ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
-        let mut allocated_bytes = resource_tag.approximate_heap_size();
-        // box the tracker so that moving it is cheap.
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
-        allocated_bytes += tracker.approximate_mem_size();
+        let tracker = Box::new(Tracker::new(req_ctx, req_tag, self.slow_log_threshold));
+        let tag_infos = new_cop_resource_tag(
+            &tracker.req_ctx,
+            req_tag,
+            tracker.load_based_split_enabled(),
+        );
+        let resource_tag = self.resource_tag_factory.new_tag_from_infos(tag_infos);
+        let allocated_bytes = resource_tag.approximate_heap_size() + tracker.approximate_mem_size();
 
         let remote_ctx = self.remote_ctx.clone();
         let (resource_enabled, resource_dry_run, resource_debug) = self
@@ -2342,22 +2378,15 @@ impl<E: Engine> Endpoint<E> {
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.get_keyspace_id();
-        let raw_key_ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = self
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, raw_key_ranges);
-        let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
-        allocated_bytes += tracker.approximate_mem_size();
+        let tracker = Box::new(Tracker::new(req_ctx, req_tag, self.slow_log_threshold));
+        let tag_infos = new_cop_resource_tag(
+            &tracker.req_ctx,
+            req_tag,
+            tracker.load_based_split_enabled(),
+        );
+        let resource_tag = self.resource_tag_factory.new_tag_from_infos(tag_infos);
+        let allocated_bytes = resource_tag.approximate_heap_size() + tracker.approximate_mem_size();
         let request_memory_quota_guard =
             Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
 
@@ -2625,6 +2654,9 @@ pub struct RemoteCopScanStats {
     pub total_keys: u64,
     pub processed_bytes: u64,
     pub total_bytes: u64,
+    /// Read flow from the write and default CFs, as reported by local reads.
+    pub read_keys: u64,
+    pub read_bytes: u64,
 }
 
 /// Successful remote coprocessor response and its undiscounted scan work.
@@ -2943,6 +2975,20 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
         HandlerOutputState::Ready => {}
     }
 
+    let (exec_details, scan_stats) =
+        remote_cop_exec_details(handler.as_mut(), request_kind, resp.get_data().len() as u64);
+    resp.set_exec_details_v2(exec_details);
+    Ok(RemoteCopResult {
+        response: resp,
+        scan_stats,
+    })
+}
+
+fn remote_cop_exec_details(
+    handler: &mut dyn RequestHandler,
+    request_kind: RemoteCopRequestKind,
+    response_bytes: u64,
+) -> (kvrpcpb::ExecDetailsV2, RemoteCopScanStats) {
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
     let mut time_detail = TimeDetail::default();
@@ -2953,12 +2999,16 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
 
     let mut storage_stats = Statistics::default();
     handler.collect_scan_statistics(&mut storage_stats);
+    let mut read_flow = storage_stats.write.flow_stats.clone();
+    read_flow.add(&storage_stats.data.flow_stats);
     let scan_stats = RemoteCopScanStats {
         request_kind,
         processed_keys: storage_stats.write.processed_keys as u64,
         total_keys: storage_stats.write.total_op_count() as u64,
         processed_bytes: storage_stats.processed_size as u64,
         total_bytes: storage_stats.total_size as u64,
+        read_keys: read_flow.read_keys as u64,
+        read_bytes: read_flow.read_bytes as u64,
     };
 
     let mut detail_v2 = ScanDetailV2::default();
@@ -2976,19 +3026,14 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
-    // Fill RUV2 for remote coprocessor.
-    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
+    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), response_bytes);
     with_tls_tracker(|tracker| {
         tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
         if let Some(details) = tracker.read_pool_task_details() {
             exec_details_v2.set_read_pool_task_details(details);
         }
     });
-    resp.set_exec_details_v2(exec_details_v2);
-    Ok(RemoteCopResult {
-        response: resp,
-        scan_stats,
-    })
+    (exec_details_v2, scan_stats)
 }
 
 /// Prefetch missing SST segments and retain the returned guards through request
@@ -3564,7 +3609,12 @@ mod tests {
     use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
     use tidb_query_datatype::{
-        codec::{Datum, table},
+        codec::{
+            Datum,
+            datum::DECIMAL_FLAG,
+            mysql::{Decimal, DecimalEncoder},
+            table,
+        },
         expr::EvalContext,
     };
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
@@ -4694,6 +4744,46 @@ mod tests {
 
             assert_eq!(result.scan_stats.request_kind, expected_kind);
         }
+    }
+
+    #[test]
+    fn test_remote_cop_read_flow_excludes_skipped_versions_and_lock_reads() {
+        struct ScanFixture(Statistics);
+
+        #[async_trait]
+        impl RequestHandler for ScanFixture {
+            async fn handle_request(&mut self) -> Result<HandlerOutput> {
+                Ok(HandlerOutput::ready(coppb::Response::default()))
+            }
+
+            fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+                dest.add(&self.0);
+            }
+        }
+
+        let mut stats = Statistics {
+            processed_size: 481,
+            total_size: 2049,
+            ..Default::default()
+        };
+        stats.write.processed_keys = 4;
+        stats.write.next = 25;
+        stats.write.flow_stats.read_keys = 4;
+        stats.write.flow_stats.read_bytes = 192;
+        stats.data.flow_stats.read_keys = 2;
+        stats.data.flow_stats.read_bytes = 31;
+        stats.lock.next = 10;
+        stats.lock.flow_stats.read_keys = 3;
+        stats.lock.flow_stats.read_bytes = 800;
+
+        let (details, scan) =
+            remote_cop_exec_details(&mut ScanFixture(stats), RemoteCopRequestKind::Select, 0);
+        assert_eq!((scan.read_keys, scan.read_bytes), (6, 223));
+        let ru = details.get_scan_detail_v2();
+        assert_eq!(ru.get_processed_versions(), 4);
+        assert_eq!(ru.get_processed_versions_size(), 240);
+        assert_eq!(ru.get_total_versions(), 25);
+        assert_eq!(ru.get_total_versions_size(), 1024);
     }
 
     #[test]
@@ -9734,5 +9824,168 @@ mod tests {
             Endpoint::<BTreeEngine>::make_store_batch_request(&req, &mut task);
         assert_eq!(task_id, 42);
         assert_eq!(child_req.get_context().get_buckets_version(), 7);
+    }
+
+    #[test]
+    fn test_check_bucket_version_handles_unbounded_and_empty_ranges() {
+        use pd_client::BucketMeta;
+        use tikv_util::codec::bytes::encode_bytes_maybe_empty;
+
+        let buckets = BucketMeta {
+            version: 5,
+            keys: [b"a".as_slice(), b"g", b"p", b""]
+                .map(encode_bytes_maybe_empty)
+                .into(),
+            ..Default::default()
+        };
+        let check = |version, ranges: &[(&[u8], &[u8])]| {
+            let mut ctx = kvrpcpb::Context::default();
+            ctx.set_buckets_version(version);
+            check_bucket_version(
+                &buckets,
+                &crate::coprocessor::tests::req_ctx(ctx, ranges, false),
+            )
+        };
+        let open = [(b"b".as_slice(), b"".as_slice())];
+        check(1, &[]).unwrap();
+        check(5, &open).unwrap();
+        check(1, &[(b"g", b"")]).unwrap();
+        check(1, &[(b"g", b"p")]).unwrap();
+        let Err(Error::Region(err)) = check(1, &open) else {
+            panic!("expected BucketVersionNotMatch");
+        };
+        assert_eq!(err.get_bucket_version_not_match().get_version(), 5);
+    }
+
+    #[test]
+    fn test_cop_read_cpu_tag_classifies_user_read_spans() {
+        let mut context = kvrpcpb::Context::default();
+        context.set_region_id(11);
+        context.set_resource_group_tag(b"rg-cop".to_vec());
+        let req_ctx = crate::coprocessor::tests::req_ctx(context, &[(b"a", b"z")], false);
+        let baseline = TagInfos::from_rpc_context(&req_ctx.context);
+        for (req_tag, enabled) in [(ReqTag::select, false), (ReqTag::analyze_table, true)] {
+            assert_eq!(new_cop_resource_tag(&req_ctx, req_tag, enabled), baseline);
+        }
+        let enabled = new_cop_resource_tag(&req_ctx, ReqTag::select, true);
+        assert_eq!(
+            enabled.read_cpu_tag(),
+            &ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into())
+        );
+        for (bounds, expected) in [
+            (
+                &[(b"k".as_slice(), b"k\0".as_slice())][..],
+                ReadCpuTag::Point,
+            ),
+            (
+                &[(b"k".as_slice(), b"k\0".as_slice()); 2][..],
+                ReadCpuTag::Span(b"k".as_slice().into(), b"k\0".as_slice().into()),
+            ),
+            (
+                &[(b"".as_slice(), b"".as_slice())][..],
+                ReadCpuTag::Span(Box::new([]), Box::new([])),
+            ),
+            (
+                &[(b"m", b"n"), (b"a", b"b"), (b"x", b"")],
+                ReadCpuTag::Span(b"a".as_slice().into(), Box::new([])),
+            ),
+            (&[][..], ReadCpuTag::Excluded),
+        ] {
+            let req_ctx =
+                crate::coprocessor::tests::req_ctx(req_ctx.context.clone(), bounds, false);
+            assert_eq!(
+                new_cop_resource_tag(&req_ctx, ReqTag::select, true).read_cpu_tag(),
+                &expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_cop_read_cpu_tag_gates_prefix_next_on_integer_handle_table_scan() {
+        let endpoint = build_db9_test_endpoint_with_config(
+            TestEngineBuilder::new().build().unwrap(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+        let row_42 = table::encode_row_key(1, 42);
+        let row_43 = table::encode_row_key(1, 43);
+        let row_44 = table::encode_row_key(1, 44);
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(7);
+        let scoped_row_42 = [keyspace_prefix.as_slice(), &row_42].concat();
+        let scoped_row_43 = [keyspace_prefix.as_slice(), &row_43].concat();
+
+        let mut decimal = vec![DECIMAL_FLAG];
+        decimal
+            .write_decimal(&Decimal::from(1_234_567_890_i64), 10, 0)
+            .unwrap()
+            .unwrap();
+        let common_handle_prefix = table::encode_common_handle_row_key(1, &decimal);
+        assert_eq!(common_handle_prefix.len(), RECORD_ROW_KEY_LEN);
+        let mut common_handle_end = common_handle_prefix.clone();
+        convert_to_prefix_next(&mut common_handle_end);
+
+        let mut table_scan = Executor::default();
+        table_scan.set_tp(ExecType::TypeTableScan);
+        table_scan.mut_tbl_scan().set_table_id(1);
+        let mut common_handle_scan = table_scan.clone();
+        common_handle_scan
+            .mut_tbl_scan()
+            .set_primary_column_ids(vec![1, 2]);
+        let mut index_scan = Executor::default();
+        index_scan.set_tp(ExecType::TypeIndexScan);
+        index_scan.mut_idx_scan().set_table_id(1);
+
+        for (scan, api_version, start, end, expected_point) in [
+            (&table_scan, ApiVersion::V1, &row_42, &row_43, true),
+            (
+                &table_scan,
+                ApiVersion::V2,
+                &scoped_row_42,
+                &scoped_row_43,
+                true,
+            ),
+            (
+                &common_handle_scan,
+                ApiVersion::V1,
+                &common_handle_prefix,
+                &common_handle_end,
+                false,
+            ),
+            (&index_scan, ApiVersion::V1, &row_42, &row_43, false),
+            (&table_scan, ApiVersion::V1, &row_42, &row_44, false),
+        ] {
+            let mut dag = DagRequest::default();
+            dag.mut_executors().push(scan.clone());
+            let mut request = coppb::Request::default();
+            request.set_tp(REQ_TYPE_DAG);
+            request.set_start_ts(10);
+            request.set_data(dag.write_to_bytes().unwrap());
+            request.mut_context().set_api_version(api_version);
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start.clone());
+            range.set_end(end.clone());
+            request.mut_ranges().push(range);
+
+            let parsed = endpoint
+                .parse_request_and_check_memory_locks(
+                    request,
+                    None,
+                    false,
+                    DagPaging::Enabled,
+                    u64::MAX,
+                    None,
+                )
+                .unwrap();
+            let expected = if expected_point {
+                ReadCpuTag::Point
+            } else {
+                ReadCpuTag::Span(start.as_slice().into(), end.as_slice().into())
+            };
+            assert_eq!(
+                new_cop_resource_tag(&parsed.req_ctx, parsed.req_tag, true).read_cpu_tag(),
+                &expected
+            );
+        }
     }
 }
