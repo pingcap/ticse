@@ -361,6 +361,20 @@ fn test_txn_chunk_disconnect_during_reception_retains_partial_work_until_stopped
 }
 
 #[test]
+fn test_txn_chunk_recovers_after_permit_rejection() {
+    let fixture = Fixture::new();
+    let name = fixture.worker.as_ref().unwrap().permit_failpoint();
+    {
+        fail::cfg(name, "return").unwrap();
+        tikv_util::defer!(fail::remove(name));
+        let response = fixture.response(fixture.post(true), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.ends_with("queue_full"), "{}", response);
+        assert_eq!(reserved(), 0.0);
+    }
+    fixture.response(fixture.post(true), StatusCode::OK);
+}
+
+#[test]
 fn test_txn_chunk_real_chunked_upload_and_memory_rejection_metrics() {
     use bytes::BufMut;
 

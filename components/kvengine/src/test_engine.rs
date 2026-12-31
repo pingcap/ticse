@@ -68,6 +68,20 @@ pub const DEF_MIN_BLOB_SIZE: u32 = 64;
 
 pub const TABLE_KEY_PREFIX: &str = "t_";
 
+/// Creates a single-key prewrite lock with a short value.
+pub fn new_test_lock(key: &[u8], start_ts: u64, value: &[u8]) -> txn_types::Lock {
+    txn_types::Lock::new(
+        txn_types::LockType::Put,
+        key.to_vec(),
+        start_ts.into(),
+        3000,
+        Some(value.to_vec()),
+        txn_types::TimeStamp::zero(),
+        1,
+        txn_types::TimeStamp::zero(),
+    )
+}
+
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
 pub struct TestEngine {
@@ -90,6 +104,33 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
+    /// Compacts two persisted WRITE_CF tables through the normal compaction
+    /// client.
+    pub fn compact_write_tables(
+        &self,
+        meta: &ShardMeta,
+        upper: u64,
+        lower: u64,
+        output: u64,
+    ) -> pb::ChangeSet {
+        let files = meta.all_files();
+        let level = files[&upper].level;
+        assert_eq!(files[&upper].cf, WRITE_CF as i8);
+        assert_eq!(files[&lower].cf, WRITE_CF as i8);
+        assert_eq!(files[&lower].level, level + 1);
+        let mut request = self.new_compact_request_with_meta(meta);
+        request.compaction_tp =
+            l1_plus_compaction_for_test(vec![upper], vec![lower], level as usize);
+        request.file_ids.push(output);
+        self.fs.get_runtime().block_on(async {
+            for id in [upper, lower] {
+                request.input_size += self.fs.size(id, dfs::Options::default()).await.unwrap();
+                request.input_files.insert(id, files[&id].clone());
+            }
+            self.comp_client.compact(request).await.unwrap()
+        })
+    }
+
     /// Clears a memtable-only fixture between cases without starting new
     /// workers. The shard must be inactive, with no persisted tables or
     /// live test readers.
@@ -179,7 +220,24 @@ pub fn new_test_engine_opt_with_custom_options(
     key_prefix: &str,
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
+    new_test_engine_with_dfs(
+        Arc::new(InMemFs::new()),
+        enable_inner_key_off,
+        block_size,
+        key_prefix,
+        customize,
+    )
+}
+
+/// Use the caller's DFS when the test needs backend operations such as LIST.
+pub fn new_test_engine_with_dfs(
+    fs: Arc<dyn dfs::Dfs>,
+    enable_inner_key_off: bool,
+    block_size: usize,
+    key_prefix: &str,
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_dfs(fs, enable_inner_key_off, block_size, customize);
     build_test_engine_from_tester(
         tester,
         enable_inner_key_off,
@@ -203,6 +261,15 @@ pub(crate) fn new_test_engine_with_blob(
         ..Default::default()
     });
     Arc::get_mut(&mut tester.core).unwrap().config = config;
+    build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
+}
+
+/// Builds an API V2 test engine that reads every block from its file.
+#[cfg(test)]
+pub(crate) fn new_test_engine_without_block_cache() -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let mut tester = EngineTester::new(true, DEF_BLOCK_SIZE);
+    let core = Arc::get_mut(&mut tester.core).unwrap();
+    core.config.block_cache_type = table::sstable::BlockCacheType::None;
     build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
 }
 
@@ -364,7 +431,12 @@ impl EngineTester {
         let tmp_dir = TempDir::new().unwrap();
         let mut opts = Options::default();
         opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
-        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+        Self::new_with_options(
+            Arc::new(InMemFs::new()),
+            enable_inner_key_off,
+            tmp_dir,
+            opts,
+        )
     }
 
     fn new_with_custom_options(
@@ -372,13 +444,32 @@ impl EngineTester {
         block_size: usize,
         customize: impl FnOnce(&mut Options),
     ) -> Self {
+        Self::new_with_dfs(
+            Arc::new(InMemFs::new()),
+            enable_inner_key_off,
+            block_size,
+            customize,
+        )
+    }
+
+    fn new_with_dfs(
+        fs: Arc<dyn dfs::Dfs>,
+        enable_inner_key_off: bool,
+        block_size: usize,
+        customize: impl FnOnce(&mut Options),
+    ) -> Self {
         let tmp_dir = TempDir::new().unwrap();
         let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
         customize(&mut opts);
-        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+        Self::new_with_options(fs, enable_inner_key_off, tmp_dir, opts)
     }
 
-    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
+    fn new_with_options(
+        fs: Arc<dyn dfs::Dfs>,
+        enable_inner_key_off: bool,
+        tmp_dir: TempDir,
+        opts: Options,
+    ) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
@@ -389,7 +480,7 @@ impl EngineTester {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
                 metas,
-                fs: Arc::new(InMemFs::new()),
+                fs,
                 opts: Arc::new(opts),
                 config,
                 id: AtomicU64::new(0),
@@ -401,7 +492,7 @@ impl EngineTester {
 struct EngineTesterCore {
     _tmp_dir: TempDir,
     metas: dashmap::DashMap<u64, Arc<ShardMeta>>,
-    fs: Arc<dfs::InMemFs>,
+    fs: Arc<dyn dfs::Dfs>,
     opts: Arc<Options>,
     config: KvEngineConfig,
     id: AtomicU64,

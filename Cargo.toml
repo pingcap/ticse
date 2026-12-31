@@ -231,9 +231,6 @@ crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4
 crossbeam-skiplist = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
 
-# NOTE: LINDERA_CACHE is used in CI. If dictionary is updated, please update the cache in CI as well.
-# See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
-lindera = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24" }
 tantivy = { git = "https://github.com/pingcap/tantivy.git", branch = "cse-0.22.1" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -469,21 +466,21 @@ async-speed-limit = { version = "0.4.0", default-features = true }
 async-stream = { version = "0.2", default-features = true }
 async-trait = { version = "0.1", default-features = true }
 atty = { version = "0.2", default-features = true }
-aws-config = { version = "1", default-features = false }
+aws-config = { version = "1.8.13", default-features = false }
 aws-credential-types = { version = "1", features = [
     "hardcoded-credentials",
 ], default-features = true }
-aws-sdk-kms = { version = "=1.40.0", default-features = false }
-aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
+aws-sdk-kms = { version = "=1.99.0", default-features = false }
+aws-sdk-ec2 = { version = "=1.207.0", default-features = false, features = [
     "rt-tokio",
 ] }
-aws-sdk-s3 = { version = "=1.40.0", features = [
+aws-sdk-s3 = { version = "=1.122.0", features = [
     "rt-tokio",
 ], default-features = false }
-aws-smithy-runtime = { version = "1.4.0", features = [
+aws-smithy-runtime = { version = "1.16.1", features = [
     "client",
     "connector-hyper-0-14-x",
-    "test-util",
+    "legacy-test-util",
 ], default-features = true }
 aws-smithy-runtime-api = { version = "1", default-features = false }
 aws-smithy-types = { version = "1", features = [
@@ -505,6 +502,8 @@ byteorder = { version = "1.5.0", default-features = true }
 bytes = { version = "1.11.1", default-features = true, features = ["serde"] }
 cargo_metadata = { version = "0.9", default-features = true }
 cc = { version = "1.0", default-features = true }
+# Keep the CI LINDERA_CACHE in sync when Charabia's Lindera dependency changes.
+# See https://github.com/pingyu/gha-runner-docker/blob/main/warm-lindera-cache.sh.
 charabia = { version = "0.9.6", features = [
     "chinese-segmentation",
     "german-segmentation",
@@ -595,11 +594,11 @@ itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
 ], default-features = true }
-k8s-openapi = { version = "0.20.0", features = [
-    "v1_26",
+k8s-openapi = { version = "0.28.0", features = [
+    "v1_32",
 ], default-features = true }
 keyed_priority_queue = { version = "0.4", default-features = true }
-kube = { version = "0.87.2", features = [
+kube = { version = "4.2.1", features = [
     "client",
     "derive",
     "openssl-tls",

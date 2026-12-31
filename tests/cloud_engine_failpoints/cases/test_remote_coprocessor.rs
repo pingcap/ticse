@@ -2266,6 +2266,29 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
 }
 
 #[test]
+fn test_http_worker_read_recovers_after_permit_rejection() {
+    let fixture = WorkerHttpFixture::new(false, WorkerSnapshot::Memtable, 2);
+    let worker = fixture.cluster.tikv_workers().values().next().unwrap();
+    let limiter = worker.memory_limiter();
+    let expected = fixture.finish(fixture.send(1));
+    {
+        let name = worker.permit_failpoint();
+        fail::cfg(name, "return").unwrap();
+        tikv_util::defer!(fail::remove(name));
+        let (status, body) = fixture.runtime.block_on(fixture.send(1)).unwrap();
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(&body[..], b"coprocessor request wait queue is full");
+    }
+    let actual = fixture.finish(fixture.send(1));
+    assert_eq!(actual.get_data(), expected.get_data());
+    must_wait(
+        || limiter.used() == 0,
+        5,
+        || "read retained quota".to_owned(),
+    );
+}
+
+#[test]
 fn test_http_worker_memory_exhaustion_releases_loading_state() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::with_execution(

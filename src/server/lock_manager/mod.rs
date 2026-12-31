@@ -369,14 +369,22 @@ mod tests {
         assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 20);
         assert_eq!(cfg_controller.get_current(), current);
 
-        // A synchronous field alone applies at once.
         let mut candidate = current.clone();
-        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(37);
+        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::micros(200);
+        assert_eq!(reload(&candidate), Err(ReloadError::Invalid));
+        assert_eq!(cfg_controller.get_current(), current);
+        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 20);
+
+        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::ZERO;
+        reload(&candidate).unwrap();
+        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 0);
+
+        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(1);
         assert_eq!(
             reload(&candidate),
             Ok(vec!["pessimistic-txn.wake-up-delay-duration".to_owned()])
         );
-        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 37);
+        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 1);
 
         // `POST /config` still queues the timeout, which does not stop later
         // reloads.

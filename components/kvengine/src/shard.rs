@@ -82,6 +82,14 @@ impl From<&[u8]> for MajorCompactionType {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingColumnarGc {
+    pub(crate) task_id: u64,
+    pub(crate) schema_version: i64,
+    pub(crate) schema_file_id: u64,
+    pub(crate) proposed: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
@@ -92,6 +100,7 @@ pub(crate) struct ShardPendingOperations {
     // Whether the schema worker has a pending or transiting entry for this shard.
     pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
+    pub(crate) columnar_gc: Option<PendingColumnarGc>,
 }
 
 impl ShardPendingOperations {
@@ -104,6 +113,7 @@ impl ShardPendingOperations {
             storage_class_spec: StorageClassSpec::default(),
             storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
+            columnar_gc: None,
         }
     }
 }
@@ -1869,21 +1879,24 @@ impl Shard {
                     return;
                 }
             }
-            *self.compaction_priority.write().unwrap() = if !is_columnar {
-                Some(CompactionPriority::Major {
-                    score: 2.0,
-                    is_manual: true,
-                })
-            } else {
-                Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add: vec![],
-                    table_ids_to_clear: vec![],
-                    is_manual: true,
-                    schema_version: data.schema_file.as_ref().unwrap().get_version(),
-                })
-            };
-            return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            if !is_columnar || data.has_selectable_columnar_major_files() {
+                *self.compaction_priority.write().unwrap() = if !is_columnar {
+                    Some(CompactionPriority::Major {
+                        score: 2.0,
+                        is_manual: true,
+                    })
+                } else {
+                    Some(CompactionPriority::ColumnarMajor {
+                        table_ids_to_add: vec![],
+                        table_ids_to_clear: vec![],
+                        is_manual: true,
+                        schema_version: data.schema_file.as_ref().unwrap().get_version(),
+                    })
+                };
+                return;
+            }
+        }
+        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
             .expect("check destroy-range readiness")
         {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
@@ -2823,6 +2836,220 @@ impl Shard {
         false
     }
 
+    /// Schedule one rewrite of the shard's entire L2, using cached file
+    /// properties.
+    pub fn check_need_columnar_gc(&self, meta: &ShardMeta, gc_safe_point: u64) -> bool {
+        if !self.opt.enable_columnar_gc()
+            || !self.ready_to_compact()
+            || self.is_compacting()
+            || self.has_compaction_priority()
+            || self.has_pending_manual_major_compaction()
+        {
+            return false;
+        }
+        let data = self.get_data();
+        if meta.ver != self.ver
+            || !meta.schema.is_valid()
+            || meta.schema.file_ver() != data.schema_version
+            || data.schema_file_id() != Some(meta.schema.file_id())
+            || meta.columnar_l2_snap_version != data.col_levels.l2_snap_version
+            || meta.columnar_table_ids != data.columnar_table_ids
+            || !self.needs_columnar_l2_gc(&data, gc_safe_point)
+            || !meta
+                .matches_columnar_l2_files(data.col_levels.levels[2].files.iter().map(|f| f.id()))
+        {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::ColumnarL2Gc {
+            schema_version: data.schema_version,
+        });
+        true
+    }
+
+    fn can_gc_columnar_l2_files(&self, data: &ShardData, gc_safe_point: u64) -> Option<(u64, u64)> {
+        if !self.opt.build_columnar()
+            || self.opt.ignore_columnar_table_load
+            || data.schema_file.is_none()
+            || data.columnar_table_ids.is_empty()
+            || data.col_levels.l2_snap_version.is_zero()
+            || gc_safe_point == 0
+        {
+            return None;
+        }
+        let tables = data.get_columnar_table_ids_in_schema();
+        let (mut rows, mut reclaimable) = (0u64, 0u64);
+        for file in &data.col_levels.levels[2].files {
+            if file
+                .iter_tables()
+                .any(|id| tables.binary_search(id).is_err())
+                || file.get_max_version() > gc_safe_point
+                || !self.contains_bound(file.data_bound())
+            {
+                return None;
+            }
+            let (count, reclaimable_rows) = file.row_counts()?;
+            rows = rows.saturating_add(count);
+            reclaimable = reclaimable.saturating_add(reclaimable_rows);
+        }
+        Some((rows, reclaimable))
+    }
+
+    pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
+        self.opt.enable_columnar_gc()
+            && !data.has_unconverted_l0s()
+            && self
+                .can_gc_columnar_l2_files(data, gc_safe_point)
+                .is_some_and(|(rows, reclaimable)| {
+                    reclaimable > 0
+                        && reclaimable as f64 / rows as f64 >= self.opt.compaction_tombs_ratio
+                })
+    }
+
+    fn matches_columnar_gc_locked(
+        &self,
+        data: &ShardData,
+        proposal: Option<(&ShardMeta, u64)>,
+        pending: Option<&PendingColumnarGc>,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let l2 = &data.col_levels.levels[2].files;
+        proposal.is_none_or(|(m, task_id)| {
+            m.ver == self.ver
+                && m.schema.file_ver() == data.schema_version
+                && m.columnar_table_ids == data.columnar_table_ids
+                && m.matches_columnar_l2_gc(comp)
+                && data.schema_file_id().is_some_and(|id| {
+                    m.schema.file_id() == id
+                        && pending.is_some_and(|p| {
+                            !p.proposed
+                                && p.schema_version == data.schema_version
+                                && p.schema_file_id == id
+                                && p.task_id == task_id
+                        })
+                })
+        }) && data.col_levels.l2_snap_version.into_inner() == comp.snap_version
+            && !l2.is_empty()
+            && self.can_gc_columnar_l2_files(data, gc_safe_point).is_some()
+            && l2.iter().map(|f| f.id()).eq(comp
+                .get_columnar_change()
+                .get_columnar_deletes()
+                .iter()
+                .map(|f| f.id))
+    }
+
+    /// Validate an L2-only GC against ordered L2 inputs, safe point, schema,
+    /// and bounds (plus optional preprocessed `ShardMeta`) without rejecting
+    /// unrelated memtable switches, row flushes, or L0/L1 files.
+    pub fn matches_columnar_gc(
+        &self,
+        proposal: Option<(&ShardMeta, u64)>,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let data = self.get_data();
+        let pending = self.pending_ops.read().unwrap();
+        self.matches_columnar_gc_locked(
+            &data,
+            proposal,
+            pending.columnar_gc.as_ref(),
+            comp,
+            gc_safe_point,
+        )
+    }
+
+    /// Atomically validate an L2-only GC result and mark the matching pending
+    /// attempt as proposed so stale or duplicate results cannot reuse it.
+    pub fn try_begin_columnar_gc_proposal(
+        &self,
+        meta: &ShardMeta,
+        task_id: u64,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let data = self.get_data();
+        let mut pending = self.pending_ops.write().unwrap();
+        if !self.matches_columnar_gc_locked(
+            &data,
+            Some((meta, task_id)),
+            pending.columnar_gc.as_ref(),
+            comp,
+            gc_safe_point,
+        ) {
+            return false;
+        }
+        pending.columnar_gc.as_mut().unwrap().proposed = true;
+        true
+    }
+
+    pub fn matches_empty_manual_columnar_completion(&self, meta: &ShardMeta) -> bool {
+        if self.pending_ops.read().unwrap().manual_major_compaction
+            != MajorCompactionType::EnableColumnar
+            || !self.opt.build_columnar()
+            || self.opt.ignore_columnar_table_load
+            || !self.ready_to_compact()
+            || self.is_compacting()
+            || self.has_compaction_priority()
+            || meta.ver != self.ver
+            || !meta.schema.is_valid()
+            || !meta.unconverted_l0s.is_empty()
+        {
+            return false;
+        }
+        let data = self.get_data();
+        let l2_ver = data.col_levels.l2_snap_version;
+        if l2_ver.is_zero()
+            || data.has_unconverted_l0s()
+            || data.mem_tbls.iter().any(|t| t.get_cf(WRITE_CF).size() > 0)
+            || data.columnar_table_ids.is_empty()
+            || data
+                .schema_file
+                .as_ref()
+                .is_none_or(|f| f.tables_with_columnar().is_empty())
+            || data.has_selectable_columnar_major_files()
+            || meta.schema.file_ver() != data.schema_version
+            || meta.columnar_table_ids != data.columnar_table_ids
+            || meta.columnar_l2_snap_version != l2_ver
+            || meta.fts_l0_snap_version != data.fts_levels.l0_snap_version
+        {
+            return false;
+        }
+        let meta_vec = meta
+            .vector_indexes
+            .iter()
+            .map(|v| {
+                let ver = if v.snap_version != 0 {
+                    v.snap_version
+                } else {
+                    v.get_files()
+                        .iter()
+                        .map(|f| f.snap_version)
+                        .max()
+                        .unwrap_or(0)
+                };
+                SnapVersion::from(ver)
+            })
+            .min()
+            .unwrap_or_else(SnapVersion::zero);
+        if meta_vec != data.min_vec_index_version() {
+            return false;
+        }
+        let (to_add, to_clear) = self.get_table_ids_need_columnar_major_compaction(&data);
+        if !to_add.is_empty() || !to_clear.is_empty() {
+            return false;
+        }
+        let live: HashSet<u64> = data.get_all_columnar_files().into_iter().collect();
+        let meta_cols = meta.files.iter().filter(|(_, fm)| fm.is_columnar_file());
+        meta_cols
+            .clone()
+            .all(|(id, fm)| fm.level < 2 && live.contains(id))
+            && meta_cols.count() == live.len()
+    }
+
     /// Combine cached L2+ counts with mature L1 files. Shared L1 files
     /// contribute estimated entries but no deletions attributable to this
     /// shard.
@@ -3380,6 +3607,39 @@ impl Shard {
     #[cfg(feature = "testexport")]
     pub fn storage_class_spec_equals(&self, spec: &StorageClassSpec) -> bool {
         &self.pending_ops.read().unwrap().storage_class_spec == spec
+    }
+
+    /// Publish the runner's local task ID and the schema used for its rewrite.
+    pub fn set_pending_columnar_gc(&self, pending: Option<(u64, i64, u64)>) {
+        self.pending_ops.write().unwrap().columnar_gc = pending.map(
+            |(task_id, schema_version, schema_file_id)| PendingColumnarGc {
+                task_id,
+                schema_version,
+                schema_file_id,
+                proposed: false,
+            },
+        );
+    }
+
+    pub(crate) fn take_pending_columnar_gc(
+        &self,
+        task_id: u64,
+        expected_proposed: bool,
+        on_release: impl FnOnce(),
+    ) -> bool {
+        let mut ops = self.pending_ops.write().unwrap();
+        if ops
+            .columnar_gc
+            .as_ref()
+            .is_some_and(|p| p.proposed == expected_proposed && p.task_id == task_id)
+        {
+            ops.columnar_gc = None;
+            // Order Applied before a concurrent leadership reset can send Clear.
+            on_release();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn data_all_persisted(&self) -> bool {
@@ -4366,6 +4626,45 @@ impl ShardDataCore {
         files
     }
 
+    fn min_vec_index_version(&self) -> SnapVersion {
+        self.vector_indexes
+            .iter()
+            .map(|v| v.snap_version())
+            .min()
+            .unwrap_or_else(SnapVersion::zero)
+    }
+
+    pub(crate) fn upper_columnar_selectable_watermarks(&self) -> (SnapVersion, SnapVersion) {
+        (
+            self.min_vec_index_version(),
+            self.fts_levels.l0_snap_version,
+        )
+    }
+
+    pub(crate) fn is_upper_columnar_file_selectable(
+        version: SnapVersion,
+        vec_ver: SnapVersion,
+        fts_ver: SnapVersion,
+    ) -> bool {
+        (vec_ver.is_zero() || vec_ver >= version) && (fts_ver.is_zero() || fts_ver >= version)
+    }
+
+    pub(crate) fn has_selectable_columnar_major_files(&self) -> bool {
+        if !self.col_levels.levels[2].files.is_empty() {
+            return true;
+        }
+        let (vec_ver, fts_ver) = self.upper_columnar_selectable_watermarks();
+        self.col_levels.levels[..2].iter().any(|l| {
+            l.files.iter().any(|f| {
+                Self::is_upper_columnar_file_selectable(
+                    f.get_snap_version().unwrap(),
+                    vec_ver,
+                    fts_ver,
+                )
+            })
+        })
+    }
+
     pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {
         let mut max_version = SnapVersion::zero();
         for cl in self.col_levels.levels.iter() {
@@ -4912,8 +5211,8 @@ impl LevelHandler {
         }
     }
 
-    #[maybe_async::both]
-    pub async fn get(
+    /// Reads the visible version from the one table that can contain the key.
+    pub fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -4921,25 +5220,9 @@ impl LevelHandler {
         out_val_owner: &mut Vec<u8>,
     ) -> table::Result<table::Value> {
         match self.get_table(key) {
-            Some(t) => {
-                self.get_in_table(key, version, key_hash, t, out_val_owner)
-                    .await
-            }
+            Some(tbl) => tbl.get(key, version, key_hash, out_val_owner, self.level),
             None => Ok(table::Value::new()),
         }
-    }
-
-    #[maybe_async::both]
-    async fn get_in_table(
-        &self,
-        key: InnerKey<'_>,
-        version: u64,
-        key_hash: u64,
-        tbl: &SsTable,
-        out_val_owner: &mut Vec<u8>,
-    ) -> table::Result<table::Value> {
-        tbl.get(key, version, key_hash, out_val_owner, self.level)
-            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.
@@ -4988,8 +5271,7 @@ impl LevelHandler {
         }
     }
 
-    #[maybe_async::both]
-    pub(crate) async fn get_newer(
+    pub(crate) fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -5000,9 +5282,7 @@ impl LevelHandler {
             return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl
-                .get_newer(key, version, key_hash, out_val_owner, self.level)
-                .await;
+            return tbl.get_newer(key, version, key_hash, out_val_owner, self.level);
         }
         Ok(table::Value::new())
     }

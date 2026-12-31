@@ -14,9 +14,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    convert::TryFrom,
     fmt, fs,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -388,11 +389,8 @@ impl ServiceWorker {
             .send(CompactTask::Write { wb });
     }
 
-    /// `partial_content`:
-    /// - When `end_off == 0`, `partial_content` is true means that there is
-    ///   more epoches.
-    /// - When `end_off > 0`, `partial_content` is true means that the epoch (of
-    ///   `epoch_id`) has more content after `end_off`.
+    /// For a tail read, partial content signals a newer epoch. For an
+    /// explicit end, it signals more bytes or a writer that can still append.
     fn handle_dump(
         &mut self,
         epoch_id: u32,
@@ -401,9 +399,7 @@ impl ServiceWorker {
         callback: Box<dyn FnOnce(Result<(Bytes, bool /* partial_content */)>) + Send>,
     ) {
         let res = if let Some(writer) = self.async_wal_writer.as_ref() {
-            let mut partial_content = false;
             let store_id = self.get_engine_id();
-            // Check the WAL chunk meta is valid.
             if epoch_id > writer.epoch_id || (end_off > 0 && start_off >= end_off) {
                 let msg = format!(
                     "{}: invalid dump wal chunk epoch {} start_off {} end_off {:?} writer epoch {}, file_off {}",
@@ -412,7 +408,8 @@ impl ServiceWorker {
                 error!("{}", msg);
                 callback(Err(Error::Other(msg)));
                 return;
-            } else if epoch_id + writer.epoch_rotate_len as u32 - 1 < writer.epoch_id {
+            }
+            if (writer.epoch_id - epoch_id) as usize >= writer.epoch_rotate_len {
                 // The epoch_id is too old and has been overwritten.
                 info!(
                     "{}: handle dump: epoch is overwritten: epoch {} writer epoch {}",
@@ -421,57 +418,11 @@ impl ServiceWorker {
                 callback(Err(Error::WalEpochOverwritten { epoch_id }));
                 return;
             }
-            // Dump the WAL chunk from offset start_off to end_off.
-            #[allow(clippy::collapsible_else_if)]
-            let effective_end_off = if end_off == 0 {
-                if writer.epoch_id == epoch_id {
-                    writer.file_off
-                } else {
-                    partial_content = true;
-                    let wal_file_name =
-                        wal_file_name(&writer.dir, epoch_id, writer.epoch_rotate_len);
-                    let file_meta = fs::metadata(wal_file_name).unwrap();
-                    file_meta.len()
-                }
-            } else {
-                if writer.epoch_id == epoch_id {
-                    debug_assert!(end_off <= writer.file_off);
-                    partial_content = true;
-                    end_off.min(writer.file_off)
-                } else {
-                    let wal_file_name =
-                        wal_file_name(&writer.dir, epoch_id, writer.epoch_rotate_len);
-                    let file_len = fs::metadata(wal_file_name).unwrap().len();
-                    debug_assert!(end_off <= file_len);
-                    partial_content = end_off < file_len;
-                    end_off.min(file_len)
-                }
-            };
             info!(
-                "{}: dump latest wal epoch {} start_off {} end_off {} effective_end_off {} writer epoch {}",
-                store_id, epoch_id, start_off, end_off, effective_end_off, writer.epoch_id,
+                "{}: dump wal epoch {} start_off {} end_off {} writer epoch {} file_off {}",
+                store_id, epoch_id, start_off, end_off, writer.epoch_id, writer.file_off,
             );
-            match dump_wal_chunk(
-                &writer.dir,
-                epoch_id,
-                writer.epoch_rotate_len,
-                start_off,
-                effective_end_off,
-            ) {
-                Ok(chunk) => Ok((chunk, partial_content)),
-                Err(err) => {
-                    let msg = format!(
-                        "{}: dump wal chunk epoch {} start_off {} end_off {} failed {:?}",
-                        self.get_engine_id(),
-                        epoch_id,
-                        start_off,
-                        effective_end_off,
-                        err
-                    );
-                    error!("{}", msg);
-                    Err(Error::Other(msg))
-                }
-            }
+            dump_wal_chunk(writer, epoch_id, start_off, end_off)
         } else {
             Err(Error::AsyncWriterDisabled)
         };
@@ -643,24 +594,82 @@ impl ServiceWorker {
     }
 }
 
+/// Reads a range from a retained epoch. A zero end requests the entire
+/// remaining tail, which may be empty when a replica has caught up.
 fn dump_wal_chunk(
-    dir: &Path,
+    writer: &WalWriter,
     epoch_id: u32,
-    epoch_rotate_len: usize,
     start_off: u64,
     end_off: u64,
-) -> crate::Result<Bytes> {
-    // `epoch_id` already checked in the caller.
-    let mut file = fs::File::open(wal_file_name(dir, epoch_id, epoch_rotate_len))?;
+) -> Result<(Bytes, bool)> {
+    let mut file = fs::File::open(wal_file_name(
+        &writer.dir,
+        epoch_id,
+        writer.epoch_rotate_len,
+    ))?;
     let file_len = file.metadata()?.len();
-    if end_off > file_len {
+    // A reused WAL file can contain bytes beyond the current writer's offset.
+    let current = epoch_id == writer.epoch_id;
+    let limit = if current { writer.file_off } else { file_len };
+    let (end, partial_content) = if end_off == 0 {
+        (limit, !current)
+    } else {
+        (end_off, current || end_off < limit)
+    };
+    if end > limit || end > file_len {
         return Err(Error::Eof);
     }
-
-    // `start_off` < `end_off` already checked in the caller.
+    let len = end
+        .checked_sub(start_off)
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or_else(|| Error::Other(format!("invalid WAL range {start_off}..{end}")))?;
     file.seek(SeekFrom::Start(start_off))?;
-    let dump_len = (end_off - start_off) as usize;
-    let mut buf = vec![0; dump_len];
+    let mut buf = vec![0; len];
     file.read_exact(&mut buf)?;
-    Ok(Bytes::from(buf))
+    Ok((Bytes::from(buf), partial_content))
+}
+
+#[cfg(test)]
+mod tests {
+    use matches::assert_matches;
+
+    use super::*;
+    use crate::writer::WriterType;
+
+    #[test]
+    fn test_dump_wal_chunk_checks_writer_and_closed_epoch_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = WalWriter::new(
+            dir.path(),
+            &RfEngineConfig::default(),
+            Arc::default(),
+            WriterType::Async,
+        );
+        writer.epoch_id = 2;
+        writer.file_off = 3;
+        for epoch in [1, 2] {
+            fs::write(
+                wal_file_name(dir.path(), epoch, writer.epoch_rotate_len),
+                b"abcde",
+            )
+            .unwrap();
+        }
+
+        // An open epoch stops at the writer offset, even if the file is longer.
+        let read = |epoch, start, end| dump_wal_chunk(&writer, epoch, start, end);
+        assert_eq!(read(2, 1, 0).unwrap(), (Bytes::from_static(b"bc"), false));
+        assert_eq!(read(2, 3, 0).unwrap(), (Bytes::new(), false));
+        assert_eq!(read(2, 1, 3).unwrap(), (Bytes::from_static(b"bc"), true));
+        assert_matches!(read(2, 4, 0), Err(Error::Other(_)));
+        assert_matches!(read(2, 0, 4), Err(Error::Eof));
+
+        // A closed epoch signals rotation even when the tail is empty.
+        assert_eq!(read(1, 3, 0).unwrap(), (Bytes::from_static(b"de"), true));
+        assert_eq!(read(1, 5, 0).unwrap(), (Bytes::new(), true));
+        assert_eq!(read(1, 3, 5).unwrap(), (Bytes::from_static(b"de"), false));
+        assert_eq!(read(1, 1, 3).unwrap(), (Bytes::from_static(b"bc"), true));
+        assert_matches!(read(1, u64::MAX, 0), Err(Error::Other(_)));
+        assert_matches!(read(1, 0, u64::MAX), Err(Error::Eof));
+        assert_matches!(read(0, 0, 0), Err(Error::Io(_)));
+    }
 }

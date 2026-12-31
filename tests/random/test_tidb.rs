@@ -45,8 +45,12 @@ use serde_derive::Deserialize;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     IA_FREQ_UPDATE_INTERVAL_DEF, ServerCluster, ServerClusterBuilder, TikvConfigExt,
-    TikvWorkerOptions, oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url,
+    TikvWorkerOptions,
+    oss::prepare_dfs,
+    table::TableMeta,
+    tidb::*,
     try_wait_async,
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv::{
@@ -88,8 +92,6 @@ pub(crate) const INITIAL_KEYSPACE_COUNT: usize = 1;
 const ENABLE_BLOB_RATIO: f64 = 0.4;
 pub(crate) const NODES_COUNT: usize = 4;
 const TEST_DURATION: u64 = 120; // Test for longer as TiDB bootstrap may cost 30s+.
-
-pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -177,7 +179,7 @@ fn test_random_with_tidb() {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
-    let mut cluster = prepare_cluster(
+    let (mut cluster, pools) = prepare_cluster(
         &dfs_config,
         &security_conf,
         NODES_COUNT,
@@ -189,7 +191,7 @@ fn test_random_with_tidb() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -198,6 +200,7 @@ fn test_random_with_tidb() {
         &runtime,
         INITIAL_KEYSPACE_COUNT,
     );
+    let chaos = WorkerChaos::start(&cluster, "tidb");
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
@@ -219,6 +222,7 @@ fn test_random_with_tidb() {
         random_node_restart(&mut cluster, |_, _| {}, false);
     }
 
+    drop(chaos);
     // Finish.
     runtime.block_on(async {
         info!("test finished, stopping all workers");
@@ -273,7 +277,8 @@ pub(crate) fn prepare_tidb_cluster(
     } else {
         PD_NEXTGEN_BIN_ENV_KEY
     };
-    let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
+    let pd_bin = std::env::var(pd_bin_env)
+        .unwrap_or_else(|err| panic!("env {} is not set: {}", pd_bin_env, err));
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
@@ -283,7 +288,8 @@ pub(crate) fn prepare_tidb_cluster(
     } else {
         TIDB_NEXTGEN_BIN_ENV_KEY
     };
-    let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
+    let tidb_bin = std::env::var(tidb_bin_env)
+        .unwrap_or_else(|err| panic!("env {} is not set: {}", tidb_bin_env, err));
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_PORT_DEFAULT);
@@ -335,15 +341,17 @@ pub(crate) fn prepare_cluster(
     initial_keyspace_count: usize,
     switches: &Switches,
     tc: &TidbCluster,
-) -> ServerCluster {
+) -> (ServerCluster, WorkerPools) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
-    let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
+    let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
+    let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
     let update_conf_fn = generate_update_conf_fn(
         dfs_config,
         security_conf,
         nodes_count,
-        &tikv_worker_nodes,
+        &pools,
         switches,
         initial_keyspace_count,
     );
@@ -352,20 +360,41 @@ pub(crate) fn prepare_cluster(
         .pd(pd)
         .memory_capacity_ratio(MEMORY_CAPACITY_RATIO)
         .build();
-    cluster.start_tikv_workers(
-        tikv_worker_nodes,
-        TikvWorkerOptions {
-            kv_target_file_size: KV_TARGET_FILE_SIZE,
-            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            backup_interval: Duration::from_secs(5),
-            backup_delay: Duration::from_secs(3),
+    let opts = TikvWorkerOptions {
+        cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+        backup_interval: Duration::from_secs(5),
+        backup_delay: Duration::from_secs(3),
+        backup_skip_keyspace_meta: false,
+        ..Default::default()
+    };
+    cluster.set_txn_endpoint(
+        pools.tikv_workers_endpoint().to_owned(),
+        super::TXN_UPLOAD_RETRY_TIMEOUT,
+    );
+    test_cloud_server::generate_worker_pools(
+        &mut cluster,
+        &tikv_worker_nodes,
+        &cop_worker_nodes,
+        opts.clone(),
+    );
+    cluster.start_tikv_workers_on_existed_configs(opts.threads_cnt);
+    cluster.start_tikv_api_worker(
+        alloc_node_id(),
+        cloud_worker::native_br::NativeBrConfig {
+            packed_backup_schedule_enabled: true,
+            backup_interval: tikv_util::config::ReadableDuration(opts.backup_interval),
+            backup_delay: tikv_util::config::ReadableDuration(opts.backup_delay),
+            backup_batch_interval: tikv_util::config::ReadableDuration::secs(1),
             backup_skip_keyspace_meta: false,
+            backup_tolerate_err: true,
             ..Default::default()
         },
     );
     if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
+    pools.check_cluster_routes(&cluster, switches.remote_cop_min_block_size > 0);
+    block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
     cluster.wait_region_replicated(&[], 3);
 
     let pd_control = tc.pd.get_pd_control();
@@ -395,17 +424,19 @@ pub(crate) fn prepare_cluster(
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
-    cluster
+    (cluster, pools)
 }
 
 pub(crate) fn generate_update_conf_fn<'a>(
     dfs_config: &'a DFSConfig,
     security_conf: &'a SecurityConfig,
     tikv_server_nodes_count: usize,
-    tikv_worker_nodes: &'a [u16],
+    pools: &WorkerPools,
     switches: &'a Switches,
     initial_keyspace_count: usize,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
+    let tikv_workers = pools.tikv_workers_endpoint().to_owned();
+    let cop_workers = pools.cop_workers_endpoint().to_owned();
     let cpu_cores = SysQuota::cpu_cores_quota() as u64;
     // It's 512 for 4 cores & 4 nodes.
     let dfs_load_concurrency_per_core =
@@ -513,11 +544,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.cdc.enable = switches.enable_tikv_cdc;
 
+        conf.dfs.remote_compactor_addr = format!("http://{tikv_workers}/compact");
         if switches.remote_cop_min_block_size > 0 {
-            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
-            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
-            conf.kvengine.remote_worker_addr = cop_worker_url.clone();
-            conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+            conf.kvengine.remote_worker_addr = format!("http://{tikv_workers}/coprocessor");
+            conf.kvengine.remote_coprocessor_addr = format!("http://{cop_workers}/coprocessor");
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
             // Keep requests on the offload path regardless of local CPU.
             conf.kvengine.remote_coprocessor_load_aware = false;

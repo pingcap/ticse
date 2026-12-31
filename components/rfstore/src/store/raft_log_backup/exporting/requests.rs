@@ -1,4 +1,16 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,7 +43,6 @@ pub struct BackupRange {
     /// Ordered, disjoint ranges. Empty start/end keys denote negative/positive
     /// infinity, respectively.
     pub ranges: Vec<(Bytes, Bytes)>,
-    /// Refreshes the initial snapshot from current durable metadata.
     #[serde(default)]
     pub force_generate_initial_snapshot: bool,
     /// Installs the Store-wide transaction boundary before snapshot reads.
@@ -80,7 +91,6 @@ impl BackupRange {
 /// Published Region states or per-Region request-resolution failures.
 pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionMeta>)>;
 
-/// Per-Region archive states returned after publication and Raft apply.
 pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta, String>>;
 
 struct BackupRead {
@@ -385,7 +395,7 @@ mod tests {
             nop_after_index: index,
             ..Default::default()
         };
-        state.set_initial_snapshot(rfenginepb::InitialSnapshot::default());
+        state.set_initial_snapshot(rfenginepb::InitialSnapshotRef::default());
         super::super::into_region_meta(state, region)
     }
 }

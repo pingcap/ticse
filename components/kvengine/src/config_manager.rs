@@ -279,6 +279,7 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_enable_columnar_gc = change.contains_key("enable_columnar_gc");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -312,6 +313,10 @@ impl ConfigManager for KvEngineConfigManager {
             let cfg = self.config.value();
             self.opts
                 .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
+        }
+        if update_enable_columnar_gc {
+            let cfg = self.config.value();
+            self.opts.set_enable_columnar_gc(cfg.enable_columnar_gc);
         }
         if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
             self.opts
@@ -853,7 +858,7 @@ mod tests {
         );
         ia_change.insert(
             "ia_to_standard_transition_wait_timeout".to_owned(),
-            ConfigValue::Duration(120_000),
+            ConfigValue::Duration(std::time::Duration::from_millis(120_000)),
         );
 
         manager.dispatch(change_ia(ia_change)).unwrap();
@@ -893,7 +898,7 @@ mod tests {
         let mut ia_change = ConfigChange::new();
         ia_change.insert(
             "ia_to_standard_transition_wait_timeout".to_owned(),
-            ConfigValue::Duration(0),
+            ConfigValue::Duration(std::time::Duration::ZERO),
         );
         let err = manager
             .dispatch(change_ia(ia_change))

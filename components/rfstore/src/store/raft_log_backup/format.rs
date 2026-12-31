@@ -1,5 +1,16 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Immutable raft-log backup metadata and independently compressed Region
 //! blocks.
@@ -11,8 +22,9 @@ use kvengine::dfs::{Dfs, FileType, Options};
 use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
-    InitialSnapshot, RaftEntryRecord, RaftLogSegmentBlock, RaftLogSegmentBlockRef,
-    RaftLogSegmentBlockRefEntryType as BlockEntryType, RaftLogSegmentMeta, RaftLogSegmentRef,
+    InitialSnapshot, InitialSnapshotRef, RaftEntryRecord, RaftLogSegmentBlock,
+    RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType, RaftLogSegmentMeta,
+    RaftLogSegmentRef,
 };
 use tikv_util::{box_err, errors::BoxError};
 
@@ -71,33 +83,39 @@ impl SegmentMeta {
         Self::decode(id, &data)
     }
 
-    /// Returns inline snapshot data or resolves a reference into this segment.
-    pub fn resolve_snapshot<'a>(
-        &'a self,
-        snapshot: &'a InitialSnapshot,
-    ) -> Result<&'a InitialSnapshot> {
-        if snapshot.has_snapshot_data() {
-            return Ok(snapshot);
-        }
-        if !snapshot.has_in_segment() {
+    /// Resolves a snapshot reference against this segment before replay.
+    pub fn resolve_snapshot(&self, snapshot: &InitialSnapshotRef) -> Result<&InitialSnapshot> {
+        // A malformed reference must not select the same ordinal in another segment.
+        if snapshot.segment_meta_id != self.segment_meta_id {
             return Err(box_err!(
-                "initial snapshot has no data or segment reference"
+                "invalid snapshot reference for segment {}",
+                self.segment_meta_id
             ));
         }
-        let position = snapshot.get_in_segment();
         // Corrupt archive references can contain an overflowing or out-of-range
         // ordinal.
-        let selected = usize::try_from(position.index)
+        let Some(selected) = usize::try_from(snapshot.ordinal)
             .ok()
             .and_then(|index| self.metadata.initial_snapshots.get(index))
-            .filter(|selected| selected.has_snapshot_data());
-        selected.ok_or_else(|| {
-            box_err!(
+            .filter(|selected| !selected.snapshot_data.is_empty())
+        else {
+            return Err(box_err!(
                 "invalid snapshot reference {}:{}",
-                position.segment_meta_id,
-                position.index
-            )
-        })
+                snapshot.segment_meta_id,
+                snapshot.ordinal
+            ));
+        };
+        // A corrupt ordinal can select another snapshot of the same Region.
+        if selected.index != snapshot.index {
+            return Err(box_err!(
+                "snapshot reference {}:{} expects Raft index {}, found {}",
+                snapshot.segment_meta_id,
+                snapshot.ordinal,
+                snapshot.index,
+                selected.index
+            ));
+        }
+        Ok(selected)
     }
 }
 

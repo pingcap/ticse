@@ -593,6 +593,11 @@ pub(crate) struct Peer {
     /// proposal.
     pub(crate) pending_encryption_meta_change: Option<u64>,
 
+    /// The last raft log index proposed by this peer that mutates columnar
+    /// metadata or schema (`UpdateSchemaMeta`, `ClearColumnar`, or
+    /// `ColumnarCompaction`).
+    pub(crate) last_columnar_meta_propose_index: u64,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -798,6 +803,7 @@ impl Peer {
             preprocessed_index: 0,
             apply_generation: 0,
             pending_encryption_meta_change: None,
+            last_columnar_meta_propose_index: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -2105,6 +2111,11 @@ impl Peer {
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
+                self.last_columnar_meta_propose_index = 0;
+            } else if leader_term_changed {
+                self.last_columnar_meta_propose_index = self
+                    .last_columnar_meta_propose_index
+                    .min(self.raft_group.raft.raft_log.last_index());
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -2760,7 +2771,6 @@ pub enum RejectedReason {
     PreprocessError,
 }
 
-#[derive(Clone, Copy)]
 pub enum PreprocessScene<'a> {
     /// Normal online preprocessing in raftstore.
     Online {
@@ -2774,6 +2784,10 @@ pub enum PreprocessScene<'a> {
     /// log does not carry a timestamp and cannot be ordered safely across the
     /// later `truncate_ts` boundary.
     Restore,
+    /// Reconstructs source metadata for validation while retaining only
+    /// restore dependencies in `target_meta`. Source compaction outputs are
+    /// unavailable, so this scene never schedules physical change-set apply.
+    RaftGroupReplay { target_meta: &'a mut ShardMeta },
     /// Offline replay of committed raft logs inside merged-engine.
     ///
     /// This scene reuses rfstore preprocessing without running the full online
@@ -2784,6 +2798,74 @@ pub enum PreprocessScene<'a> {
 
 // TODO: move to individual file.
 impl PreprocessRef<'_> {
+    /// Preprocesses one committed raft-log backup entry in `RaftGroupReplay`.
+    /// Ignored commands retain their index/term as empty entries for normal
+    /// apply. Unsupported topology changes fail the offline restore.
+    pub fn preprocess_raft_group_entry(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &mut Entry,
+    ) -> Result<()> {
+        let request = get_preprocess_cmd(entry);
+        if entry.entry_type != eraftpb::EntryType::EntryNormal
+            || request.as_ref().is_some_and(|request| {
+                request.has_admin_request()
+                    || check_region_epoch(request, self.get_preprocessed_region(), false).is_err()
+            })
+        {
+            clear_raft_group_entry(entry);
+        } else if let Some(custom) = request.as_ref().and_then(rlog::get_custom_log) {
+            match custom.get_type() {
+                rlog::CustomRaftLogType::TriggerTrimOverBound
+                | rlog::CustomRaftLogType::UpdateRaftLogBackupRegionState => {
+                    clear_raft_group_entry(entry)
+                }
+                rlog::CustomRaftLogType::EngineMeta => {
+                    let cs = custom.get_change_set()?;
+                    // truncate_ts changes visible history, but its cutoff is
+                    // absent from the ChangeSet and cannot be replayed safely.
+                    if cs.has_truncate_ts() {
+                        return Err(box_err!(
+                            "raft-log backup replay does not support truncate_ts, region {}, index {}, term {}",
+                            self.region_id(),
+                            entry.index,
+                            entry.term
+                        ));
+                    }
+                    if cs.has_snapshot()
+                        || cs.has_split()
+                        || cs.get_shard_delete()
+                        || cs.has_parent()
+                        || cs.has_restore_shard()
+                    {
+                        return Err(box_err!(
+                            "raft-log backup replay contains a topology change set: {:?}",
+                            cs
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let PreprocessResult::Rejected { reason, report_err } =
+            self.preprocess_committed_entry(ctx, entry)
+        else {
+            return Ok(());
+        };
+        // A duplicated property still needs its unpersisted memtable side
+        // effects, as in recovery. Other rejected commands become no-ops.
+        if reason != RejectedReason::Duplicated {
+            warn!("{} raft-log backup replay skipped rejected command", self.tag();
+                "log_index" => entry.index,
+                "log_term" => entry.term,
+                "reason" => ?reason,
+                "err" => ?report_err,
+            );
+            clear_raft_group_entry(entry);
+        }
+        Ok(())
+    }
+
     /// `preprocess_committed_entry` would process entries from applied index
     /// (of kvengine, during restore from snapshot or backup). So it should
     /// be able to properly handle entries before `ShardMeta.seq`.
@@ -2978,7 +3060,9 @@ impl PreprocessRef<'_> {
             }
             rejected = Some(PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
-                report_err: None,
+                // Only the local proposal callback knows which GC to release.
+                report_err: kvengine::is_columnar_l2_gc(cs.get_columnar_compaction())
+                    .then(|| Error::Other(box_err!("duplicated columnar L2 GC"))),
             });
             warn!(
                 "shard meta is duplicated change set";
@@ -3076,7 +3160,7 @@ impl PreprocessRef<'_> {
         }
         if cs.has_restore_shard() {
             match ctx.scene {
-                PreprocessScene::Restore => {
+                PreprocessScene::Restore | PreprocessScene::RaftGroupReplay { .. } => {
                     warn!(
                         "{} preprocess_change_set: reject restore_shard", tag;
                         "log_index" => entry.index, "log_term" => entry.term,
@@ -3106,6 +3190,14 @@ impl PreprocessRef<'_> {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            if let PreprocessScene::RaftGroupReplay { target_meta } = &mut ctx.scene {
+                // The target retains compaction inputs and loads its snapshot
+                // before applying entries above its data sequence.
+                if is_property_change_set(&cs) || cs.has_flush() {
+                    target_meta.apply_change_set(&cs);
+                }
+                return PreprocessResult::Ok;
+            }
             let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
@@ -4240,7 +4332,21 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
-        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
+        let engine_meta_cs = Self::engine_meta_change_set(&req);
+        let is_encryption_meta_change = engine_meta_cs.as_ref().is_some_and(|cs| {
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        });
+        let tracks_columnar_meta = engine_meta_cs.as_ref().is_some_and(|cs| {
+            cs.has_update_schema_meta()
+                || cs.get_clear_columnar()
+                || cs.has_clear_columnar_with_restore_version()
+                || cs.has_columnar_compaction()
+                || cs.has_ingest_files()
+                || cs.has_destroy_range()
+                || cs.has_truncate_ts()
+                || cs.has_trim_over_bound()
+                || cs.has_restore_shard()
+        });
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -4291,6 +4397,10 @@ impl Peer {
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
                 }
+                if tracks_columnar_meta {
+                    self.last_columnar_meta_propose_index =
+                        self.last_columnar_meta_propose_index.max(idx);
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -4314,25 +4424,25 @@ impl Peer {
         }
     }
 
-    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+    fn engine_meta_change_set(req: &RaftCmdRequest) -> Option<kvenginepb::ChangeSet> {
         if !req.has_custom_request() {
-            return false;
+            return None;
         }
-        let custom_req = req.get_custom_request();
-        let data = custom_req.get_data();
+        let data = req.get_custom_request().get_data();
         if data.is_empty() || !rlog::is_engine_meta_log(data) {
-            return false;
+            return None;
         }
-
         let custom_log = CustomRaftLog::new_from_data(data);
         if custom_log.get_type() != CustomRaftLogType::EngineMeta {
-            return false;
+            return None;
         }
-        let cs = match custom_log.get_change_set() {
-            Ok(cs) => cs,
-            Err(_) => return false,
-        };
-        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        custom_log.get_change_set().ok()
+    }
+
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        Self::engine_meta_change_set(req).is_some_and(|cs| {
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        })
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
@@ -5882,6 +5992,12 @@ pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     Some(cmd)
 }
 
+pub(super) fn clear_raft_group_entry(entry: &mut Entry) {
+    entry.entry_type = eraftpb::EntryType::EntryNormal;
+    entry.data = Default::default();
+    entry.context = Default::default();
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ReadyStats {
     pub messages: usize,
@@ -6179,7 +6295,9 @@ impl<'a> PreprocessContext<'a> {
     pub fn kv(&self) -> Option<&'a kvengine::Engine> {
         match &self.scene {
             PreprocessScene::Online { kv, .. } => Some(*kv),
-            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
+            PreprocessScene::Restore
+            | PreprocessScene::RaftGroupReplay { .. }
+            | PreprocessScene::MergedEngine { .. } => None,
         }
     }
 
@@ -6187,7 +6305,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::Restore => None,
+            PreprocessScene::Restore | PreprocessScene::RaftGroupReplay { .. } => None,
             PreprocessScene::MergedEngine { router } => *router,
         }
     }

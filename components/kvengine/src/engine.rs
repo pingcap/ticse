@@ -1605,12 +1605,33 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
+            if crate::meta::is_columnar_l2_gc(cs.get_columnar_compaction()) {
+                // Replicated entries lack the task ID. The local proposal
+                // callback releases the matching GC on rejection.
+                return Some(());
+            }
             shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
         }
         Some(())
+    }
+
+    /// Release only the matching attempt and proposal phase. Fence failures
+    /// schedule a refresh on the apply thread.
+    pub fn reject_pending_columnar_gc(&self, id_ver: IdVer, task_id: u64, proposed: bool) -> bool {
+        let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+            return false;
+        };
+        let released = shard.take_pending_columnar_gc(task_id, proposed, || {
+            shard.set_compacting(false);
+            self.send_compact_msg(CompactMsg::Applied(id_ver));
+        });
+        if released && proposed {
+            self.refresh_shard_states(&shard);
+        }
+        released
     }
 
     pub fn set_shard_active(&self, shard_id: u64, active: bool) {
@@ -1620,6 +1641,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
+            shard.set_pending_columnar_gc(None);
             shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
@@ -1645,9 +1667,14 @@ impl EngineCore {
     }
 
     /// Queue eligible work using the priority already published by the shard.
-    pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
+    pub fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+        if shard.ready_to_compact()
+            && shard.get_compaction_priority().is_some_and(|pri| {
+                !matches!(pri, CompactionPriority::ColumnarMajor { .. })
+                    || self.opts.build_columnar()
+            })
+        {
             self.trigger_compact(shard.id_ver());
         }
     }
@@ -2075,10 +2102,13 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 
         match msg {
             FreeMemMsg::FreeMem(tbl) => {
+                // Check the waiting tables on every message, as the timeout above may
+                // never be reached. A waiting table keeps its transaction chunk files
+                // on disk.
+                check_and_free_mem(&mut tables);
                 if Arc::strong_count(&tbl.core) == 1 {
                     free_table(&tbl);
                 } else {
-                    check_and_free_mem(&mut tables);
                     let ptr = Arc::as_ptr(&tbl.core);
                     tables.insert(ptr, tbl);
                 }
@@ -2541,6 +2571,23 @@ mod tests {
                 panic!("timeout: free counter: {}", free_cnt);
             }
             std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // A formerly shared table is released while unshared tables keep arriving, so
+        // the worker never waits long enough for its timeout.
+        let shared = CfTable::new();
+        let released = Arc::downgrade(&shared.core);
+        // The second handle keeps the table shared until the worker has stored it.
+        free_tx.send(FreeMemMsg::FreeMem(shared.clone())).unwrap();
+        free_tx.send(FreeMemMsg::FreeMem(shared)).unwrap();
+        let start_time = Instant::now_coarse();
+        while released.strong_count() > 0 {
+            assert!(
+                start_time.saturating_elapsed() < Duration::from_secs(10),
+                "the formerly shared table was not released"
+            );
+            free_tx.send(FreeMemMsg::FreeMem(CfTable::new())).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         free_tx.send(FreeMemMsg::Stop).unwrap();

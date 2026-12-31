@@ -193,7 +193,6 @@ endif
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
 .PHONY: pre-test test-build-version test-cloud-engine test-cloud-engine-integration
-.PHONY: pre-coverage-report test-with-coverage post-coverage-report coverage-report
 
 
 default: release
@@ -621,39 +620,6 @@ test-cloud-engine-integration: pre-test
 		--test resource_metering_kvengine \
 		--test-threads=4
 
-coverage-report: pre-coverage-report test-with-coverage post-coverage-report
-
-prepare-coverage-tooling: pre-test pre-coverage-report
-
-pre-coverage-report:
-	@which cargo-llvm-cov &> /dev/null || cargo install -q cargo-llvm-cov@0.6.15 --locked
-	cargo llvm-cov clean --workspace
-
-test-with-coverage: pre-test collect-unit-coverage-data collect-integration-coverage-data collect-random-coverage-data
-
-collect-unit-coverage-data:
-	cargo llvm-cov nextest -P coverage \
-		$(UNIT_TEST_PACKAGES_STR) \
-		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
-		--tests \
-		--no-report
-
-collect-integration-coverage-data:
-	cargo llvm-cov nextest -P coverage -p tests \
-		--test cloud_engine --test cloud_engine_failpoints --test resource_metering_kvengine \
-		--test-threads=4 \
-		--no-report
-
-collect-random-coverage-data:
-	LOG_FILE=$(CURDIR)/random_test.log \
-		cargo llvm-cov nextest -P random -p tests \
-		--test random test_random_all \
-		--no-report
-
-COVERAGE_OUTPUT_DIR ?= coverage
-post-coverage-report:
-	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
-	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine \

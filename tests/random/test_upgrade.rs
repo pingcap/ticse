@@ -33,6 +33,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::*,
     tikv_bin::{TikvServers, TikvWorkers},
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::PdWrapper;
 use tikv_util::{
@@ -87,7 +88,7 @@ fn test_random_upgrade() {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf, &switches, INITIAL_KEYSPACE_COUNT);
-    let (cluster, tikv_servers, tikv_workers) = prepare_cluster(
+    let (cluster, tikv_servers, tikv_workers, pools) = prepare_cluster(
         &dfs_config,
         &security_conf,
         NODES_COUNT,
@@ -100,7 +101,7 @@ fn test_random_upgrade() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -123,7 +124,6 @@ fn test_random_upgrade() {
     );
     assert!(!async_handles.is_empty(), "no workload to run");
 
-    let worker_configs = cluster.tikv_worker_configs().clone();
     let server_configs = cluster.get_node_configs().clone();
 
     let cluster = RefCell::new(cluster);
@@ -135,11 +135,16 @@ fn test_random_upgrade() {
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
+    let original_cluster_version = block_on(pd_ctl.get_config()).unwrap().cluster_version;
+    assert!(
+        !original_cluster_version.is_empty(),
+        "PD cluster version is missing"
+    );
+
     // Upgrade.
     switch_workers_version(
-        Workers::TikvWorkers(&tikv_workers),
+        Workers::External(&tikv_workers, &cluster),
         Workers::ServerCluster(&cluster),
-        &worker_configs,
     );
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
@@ -150,6 +155,8 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
+    pools.check_cluster_routes(&cluster.borrow(), switches.remote_cop_min_block_size > 0);
+    let chaos = WorkerChaos::start(&cluster.borrow(), "upgrade");
     // After upgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_upgrade.0 {
@@ -157,12 +164,17 @@ fn test_random_upgrade() {
     }
     info!("after upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
+    drop(chaos);
     // Downgrade.
     switch_workers_version(
         Workers::ServerCluster(&cluster),
-        Workers::TikvWorkers(&tikv_workers),
-        &worker_configs,
+        Workers::External(&tikv_workers, &cluster),
     );
+    // PD advances the cluster version after all stores are upgraded.
+    // Restore the original version so the old stores can register again.
+    info!("restore PD cluster version for downgrade"; "version" => &original_cluster_version);
+    let value = serde_json::to_string(&original_cluster_version).unwrap();
+    block_on(pd_ctl.set_config(&[("cluster-version", &value)])).unwrap();
     switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
@@ -172,6 +184,11 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
+    pools.check_routes(
+        &cluster.borrow(),
+        &tikv_servers.configs(),
+        switches.remote_cop_min_block_size > 0,
+    );
     // After downgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
@@ -181,9 +198,8 @@ fn test_random_upgrade() {
 
     // Upgrade again for verify cluster.
     switch_workers_version(
-        Workers::TikvWorkers(&tikv_workers),
+        Workers::External(&tikv_workers, &cluster),
         Workers::ServerCluster(&cluster),
-        &worker_configs,
     );
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
@@ -195,6 +211,7 @@ fn test_random_upgrade() {
     );
 
     let mut cluster = cluster.into_inner();
+    pools.check_cluster_routes(&cluster, switches.remote_cop_min_block_size > 0);
 
     // Finish.
     info!("test finished, stopping all workers");
@@ -293,15 +310,17 @@ fn prepare_cluster(
     switches: &Switches,
     _upgrade_switches: &UpgradeTestSwitches,
     tc: &TidbCluster,
-) -> (ServerCluster, TikvServers, TikvWorkers) {
+) -> (ServerCluster, TikvServers, TikvWorkers, WorkerPools) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
-    let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
+    let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
+    let cop_worker_nodes = alloc_node_id_vec(super::COP_WORKERS_COUNT);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &cop_worker_nodes);
     let update_conf_fn = generate_update_conf_fn(
         dfs_config,
         security_conf,
         nodes_count,
-        &tikv_worker_nodes,
+        &pools,
         switches,
         initial_keyspace_count,
     );
@@ -310,6 +329,9 @@ fn prepare_cluster(
 
         // Old version (release build) will check the config value (see #3494).
         conf.rfengine.rlog_file_size = ReadableSize(rfengine::engine::MIN_RLOG_FILE_SIZE);
+
+        // Release binaries reject the test-only "both" scan mode.
+        conf.storage.extra_cf_scan_mode = "pruned".to_owned();
     };
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
@@ -342,7 +364,19 @@ fn prepare_cluster(
         cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
         ..Default::default()
     };
-    cluster.generate_tikv_worker_configs(tikv_worker_nodes.clone(), tikv_worker_opts);
+    test_cloud_server::generate_worker_pools(
+        &mut cluster,
+        &tikv_worker_nodes,
+        &cop_worker_nodes,
+        tikv_worker_opts,
+    );
+    cluster.start_tikv_api_worker(
+        alloc_node_id(),
+        cloud_worker::native_br::NativeBrConfig {
+            packed_backup_schedule_enabled: true,
+            ..Default::default()
+        },
+    );
     let tikv_workers = prepare_tikv_workers(
         "tikv_workers".to_string(),
         TIKV_WORKER_BIN_ENV_KEY,
@@ -350,11 +384,17 @@ fn prepare_cluster(
         security_conf,
     );
     tikv_workers.start_all(cluster.tikv_worker_configs());
+    tikv_workers.start_all(cluster.cop_worker_configs());
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
     if switches.columnar_switch_on || switches.ia_table_enabled() {
         cluster.start_schema_manager(alloc_node_id());
     }
+    pools.check_routes(
+        &cluster,
+        &tikv_servers.configs(),
+        switches.remote_cop_min_block_size > 0,
+    );
     cluster.wait_region_replicated(&[], 3);
 
     let pd_control = tc.pd.get_pd_control();
@@ -375,7 +415,7 @@ fn prepare_cluster(
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
-    (cluster, tikv_servers, tikv_workers)
+    (cluster, tikv_servers, tikv_workers, pools)
 }
 
 fn store_is_down(store: &StoreInfo) -> bool {
@@ -404,13 +444,9 @@ where
 }
 
 // TODO: rolling switch.
-fn switch_workers_version(
-    from: Workers<'_>,
-    to: Workers<'_>,
-    confs: &HashMap<u16 /* idx */, cloud_worker::Config>,
-) {
+fn switch_workers_version(from: Workers<'_>, to: Workers<'_>) {
     from.stop_all();
-    to.start_all(confs);
+    to.start_all();
     info!("tikv-worker: switch version finished"; "from" => from.tag(), "to" => to.tag());
 }
 
@@ -502,21 +538,21 @@ fn update_servers_configs<F>(
 }
 
 enum Workers<'a> {
-    TikvWorkers(&'a TikvWorkers),
+    External(&'a TikvWorkers, &'a RefCell<ServerCluster>),
     ServerCluster(&'a RefCell<ServerCluster>),
 }
 
 impl Workers<'_> {
     fn tag(&self) -> &str {
         match self {
-            Self::TikvWorkers(workers) => workers.tag(),
+            Self::External(workers, _) => workers.tag(),
             Self::ServerCluster(_) => "server_cluster",
         }
     }
 
     fn stop_all(&self) {
         match self {
-            Self::TikvWorkers(workers) => {
+            Self::External(workers, _) => {
                 block_on(workers.must_all_healthy(CHECK_HEALTHY_TIMEOUT));
                 workers.stop_all();
             }
@@ -528,10 +564,12 @@ impl Workers<'_> {
         }
     }
 
-    fn start_all(&self, confs: &HashMap<u16 /* idx */, cloud_worker::Config>) {
+    fn start_all(&self) {
         match self {
-            Self::TikvWorkers(workers) => {
-                workers.start_all(confs);
+            Self::External(workers, cluster) => {
+                let cluster = cluster.borrow();
+                workers.start_all(cluster.tikv_worker_configs());
+                workers.start_all(cluster.cop_worker_configs());
                 block_on(workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
             }
             Self::ServerCluster(cluster) => {

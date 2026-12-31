@@ -552,8 +552,9 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mod.rs)).
-- Export publication stays asynchronous to normal Raft processing. Published
-  coverage is replicated by a custom Raft command and constrains log GC.
+- Export stays asynchronous to normal Raft processing. Assign snapshot positions
+  before encoding progress commands so their coverage matches the returned metadata.
+  Propose only after upload succeeds, since committed coverage permits log GC.
 - The [backup policy](src/store/raft_log_backup/policy.rs) reads TiKV's shared
   keyspace config. Export requires a complete single-keyspace shard range and
   a positive interval from a synced provider. Backup requests reconsider
@@ -578,7 +579,7 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   requirement.
   Block references carry checksums of their compressed bytes so range reads can
   verify integrity before decompression, without reading the entire segment or
-  reserializing entries. The envelope and inline snapshots have no application
+  reserializing entries. The envelope and its snapshots have no application
   checksum. DFS object addressing is the sole source of segment identity;
   serialized envelopes must not introduce a competing identity check.
   Segment cluster/store IDs are debug provenance reserved for future use;
@@ -1227,8 +1228,9 @@ CMEK data key auto rotation.
 rfstore includes a recovery path for offline or special restore flows.
 
 Recover handler overview.
-- `RecoverHandler` loads region meta and raft state from rfengine.
-- It replays entries from applied index to last preprocessed index.
+- `RecoverHandler` handles best-effort startup recovery. It loads region meta
+  and raft state from rfengine and replays entries from applied index to last
+  preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
 - Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
   and term. Replacing the metadata base and diffs together lets normal and
@@ -1237,6 +1239,15 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
+- The [archive recovery handler](src/store/raft_log_backup/replay.rs) receives
+  the shard installed by the shared loader and replays its prepared tail through
+  the standard Applier. Archive preprocessing retains compaction inputs because
+  backup does not retain the outputs.
+- Source and target metadata need independent mutable properties so source
+  cleanup leaves the target's delete prefixes intact. The archive reader
+  reapplies preprocessing decisions when it rereads each entry. Duplicate
+  property updates can still have memtable effects. A flush record can follow
+  newer writes, so recovery begins at the loaded shard's write sequence.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -1364,17 +1375,16 @@ Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
 - Read statistics carry the wall-clock interval covered by each TLS reporting
-  window. Load-based split normalizes query counts and read bytes to per-second
-  rates, while PD heartbeat accounting keeps the original cumulative counters.
+  window. Load-based split combines windows from the same TLS source before
+  normalizing rates. PD heartbeat accounting uses the cumulative counters.
 - On caller threads without a read-stats ticker, point gets whose snapshot is
   ready on its first poll collect synchronous query and flow data on the same
   execution TLS and report directly through `FlowStatsReporter`; they must not
   be merged into a read-pool TLS observation with a different reporting window.
 - When load-based split is enabled, cloud reads defer query samples until their
   final async read, next to flow accounting and without another yield, so both
-  parts enter the same read-pool TLS window. When it is disabled, producers use
-  direct count-only accounting: they do not construct the deferred guard or a
-  sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
+  parts enter the same read-pool TLS window. The reservoir materializes ranges
+  only for selected observations. Disabled producers record counts directly.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
   not retain another encoded point range. Request-future point gets whose
@@ -1395,11 +1405,10 @@ Flow stats reporting.
   next real heartbeat still needs a full interval.
 - The same always-on resource-metering collector feeds heartbeat observability
   and load-based split. Load split must not register or toggle a second
-  collector. Its Region and request-range calculations use unified-read CPU
-  time. A request contributes its CPU once; multiple forward raw outer-key
-  ranges are represented by their minimum start and maximum end, with an empty
-  end meaning unbounded. Disabling or semantically reconfiguring detection
-  discards queued samples and prior recorder history.
+  collector. The PD worker forwards CPU windows by reference, and the split
+  controller checks their store and live peer IDs. Point and span tags both
+  contribute unified-read CPU to the Region. Resource summaries omit those tags
+  from their identity, keeping aggregation bounded by resource group.
 - A load-split config or read-pool-size change drains observations already in
   the bounded channels, primes a new thread-CPU baseline, and skips that
   detection tick. A TLS or resource-metering window already in progress can
@@ -1409,31 +1418,26 @@ Flow stats reporting.
   peer ID as well as the Region ID. The PD worker refreshes the Region epoch
   and forwards the sampled peer ID. Both key and CPU-range candidates retain
   that identity through the peer FSM and asynchronous SST lookup. The FSM
-  checks peer identity, leadership, epoch, key range, and import mode before
-  asking PD for split IDs, and checks import mode again before proposing the
-  split.
+  checks peer identity, leadership, epoch, key range, import mode, and whether
+  auto split is disabled before asking PD for split IDs. Auto-split eligibility
+  is checked after the PD reply and again at proposal alongside import mode.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
 - CPU-range fallback candidates are routed through the current peer FSM after
-  the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
-  but the controller excludes them from split fallback and continues with the
-  next hottest non-point range. Region CPU still sums every request; the
-  fallback span is chosen only among non-point ranges so a hotter point get
-  cannot hide a cooler scan in the same Region. The chosen scan span must
-  itself meet the Region CPU-busy ratio against Unified Read Pool usage, so a
-  10ms scan cannot consume the fallback slot when 990ms of point CPU made the
-  Region look busy. Each detect round replaces or clears the stored scan span
-  and its CPU together, so a vanished scan cannot be dispatched from a stale
-  recorder. The raw tuple cannot
-  distinguish an API v1 empty-key point from a fully unbounded scan;
-  `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
-  this fallback guarantee. The peer rejects other point ranges again, then
-  revalidates leadership and epoch, converts the recorded raw outer-key range
-  to Region encoding, and intersects it with the current Region. Split keys are
-  chosen in this order: a current bucket boundary strictly inside the hot span;
+  the PD Region refresh. The controller sums each span's CPU across the windows
+  batched for the detection tick. A point tag has no fallback bounds, and the
+  controller and peer reject single-key spans, including `[k, k || 0x00)`.
+  Empty start and end still represent an unbounded scan. The hottest span must
+  meet the Region CPU threshold. Qualifying spans advance consecutive fallback
+  rounds even without read stats. When a tick skips a peer, the controller
+  resets its CPU fallback rounds and preserves any accumulated read history
+  and its expiration time. The peer revalidates leadership and epoch, converts
+  the raw outer-key range to Region encoding, and intersects it with the current
+  Region. Split keys are chosen in this order: a current bucket boundary
+  strictly inside the hot span;
   otherwise `approx_split` on that span (WRITE SST start, then overlapping
   loaded WRITE SST block indexes in descending `kv_size` order, capped at 8
   files and 512KiB of current-index bytes), rejecting keys
@@ -1454,11 +1458,9 @@ Flow stats reporting.
   longer overlaps the current Region, or incomplete SST metadata, produces no
   in-span SST key; index-load errors are counted on
   `kv_engine_half_split_index_error` and the check still continues (later SST
-  or last-resort bucket). `tikv_load_base_split_event{type=fallback_index_error}`
-  is unused for this path. Analyze and checksum requests carry no ranges in
-  their resource-metering tags, and the load-split CPU collector ignores records
-  without ranges. Dispatch failures before current-Peer split validation are
-  counted separately from final Raft split failures.
+  or last-resort bucket). Analyze and checksum tags are excluded from load-split
+  CPU attribution. Dispatch failures before current-peer validation are counted
+  separately from final Raft split failures.
 - CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each local peer and
   key range. A suppressed candidate yields to the next eligible candidate. Cooldowns survive
   dropped recorders and reset when load split is disabled, its configuration changes, or the
@@ -1813,7 +1815,8 @@ in the same source file's `mod tests`; avoid separate test directories or path
 redirects.
 DSLs accept existing runtime objects and use their state; they must not depend
 on case fixtures or invent a parallel Peer/GC model. The [history DSL](src/store/raft_log_backup/testing/history.rs)
-is shared with native BR through `testexport`, following production dependencies.
+stages file dependencies in DFS so cases can open the replay engine with a
+cold cache.
 Keep wire-format expectations and the MVCC oracle independent of history construction.
 Before running tests after harness changes, repeat the dependency and redundancy
 review until a complete pass finds no further extraction or reuse to perform.
