@@ -47,6 +47,18 @@ fn test_set_block_panics_on_io_failure() {
     let sst = SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap();
     let mut iter = sst.new_iterator(false, false);
 
+    // The first move reads the index, then the block.
+    fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
+    iter.rewind().unwrap();
+}
+
+// The same for the index, which an iterator loads with its first move.
+#[test]
+#[should_panic(expected = "load index")]
+fn test_first_move_panics_on_index_io_failure() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sst = build_multi_block_sst(tmp_dir.path());
+    let mut iter = sst.new_iterator(false, false);
     fail::cfg("local_file_read_io_error", "return").unwrap();
     iter.rewind().unwrap();
 }
@@ -86,13 +98,13 @@ fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
 fn test_scan_panics_on_block_io_error_no_silent_truncation() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst = build_multi_block_sst(tmp_dir.path());
-    // new_iterator loads the index via read_table_meta (not the failpoint'd
-    // read), so the failpoint below only affects data-block reads.
     let mut iter = sst.new_iterator(false, false);
 
-    // First data-block read succeeds; every later one fails.
-    fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
+    // The first move reads the index and the first data block. Every later read
+    // fails.
+    fail::cfg("local_file_read_io_error", "2*off->return").unwrap();
     iter.rewind().unwrap();
+    assert!(iter.valid());
     while iter.valid() {
         iter.next().unwrap();
     }
