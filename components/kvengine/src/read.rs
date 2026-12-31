@@ -27,7 +27,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_table_id},
     },
 };
 use tikv_util::{
@@ -58,7 +58,8 @@ use crate::{
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, decode_int_handle_range,
+            filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -4323,14 +4324,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
-                .map(|h| Some(h))
-                .unwrap_or(None);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
+            self.reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
     }

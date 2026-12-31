@@ -157,8 +157,10 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
-- Range end keys are exclusive; keyspace-boundary end keys need special
-  handling.
+- Ranges are half-open in byte order. Handle keyspace ends before decoding
+  row keys. Columnar conversion and scans must [round both integer bounds](src/table/columnar/mod.rs)
+  to the first row at or after each key. A split at `row(h) + 0x00` leaves
+  `h` with the left shard, even when both shards share an SST.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
   v2 that means the outer key, including the keyspace prefix when one exists.
   Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
