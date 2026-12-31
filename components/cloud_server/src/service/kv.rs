@@ -74,8 +74,8 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, set_tls_trace_ctx, set_tls_tracker_token,
-    with_tls_tracker,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, TrackerToken, set_tls_trace_ctx,
+    set_tls_tracker_token, with_tls_tracker,
 };
 use txn_types::{self, Key};
 
@@ -2361,6 +2361,16 @@ async fn future_handle_empty(
     Ok(res)
 }
 
+/// Removes a request's tracker when its future ends, also if the client gives
+/// up and the future is dropped halfway or before its first poll.
+struct RemoveTracker(TrackerToken);
+
+impl Drop for RemoveTracker {
+    fn drop(&mut self) {
+        GLOBAL_TRACKERS.remove(self.0);
+    }
+}
+
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
@@ -2390,6 +2400,7 @@ fn future_get<L: LockManager, F: KvFormat>(
         RequestType::KvGet,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2402,6 +2413,7 @@ fn future_get<L: LockManager, F: KvFormat>(
     );
 
     async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
@@ -2433,7 +2445,6 @@ fn future_get<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
     .boxed()
@@ -2488,6 +2499,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         RequestType::KvScan,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2510,6 +2522,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
     );
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -2543,7 +2556,6 @@ fn future_scan<L: LockManager, F: KvFormat>(
                 }
             }
         }
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -2577,6 +2589,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         RequestType::KvBatchGet,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2587,6 +2600,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -2625,7 +2639,6 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -2659,6 +2672,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         RequestType::KvScanLock,
         req.get_max_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2675,6 +2689,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     );
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -2691,7 +2706,6 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -3152,6 +3166,7 @@ macro_rules! txn_command_future {
                 RequestType::Unknown,
                 0,
             )));
+            let remove_tracker = RemoveTracker($tracker);
             set_tls_tracker_token($tracker);
             with_tls_tracker(|tracker| {
                 tracker.metrics.grpc_req_size = $req.compute_size() as u64;
@@ -3160,9 +3175,7 @@ macro_rules! txn_command_future {
             let res = storage.sched_txn_command($req.into(), cb);
 
             Box::pin(async move {
-                defer!{{
-                    GLOBAL_TRACKERS.remove($tracker);
-                }};
+                let _remove_tracker = remove_tracker;
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,

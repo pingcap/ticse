@@ -28,7 +28,11 @@ use std::{
     net::SocketAddr,
     os::{fd::AsRawFd, unix::net::UnixStream},
     pin::Pin,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     task::Poll,
     thread,
 };
@@ -125,6 +129,11 @@ lazy_static::lazy_static! {
 }
 
 lazy_static::lazy_static! {
+    static ref WORKERS: prometheus::IntGauge = prometheus::register_int_gauge!(
+        "tikv_shared_worker_count",
+        "How many shared workers run. 0 if server.shared-worker-count is 0 or has no effect"
+    )
+    .unwrap();
     static ref CLOSED_CONNECTIONS: prometheus::IntCounterVec = prometheus::register_int_counter_vec!(
         "tikv_shared_worker_closed_connections_total",
         "Clients' connections that the shared workers closed because of what the client did",
@@ -149,10 +158,16 @@ lazy_static::lazy_static! {
 pub(super) const MAX_HEADERS_SIZE: u32 = 8 << 10;
 pub(super) const MAX_FRAME_SIZE: u32 = (4 << 20) - 1;
 
+/// The receive window of a connection, the largest that HTTP/2 allows. Only its
+/// own window holds a call back: with a smaller one here, a call that nobody
+/// reads would stop all others on its connection.
+pub(super) const CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
 /// Names the shared workers in the trial's counters.
 const LISTENER: &str = "goruntime";
 
-/// How long a client may take to finish its TLS handshake, as in grpcio.
+/// How long a client may take to finish its TLS handshake, and then to send its
+/// first frame. grpcio gives it as long for both together.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The same as the apply pool's threads and the read pool's by default.
@@ -689,7 +704,24 @@ fn on_worker(
     })
 }
 
-/// How often [`watch_parks`] reports.
+/// Sets what the shared threads are, before the first one starts. They belong
+/// to the process: a second store in it finds them as they are.
+fn configure_workers() {
+    let configured = proc::configure_workers(proc::WorkerConfig {
+        // One selector for all workers: whichever is idle sees that a socket is
+        // ready, and no socket waits for a worker that the system took off its
+        // CPU.
+        shared_selector: true,
+        // They run what the apply pool and the read pool do on their threads.
+        stack_size: Some(STACK_SIZE),
+        ..Default::default()
+    });
+    if let Err(err) = configured {
+        warn!("the shared workers keep the settings they have"; "err" => %err);
+    }
+}
+
+/// How often [`report_watch`] reports.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Reports how the shared workers watch the open sockets. The first count must
@@ -724,6 +756,25 @@ fn closed_for_cancelled_calls(err: &hyper1::Error) -> bool {
         .is_some_and(|err| !err.is_remote() && err.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM))
 }
 
+/// Gives a listener's connections the limits of the store's grpcio server.
+fn configure<E>(server: &mut http2::Builder<E>, cfg: &Config) {
+    // grpcio also takes its receive window from this setting. Hyper's default is
+    // 1 MiB.
+    server
+        .timer(Timer)
+        .initial_stream_window_size(cfg.grpc_stream_initial_window_size.0 as u32)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_concurrent_streams(cfg.grpc_concurrent_stream as u32)
+        .max_header_list_size(MAX_HEADERS_SIZE)
+        .max_frame_size(MAX_FRAME_SIZE)
+        // How many calls that the client already gave up may wait here. Hyper
+        // closes the connection at 20, and its other requests fail with it.
+        .max_pending_accept_reset_streams(cfg.grpc_concurrent_stream as usize)
+        .auto_date_header(false)
+        .keep_alive_interval(cfg.grpc_keepalive_time.0)
+        .keep_alive_timeout(cfg.grpc_keepalive_timeout.0);
+}
+
 async fn serve<
     T: RaftStoreRouter + 'static,
     L: LockManager,
@@ -735,28 +786,19 @@ async fn serve<
 ) {
     let streams = Streams::default();
     let mut server = http2::Builder::new(streams.clone());
-    let cfg = &reads.cfg;
-    let window = cfg.grpc_stream_initial_window_size.0 as u32;
-    // grpcio also takes its receive window from this setting. Hyper's default is
-    // 1 MiB for both.
-    server
-        .timer(Timer)
-        .initial_stream_window_size(window)
-        .initial_connection_window_size(window)
-        .max_concurrent_streams(cfg.grpc_concurrent_stream as u32)
-        .max_header_list_size(MAX_HEADERS_SIZE)
-        .max_frame_size(MAX_FRAME_SIZE)
-        // How many calls that the client already gave up may wait here. Hyper
-        // closes the connection at 20, and its other requests fail with it.
-        .max_pending_accept_reset_streams(cfg.grpc_concurrent_stream as usize)
-        .auto_date_header(false)
-        .keep_alive_interval(cfg.grpc_keepalive_time.0)
-        .keep_alive_timeout(cfg.grpc_keepalive_timeout.0);
+    configure(&mut server, &reads.cfg);
     let peer = reads.peer.clone();
     let service = service_fn(move |req| dispatch(req, Arc::clone(&reads)));
-    let connection = server.serve_connection(TokioIo::new(SkipEarlyResets::new(stream)), service);
+    let stream = SkipEarlyResets::new(stream);
+    let greeted = stream.greeted();
+    let connection = server.serve_connection(TokioIo::new(stream), service);
     let connection = async move {
-        if let Err(e) = connection.await {
+        let Some(end) = unless_silent(connection, HANDSHAKE_TIMEOUT, &greeted).await else {
+            CLOSED_CONNECTIONS.with_label_values(&["silent"]).inc();
+            info!("closed a connection that sent no HTTP/2"; "peer" => peer);
+            return;
+        };
+        if let Err(e) = end {
             if closed_for_cancelled_calls(&e) {
                 CLOSED_CONNECTIONS
                     .with_label_values(&["cancelled_calls"])
@@ -768,6 +810,21 @@ async fn serve<
         }
     };
     ConnTask::new(connection, streams).await;
+}
+
+/// Runs a connection to its end. Gives it up, with `None`, if the client has
+/// not begun to speak when the time is over.
+async fn unless_silent<C: Future>(
+    connection: C,
+    limit: std::time::Duration,
+    greeted: &AtomicBool,
+) -> Option<C::Output> {
+    let mut connection = std::pin::pin!(connection);
+    match timeout(limit, connection.as_mut()).await {
+        Ok(end) => Some(end),
+        Err(_) if greeted.load(Ordering::Relaxed) => Some(connection.await),
+        Err(_) => None,
+    }
 }
 
 /// Serves a client after its TLS handshake, if the store uses TLS.
@@ -969,6 +1026,8 @@ impl SharedWorkers {
         raft: Arc<RaftRoute>,
         home: Home,
     ) -> io::Result<Option<Self>> {
+        // Shows the 0 of a store without shared workers too.
+        WORKERS.add(0);
         // Reserves the ports before the store is published as ready.
         let Some(plan) = Plan::new(cfg)? else {
             return Ok(None);
@@ -1048,14 +1107,7 @@ impl SharedWorkers {
                     return;
                 }
                 thread_group::set_properties(store.clone());
-                // One selector for all workers: whichever is idle sees that a
-                // socket is ready, and no socket waits for a worker that the
-                // system took off its CPU. It fails if another store of this
-                // process did it before.
-                let _ = proc::configure_workers(proc::WorkerConfig {
-                    shared_selector: true,
-                    ..Default::default()
-                });
+                configure_workers();
                 proc::set_gomaxprocs(workers);
                 let (cancel, shutdown) = watch::channel(false);
                 let worker = Worker {
@@ -1072,6 +1124,7 @@ impl SharedWorkers {
                     admission,
                     cfg,
                 };
+                WORKERS.add(workers as i64);
                 info!("shared workers started"; "count" => workers);
                 if parts.iter().any(|(_, moves)| *moves) {
                     worker.start_connection(Work::Network, watch_timers());
@@ -1091,6 +1144,7 @@ impl SharedWorkers {
                 }
                 cancel.send_replace(true);
                 block_on(cancel.closed());
+                WORKERS.sub(workers as i64);
                 info!("shared workers stopped");
             })?;
         Ok(Some(Self {
@@ -1131,6 +1185,7 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(10);
 
     fn worker() -> (watch::Sender<bool>, Worker) {
+        configure_workers();
         let (cancel, stop) = watch::channel(false);
         (cancel, Worker { store: None, stop })
     }
@@ -1150,6 +1205,73 @@ mod tests {
         }
         worker.start_connection(Work::Network, look(done));
         assert_eq!(result.recv_timeout(LIMIT).unwrap(), (true, false));
+    }
+
+    #[test]
+    fn test_silent_clients_are_given_up() {
+        let (_cancel, worker) = worker();
+        let (done, result) = mpsc::channel();
+        for greets in [false, true] {
+            let done = done.clone();
+            worker.start_connection(Work::Network, async move {
+                let (mut client, stream) = tokio::io::duplex(1024);
+                let mut stream = SkipEarlyResets::new(stream);
+                let greeted = stream.greeted();
+                // Not yet: the head of the first frame is cut short.
+                let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04".to_vec();
+                if greets {
+                    hello.extend_from_slice(&[0; 5]);
+                }
+                client.write_all(&hello).await.unwrap();
+                // It ends after the limit, when the client goes.
+                let connection = async {
+                    let client = async {
+                        timeout(Duration::from_millis(50), std::future::pending::<()>())
+                            .await
+                            .unwrap_err();
+                        drop(client);
+                    };
+                    let mut got = vec![];
+                    let read = stream.read_to_end(&mut got);
+                    futures::join!(client, read).1.unwrap();
+                };
+                let end = unless_silent(connection, Duration::from_millis(5), &greeted).await;
+                done.send((greets, end.is_some())).unwrap();
+            });
+        }
+        let mut ends = [(); 2].map(|_| result.recv_timeout(LIMIT).unwrap());
+        ends.sort();
+        assert_eq!(ends, [(false, false), (true, true)]);
+    }
+
+    fn stack_size() -> usize {
+        // SAFETY: a thread asks about itself, and frees the attributes it got.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            return libc::pthread_get_stacksize_np(libc::pthread_self());
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut attr = std::mem::zeroed();
+                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &mut attr), 0);
+                let (mut start, mut size) = (std::ptr::null_mut(), 0);
+                assert_eq!(libc::pthread_attr_getstack(&attr, &mut start, &mut size), 0);
+                libc::pthread_attr_destroy(&mut attr);
+                size
+            }
+        }
+    }
+
+    /// Apply and reads get the stack that they have on their own threads.
+    #[test]
+    fn test_stack_size() {
+        let (_cancel, worker) = worker();
+        let (done, result) = mpsc::channel();
+        for work in [Work::Apply, Work::Read] {
+            let done = done.clone();
+            worker.spawner(work)(Box::pin(async move { done.send(stack_size()).unwrap() }));
+            let size = result.recv_timeout(LIMIT).unwrap();
+            assert!(size >= STACK_SIZE, "{:?} has {} bytes", work.name(), size);
+        }
     }
 
     /// A task that holds its thread must not keep other clients waiting while

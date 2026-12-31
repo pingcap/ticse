@@ -64,6 +64,7 @@ mod tests {
 
     #[test]
     fn test_requests_wait_on_goroutines_of_their_own() {
+        super::super::configure_workers();
         let (done, result) = mpsc::channel();
         proc::spawn_io(async move {
             start_request(async move {
@@ -83,6 +84,7 @@ mod tests {
 
     #[test]
     fn test_tasks_must_not_wait() {
+        super::super::configure_workers();
         let (done, result) = mpsc::channel();
         proc::spawn_io(async move {
             let wait = std::panic::catch_unwind(|| wait(async {}));

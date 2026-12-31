@@ -52,6 +52,14 @@ impl StoreLodging {
         self.guests.lock().unwrap().create = Some(create);
     }
 
+    /// Forgets the apply contexts at the end of the store. They refer to the
+    /// store's router, which refers to this.
+    pub(crate) fn clear_apply_context(&self) {
+        let mut guests = self.guests.lock().unwrap();
+        guests.create = None;
+        guests.idle.clear();
+    }
+
     /// Moves the Raft loop to other threads, or back with `None`. Returns
     /// once the loop has left the threads it was on.
     pub fn lodge_raft(&self, spawner: Option<StoreTaskSpawner>) {

@@ -2830,6 +2830,15 @@ impl TikvConfig {
                     .into(),
             );
         }
+        if self.server.shared_worker_count > 0 && self.server.limits_grpc_memory() {
+            warn!(
+                "server.shared-worker-count has no effect with server.grpc-memory-pool-quota: \
+                only gRPC keeps to the quota, so the store runs no shared workers";
+                "configured" => self.server.shared_worker_count,
+                "quota" => ?self.server.grpc_memory_pool_quota,
+            );
+            self.server.shared_worker_count = 0;
+        }
         // A worker without a core of its own keeps its connections and its queue
         // waiting while another one runs.
         let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
@@ -6409,6 +6418,14 @@ mod tests {
         cfg.validate().unwrap();
         let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
         assert_eq!(cfg.server.shared_worker_count, cores);
+        // None with a limit on gRPC's memory.
+        let unlimited = cfg.server.grpc_memory_pool_quota;
+        cfg.server.grpc_memory_pool_quota = ReadableSize::gb(32);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.server.shared_worker_count, 0);
+        assert_eq!(cfg.server.grpcio_threads(), cfg.server.grpc_concurrency);
+        cfg.server.grpc_memory_pool_quota = unlimited;
+        cfg.server.shared_worker_count = 1;
         cfg.storage.scheduler_use_tokio = false;
         cfg.validate().unwrap_err();
     }

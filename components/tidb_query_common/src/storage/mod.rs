@@ -78,7 +78,8 @@ pub trait Storage: Send {
         u64::MAX
     }
 
-    /// Returns whether the underlying snapshot can be read synchronously.
+    /// Returns whether the snapshot can be read synchronously: all of it is
+    /// local, and this thread may wait for the disk.
     fn is_snapshot_sync(&self) -> bool {
         true
     }

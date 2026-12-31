@@ -12,7 +12,7 @@
 // limitations under the License.
 
 //! TiDB's goroutine scheduler, copied by `update.py`. Don't edit.
-//! Source: ngaut/tidb 3aad8c0ccbd10c2872a739ce28827efad1b13d43
+//! Source: ngaut/tidb 4aaaa330d97e8787d7ac0bab3cb1722c24fa29d8
 
 // TiCSE's compiler is older than TiDB's, which has it stable.
 #![feature(atomic_try_update)]

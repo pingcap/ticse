@@ -48,7 +48,7 @@ use pd_client::{PdClient, check_regions_boundary, pd_control};
 use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
-    RaftStoreRouter,
+    RaftRouter, RaftStoreRouter,
     store::{
         Callback, CustomBuilder, StoreMsg,
         cmd_resp::message_error,
@@ -480,6 +480,10 @@ impl ServerCluster {
 
     pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
         self.servers.get(&node_id).map(TikvServer::get_raft_kv)
+    }
+
+    pub fn get_raft_router(&self, node_id: u16) -> RaftRouter {
+        self.servers.get(&node_id).unwrap().get_raft_router()
     }
 
     pub fn get_health_controller(&self, node_id: u16) -> &HealthController {

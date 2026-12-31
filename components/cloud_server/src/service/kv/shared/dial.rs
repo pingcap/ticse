@@ -29,7 +29,7 @@ use tikv::server::Config;
 use tikv_util::poll_watch::Work;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{MAX_FRAME_SIZE, MAX_HEADERS_SIZE, Worker, timer::Timer};
+use super::{CONNECTION_WINDOW, MAX_FRAME_SIZE, MAX_HEADERS_SIZE, Worker, timer::Timer};
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 
@@ -109,7 +109,7 @@ impl Dialer {
         let (requests, connection) = http2::Builder::new(self.clone())
             .timer(Timer)
             .initial_stream_window_size(self.window)
-            .initial_connection_window_size(self.window)
+            .initial_connection_window_size(CONNECTION_WINDOW)
             .max_header_list_size(MAX_HEADERS_SIZE)
             .max_frame_size(MAX_FRAME_SIZE)
             .keep_alive_interval(self.keepalive)

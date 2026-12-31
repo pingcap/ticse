@@ -230,6 +230,8 @@
 ## Raft loop and apply. 0 gives each of these threads of its own. The store lowers it to the
 ## number of its CPU cores.
 ## With shared workers, grpc-concurrency and rpc-worker have no effect on TiDB's requests.
+## They cannot keep to grpc-memory-pool-quota: if it is set, the store runs none and logs a
+## warning. The metric tikv_shared_worker_count shows how many run.
 # shared-worker-count = 0
 
 ## Size of the thread pool for the gRPC server.

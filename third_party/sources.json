@@ -56,7 +56,7 @@
     {
       "name": "TiDB goroutine scheduler",
       "revisions": [
-        "3aad8c0ccbd10c2872a739ce28827efad1b13d43"
+        "4aaaa330d97e8787d7ac0bab3cb1722c24fa29d8"
       ],
       "license": "Apache-2.0",
       "url": "https://github.com/ngaut/tidb",
@@ -73,7 +73,7 @@
           "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
         }
       ],
-      "copied_sha256": "f7d995c3ca0170ea3bae4c80b40486e92eeca6c8933380a8c7a2ac95e63e605e"
+      "copied_sha256": "335181788eb05f8965a2ca521616f1d0a89b55f8e6a228137bdc7804ba03e293"
     },
     {
       "name": "aHash",

@@ -22,7 +22,7 @@ use schema::schema::StorageClass;
 use tikv_util::poll_watch::blocking;
 
 pub use super::file_retry::FileRange;
-pub(super) use super::file_retry::{FillOrigin, read, read_at, read_table_meta, run_blocking};
+pub(super) use super::file_retry::{FillOrigin, read, read_at, read_table_meta};
 use super::{file_loader, file_retry::can_retry};
 use crate::{
     error::IoContext,

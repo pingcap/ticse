@@ -275,8 +275,9 @@ impl super::Store for CloudStore {
         Some(self.snapshot.clone())
     }
 
+    // On a shared worker the async calls wait for the disk elsewhere.
     fn is_snapshot_sync(&self) -> bool {
-        self.snapshot.is_sync()
+        self.snapshot.is_sync() && !local_reads_deferred()
     }
 
     fn get_read_ts(&self) -> u64 {
@@ -1846,7 +1847,7 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn is_snapshot_sync(&self) -> bool {
-        self.snap.is_sync()
+        self.snap.is_sync() && !local_reads_deferred()
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {

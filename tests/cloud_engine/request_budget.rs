@@ -271,8 +271,7 @@ fn test_requests_stay_within_their_budgets() {
         writeln!(report, "{:?}", request).unwrap();
         let (budget_polls, budget_hand_offs) = (budget.polls, budget.hand_offs);
         let (mut hand_offs, mut waits) = (0.0, 0.0);
-        for (((part, _), budget), groups) in PARTS
-            .into_iter()
+        for (((part, _), budget), groups) in IntoIterator::into_iter(PARTS)
             .zip([budget.request, budget.replication])
             .zip(groups)
         {
@@ -301,7 +300,7 @@ fn test_requests_stay_within_their_budgets() {
             // Not a whole number: a poll may take up two things at once, and the
             // connection has a few polls of its own.
             let polls_budget = budget_polls[usize::from(goroutines)];
-            if *part == "request" && polls.0 >= (polls_budget + 1) as f64 {
+            if part == "request" && polls.0 >= (polls_budget + 1) as f64 {
                 writeln!(
                     over,
                     "{:?} polls: {:.2}, budget {}",

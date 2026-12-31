@@ -173,7 +173,7 @@ impl PeerInbox {
         ctx.raft_metrics.peer_msg_len.observe(msg_len as f64);
         let region_id = peer_fsm.region_id();
         let start = Instant::now_coarse();
-        tikv_util::set_current_region_thread_local(region_id);
+        tikv_util::set_current_region(region_id);
         let msg_type = self.msgs[0].type_code();
         let was_cold = peer_fsm.peer.is_cold();
         let was_leader = peer_fsm.peer.is_leader();

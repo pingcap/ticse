@@ -27,6 +27,10 @@
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -62,6 +66,8 @@ struct Frames {
     newest: u32,
     /// The start of a frame, until the rest of its head comes.
     held: Vec<u8>,
+    /// Whether the client's preface and the head of a frame came.
+    greeted: Arc<AtomicBool>,
 }
 
 impl Frames {
@@ -87,6 +93,9 @@ impl Frames {
             let size = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
             let call = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & !(1 << 31);
             let whole = FRAME_HEAD_SIZE + size;
+            if !self.greeted.load(Relaxed) {
+                self.greeted.store(true, Relaxed);
+            }
             match head[3] {
                 HEADERS => self.newest = self.newest.max(call),
                 // Clients' calls have odd numbers.
@@ -113,12 +122,18 @@ impl<IO> SkipEarlyResets<IO> {
             left: PREFACE_SIZE,
             newest: 0,
             held: vec![],
+            greeted: Arc::default(),
         };
         Self {
             io,
             frames,
             ready: vec![],
         }
+    }
+
+    /// Tells whether the client has begun to speak HTTP/2.
+    pub(super) fn greeted(&self) -> Arc<AtomicBool> {
+        self.frames.greeted.clone()
     }
 }
 

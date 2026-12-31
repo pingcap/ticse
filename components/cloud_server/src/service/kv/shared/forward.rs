@@ -39,7 +39,10 @@ use http1::{
     header::{CONTENT_TYPE, HeaderName, HeaderValue, TE},
 };
 use hyper1::client::conn::http2::SendRequest;
-use prometheus::{IntCounter, IntCounterVec, register_int_counter_vec};
+use prometheus::{
+    IntCounter, IntCounterVec, IntGauge, IntGaugeVec, register_int_counter_vec,
+    register_int_gauge_vec,
+};
 use tikv::server::{
     Config, FORWARD_METADATA_KEY, KEYSPACE_ID_METADATA_KEY, metrics::GRPC_PROXY_MSG_COUNTER_VEC,
 };
@@ -59,6 +62,13 @@ lazy_static::lazy_static! {
         "tikv_shared_worker_forward_bytes_total",
         "Bytes of requests and responses that passed through the shared workers' listener",
         &["type", "to", "direction"]
+    )
+    .unwrap();
+    static ref UNREAD: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_shared_worker_forward_unread",
+        "Requests and responses whose reader has not asked for more. Each one holds at most \
+        server.grpc-stream-initial-window-size bytes in the shared workers' listener",
+        &["direction"]
     )
     .unwrap();
 }
@@ -184,17 +194,50 @@ impl Links {
     }
 }
 
-/// A body that counts its bytes.
+/// Whether a body waits for its reader.
+struct Unread {
+    count: IntGauge,
+    counted: bool,
+}
+
+impl Unread {
+    fn set(&mut self, unread: bool) {
+        match (self.counted, unread) {
+            (false, true) => self.count.inc(),
+            (true, false) => self.count.dec(),
+            _ => {}
+        }
+        self.counted = unread;
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+/// A body that counts its bytes, and itself while nobody reads it.
 #[pin_project::pin_project]
 pub(crate) struct Counted<B> {
     #[pin]
     body: B,
     bytes: IntCounter,
+    unread: Unread,
 }
 
 impl<B> Counted<B> {
-    fn new(body: B, bytes: IntCounter) -> Self {
-        Self { body, bytes }
+    fn new(body: B, bytes: IntCounter, unread: IntGauge) -> Self {
+        let mut unread = Unread {
+            count: unread,
+            counted: false,
+        };
+        unread.set(true);
+        Self {
+            body,
+            bytes,
+            unread,
+        }
     }
 }
 
@@ -213,6 +256,8 @@ impl<B: Body<Data = Bytes>> Body for Counted<B> {
                 this.bytes.inc_by(data.len() as u64);
             }
         }
+        // Nothing is left in it while it is pending or after its end.
+        this.unread.set(matches!(frame, Poll::Ready(Some(Ok(_)))));
         frame
     }
 
@@ -302,6 +347,7 @@ impl Forwarder {
         REQUESTS.with_label_values(&[kind, to]).inc();
         let received = BYTES.with_label_values(&[kind, to, "request"]);
         let sent = BYTES.with_label_values(&[kind, to, "response"]);
+        let unread = |direction| UNREAD.with_label_values(&[direction]);
 
         let path = req.uri().path_and_query().map_or("/", |path| path.as_str());
         let uri = match target {
@@ -313,7 +359,7 @@ impl Forwarder {
         let uri = uri.path_and_query(path).build().map_err(io::Error::other)?;
         let (mut head, body) = req.into_parts();
         head.uri = uri;
-        let req = Request::from_parts(head, Counted::new(body, received));
+        let req = Request::from_parts(head, Counted::new(body, received, unread("request")));
 
         let link = {
             let mut stores = self.stores.lock().unwrap();
@@ -343,7 +389,7 @@ impl Forwarder {
             .send_request(req);
         let reply = reply.await.map_err(io::Error::other)?;
         Ok(reply.map(|body| {
-            Counted::new(body, sent)
+            Counted::new(body, sent, unread("response"))
                 .map_err(|e| Status::from_error(Box::new(e)))
                 .boxed_unsync()
         }))
@@ -360,23 +406,32 @@ mod tests {
 
     use futures::{SinkExt, StreamExt, TryFutureExt, executor::block_on};
     use grpcio::{
-        CallOption, ChannelBuilder, DuplexSink, EnvBuilder, MetadataBuilder, RequestStream,
-        RpcContext, RpcStatusCode, ServerBuilder, UnarySink, WriteFlags,
+        CallOption, ChannelBuilder, ClientStreamingSink, DuplexSink, EnvBuilder, MetadataBuilder,
+        RequestStream, RpcContext, RpcStatusCode, ServerBuilder, ServerStreamingSink, UnarySink,
+        WriteFlags,
     };
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper1::{server::conn::http2, service::service_fn};
     use kvproto::{
+        coprocessor::{Request as CoprRequest, Response as CoprResponse},
         kvrpcpb::{RawGetRequest, RawGetResponse},
-        tikvpb::{BatchCommandsRequest, BatchCommandsResponse, Tikv, TikvClient, create_tikv},
+        raft_serverpb::Done,
+        tikvpb::{
+            BatchCommandsRequest, BatchCommandsResponse, BatchRaftMessage, Tikv, TikvClient,
+            create_tikv,
+        },
     };
     use security::SecurityManager;
     use tikv_util::{poll_watch::Work, rpc_peer::client_peer};
     use tokio::sync::watch;
 
     use super::*;
-    use crate::service::shared::Worker;
+    use crate::service::shared::{Worker, configure, configure_workers};
 
     const PEER: &str = "ipv4:192.0.2.1:7";
+
+    /// How long the server holds a request that it doesn't read.
+    const UNREAD_TIME: Duration = Duration::from_secs(20);
 
     /// Tells the test what reaches the grpcio server.
     #[derive(Clone)]
@@ -446,6 +501,38 @@ mod tests {
                 ended.send(end).unwrap();
             });
         }
+
+        /// Answers without an end, as fast as the client reads.
+        fn coprocessor_stream(
+            &mut self,
+            ctx: RpcContext<'_>,
+            _: CoprRequest,
+            mut sink: ServerStreamingSink<CoprResponse>,
+        ) {
+            ctx.spawn(async move {
+                let mut resp = CoprResponse::default();
+                resp.set_data(vec![7; 256 << 10]);
+                let sent = |resp: &CoprResponse| (resp.clone(), WriteFlags::default());
+                while sink.send(sent(&resp)).await.is_ok() {}
+            });
+        }
+
+        /// Reads nothing until the client is gone.
+        fn batch_raft(
+            &mut self,
+            ctx: RpcContext<'_>,
+            requests: RequestStream<BatchRaftMessage>,
+            sink: ClientStreamingSink<Done>,
+        ) {
+            let ended = self.ended.clone();
+            std::thread::spawn(move || {
+                // The test's client ends within this time.
+                let _ = ended.send("holding");
+                std::thread::sleep(UNREAD_TIME);
+                drop((requests, sink));
+            });
+            drop(ctx);
+        }
     }
 
     /// Runs a client against a listener that has no methods of its own, in
@@ -466,6 +553,7 @@ mod tests {
         let server = Arc::new(Mutex::new(Some(server)));
 
         let rt = tokio::runtime::Runtime::new().unwrap();
+        configure_workers();
         let (_stop, stopped) = watch::channel(false);
         let worker = Worker {
             store: None,
@@ -488,10 +576,9 @@ mod tests {
                     let req = req.map(RequestBody::Plain);
                     async move { Ok::<_, Infallible>(forwarder.send_home(req, PEER).await) }
                 });
-                tokio::spawn(
-                    http2::Builder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(socket), service),
-                );
+                let mut server = http2::Builder::new(TokioExecutor::new());
+                configure(&mut server, &Config::default());
+                tokio::spawn(server.serve_connection(TokioIo::new(socket), service));
             }
         });
         let channel = ChannelBuilder::new(env)
@@ -570,6 +657,90 @@ mod tests {
             let option = CallOption::default().headers(claim.build());
             let resp = tikv.raw_get_opt(&req, option).unwrap();
             assert_eq!(resp.get_error(), PEER);
+        });
+    }
+
+    /// Other calls on the same connections must have their answers in their
+    /// usual time while `held` calls wait for a reader.
+    fn check_others_answered(tikv: &TikvClient, direction: &str, held: usize) {
+        let unread = UNREAD.with_label_values(&[direction]);
+        let begin = Instant::now();
+        while unread.get() < held as i64 {
+            assert!(
+                begin.elapsed() < Duration::from_secs(10),
+                "{}",
+                unread.get()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Lets the rest of the held calls' data arrive.
+        std::thread::sleep(Duration::from_millis(500));
+        let mut req = RawGetRequest::default();
+        req.set_key(vec![b'k'; 64 << 10]);
+        for _ in 0..4 * held {
+            let option = CallOption::default().timeout(Duration::from_secs(5));
+            let begin = Instant::now();
+            let resp = tikv.raw_get_opt(&req, option).unwrap();
+            assert!(resp.get_value() == req.get_key());
+            assert!(
+                begin.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                begin.elapsed()
+            );
+        }
+        assert!(unread.get() >= held as i64);
+    }
+
+    fn wait_all_read(direction: &str) {
+        let begin = Instant::now();
+        while UNREAD.with_label_values(&[direction]).get() > 0 {
+            assert!(begin.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A client that stops reading an answer holds only that answer back.
+    #[test]
+    fn test_unread_answers_hold_no_other_call() {
+        with_client(|tikv, _ends| {
+            // Two for each connection to the grpcio server: more than the window
+            // of a call.
+            let held = 2 * Config::default().forward_max_connections_per_address;
+            let answers: Vec<_> = (0..held)
+                .map(|_| tikv.coprocessor_stream(&Default::default()).unwrap())
+                .collect();
+            check_others_answered(&tikv, "response", held);
+            drop(answers);
+            wait_all_read("response");
+        });
+    }
+
+    /// Neither does a request that the store doesn't read.
+    #[test]
+    fn test_unread_requests_hold_no_other_call() {
+        with_client(|tikv, ends| {
+            // More than the window of a call.
+            let calls: Vec<_> = (0..2)
+                .map(|_| {
+                    let (mut sender, answer) = tikv.batch_raft().unwrap();
+                    assert_eq!(end(&ends), "holding");
+                    let sending = std::thread::spawn(move || {
+                        let mut messages = BatchRaftMessage::default();
+                        messages.mut_msgs().push(Default::default());
+                        messages.mut_msgs()[0].set_extra_msg(Default::default());
+                        messages.mut_msgs()[0].set_start_key(vec![7; 256 << 10]);
+                        let sent = |m: &BatchRaftMessage| (m.clone(), WriteFlags::default());
+                        while block_on(sender.send(sent(&messages))).is_ok() {}
+                    });
+                    (answer, sending)
+                })
+                .collect();
+            check_others_answered(&tikv, "request", calls.len());
+            for (answer, sending) in calls {
+                drop(answer);
+                sending.join().unwrap();
+            }
+            wait_all_read("request");
         });
     }
 

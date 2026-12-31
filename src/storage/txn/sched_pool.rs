@@ -91,7 +91,10 @@ impl Lodging {
         ticker: yatp_pool::TickerWrapper<SchedTicker<R>>,
         feature_gate: FeatureGate,
     ) -> Self {
-        let id = Arc::as_ptr(&engine) as usize;
+        // Not an address: a later pool may get the same one, and its commands
+        // would then use the engine of this one.
+        static LODGERS: AtomicUsize = AtomicUsize::new(1);
+        let id = LODGERS.fetch_add(1, Ordering::Relaxed);
         let state = Mutex::new((ticker, feature_gate));
         Self {
             spawner: Arc::default(),
@@ -648,13 +651,14 @@ pub mod tests {
     };
 
     use engine_traits::CF_LOCK;
-    use futures::{channel::oneshot, future::poll_fn, task::noop_waker};
+    use futures::{channel::oneshot, executor::block_on, future::poll_fn, task::noop_waker};
     use raftstore::store::ReadStats;
     use tikv_util::{
         fairness::FairnessRecorder,
         task_reschedule::is_reschedule_context_active,
         yatp_pool::{KeyspaceFairnessLedger, KeyspaceGroupKey},
     };
+    use txn_types::Key;
     use yatp::{
         queue::{PopResult, TaskCell as _, TaskQueue},
         task::future::TaskCell,
@@ -663,6 +667,7 @@ pub mod tests {
     use super::*;
     use crate::storage::{
         MockLockManager, Snapshot, TestEngineBuilder,
+        kv::{BTreeEngine, SnapContext, snapshot, with_tls_engine},
         mvcc::SnapshotReader,
         txn::{
             commands::{Rollback, WriteContext, test_util::prewrite},
@@ -706,6 +711,34 @@ pub mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// A later pool can get the memory of one that is gone. Here all pools take
+    /// their engine from the same place.
+    #[test]
+    fn test_borrowed_thread_never_keeps_the_engine_of_another_pool() {
+        let place = Arc::new(Mutex::new(TestEngineBuilder::new().build().unwrap()));
+        for i in 0..3_u8 {
+            let key = Key::from_raw(&[i]);
+            let engine = TestEngineBuilder::new().build().unwrap();
+            engine.put_unversioned(CF_LOCK, key.clone(), vec![i]);
+            *place.lock().unwrap() = engine;
+            let ticker = yatp_pool::TickerWrapper::new(SchedTicker {
+                reporter: TestReporter::default(),
+            });
+            let lodging = Lodging::new(place.clone(), ticker, latest_feature_gate());
+            (lodging.prepare)();
+            // Safety: `prepare` sets an engine of this type.
+            let snapshot = unsafe {
+                with_tls_engine(|engine: &mut BTreeEngine| {
+                    block_on(snapshot(engine, SnapContext::default())).unwrap()
+                })
+            };
+            assert_eq!(snapshot.get_cf(CF_LOCK, &key).unwrap(), Some(vec![i]));
+        }
+        destroy_sched_ticker();
+        // Safety: as above.
+        unsafe { destroy_tls_engine::<BTreeEngine>() };
     }
 
     #[test]

@@ -113,6 +113,9 @@ fn free_ports(n: usize) -> Vec<u16> {
         .collect()
 }
 
+/// The largest window that HTTP/2 allows.
+const CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
 /// The label of the shared workers in the trial's counters.
 const SHARED: &str = "goruntime";
 
@@ -180,7 +183,7 @@ fn test_trial_receive_windows() {
         }
     }
     assert_eq!(stream_window, Some(window));
-    assert_eq!(connection_window, Some(window));
+    assert_eq!(connection_window, Some(CONNECTION_WINDOW as u64));
     trial.cluster.stop();
 }
 
@@ -305,7 +308,10 @@ fn test_trial_wire() {
             .collect::<Vec<_>>()
     };
     assert_eq!(fixed(&shared), fixed(&grpcio));
-    assert_eq!(shared.window, window);
+    // grpcio gives way when a call that nobody reads has used up the window. The
+    // shared workers have a fixed one, so it must never run out: with the window
+    // of a single call, that call would stop all others on the connection.
+    assert_eq!(shared.window, CONNECTION_WINDOW);
     trial.cluster.stop();
 }
 

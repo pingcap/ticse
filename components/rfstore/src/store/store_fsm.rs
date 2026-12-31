@@ -592,6 +592,7 @@ impl RaftBatchSystem {
             handle.join().unwrap();
         }
         self.apply_pool.as_ref().unwrap().shutdown();
+        self.router.lodging.clear_apply_context();
         workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
@@ -1855,15 +1856,15 @@ impl<'a> StoreMsgHandler<'a> {
                 expected_region_epoch,
                 callback,
             } => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_propose_engine_change_set(region_id, cs, expected_region_epoch, callback);
             }
             StoreMsg::RaftMessage(msg) => {
-                tikv_util::set_current_region_thread_local(msg.region_id);
+                tikv_util::set_current_region(msg.region_id);
                 self.on_raft_message(msg)
             }
             StoreMsg::SnapshotReady(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 apply_region = self.on_snapshot_ready(region_id);
             }
             StoreMsg::GetRegionsInRange {
@@ -1880,19 +1881,19 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_get_region_by_id(region_id, callback);
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 apply_region = self.on_apply_result(region_id, peer_id);
             }
             StoreMsg::PeerStartupActivated(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_peer_startup_activated(region_id);
             }
             StoreMsg::PeerStartupConnected(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_peer_startup_connected(region_id);
             }
             StoreMsg::DependentsEmpty(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_dependents_empty(region_id);
             }
             #[cfg(any(test, feature = "testexport"))]
@@ -1900,7 +1901,7 @@ impl<'a> StoreMsgHandler<'a> {
                 region_id,
                 callback,
             } => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_destroy_peer(region_id, None);
                 callback();
             }
@@ -1909,11 +1910,11 @@ impl<'a> StoreMsgHandler<'a> {
                 req,
                 callback,
             } => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_prepare_merge_request(region_id, req, callback);
             }
             StoreMsg::CheckMerge(region_id) => {
-                tikv_util::set_current_region_thread_local(region_id);
+                tikv_util::set_current_region(region_id);
                 self.on_check_merge(region_id);
             }
             StoreMsg::LatencyInspect {

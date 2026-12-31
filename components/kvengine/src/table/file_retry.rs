@@ -84,14 +84,6 @@ fn run_retryable<T>(operation: impl FnOnce() -> T) -> T {
     operation()
 }
 
-/// Runs a step that can't return [`Error::NotReady`], such as a constructor,
-/// inside an operation that can. Its reads of local files wait on this thread.
-pub(super) fn run_blocking<T>(step: impl FnOnce() -> T) -> T {
-    let outer = CAN_RETRY.replace(false);
-    tikv_util::defer!(CAN_RETRY.set(outer));
-    step()
-}
-
 tokio::task_local! {
     static READS: RefCell<FilledReads>;
 }

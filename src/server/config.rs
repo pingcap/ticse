@@ -407,7 +407,8 @@ pub struct Config {
     /// commands, the Raft loop and apply. 0 gives each of these threads of its
     /// own. The store lowers it to the number of its CPU cores.
     /// With shared workers, `grpc_concurrency` and `rpc_worker` have no effect
-    /// on TiDB's requests.
+    /// on TiDB's requests. They cannot keep to a `grpc_memory_pool_quota`: with
+    /// one, the store runs none.
     #[online_config(skip)]
     pub shared_worker_count: usize,
     #[online_config(skip)]
@@ -610,6 +611,11 @@ impl Config {
             0 => self.grpc_concurrency,
             _ => 1,
         }
+    }
+
+    /// Whether `grpc_memory_pool_quota` is a limit. It is none by default.
+    pub fn limits_grpc_memory(&self) -> bool {
+        self.grpc_memory_pool_quota.0 < DEFAULT_GRPC_MEMORY_POOL_QUOTA
     }
 
     #[inline]
@@ -829,6 +835,14 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
+            let cfg = self.config.value();
+            if cfg.shared_worker_count > 0 && cfg.limits_grpc_memory() {
+                warn!(
+                    "server.grpc-memory-pool-quota limits the shared workers of \
+                    server.shared-worker-count only after a restart, which then runs none";
+                    "quota" => ?mem_quota,
+                );
+            }
         }
         if let Some(online_config::ConfigValue::Bool(enabled)) =
             c.get("enable_txn_protocol_admission")

@@ -2752,6 +2752,11 @@ fn schedule(sched: &LocalSched, current: &Cell<*const Running>) {
             }
             continue;
         }
+        if sched.runnable() != 0 {
+            // `poll_busy` readied a goroutine of this worker. No other thread
+            // sees it, so nothing would wake the worker for it.
+            continue;
+        }
         match sched.spin_for_work() {
             Spin::Found => continue,
             Spin::Yield => {
@@ -4958,6 +4963,88 @@ mod tests {
         // Without an idle worker's poll the byte waits for sysmon, which
         // polls a held worker's sockets only after 10 ms.
         assert!(fastest < Duration::from_millis(5), "the fastest of ten reads behind a busy worker took {fastest:?}");
+    }
+
+    /// An idle worker that polls for a busy one can ready a goroutine of its
+    /// own. It runs it then, and does not sleep beside it.
+    #[test]
+    fn a_worker_runs_its_goroutine_that_it_readied_for_another() {
+        use std::io::Write;
+        if gomaxprocs() < 2 || thief_poll_after_ns() == 0 || config::tunables().shared_selector {
+            return;
+        }
+        const READS: usize = 10;
+        let slowest = spawn(STACK, || {
+            let mine = std::thread::current().id();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            // Registered with this goroutine's worker.
+            let mut socket = block_on(netpoll::TcpStream::connect(addr)).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let (done, read_at) = std::sync::mpsc::channel();
+            let (reader, its_worker) = loop {
+                let done = done.clone();
+                let (report, placed) = std::sync::mpsc::channel();
+                let reader = super::spawn(STACK, move || {
+                    if std::thread::current().id() == mine {
+                        report.send(Err(socket)).unwrap_or_else(|_| panic!("the test ended"));
+                        return;
+                    }
+                    let worker = WORKER.with(|worker| Arc::clone(&worker.get().unwrap().shared));
+                    report.send(Ok(worker)).unwrap_or_else(|_| panic!("the test ended"));
+                    for _ in 0..READS {
+                        let mut byte = [0_u8; 1];
+                        block_on(tokio::io::AsyncReadExt::read_exact(&mut socket, &mut byte)).unwrap();
+                        done.send(Instant::now()).unwrap();
+                    }
+                })
+                .unwrap();
+                let placed = loop {
+                    match placed.try_recv() {
+                        Ok(placed) => break placed,
+                        Err(_) => sleep(Duration::from_micros(100)),
+                    }
+                };
+                match placed {
+                    Ok(worker) => break (reader, worker),
+                    Err(back) => socket = back,
+                }
+            };
+            // Nobody spins, so an idle worker sleeps at once.
+            let limit = max_spinning();
+            workers().spinning.fetch_add(limit, Ordering::AcqRel);
+            let slowest = (0..READS)
+                .map(|_| {
+                    sleep(Duration::from_millis(5));
+                    // From here on this goroutine holds its worker.
+                    let written = Instant::now();
+                    peer.write_all(b"x").unwrap();
+                    while written.elapsed() < Duration::from_millis(1) {
+                        std::hint::spin_loop();
+                    }
+                    its_worker.wake_worker();
+                    loop {
+                        match read_at.try_recv() {
+                            Ok(at) => break at.saturating_duration_since(written),
+                            Err(_) if written.elapsed() > Duration::from_millis(200) => break Duration::MAX,
+                            Err(_) => std::hint::spin_loop(),
+                        }
+                    }
+                })
+                .max()
+                .unwrap();
+            workers().spinning.fetch_sub(limit, Ordering::AcqRel);
+            its_worker.wake_worker();
+            drop(peer);
+            if slowest < Duration::MAX {
+                reader.join().unwrap();
+            }
+            slowest
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(slowest < Duration::from_millis(100), "the slowest of {READS} reads took {slowest:?}");
     }
 
     /// A worker whose run queue never empties still polls the network about

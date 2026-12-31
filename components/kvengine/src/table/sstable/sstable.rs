@@ -168,7 +168,7 @@ impl SsTable {
             }
         }
         let index = expect_or_not_ready(self.try_load_index(true), "load index")?;
-        let mut it = TableIterator::with_index(self.clone(), index, false, true);
+        let mut it = TableIterator::with_index(self.clone(), Some(index), false, true);
         it.seek(key)?;
         if !it.valid() || key != it.key() {
             return Ok(table::Value::new());
