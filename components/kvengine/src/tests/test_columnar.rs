@@ -831,6 +831,101 @@ fn setup_l2_gc(
     (engine, shard, s, meta)
 }
 
+#[test]
+fn test_split_l2_rollover_and_major() {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let (engine, shard, schema, _) = setup_l2_gc(30, false, false);
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let mut block = Block::new(&schema);
+    let mut rng = StdRng::seed_from_u64(7529);
+    // The test engine rolls over at 1 KiB with nine rows per block.
+    // Put the two versions of the last handle on opposite sides of that cut.
+    let mut payload = [0; 256];
+    for handle in 1_i64..=7 {
+        for ts in [200, 100] {
+            if ts == 100 && handle > 2 && handle != 7 {
+                continue;
+            }
+            rng.fill(payload.as_mut_slice());
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(ts, false);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            block.columns[1].push_value(&payload);
+        }
+    }
+    assert_eq!(block.length(), 10);
+    let mut table = ColumnarTableBuilder::new(schema.clone(), Default::default(), None, id, 1);
+    assert_eq!(table.append_block(&block, 0), block.length());
+    let mut builder = ColumnarFileBuilder::new(id, Some(20.into()), None);
+    builder.add_table(table);
+    let bytes: Bytes = builder.build().0.into();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    block_on(engine.fs.create(id, bytes.clone(), opts)).unwrap();
+    let mut levels = ColumnarLevels::new();
+    let file = ColumnarFile::open(
+        Arc::new(InMemFile::new(id, bytes)),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    levels.add_file(1, file);
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+
+    let compact =
+        |sp, priority| {
+            engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(
+                super::gc_state(KEYSPACE_ID, true, sp),
+            )]);
+            *shard.compaction_priority.write().unwrap() = Some(priority);
+            let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+            cs.sequence = shard.get_meta_sequence() + 1;
+            let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+            engine.apply_change_set(&prepared).unwrap();
+            let data = shard.get_data();
+            let files = &data.col_levels.levels[2].files;
+            files
+                .iter()
+                .map(|file| file.row_counts().unwrap().0)
+                .collect::<Vec<_>>()
+        };
+    let major = || CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![],
+        table_ids_to_clear: vec![],
+        is_manual: true,
+        schema_version: 10,
+    };
+    // Rewriting at the same safe point must preserve both fragments.
+    for priority in [CompactionPriority::ColumnarL1 { score: 2.0 }, major()] {
+        assert_eq!(compact(99, priority), [9, 1]);
+        let data = shard.get_data();
+        let l2 = &data.col_levels.levels[2];
+        assert_eq!(l2.files[0].get_biggest(), l2.files[1].get_smallest());
+        assert!(!l2.has_strictly_non_overlapping_files_for_table(schema.table_id));
+        let snap = shard.new_snap_access();
+        for (ts, expected) in [
+            (99, None),
+            (100, Some(100)),
+            (199, Some(100)),
+            (200, Some(200)),
+        ] {
+            let mut scan = snap
+                .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+                .unwrap()
+                .unwrap();
+            block_on(scan.set_int_handle_range(7, None)).unwrap();
+            let output = block_on(scan.read_all());
+            assert_eq!(output.length(), usize::from(expected.is_some()));
+            if let Some(version) = expected {
+                assert_eq!(output.versions.get_version(0), version);
+            }
+        }
+    }
+    assert_eq!(compact(200, major()), [7]);
+}
+
 #[rstest::rstest]
 #[case(false, 8, false)] // 3/11, ineligible.
 #[case(false, 7, true)] // 30%, L0+L1 coexisting.
