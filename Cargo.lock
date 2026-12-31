@@ -1993,7 +1993,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -2106,7 +2106,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "schema",
  "security",
  "serde",
@@ -2325,7 +2325,7 @@ dependencies = [
  "libc",
  "openssl",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "tempfile",
  "thiserror 1.0.69",
  "tikv_util",
@@ -2354,7 +2354,7 @@ dependencies = [
  "openssl",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -2429,7 +2429,7 @@ dependencies = [
  "pnet_datalink",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -2522,7 +2522,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick_cache",
  "rand 0.8.5",
  "replication_worker",
@@ -2581,7 +2581,7 @@ dependencies = [
  "error_code",
  "libc",
  "panic_hook",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "static_assertions",
  "thiserror 1.0.69",
@@ -3054,7 +3054,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft-proto",
  "rfengine",
  "rfenginepb",
@@ -3430,7 +3430,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "security",
  "serde",
  "serde_json",
@@ -3696,7 +3696,7 @@ dependencies = [
  "online_config",
  "openssl",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -3726,7 +3726,7 @@ dependencies = [
  "log",
  "pd_client",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "security",
  "serde",
  "serde_json",
@@ -3749,7 +3749,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "openssl",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rust-ini",
  "slog",
  "slog-global",
@@ -3769,7 +3769,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "log_wrappers",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick_cache",
  "raft",
  "serde",
@@ -3975,7 +3975,7 @@ dependencies = [
  "matches",
  "openssl",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "rust-ini",
  "slog",
@@ -4017,7 +4017,7 @@ dependencies = [
  "matches",
  "nix 0.24.3",
  "once_cell",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rust-ini",
  "signal-hook",
  "slog",
@@ -4656,7 +4656,7 @@ dependencies = [
  "libc",
  "log",
  "parking_lot 0.11.1",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
 ]
 
 [[package]]
@@ -4665,7 +4665,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed97a17310fd00ff4109357584a00244e2a785d05b7ee0ef4d1e8fb1d84266df"
 dependencies = [
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
 ]
 
 [[package]]
@@ -4678,7 +4678,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "log",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
 ]
 
 [[package]]
@@ -5872,7 +5872,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "proptest",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick-xml",
  "quick_cache",
  "rand 0.8.5",
@@ -5924,7 +5924,7 @@ dependencies = [
 name = "kvenginepb"
 version = "0.0.1"
 dependencies = [
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -5937,7 +5937,7 @@ dependencies = [
  "bytes",
  "futures 0.3.32",
  "grpcio",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-build",
  "raft-proto",
 ]
@@ -6307,7 +6307,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "rfengine",
  "rfstore",
@@ -6347,7 +6347,7 @@ name = "log_wrappers"
 version = "0.0.1"
 dependencies = [
  "hex 0.4.3",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "slog",
  "slog-term",
  "tikv_alloc",
@@ -6589,7 +6589,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raft-proto",
  "raftstore",
@@ -6813,7 +6813,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -7855,7 +7855,7 @@ dependencies = [
  "libc",
  "memchr",
  "parking_lot 0.11.1",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "reqwest 0.11.23",
  "thiserror 1.0.69",
 ]
@@ -8024,7 +8024,7 @@ dependencies = [
 [[package]]
 name = "protobuf"
 version = "2.8.0"
-source = "git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97#0da991d28a01669db7bf57c036187648b8ff3d97"
+source = "git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa#63faa27f394e3782475b04c45fce0744c03512fa"
 dependencies = [
  "atomic",
  "bytes",
@@ -8057,7 +8057,7 @@ dependencies = [
 [[package]]
 name = "protobuf-async-macros"
 version = "2.8.0"
-source = "git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97#0da991d28a01669db7bf57c036187648b8ff3d97"
+source = "git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa#63faa27f394e3782475b04c45fce0744c03512fa"
 
 [[package]]
 name = "protobuf-build"
@@ -8067,8 +8067,8 @@ checksum = "c852d9625b912c3e50480cdc701f60f49890b5d7ad46198dd583600f15e7c6ec"
 dependencies = [
  "bitflags 1.3.2",
  "grpcio-compiler",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
- "protobuf-codegen 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
+ "protobuf-codegen 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-src",
  "regex",
 ]
@@ -8076,10 +8076,10 @@ dependencies = [
 [[package]]
 name = "protobuf-codegen"
 version = "2.8.0"
-source = "git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97#0da991d28a01669db7bf57c036187648b8ff3d97"
+source = "git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa#63faa27f394e3782475b04c45fce0744c03512fa"
 dependencies = [
  "heck 0.3.1",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
 ]
 
 [[package]]
@@ -8262,7 +8262,7 @@ dependencies = [
  "bytes",
  "fxhash",
  "getset",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft-proto",
  "rand 0.8.5",
  "slog",
@@ -8275,7 +8275,7 @@ version = "0.7.0"
 source = "git+https://github.com/tikv/raft-rs?branch=master#0d01b20312f74889a5e44ad4180aade5da2f16fa"
 dependencies = [
  "bytes",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-build",
 ]
 
@@ -8322,7 +8322,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raft-proto",
  "rand 0.8.5",
@@ -8684,7 +8684,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -8844,7 +8844,7 @@ dependencies = [
  "online_config",
  "pd_client",
  "prometheus",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "rfstore",
@@ -8964,7 +8964,7 @@ dependencies = [
  "papaya",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick_cache",
  "raft",
  "raft-proto",
@@ -8994,7 +8994,7 @@ name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -9045,7 +9045,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raft-proto",
  "raftstore",
@@ -11049,7 +11049,7 @@ dependencies = [
  "nix 0.24.3",
  "parking_lot 0.12.5",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick-xml",
  "raftstore",
  "rand 0.8.5",
@@ -11097,7 +11097,7 @@ dependencies = [
  "concurrency_manager",
  "futures 0.3.32",
  "kvproto",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "resource_metering",
  "security",
  "test_storage",
@@ -11180,7 +11180,7 @@ dependencies = [
  "lazy_static",
  "log_wrappers",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -11241,7 +11241,7 @@ dependencies = [
  "log_wrappers",
  "nix 0.24.3",
  "pd_client",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -11399,7 +11399,7 @@ dependencies = [
  "profiler",
  "prometheus",
  "proptest",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "raft",
  "raft-proto",
  "raftstore",
@@ -11601,7 +11601,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "ordered-float 2.10.0",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "regex",
  "serde",
  "serde_json",
@@ -11635,7 +11635,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "match-template",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "slog",
  "slog-global",
@@ -11673,7 +11673,7 @@ dependencies = [
  "openssl",
  "panic_hook",
  "profiler",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "regex",
  "safemem",
@@ -11783,7 +11783,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "quick_cache",
  "raft",
  "raftstore",
@@ -12042,7 +12042,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "regex",
  "serde",
@@ -12191,7 +12191,7 @@ source = "git+https://github.com/pingcap/tipb.git#50c2ce536d1acfea10fbb0c0e895f3
 dependencies = [
  "futures 0.3.32",
  "grpcio",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "protobuf-build",
 ]
 
@@ -13512,7 +13512,7 @@ dependencies = [
  "phf_shared",
  "proc-macro2",
  "prost 0.11.9",
- "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=0da991d28a01669db7bf57c036187648b8ff3d97)",
+ "protobuf 2.8.0 (git+https://github.com/pingcap/rust-protobuf?rev=63faa27f394e3782475b04c45fce0744c03512fa)",
  "rand 0.8.5",
  "rand 0.9.3",
  "rand_core 0.6.4",

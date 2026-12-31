@@ -217,8 +217,8 @@ grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse" }
 # TODO: remove this when new raft-rs is published.
 raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
 raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-protobuf = { git = "https://github.com/pingcap/rust-protobuf", rev = "0da991d28a01669db7bf57c036187648b8ff3d97" }
-protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", rev = "0da991d28a01669db7bf57c036187648b8ff3d97" }
+protobuf = { git = "https://github.com/pingcap/rust-protobuf", rev = "63faa27f394e3782475b04c45fce0744c03512fa" }
+protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", rev = "63faa27f394e3782475b04c45fce0744c03512fa" }
 
 # remove this when https://github.com/danburkert/fs2-rs/pull/42 is merged.
 fs2 = { git = "https://github.com/tikv/fs2-rs", branch = "tikv" }
