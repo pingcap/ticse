@@ -56,6 +56,7 @@ use test_cloud_server::{
     oss::{ObjectStorageService, prepare_builtin_dfs, prepare_dfs},
     tidb::TidbCluster,
     util::broadcast_schema_file_request_and_check,
+    worker::{WorkerChaos, WorkerPools},
 };
 use test_pd_client::{PdClientExt, PdWrapper, TestPdControlServer};
 use tikv::server::config::GrpcCompressionType;
@@ -84,7 +85,6 @@ const INITIAL_TABLE_COUNT: usize = 3;
 const TABLE_SCHEMA_ENABLE_RATIO: f64 = 0.5;
 
 const NODES_COUNT: usize = 4;
-const TIKV_WORKERS_COUNT: usize = 2;
 
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
@@ -150,7 +150,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
         prepare_dfs("oss_")
     };
     let security_conf = new_security_config();
-    let (mut cluster, _pd_control_server) = prepare_cluster(
+    let (mut cluster, _pd_control_server, _pools) = prepare_cluster(
         &runtime,
         dfs_config.clone(),
         &security_conf,
@@ -215,6 +215,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     let dfs_conf = dfs_config.clone();
     let s3fs = new_dfs_from_config(dfs_conf);
 
+    let chaos = WorkerChaos::start(&cluster, "all");
     // Start workloads & schedulers.
     let running = Running::new_start();
     // Region move/merge depends on stable quorum. Pause those schedulers while a
@@ -274,7 +275,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
                 limiter.clone(),
                 switches.enable_cmek,
                 TIMEOUT,
-                cluster.tikv_worker_endpoints(),
+                vec![cluster.tikv_api_endpoint().to_owned()],
                 pd_client.get_security_mgr(),
                 switches.online_snapshot_restore_ratio,
                 active_source_restores.clone(),
@@ -410,6 +411,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
     }
 
     // Finish.
+    drop(chaos);
     info!("test finished, stopping all workers");
     running.stop();
     if let Some(id) = gc_keyspace {
@@ -509,7 +511,7 @@ fn prepare_cluster(
     oss: &ObjectStorageService,
     use_builtin_dfs: bool,
     enable_raft_log_export: bool,
-) -> (ServerCluster, TestPdControlServer) {
+) -> (ServerCluster, TestPdControlServer, WorkerPools) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
@@ -579,6 +581,9 @@ fn prepare_cluster(
 
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_enabled();
+    let tikv_worker_nodes = alloc_node_id_vec(super::TIKV_WORKERS_COUNT);
+    let pools = WorkerPools::new(&tikv_worker_nodes, &[]);
+    let compact_url = format!("http://{}/compact", pools.tikv_workers_endpoint());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
         if switches.for_serverless {
@@ -656,6 +661,7 @@ fn prepare_cluster(
         conf.storage.flow_control.max_region_speed_limit = ReadableSize::mb(1);
         conf.storage.scheduler_worker_pool_size = cpu_cores;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
+        conf.dfs.remote_compactor_addr = compact_url.clone();
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
@@ -672,26 +678,28 @@ fn prepare_cluster(
                     (keyspace.name() == keyspace_name).then_some(keyspace_id)
                 })
         });
-    if !use_builtin_dfs {
-        let worker_ids = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-        cluster.start_tikv_workers(
-            worker_ids,
-            TikvWorkerOptions {
-                packed_backup_schedule_enabled: switches.txn_check_backup_ts,
-                kv_target_file_size: KV_TARGET_FILE_SIZE,
-                cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-                pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
-                // Read every compaction the cluster sends by segment, so the read order
-                // is checked on real request shapes such as post-split merges.
-                // OSS chaos fails segment GETs, which is fail-stop by design.
-                streaming_enabled: !switches.enable_oss_chaos,
-                streaming_min_streamed_input_size: ReadableSize(0),
-                ..Default::default()
-            },
+    {
+        cluster.set_txn_endpoint(
+            pools.tikv_workers_endpoint().to_owned(),
+            super::TXN_UPLOAD_RETRY_TIMEOUT,
         );
+        let opts = TikvWorkerOptions {
+            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+            pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
+            // Read every compaction the cluster sends by segment, so the read order
+            // is checked on real request shapes such as post-split merges.
+            // OSS chaos fails segment GETs, which is fail-stop by design.
+            streaming_enabled: !switches.enable_oss_chaos,
+            streaming_min_streamed_input_size: ReadableSize(0),
+            ..Default::default()
+        };
+        let threads = opts.threads_cnt;
+        test_cloud_server::generate_worker_pools(&mut cluster, &tikv_worker_nodes, &[], opts);
+        cluster.start_tikv_workers_on_existed_configs(threads);
         cluster.start_tikv_api_worker(
             alloc_node_id(),
             NativeBrConfig {
+                packed_backup_schedule_enabled: !use_builtin_dfs,
                 instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,
                 // Fit several backups and expiry sweeps into the 90s workload.
@@ -709,6 +717,8 @@ fn prepare_cluster(
             },
         );
     }
+    pools.check_cluster_routes(&cluster, false);
+    runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(60)));
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -841,7 +851,7 @@ fn prepare_cluster(
         move_scheduler.move_random_region();
     }
 
-    (cluster, pd_control_server)
+    (cluster, pd_control_server, pools)
 }
 
 async fn verify_cluster(

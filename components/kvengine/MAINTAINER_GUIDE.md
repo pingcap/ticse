@@ -464,8 +464,9 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
-- Row point reads and range probes carry misses, empty ranges and absent
-  conflicts in the successful `Result` value.
+- Missing keys and absent conflicts are successful results. Cold SST or blob
+  reads return `NotReady`. Async point reads retry from the memtable, while
+  prefix and conflict scans retain their iterator across fills.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
@@ -1634,6 +1635,9 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- Constraint checks pin the current entry through a cold read. Checkers must
+  defer side effects until their reads succeed or provide their own async
+  continuation. Completed entries are never replayed by the async scan.
 - `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that

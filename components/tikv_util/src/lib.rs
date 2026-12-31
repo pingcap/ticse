@@ -190,6 +190,26 @@ thread_local! {
 
 task_local! {
     static TASK_CURRENT_REGION: std::cell::Cell<u64>;
+    static COP_PANIC_RECOVERY: bool;
+}
+
+/// Allows a coprocessor panic to unwind past the fatal hook only while a
+/// matching unwind boundary is on the stack. For async work, wrap each poll
+/// separately so cancellation and unrelated tasks never inherit this scope.
+#[inline]
+pub fn catch_cop_panic<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> thread::Result<T> {
+    std::panic::catch_unwind(|| COP_PANIC_RECOVERY.sync_scope(true, f)).inspect_err(|_| {
+        metrics::CRITICAL_ERROR
+            .with_label_values(&["coprocessor_panic"])
+            .inc();
+    })
+}
+
+/// Restore the fatal hook for a failure that requires a restart, even inside
+/// a coprocessor request. This does not set the persistent panic mark.
+#[cold]
+pub fn with_fatal_panic<T>(f: impl FnOnce() -> T) -> T {
+    COP_PANIC_RECOVERY.sync_scope(false, f)
 }
 
 #[inline]
@@ -637,9 +657,10 @@ impl<T> Drop for MustConsumeVec<T> {
     }
 }
 
-/// Exit the whole process when panic.
+/// Exit on panics outside guarded coprocessor operations. Explicit panic marks
+/// and allocation failures always retain the fatal path.
 pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
-    use std::{panic, process};
+    use std::{panic, process, sync::atomic::AtomicU64};
 
     // HACK! New a backtrace ahead for caching necessary elf sections of this
     // tikv-server, in case it can not open more files during panicking
@@ -659,6 +680,22 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     let data_dir = data_dir.to_string();
 
     panic::set_hook(Box::new(move |info: &panic::PanicHookInfo<'_>| {
+        if cfg!(panic = "unwind")
+            && COP_PANIC_RECOVERY.try_get().unwrap_or(false)
+            && !panic_mark_is_on()
+        {
+            // A single query can fan out to many regions. Sample the source
+            // location without logging user data or symbolizing every panic.
+            static LAST_LOG_WINDOW: AtomicU64 = AtomicU64::new(u64::MAX);
+            let window = time::monotonic_raw_now_millis() / 10_000;
+            if LAST_LOG_WINDOW.swap(window, Ordering::Relaxed) != window {
+                error!("coprocessor request panicked";
+                    "location" => ?info.location(),
+                    "current_region" => get_current_region(),
+                );
+            }
+            return;
+        }
         let msg = match info.payload().downcast_ref::<&'static str>() {
             Some(s) => *s,
             None => match info.payload().downcast_ref::<String>() {
@@ -723,7 +760,9 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         }
     }));
     alloc::set_alloc_error_hook(|layout| {
-        panic!("memory allocation of {} bytes failed", layout.size());
+        with_fatal_panic(|| {
+            panic!("memory allocation of {} bytes failed", layout.size());
+        });
     })
 }
 
@@ -892,7 +931,6 @@ impl Drop for AsyncSafeRuntime {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::Read,
         process::Command,
         rc::Rc,
         sync::atomic::{AtomicBool, Ordering},
@@ -921,37 +959,45 @@ mod tests {
         set_current_region_thread_local(0);
     }
 
-    #[test]
-    fn test_panic_hook_records_task_local_current_region_without_tokio_runtime() {
-        const CHILD_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_CHILD";
-        const DATA_DIR_ENV: &str = "TIKV_TEST_TASK_LOCAL_PANIC_DATA_DIR";
-        const REGION_ID: u64 = 42;
-
-        if std::env::var_os(CHILD_ENV).is_some() {
-            let data_dir = std::env::var(DATA_DIR_ENV).unwrap();
-            set_panic_hook(false, &data_dir);
-            futures::executor::block_on(init_task_local(async {
-                set_current_region(REGION_ID);
-                panic!("panic with a task-local current region");
-            }));
-            unreachable!("panic hook should terminate the subprocess");
+    // Re-exec the test so concurrent tests cannot share a fatal hook, inherit
+    // locks across fork, or accidentally reap each other's children.
+    fn run_panic_hook_test(name: &str, child: impl FnOnce()) -> (tempfile::TempDir, Vec<u8>) {
+        const CHILD_DIR: &str = "TIKV_TEST_PANIC_HOOK_DIR";
+        if let Ok(dir) = std::env::var(CHILD_DIR) {
+            set_panic_hook(false, &dir);
+            child();
+            std::process::exit(0); // A fatal panic should have exited with 1.
         }
-
-        let dir = Builder::new()
-            .prefix("test_panic_hook_task_local_region")
-            .tempdir()
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
-            .arg("tests::test_panic_hook_records_task_local_current_region_without_tokio_runtime")
+            .arg(format!("tests::{name}"))
             .arg("--nocapture")
-            .env(CHILD_ENV, "1")
-            .env(DATA_DIR_ENV, dir.path())
-            .env("RUST_TEST_THREADS", "1")
+            .env(CHILD_DIR, dir.path())
             .output()
             .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        (dir, output.stderr)
+    }
 
-        assert!(!output.status.success());
+    #[test]
+    fn test_panic_hook_records_task_local_current_region_without_tokio_runtime() {
+        const COP_REGION_ID: u64 = 41;
+        const REGION_ID: u64 = 42;
+        let (dir, _) = run_panic_hook_test(
+            "test_panic_hook_records_task_local_current_region_without_tokio_runtime",
+            || {
+                futures::executor::block_on(init_task_local(async {
+                    // Recovery must skip region markers and restore the fatal
+                    // hook for the next operation on the same thread.
+                    set_current_region(COP_REGION_ID);
+                    assert!(catch_cop_panic(|| panic!("coprocessor failure")).is_err());
+                    set_current_region(REGION_ID);
+                    panic!("panic with a task-local current region");
+                }));
+            },
+        );
+        assert!(!panic_region_file_path(dir.path(), COP_REGION_ID).exists());
         assert_eq!(
             get_panic_region_count(panic_region_file_path(dir.path(), REGION_ID)),
             1
@@ -959,8 +1005,19 @@ mod tests {
     }
 
     #[test]
+    fn test_cop_panic_with_explicit_mark_remains_fatal() {
+        let (dir, _) =
+            run_panic_hook_test("test_cop_panic_with_explicit_mark_remains_fatal", || {
+                let _ = catch_cop_panic(|| {
+                    set_panic_mark();
+                    panic!("storage requested fail-stop");
+                });
+            });
+        assert!(panic_mark_file_exists(dir.path()));
+    }
+
+    #[test]
     fn test_panic_hook() {
-        use gag::BufferRedirect;
         use slog::{self, Drain, OwnedKVList, Record};
 
         struct DelayDrain<D>(D);
@@ -983,9 +1040,7 @@ mod tests {
             }
         }
 
-        let mut stderr = BufferRedirect::stderr().unwrap();
-        let status = run_and_wait_child_process(|| {
-            set_panic_hook(false, "./");
+        let (_, stderr) = run_panic_hook_test("test_panic_hook", || {
             let drainer = logger::text_format(logger::term_writer(), true);
             crate::logger::init_log(
                 DelayDrain(drainer),
@@ -1004,13 +1059,8 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(1));
             });
             panic!("test");
-        })
-        .unwrap();
-
-        assert_eq!(status, 1);
-        let mut panic = String::new();
-        stderr.read_to_string(&mut panic).unwrap();
-        assert!(!panic.is_empty());
+        });
+        assert!(!stderr.is_empty());
     }
 
     #[test]
