@@ -323,15 +323,10 @@ The cache:
   an incremental scan with `min_mod_revision` from the local snapshot revision
   and then watches from the scan revision.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
-
-Why use several explicit PD paths?
-- Keyspace metadata spans several logical features (rules, labels, groups).
-- The code enumerates known prefixes to ensure completeness without
-  relying on external PD helpers.
+Incremental scans use a single etcd revision and merge changed keys into the
+last backup. They replace the contents of `affinity_groups/` and
+`region_label/affinity_group/` at that revision to drop deleted groups and label
+rules.
 
 ### Backup naming and conflict avoidance
 
@@ -430,6 +425,12 @@ It uses etcd transactions to guarantee atomic bootstrap:
 
 After bootstrap, keyspace metadata is written in batches because etcd
 lacks a true bulk put API.
+
+PD backup and restore preserve `affinity_groups/` and
+`region_label/affinity_group/` metadata verbatim, including group ranges and
+`balance_policy`. If target store IDs change during a full TiKV restore, PD
+automatically expires unreachable targets and relearns them from the restored
+replica layout during Region patrol according to each group's `balance_policy`.
 
 Design rationale:
 - The check protects against accidental restore into a live PD cluster.
@@ -649,10 +650,9 @@ source-keyspace `schedule=deny` lease while it discovers the source topology,
 prepares the empty target, and captures every source Region from its leader.
 Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
-operators before its first Region scan, waits only for merge or peer-movement
-operators whose Region IDs occur in that scan, and then rescans the source
-keyspace. Unrelated-keyspace, leader-only, and split operators do not block
-capture. After that stable scan, the target's `schedule=deny` lease is installed
+operators before its first Region scan, waits for all active operators on
+the scanned Region IDs, and then rescans the source keyspace after a wait.
+After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
