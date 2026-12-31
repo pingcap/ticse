@@ -83,6 +83,7 @@ that context.
 | MVCC by start timestamp or key | WRITE_CF timestamp search and WRITE_CF/EXTRA_CF history scans |
 | Transaction commit-record lookup | WRITE_CF history scan, including lookups inside single-key commands |
 | Foreground txn-file command loops | Every 32 rollback/status keys, linear-match steps, or skipped versions |
+| Txn-file prewrite | Every 32 candidates in persisted lock, write, EXTRA_CF and constraint scans, including misses |
 
 Storage scans use the existing CloudReader physical-entry cadence (512 by
 default). They check after seeking/advancing, including when no result matches
@@ -103,8 +104,8 @@ checking, shared-lock decoding, and synchronous request preparation/encoding
 can exceed it. In-memory pessimistic-lock scans remain synchronous under the
 lock-table read guard to preserve their existing view; they check the budget
 after releasing that guard, including when all locks were filtered out.
-Txn-file construction and engine-level constraint scans also contain synchronous
-work. Cleanup, transaction heartbeat and transaction
+Txn-file construction and individual constraint lookups can also exceed the
+slice. Cleanup, transaction heartbeat and transaction
 status checks have no command-level key batch; their MVCC history lookups use
 the scan checkpoints above. The test-only Pause command retains its explicit
 blocking behavior.

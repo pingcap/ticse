@@ -447,7 +447,9 @@ impl TxnFileCommand {
                 return Ok(Some((key, Either::Left(lock))));
             }
         }
-        Ok(snap_access.get_txn_file_conflict_lock(self.txn_file()))
+        Ok(snap_access
+            .get_txn_file_conflict_lock(self.txn_file())
+            .await)
     }
 
     #[maybe_async::both]
@@ -1980,7 +1982,7 @@ mod tests {
     use bytes::Bytes;
     use collections::HashMap;
     use kvengine::{
-        EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
+        EXTRA_CF, EncryptionState, GLOBAL_SHARD_END_KEY, IoType, TXN_FILE_REF, WriteBatch,
         dfs::{self, FileType},
         table::{
             InnerKey, TXN_FILE_FORMAT_V2, TxnChunkBuilder,
@@ -1996,7 +1998,9 @@ mod tests {
     use txn_types::PessimisticLock;
 
     use super::*;
-    use crate::storage::txn::commands::Rollback;
+    use crate::storage::txn::{
+        commands::Rollback, sched_pool::tests::assert_yields_to_waiting_tenant,
+    };
 
     static NEXT_TEST_TXN_CHUNK_ID: AtomicU64 = AtomicU64::new(1_000_000);
 
@@ -2032,7 +2036,7 @@ mod tests {
         result_rx.recv().unwrap().unwrap();
     }
 
-    fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize) -> u64 {
+    fn build_test_txn_chunk(engine: &TestEngine, start: usize, end: usize, op: u8) -> u64 {
         let chunk_id = NEXT_TEST_TXN_CHUNK_ID.fetch_add(1, Ordering::Relaxed);
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
@@ -2040,7 +2044,7 @@ mod tests {
             chunk_builder
                 .add_entry(
                     InnerKey::from_outer_key(&key),
-                    OP_PUT,
+                    op,
                     PessimisticAction::SkipCheck,
                     &key,
                 )
@@ -2092,7 +2096,7 @@ mod tests {
         let chunks = chunk_ranges
             .iter()
             .map(|&(start, end)| {
-                let chunk_id = build_test_txn_chunk(engine, start, end);
+                let chunk_id = build_test_txn_chunk(engine, start, end, OP_PUT);
                 txn_chunk_manager.get(chunk_id).unwrap()
             })
             .collect();
@@ -2808,6 +2812,131 @@ mod tests {
             assert!(clipped.scan_range(&right).is_none());
             clipped.check_constraint_by_linear_match(&right).unwrap();
         }
+    }
+
+    #[rstest::rstest]
+    #[case::locks(LOCK_CF)]
+    #[case::writes(WRITE_CF)]
+    #[case::committed_locks(EXTRA_CF)]
+    fn test_txn_file_prewrite_yields_before_late_conflict(#[case] cf: usize) {
+        let (engine, tx) = new_test_engine();
+        let kb = engine.key_builder();
+        // Only the last key overlaps the file. All intervening entries must
+        // count towards the scan budget even though they don't match.
+        let file = build_test_txn_file(
+            &engine,
+            42,
+            &[(1, 2), (100, 101)],
+            make_test_lock_prefix(kb.i_to_outer_key(1), 42, 43),
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for i in 2..=100 {
+            let key = kb.i_to_outer_key(i);
+            let meta = UserMeta::new(50, 51).to_array();
+            match cf {
+                LOCK_CF => wb.put(
+                    cf,
+                    &key,
+                    &make_test_lock_prefix(key.clone(), 50, 51),
+                    0,
+                    &[],
+                    0,
+                ),
+                WRITE_CF => wb.put(cf, &key, b"v", 0, &meta, 51),
+                EXTRA_CF => wb.put(
+                    cf,
+                    &kvengine::encode_extra_txn_status_key(&key, 50),
+                    &[0],
+                    0,
+                    &meta,
+                    51,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        write_test_data(wb, &tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let expected = kb.i_to_outer_key(100);
+        let mut cmd = new_test_txn_file_command(file);
+        cmd.lock_prefix =
+            TxnFileCommand::build_lock_prefix(&cmd.txn_file_snapshot().txn_file_ref).unwrap();
+        assert_yields_to_waiting_tenant(&format!("sched-txn-file-{cf}"), async move {
+            let cm = ConcurrencyManager::new(42.into());
+            let err = cmd
+                .process_prewrite_async(&snap, None, &cm)
+                .await
+                .unwrap_err();
+            match *err.0 {
+                ErrorInner::KeyIsLocked(lock) if cf == LOCK_CF => {
+                    assert_eq!(lock.get_key(), expected)
+                }
+                ErrorInner::WriteConflict {
+                    key,
+                    conflict_commit_ts,
+                    ..
+                } if cf != LOCK_CF => {
+                    assert_eq!(key, expected);
+                    assert_eq!(conflict_commit_ts, 51.into());
+                }
+                e => panic!("unexpected prewrite error: {:?}", e),
+            }
+        });
+    }
+
+    #[test]
+    fn test_txn_file_prewrite_yields_during_constraint_checks() {
+        let (engine, tx) = new_test_engine();
+        let kb = engine.key_builder();
+        // No single chunk reaches the checkpoint interval.
+        let chunks = (1..101)
+            .step_by(20)
+            .map(|start| {
+                let id = build_test_txn_chunk(&engine, start, start + 20, OP_INSERT);
+                engine.get_txn_chunk_manager().get(id).unwrap()
+            })
+            .collect();
+        let file = TxnFile::new(
+            TxnFileId::new(1, 1, 42),
+            chunks,
+            TxnCtx::new(
+                Bytes::new(),
+                make_test_lock_prefix(kb.i_to_outer_key(1), 42, 43).into(),
+                0,
+                InnerKey::from_inner_buf(b""),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            ),
+        )
+        .unwrap();
+        // An older write passes the conflict check but violates uniqueness.
+        let key = kb.i_to_outer_key(100);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(
+            WRITE_CF,
+            &key,
+            b"v",
+            0,
+            &UserMeta::new(10, 11).to_array(),
+            11,
+        );
+        write_test_data(wb, &tx);
+        let snap = engine.get_snap_access(1).unwrap();
+        let mut cmd = new_test_txn_file_command(file);
+        cmd.lock_prefix =
+            TxnFileCommand::build_lock_prefix(&cmd.txn_file_snapshot().txn_file_ref).unwrap();
+        assert_yields_to_waiting_tenant("sched-txn-file-insert", async move {
+            let cm = ConcurrencyManager::new(42.into());
+            let err = cmd
+                .process_prewrite_async(&snap, None, &cm)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(*err.0, ErrorInner::AlreadyExist { key: existing } if existing == key)
+            );
+        });
     }
 
     #[test]
