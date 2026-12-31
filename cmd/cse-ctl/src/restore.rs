@@ -1,8 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -27,13 +28,15 @@ use pd_client::{
     PdClient,
     pd_control::{KeyspaceMeta, PdControl},
 };
+use rfengine::load_store_ident;
+use rfstore::store::{load_raft_engine_meta, load_raft_truncated_state, load_region_state};
 use security::SecurityManager;
 use slog_global::{error, info};
 use tikv_util::{box_try, config::ReadableSize, time::Instant};
 
 use crate::{
     backup::{show_backup_summary, show_packed_backup_summary},
-    restore::Commands::{Keyspace, Pd, Tikv},
+    restore::Commands::{DebugRaft, Keyspace, Pd, Tikv},
 };
 
 #[derive(Args)]
@@ -50,6 +53,8 @@ enum Commands {
     Pd(RestorePdArgs),
     /// Restore Keyspace data.
     Keyspace(RestoreKeyspaceArgs),
+    /// Inspect a restored TiKV raft engine without modifying it.
+    DebugRaft(DebugRaftArgs),
 }
 
 #[derive(Args)]
@@ -71,6 +76,9 @@ pub struct RestoreTikvArgs {
     /// cases.
     #[clap(long, default_value = "0")]
     pub new_store_id_delta: u64,
+    /// Warn instead of panic when the generated new store id already exists.
+    #[clap(long)]
+    pub skip_check_store_id: bool,
     /// WAL target file size.
     #[clap(long, default_value = "512MB")]
     pub wal_target_size: ReadableSize,
@@ -155,11 +163,106 @@ pub struct RestoreKeyspaceArgs {
     pub calibrate_restore_size_threshold: Option<ReadableSize>,
 }
 
+#[derive(Args)]
+pub struct DebugRaftArgs {
+    /// The main path of the raft engine.
+    #[clap(long)]
+    pub path: PathBuf,
+    /// The sync WAL dir of the raft engine. Leave empty if it is not used.
+    #[clap(long, default_value_t = String::new())]
+    pub wal_sync_dir: String,
+    /// Region id to inspect.
+    #[clap(long)]
+    pub region_id: u64,
+    /// Peer id to inspect. If omitted, resolve it from the region-peer map.
+    #[clap(long)]
+    pub peer_id: Option<u64>,
+    /// Low entry index, inclusive, to test with fetch_raft_entries_to.
+    #[clap(long)]
+    pub low: Option<u64>,
+    /// High entry index, exclusive, to test with fetch_raft_entries_to.
+    #[clap(long)]
+    pub high: Option<u64>,
+}
+
 pub fn execute_restore_command(cmd: RestoreCommand) {
     match cmd.command {
         Tikv(args) => execute_restore_tikv(args),
         Pd(args) => execute_restore_pd(args),
         Keyspace(args) => execute_restore_keyspace(args),
+        DebugRaft(args) => execute_debug_raft(args),
+    }
+}
+
+fn execute_debug_raft(args: DebugRaftArgs) {
+    let mut cfg = rfengine::RfEngineConfig::default();
+    cfg.lightweight_backup = false;
+    cfg.cli_mode = true;
+    cfg.wal_sync_dir = args.wal_sync_dir;
+    let rf = rfengine::RfEngine::open(&args.path, &cfg, None, None).unwrap();
+
+    println!("store_ident: {:?}", load_store_ident(&rf));
+    println!("engine_id: {}", rf.get_engine_id());
+
+    let region_peer_map = rf.get_region_peer_map();
+    let peer_id = args.peer_id.unwrap_or_else(|| {
+        *region_peer_map
+            .get(&args.region_id)
+            .unwrap_or_else(|| panic!("region {} not found in raft engine", args.region_id))
+    });
+    println!("region_id: {}", args.region_id);
+    println!("peer_id: {}", peer_id);
+    println!("peer_stats: {:?}", rf.get_peer_stats(peer_id));
+    println!(
+        "truncated_state: {:?}",
+        load_raft_truncated_state(&rf, peer_id)
+    );
+
+    if let Some(cs) = load_raft_engine_meta(&rf, peer_id) {
+        println!(
+            "raft_engine_meta: shard_id={}, shard_ver={}, sequence={}",
+            cs.shard_id, cs.shard_ver, cs.sequence
+        );
+        if let Some(region_state) = load_region_state(&rf, peer_id, cs.shard_ver) {
+            println!("region_local_state: {:?}", region_state);
+        }
+    } else {
+        println!("raft_engine_meta: <missing>");
+    }
+
+    print_peer_rlog_files(&args.path, peer_id);
+
+    let low = args
+        .low
+        .unwrap_or_else(|| rf.get_truncated_index(peer_id).unwrap() + 1);
+    let high = args
+        .high
+        .unwrap_or_else(|| rf.get_last_index(peer_id).unwrap_or(low.saturating_sub(1)) + 1);
+    let mut entries = Vec::new();
+    match rf.fetch_raft_entries_to(peer_id, low, high, None, &mut entries, None) {
+        Ok(count) => println!(
+            "fetch_raft_entries_to [{},{}): ok, count={}, entries_len={}",
+            low,
+            high,
+            count,
+            entries.len()
+        ),
+        Err(err) => println!("fetch_raft_entries_to [{},{}): error: {:?}", low, high, err),
+    }
+}
+
+fn print_peer_rlog_files(path: &Path, peer_id: u64) {
+    let prefix = format!("{:016x}_", peer_id);
+    let mut files = fs::read_dir(path)
+        .unwrap_or_else(|err| panic!("failed to read raft engine dir {}: {}", path.display(), err))
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(".rlog"))
+        .collect::<Vec<_>>();
+    files.sort();
+    println!("peer_rlog_files:");
+    for file in files {
+        println!("  {}", file);
     }
 }
 
@@ -170,6 +273,7 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
         args.name,
         args.store_id,
         args.new_store_id_delta,
+        args.skip_check_store_id,
         &args.path,
     );
 }
@@ -549,5 +653,63 @@ fn warning_prompt(message: &str, expected: &str) -> bool {
     } else {
         println!("exit.");
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use super::Commands::Tikv;
+
+    #[test]
+    fn test_cli_parses_restore_tikv_skip_check_store_id() {
+        let cli = crate::Cli::parse_from([
+            "cse-ctl",
+            "restore",
+            "tikv",
+            "--name",
+            "backup-name",
+            "--path",
+            "/tmp/restore-raft",
+            "--store-id",
+            "42",
+        ]);
+        let args = match cli.command {
+            crate::Commands::Restore(cmd) => match cmd.command {
+                Tikv(args) => args,
+                _ => panic!("expected restore tikv command"),
+            },
+            _ => panic!("expected restore command"),
+        };
+        assert_eq!(args.config, PathBuf::from(""));
+        assert_eq!(args.name, "backup-name");
+        assert_eq!(args.path, "/tmp/restore-raft");
+        assert_eq!(args.store_id, 42);
+        assert_eq!(args.new_store_id_delta, 0);
+        assert!(!args.skip_check_store_id);
+
+        let cli = crate::Cli::parse_from([
+            "cse-ctl",
+            "restore",
+            "tikv",
+            "--name",
+            "backup-name",
+            "--path",
+            "/tmp/restore-raft",
+            "--store-id",
+            "42",
+            "--skip-check-store-id",
+        ]);
+        let args = match cli.command {
+            crate::Commands::Restore(cmd) => match cmd.command {
+                Tikv(args) => args,
+                _ => panic!("expected restore tikv command"),
+            },
+            _ => panic!("expected restore command"),
+        };
+        assert!(args.skip_check_store_id);
     }
 }
