@@ -4178,13 +4178,18 @@ mod tests {
         const KEYSPACE: u32 = 202;
         const SHARD: u64 = 7;
         const DATA_KEY: u32 = 1;
-        let ask: [fn(&EncryptionKeyManager) -> Result<()>; 3] = [
-            |mgr| mgr.current_key_by_keyspace(KEYSPACE).map(drop),
-            |mgr| mgr.current_key_by_shard(SHARD).map(drop),
-            |mgr| {
+        type Lookup = fn(&EncryptionKeyManager) -> Result<()>;
+        let lookups: [(&str, Lookup); 3] = [
+            ("current_key_by_keyspace", |mgr| {
+                mgr.current_key_by_keyspace(KEYSPACE).map(drop)
+            }),
+            ("current_key_by_shard", |mgr| {
+                mgr.current_key_by_shard(SHARD).map(drop)
+            }),
+            ("get_data_key_by_header", |mgr| {
                 let header = ((ENCRYPTION_DATA_FORMAT as u32) << 24) | DATA_KEY;
                 mgr.get_data_key_by_header(KEYSPACE, header, None).map(drop)
-            },
+            }),
         ];
         let master_key = MasterKey::new_with_kms_vendor(&[7; 32], KmsVendor::Test);
         let data_key = master_key
@@ -4200,7 +4205,7 @@ mod tests {
             .unwrap()
             .set_ciphertext(data_key.export());
 
-        for ask in ask {
+        for (name, look_up) in lookups {
             // A new manager has no key yet.
             let mgr = EncryptionKeyManager::new_for_test();
             let entry = KeyspaceEncryptionEntry::new(KEYSPACE, &meta, mgr.runtime.clone());
@@ -4213,17 +4218,24 @@ mod tests {
             };
             mgr.shard_to_current_key.insert(SHARD, key_ref);
             std::thread::scope(|scope| {
-                let asking = scope.spawn(|| ask(&mgr));
-                mgr.runtime.block_on(KMS_ASKED.acquire()).unwrap().forget();
+                let asking = scope.spawn(|| look_up(&mgr));
+                let asked = mgr.runtime.block_on(async {
+                    let asked = KMS_ASKED.acquire();
+                    let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+                    asked.map(|asked| asked.unwrap().forget()).is_ok()
+                });
                 let locked = [
                     mgr.keyspace_to_encryption_entry
                         .try_get_mut(&KEYSPACE)
                         .is_locked(),
                     mgr.shard_to_current_key.try_get_mut(&SHARD).is_locked(),
                 ];
+                // Also if it asked too late, so that the thread ends.
                 KMS_ANSWERS.add_permits(1);
-                asking.join().unwrap().unwrap();
-                assert_eq!(locked, [false, false]);
+                let result = asking.join();
+                assert!(asked, "{name} did not ask the KMS: {result:?}");
+                result.unwrap().unwrap();
+                assert_eq!(locked, [false, false], "{name}");
             });
         }
     }
