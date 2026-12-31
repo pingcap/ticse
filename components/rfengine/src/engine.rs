@@ -269,6 +269,17 @@ impl RfEngineCore {
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
+        // Before anything is written, so that a refused open changes no file.
+        let wal_dirs: Vec<&Path> = [
+            Some(dir),
+            wal_sync_dir.as_deref(),
+            wal_secondary_dir.as_deref(),
+        ]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+        check_wal_versions(&wal_dirs, cfg.epoch_rotate_len)?;
         init_wal_files(
             dir,
             wal_sync_dir.as_ref(),

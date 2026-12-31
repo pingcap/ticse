@@ -1126,6 +1126,15 @@ Actions:
 If you modify WAL encoding, you must:
 
 - Bump WAL version and update `WalHeader::decode`.
+- Keep the magic number and the version in the first 16 bytes of the file. An
+  older server reads them in `check_wal_versions` and refuses to open the engine
+  if the version is newer than its own. Servers without this check take such a
+  file for an epoch that does not exist, and overwrite it: do not write a new
+  format while a downgrade to one of them is still possible.
+- For a downgrade, compaction is not enough: a compacted WAL file keeps its
+  header until rotation uses the file again, and the check does not look at
+  epochs. First stop writing the new format, then wait until every WAL file in
+  every directory has been written again in the old one.
 - Update `WalIterator` logic to handle the new format.
 - Add forward/backward compatibility tests.
 

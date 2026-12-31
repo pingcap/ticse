@@ -489,6 +489,123 @@ mod tests {
         assert!(ok, "check async WAL failed");
     }
 
+    fn read_wal_files(dir: &Path, epoch_rotate_len: usize) -> Vec<Vec<u8>> {
+        (0..epoch_rotate_len)
+            .map(|idx| fs::read(wal_file_path(dir, idx)).unwrap())
+            .collect()
+    }
+
+    fn set_wal_version(dir: &Path, epoch: u32, epoch_rotate_len: usize, version: u64) {
+        let filename = wal_file_name(dir, epoch, epoch_rotate_len);
+        let file = OpenOptions::new().write(true).open(filename).unwrap();
+        file.write_all_at(&version.to_le_bytes(), 8).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn assert_open_refused(dir: &Path, cfg: &Config, refused_file: &Path) {
+        match RfEngine::open(dir, cfg, None, None) {
+            Err(Error::Open(msg)) => {
+                assert!(msg.contains(refused_file.to_str().unwrap()), "{}", msg);
+                assert!(msg.contains("format version 3"), "{}", msg);
+            }
+            Err(e) => panic!("unexpected error {:?}", e),
+            Ok(_) => panic!("opened a WAL file of an unknown version"),
+        }
+    }
+
+    // A downgrade: the files were written by a newer version of the server.
+    #[test]
+    fn test_refuse_newer_wal_version() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut cfg = Config::new(128 * 1024);
+        // Keep all data in the WAL files.
+        cfg.disable_compaction = true;
+        let rotate_len = cfg.epoch_rotate_len;
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let mut idx = 0;
+        while engine.writer.lock().unwrap().get_epoch_id() < 3 {
+            idx += 1;
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(1, 2, 1, &make_log_data(idx, 128));
+            engine.write(wb).unwrap();
+        }
+        drop(engine);
+        let last_index = |engine: &RfEngine| engine.get_last_index(1);
+        let files = read_wal_files(dir_path, rotate_len);
+
+        // The first, a middle, and the newest epoch.
+        for epoch in 1..=3 {
+            set_wal_version(dir_path, epoch, rotate_len, 3);
+            let before = read_wal_files(dir_path, rotate_len);
+            assert_open_refused(dir_path, &cfg, &wal_file_name(dir_path, epoch, rotate_len));
+            assert!(before == read_wal_files(dir_path, rotate_len));
+            set_wal_version(dir_path, epoch, rotate_len, 2);
+        }
+
+        // Nothing is lost for a version that can read the files.
+        assert!(files == read_wal_files(dir_path, rotate_len));
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        assert_eq!(last_index(&engine), Some(idx));
+    }
+
+    #[test]
+    fn test_refuse_newer_wal_version_in_every_dir() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let sync_path = dir_path.join("wal-sync");
+        let secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(128 * 1024);
+        cfg.wal_sync_dir = sync_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary_path.to_str().unwrap().to_owned();
+        let rotate_len = cfg.epoch_rotate_len;
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        prepare_rfengine(&engine);
+        engine.stop_worker(true);
+        let epoch = engine.writer.lock().unwrap().get_epoch_id();
+        drop(engine);
+
+        for dir in [dir_path, &sync_path, &secondary_path] {
+            set_wal_version(dir, epoch, rotate_len, 3);
+            assert_open_refused(dir_path, &cfg, &wal_file_name(dir, epoch, rotate_len));
+            set_wal_version(dir, epoch, rotate_len, 2);
+        }
+        RfEngine::open(dir_path, &cfg, None, None).unwrap();
+    }
+
+    // A file that cannot come from a newer version opens as before.
+    #[test]
+    fn test_open_with_unwritten_or_older_wal_files() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut cfg = Config::new(128 * 1024);
+        cfg.disable_compaction = true;
+        let rotate_len = cfg.epoch_rotate_len;
+
+        // Epoch 1 is the only one that is written, the other files are empty.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(1, 2, 1, &make_log_data(1, 128));
+        engine.write(wb).unwrap();
+        drop(engine);
+
+        let unused = wal_file_name(dir_path, 2, rotate_len);
+        let mut old_header = [0u8; 8192];
+        let v1_file = wal_file_name(dir_path, 1, rotate_len);
+        old_header[..4096].copy_from_slice(&fs::read(v1_file).unwrap()[..4096]);
+        old_header[8..16].copy_from_slice(&1u64.to_le_bytes());
+        for content in [&[][..], &[0u8; 8192][..], &[7u8; 8192][..], &old_header[..]] {
+            fs::write(&unused, content).unwrap();
+            let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+            assert_eq!(engine.get_last_index(1), Some(1));
+        }
+    }
+
     #[test]
     fn test_rlog_files_to_load() {
         let files = VecDeque::from(vec![
