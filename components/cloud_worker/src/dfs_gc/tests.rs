@@ -851,7 +851,7 @@ fn test_mode_names_in_config() {
 }
 
 #[test]
-fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
+fn test_enabled_config_requires_explicit_prefix() {
     let mut config: crate::Config =
         toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
     assert_eq!(config.dfs_gc.mode, DfsGcMode::Dryrun);
@@ -871,13 +871,38 @@ fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
         config.dfs.prefix = prefix.into();
         config.validate().unwrap_err();
     }
-    config.dfs.prefix = "cluster".into();
-    config.dfs_gc.zero_ref_grace = ReadableDuration::hours(1);
-    config.validate().unwrap_err();
     // A disabled GC never runs, so its settings do not block worker startup.
     config.dfs_gc.enabled = false;
     config.dfs.prefix.clear();
     config.validate().unwrap();
+}
+
+#[test]
+fn test_zero_ref_grace_can_be_one_round_and_must_exceed_timeout() {
+    let mut config: crate::Config =
+        toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
+    assert_eq!(config.dfs_gc.zero_ref_grace, ReadableDuration::hours(72));
+    config.dfs_gc.zero_ref_grace = config.dfs_gc.round_interval;
+    config.validate().unwrap();
+
+    config.dfs_gc.zero_ref_grace = ReadableDuration::minutes(59);
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("round interval")
+    );
+
+    config.dfs_gc.zero_ref_grace = config.dfs_gc.round_interval;
+    config.dfs_gc.round_timeout = config.dfs_gc.zero_ref_grace;
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("round-timeout")
+    );
 }
 
 #[tokio::test]

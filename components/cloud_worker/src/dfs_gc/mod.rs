@@ -146,9 +146,8 @@ impl DfsGcConfig {
             "round-interval must be at least one hour"
         );
         ensure!(
-            self.zero_ref_grace.0 >= self.round_interval.0
-                && self.zero_ref_grace.0 >= Duration::from_secs(3 * 24 * 3600),
-            "zero-ref-grace must cover at least three days and one round interval"
+            self.zero_ref_grace.0 >= self.round_interval.0,
+            "zero-ref-grace must cover at least one round interval"
         );
         ensure!(
             self.min_object_age.0 >= Duration::from_secs(3600),

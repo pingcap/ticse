@@ -152,11 +152,12 @@ the ready candidates for spot checks.
 ## Grace period and ownership
 
 DFS GC deliberately does not discover Cop, remote compaction, or background
-job workers, and does not impose new task deadlines. The default and minimum
-zero-reference grace is three days. This is an operational assumption: ordinary
-reads, delayed compaction results, restore/pack/copy/unpack work, and online
-snapshot branches or packs must finish within that period after their source
-files lose all durable roots. The recycle retention does not extend this
+job workers, and does not impose new task deadlines. `zero-ref-grace` defaults
+to 72 hours. It must cover at least one `round-interval` and strictly exceed
+`round-timeout`. Before shortening it, check that ordinary reads, delayed
+compaction results, restore/pack/copy/unpack work, and online snapshot branches
+or packs can finish within that period after their source files lose all
+durable roots. The recycle retention does not extend this
 period, because a moved object no longer exists at its original key. Increase
 the grace to cover the longest supported task and delivery delay. An
 indefinitely stalled task is not protected merely because its process still

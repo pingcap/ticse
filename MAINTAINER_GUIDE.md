@@ -968,7 +968,7 @@ live files, active Raft-log exports and the committed logs still needed for
 recovery or export. TiBR combines these with retained packed and Raft-log
 manifests and resolves shared snapshot locations before reclaiming SSTs.
 Candidate history lives only in memory and advances only
-after a complete scan. In `move` mode an SST that stayed unreferenced for a multi-day
+after a complete scan. In `move` mode an SST that stayed unreferenced for the configured
 grace period is moved to the `gc_deleted/` recycle path, where a bucket lifecycle rule
 deletes it; until then `cse-ctl dfs-gc-restore` can put it back. `dryrun` only records
 candidates and `delete` deletes them without a copy.
