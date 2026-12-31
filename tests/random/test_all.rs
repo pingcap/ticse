@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Write as _,
     path::Path,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
@@ -38,11 +38,14 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, restore::RestoreConfig};
+use native_br::{backup, metrics::RAFT_LOG_BACKUP_MANIFEST_CHANGES, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
-use rfstore::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER;
+use rfstore::store::{
+    metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER,
+    raft_log_backup::policy::{RAFT_LOG_BACKUP_INTERVAL, RAFT_LOG_BACKUP_RETENTION_POLICY},
+};
 use schema::schema::{StorageClass, StorageClassSpec};
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
@@ -152,7 +155,7 @@ fn test_random_all_impl(options: RandomTestOptions) {
         dfs_config.clone(),
         &security_conf,
         NODES_COUNT,
-        INITIAL_KEYSPACE_COUNT,
+        INITIAL_KEYSPACE_COUNT + usize::from(enable_raft_log_export),
         &switches,
         &oss,
         use_builtin_dfs,
@@ -160,18 +163,35 @@ fn test_random_all_impl(options: RandomTestOptions) {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
-    let raft_log_backup_keyspaces = if enable_raft_log_export {
+    // Reserve one random write source for scheduled expiry. The manual PiTR
+    // workloads keep reference snapshots that must survive until verification.
+    let mut raft_log_backup_keyspaces = Vec::new();
+    let gc_keyspace = if enable_raft_log_export {
         let count = env_param("RAFT_LOG_BACKUP_KEYSPACE_COUNT", 10);
         assert!(count > 0);
-        keyspace_manager
-            .get_all_keyspaces()
-            .into_iter()
-            .filter(|id| !ApiV2::is_default_keyspace(*id))
-            .choose_multiple(&mut rand::thread_rng(), count)
+        raft_log_backup_keyspaces = keyspace_manager.get_all_keyspaces();
+        raft_log_backup_keyspaces.retain(|id| !ApiV2::is_default_keyspace(*id));
+        raft_log_backup_keyspaces.shuffle(&mut rand::thread_rng());
+        let id = raft_log_backup_keyspaces.pop().unwrap();
+        raft_log_backup_keyspaces.truncate(count);
+        runtime
+            .block_on(pd_client.patch_keyspace_config(
+                id,
+                HashMap::from([
+                    (RAFT_LOG_BACKUP_INTERVAL.to_owned(), Some("4s".to_owned())),
+                    (
+                        RAFT_LOG_BACKUP_RETENTION_POLICY.to_owned(),
+                        Some(r#"{"expire":"20s"}"#.to_owned()),
+                    ),
+                ]),
+                None,
+            ))
+            .unwrap();
+        Some(id)
     } else {
-        Vec::new()
+        None
     };
-    info!("selected raft-log backup sources"; "keyspaces" => ?raft_log_backup_keyspaces);
+    info!("selected raft-log backup sources"; "keyspaces" => ?raft_log_backup_keyspaces, "gc_keyspace" => ?gc_keyspace);
 
     let load_data_config = {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
@@ -392,6 +412,19 @@ fn test_random_all_impl(options: RandomTestOptions) {
     // Finish.
     info!("test finished, stopping all workers");
     running.stop();
+    if let Some(id) = gc_keyspace {
+        runtime
+            .block_on(pd_client.patch_keyspace_config(
+                id,
+                HashMap::from([
+                    (RAFT_LOG_BACKUP_INTERVAL.to_owned(), None),
+                    (RAFT_LOG_BACKUP_RETENTION_POLICY.to_owned(), None),
+                ]),
+                None,
+            ))
+            .unwrap();
+        cluster.wait_backup_policy(id, false);
+    }
     for handle in handles {
         handle.join().unwrap();
     }
@@ -661,6 +694,10 @@ fn prepare_cluster(
             NativeBrConfig {
                 instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,
+                // Fit several backups and expiry sweeps into the 90s workload.
+                raft_log_backup_enabled: enable_raft_log_export,
+                raft_log_backup_batch_interval: ReadableDuration::secs(1),
+                raft_log_backup_manifest_gc_interval: ReadableDuration::secs(10),
                 // The on-demand client also has a 30s timeout. The default 15s batch
                 // tick needs two ticks when backup_delay is set, leaving no time for
                 // the backup itself or a retry after a concurrent store restart.
@@ -929,6 +966,7 @@ struct WorkloadStats {
     on_demand_backup_count: usize,
     backup_tolerated_err_count: usize,
     raft_log_backup_count: usize,
+    raft_log_expired_manifests: u64,
     raft_log_backup_restore_count: usize,
     raft_log_backup_packed_restore_count: usize,
     raft_log_backup_snapshot_counts: BTreeMap<&'static str, u64>,
@@ -1020,6 +1058,9 @@ impl WorkloadStats {
             on_demand_backup_count,
             backup_tolerated_err_count,
             raft_log_backup_count,
+            raft_log_expired_manifests: RAFT_LOG_BACKUP_MANIFEST_CHANGES
+                .with_label_values(&["expired"])
+                .get(),
             raft_log_backup_restore_count,
             raft_log_backup_packed_restore_count,
             raft_log_backup_snapshot_counts,

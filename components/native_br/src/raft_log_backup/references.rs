@@ -12,58 +12,109 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    ops::{Range, RangeInclusive},
+};
 
 use futures::{Stream, TryStreamExt};
 use kvengine::dfs::FileType;
-use rfenginepb::{InitialSnapshot, InitialSnapshotRef, RaftLogBackupMeta, RegionMeta};
+use rfenginepb::{
+    InitialSnapshot, InitialSnapshotRef, RaftLogBackupMeta, RaftLogSegmentBlockRef, RegionMeta,
+};
 
-use super::{SegmentMeta, archive_read_error, source::decode_initial_snapshot};
+use super::{
+    SegmentMeta, archive_read_error,
+    manifest::{replay_range, validate_state},
+    source::decode_initial_snapshot,
+};
 use crate::{
     common::collect_snapshot_file_refs,
     error::{RaftLogBackupError, Result},
 };
 
-/// Collects GC references for the retained manifests. The caller supplies
-/// segment metadata in any order, covering at least the oldest selected
-/// snapshot segment and every later publication. Without a published snapshot,
-/// returns IncompleteBackup so the caller skips GC.
+struct ReplayWindow {
+    metadata: Range<u64>,
+    indexes: RangeInclusive<u64>,
+}
+
+impl ReplayWindow {
+    fn overlaps(&self, meta_id: u64, block: &RaftLogSegmentBlockRef) -> bool {
+        self.metadata.contains(&meta_id)
+            && block.first_index <= *self.indexes.end()
+            && block.last_index >= *self.indexes.start()
+    }
+}
+
+/// Collects the snapshots and replay blocks selected by retained manifests.
+/// Metadata can arrive in any order. DFS GC protects unpublished exports
+/// through its minimum object age and grace period.
 pub async fn collect_backup_references(
     backups: &[RaftLogBackupMeta],
     segments: impl Stream<Item = Result<SegmentMeta>>,
 ) -> Result<HashSet<(FileType, u64)>> {
     let mut references = HashSet::new();
     let mut pending = HashMap::<u64, Vec<&InitialSnapshotRef>>::new();
-    for region in backups.iter().flat_map(|backup| &backup.regions) {
-        collect_dependencies(region, &mut references)?;
-        let snapshot = region.get_state().get_initial_snapshot();
-        pending
-            .entry(snapshot.segment_meta_id)
-            .or_default()
-            .push(snapshot);
+    let mut replay = HashMap::<u64, Vec<ReplayWindow>>::new();
+    // Manifest reads may complete out of order. Visit the widest upper
+    // bounds first so successive backups can share one replay window.
+    let mut ordered: Vec<_> = backups.iter().collect();
+    ordered.sort_unstable_by_key(|backup| Reverse(backup.segment_meta_id_upper_bound));
+    for backup in ordered {
+        let upper = backup.segment_meta_id_upper_bound;
+        for region in &backup.regions {
+            validate_state(region, upper)?;
+            collect_dependencies(region, &mut references)?;
+            let state = region.get_state();
+            let snapshot = state.get_initial_snapshot();
+            let id = snapshot.segment_meta_id;
+            pending.entry(id).or_default().push(snapshot);
+            let Some(indexes) = replay_range(state) else {
+                continue;
+            };
+            let windows = replay.entry(region.region_id).or_default();
+            if windows.last().is_some_and(|last| {
+                last.metadata.start == id
+                    && last.indexes.start() == indexes.start()
+                    && last.indexes.end() >= indexes.end()
+            }) {
+                continue;
+            }
+            windows.push(ReplayWindow {
+                metadata: id..upper,
+                indexes,
+            });
+        }
     }
 
-    let Some(&min_id) = pending.keys().min() else {
-        // The first backup may have uploaded segments before publishing its
-        // manifest. An empty reference set would make them eligible for GC.
-        return Err(RaftLogBackupError::IncompleteBackup(
-            "skipping GC until a raft-log backup snapshot is published".to_owned(),
-        )
-        .into());
-    };
+    if pending.is_empty() {
+        return Ok(references);
+    }
     futures::pin_mut!(segments);
     while let Some(segment) = segments.try_next().await? {
         let id = segment.segment_meta_id;
-        if id < min_id {
-            continue;
-        }
-        // Data IDs are allocated separately. Only the owning metadata's
-        // ID determines whether the publication is retained.
-        references.insert((FileType::RaftLogSegmentMeta, id));
+        // A single publication can contain files for unrelated keyspaces.
+        // Only the metadata ID is ordered relative to snapshot publication.
         for file in &segment.metadata.segment_refs {
-            references.insert((FileType::RaftLogSegment, file.segment_id));
+            let needed = file.block_refs.iter().any(|block| {
+                replay
+                    .get(&block.region_id)
+                    .is_some_and(|windows| windows.iter().any(|window| window.overlaps(id, block)))
+            });
+            if needed {
+                references.insert((FileType::RaftLogSegmentMeta, id));
+                references.insert((FileType::RaftLogSegment, file.segment_id));
+            }
         }
-        for snapshot in pending.remove(&id).unwrap_or_default() {
+        let Some(mut snapshots) = pending.remove(&id) else {
+            continue;
+        };
+        references.insert((FileType::RaftLogSegmentMeta, id));
+        // Decode shared snapshots once while checking every distinct index.
+        snapshots.sort_unstable_by_key(|s| (s.ordinal, s.index));
+        snapshots.dedup_by_key(|s| (s.ordinal, s.index));
+        for snapshot in snapshots {
             let resolved = segment.resolve_snapshot(snapshot).map_err(|source| {
                 archive_read_error(format!("snapshot {id}:{}", snapshot.ordinal), source)
             })?;
@@ -129,8 +180,6 @@ fn collect_snapshot_files(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::RangeInclusive;
-
     use futures::{executor::block_on, stream};
     use kvengine::{
         FileMeta, ShardMeta, ShardRange,
@@ -143,8 +192,8 @@ mod tests {
     use kvproto::metapb::Region;
     use protobuf::Message;
     use rfenginepb::{
-        FileDependency, RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType,
-        RaftLogSegmentRef, RegionMeta,
+        FileDependency, RaftLogSegmentBlockRefEntryType as BlockEntryType, RaftLogSegmentRef,
+        RegionMeta,
     };
     use rfstore::store::{
         peer_storage::encode_snap_data, raft_log_backup::exporting::new_initial_snapshot,
@@ -156,16 +205,20 @@ mod tests {
     #[rstest]
     #[case::in_order([0, 1, 2, 3])]
     #[case::out_of_order([2, 0, 3, 1])]
-    fn test_gc_keeps_publications_from_oldest_snapshot(#[case] order: [usize; 4]) {
+    fn test_gc_keeps_only_selected_snapshots_and_overlapping_replay_blocks(
+        #[case] order: [usize; 4],
+    ) {
         // Even a newer data ID is collectible if only old metadata names it.
         let mut segments = [
             segment(1, &[(101, 1, 11..=20)]),
-            segment(2, &[(102, 99, 1..=8)]),
-            segment(3, &[]),
-            segment(4, &[(104, 1, 31..=40)]),
+            segment(2, &[(102, 99, 11..=20), (105, 1, 1..=10), (106, 1, 8..=11)]),
+            segment(3, &[(108, 1, 12..=19)]),
+            segment(4, &[(104, 1, 20..=30), (107, 1, 21..=40)]),
         ];
+        // Region 99 belongs to another keyspace whose manifests have expired.
+        segments[1].metadata.segment_refs[0].keyspace_id = 9;
         segments[1].metadata.initial_snapshots = vec![
-            initial_snapshot(2, 2, 10, &[999]),
+            initial_snapshot(99, 2, 10, &[999]),
             initial_snapshot(1, 2, 10, &[900]),
         ]
         .into();
@@ -185,7 +238,15 @@ mod tests {
                     ..Default::default()
                 });
         }
-        let backups = [backup(3, 0), earlier];
+        // A later incremental manifest reuses the snapshot, extending both
+        // the publication bound and the replay tail.
+        let mut incremental = earlier.clone();
+        incremental.segment_meta_id_upper_bound = 6;
+        earlier.segment_meta_id_upper_bound = 3;
+        earlier.regions[0].mut_state().nop_after_index = 11;
+        let mut snapshot_only = backup(3, 0);
+        snapshot_only.regions[0].mut_state().nop_after_index = 10;
+        let backups = [earlier, snapshot_only, incremental];
         let metadata = stream::iter(order.map(|i| Ok(segments[i].clone())));
         let references = block_on(collect_backup_references(&backups, metadata)).unwrap();
         assert_eq!(
@@ -198,8 +259,46 @@ mod tests {
                 (RaftLogSegmentMeta, 2),
                 (RaftLogSegmentMeta, 3),
                 (RaftLogSegmentMeta, 4),
-                (RaftLogSegment, 102),
+                (RaftLogSegment, 106),
+                (RaftLogSegment, 108),
                 (RaftLogSegment, 104),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_gc_preserves_gaps_between_replay_windows() {
+        let mut first = segment(1, &[(100, 1, 11..=20)]);
+        first
+            .metadata
+            .initial_snapshots
+            .push(initial_snapshot(1, 2, 10, &[]));
+        let mut second = segment(5, &[(200, 1, 31..=40)]);
+        second
+            .metadata
+            .initial_snapshots
+            .push(initial_snapshot(1, 2, 30, &[]));
+        let mut newer = backup(5, 0);
+        let state = newer.regions[0].mut_state();
+        state.mut_initial_snapshot().index = 30;
+        state.exported_index = 50;
+        state.nop_after_index = 40;
+        let metadata = stream::iter([
+            Ok(first),
+            Ok(segment(2, &[(101, 1, 21..=30)])),
+            Ok(segment(4, &[(102, 1, 11..=20)])),
+            Ok(second),
+            Ok(segment(6, &[(201, 1, 41..=50)])),
+        ]);
+        let references =
+            block_on(collect_backup_references(&[newer, backup(1, 0)], metadata)).unwrap();
+        assert_eq!(
+            references,
+            HashSet::from([
+                (RaftLogSegmentMeta, 1),
+                (RaftLogSegment, 100),
+                (RaftLogSegmentMeta, 5),
+                (RaftLogSegment, 200),
             ])
         );
     }
@@ -311,6 +410,7 @@ mod tests {
         state.exported_index = 20;
         state.nop_after_index = 20;
         let mut backup = RaftLogBackupMeta::default();
+        backup.segment_meta_id_upper_bound = segment_meta_id + 3;
         backup.regions.push(region);
         backup
     }

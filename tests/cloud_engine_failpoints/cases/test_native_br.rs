@@ -1174,7 +1174,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     };
     use rfstore::store::raft_log_backup::policy::{
         RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL, RAFT_LOG_BACKUP_INTERVAL,
-        RAFT_LOG_BACKUP_RETENTION,
+        RAFT_LOG_BACKUP_RETENTION_POLICY,
     };
 
     let runtime = Runtime::new().unwrap();
@@ -1192,7 +1192,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
     let mut client = cluster.new_client();
-    for keyspace in 1..=5 {
+    for keyspace in 1..=7 {
         runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
             keyspace,
             format!("ks{keyspace}"),
@@ -1231,7 +1231,10 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let backup_client = native_br::raft_log_backup::RaftLogBackupClient::new(
         pd_client.clone(),
         dfs.clone(),
-        Default::default(),
+        native_br::raft_log_backup::RaftLogBackupClientConfig {
+            check_backup_ts: false,
+            ..Default::default()
+        },
     )
     .unwrap();
     let backups = |keyspace_id| {
@@ -1265,21 +1268,84 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     );
     let mut config = cluster.tikv_worker_configs()[&worker_id].clone();
     config.native_br.raft_log_backup_enabled = true;
+    config.native_br.raft_log_backup_batch_interval = ReadableDuration::secs(1);
+    config.native_br.raft_log_backup_max_incremental_interval = ReadableDuration::minutes(5);
     // Enable Store marker draining for the missing-commit assertion.
     config.native_br.backup_delay = ReadableDuration::secs(1);
-    runtime
-        .block_on(backup_client.set_backup_interval(1, Some(Duration::from_secs(2))))
+    // Seed S3 before worker startup. Both keyspaces should discover their
+    // manifests, but only the recent one can continue incrementally.
+    for id in [2, 6] {
+        runtime
+            .block_on(backup_client.set_backup_interval(id, Some(Duration::from_secs(300))))
+            .unwrap();
+        cluster.wait_backup_policy(id, true);
+    }
+    let recent_ts = TimeStamp::compose(client.get_ts().physical() - 60_000, 0);
+    let recent = runtime
+        .block_on(backup_client.backup(2, recent_ts.into_inner(), false))
         .unwrap();
+    let old_ts = TimeStamp::compose(client.get_ts().physical() - 600_000, 0);
+    let baseline = runtime
+        .block_on(backup_client.backup(6, old_ts.into_inner(), false))
+        .unwrap();
+    let baseline = runtime.block_on(dfs.read_backup_meta(&baseline)).unwrap();
+    // The manual client skipped the barrier even though every Store supports it.
+    assert!(!baseline.regions.is_empty());
+    assert!(
+        baseline
+            .regions
+            .iter()
+            .all(|region| region.has_missing_commit_record)
+    );
+
+    // A policy from a newer control plane must leave the recent manifest
+    // available for incremental backup until the policy is understood.
+    runtime
+        .block_on(pd_client.patch_keyspace_config(
+            2,
+            std::collections::HashMap::from([(
+                RAFT_LOG_BACKUP_RETENTION_POLICY.to_owned(),
+                Some(r#"{"expire":"30s","tiers":[]}"#.to_owned()),
+            )]),
+            None,
+        ))
+        .unwrap();
+
+    // Both policies arrive in the initial PD image and become due together.
+    for id in [1, 7] {
+        runtime
+            .block_on(backup_client.set_backup_interval(id, Some(Duration::from_secs(2))))
+            .unwrap();
+        cluster.wait_backup_policy(id, true);
+    }
     let mut worker = cloud_worker::CloudWorker::new(config, None, 2, cluster.get_pure_pd_client());
     worker.start();
     let wait = TryWaiter::timeout(40).interval_dur(Duration::from_millis(100));
     wait.must_wait(
-        || !backups(1).is_empty(),
-        || "PD policy did not schedule backup".into(),
+        || !backups(1).is_empty() && !backups(7).is_empty(),
+        || "PD policy did not schedule both keyspaces".into(),
     );
     let first = backups(1).remove(0);
     let manifest = runtime
         .block_on(dfs.read_backup_meta(&first.value))
+        .unwrap();
+    // A common cutoff still produces two distinct manifests with their
+    // own GC boundaries and Region coverage.
+    let other = runtime
+        .block_on(dfs.read_backup_meta(&backups(7)[0].value))
+        .unwrap();
+    assert_eq!(manifest.backup_ts, other.backup_ts);
+    assert_eq!(other.safe_ts, 0);
+    assert!(!other.regions.is_empty());
+    assert!(other.regions.iter().all(|region| {
+        !region.has_missing_commit_record
+            && manifest
+                .regions
+                .iter()
+                .all(|r| r.region_id != region.region_id)
+    }));
+    runtime
+        .block_on(backup_client.set_backup_interval(7, None))
         .unwrap();
     assert_eq!(manifest.safe_ts, 100);
     assert!((manifest.safe_ts..manifest.backup_ts).contains(&truncate_ts.into_inner()));
@@ -1293,17 +1359,8 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             .iter()
             .all(|region| !region.has_missing_commit_record)
     );
-    // Remove the first keyspace's policy and establish a snapshot for the second
-    // before its first scheduled backup.
     runtime
         .block_on(backup_client.set_backup_interval(1, None))
-        .unwrap();
-    runtime
-        .block_on(backup_client.set_backup_interval(2, Some(Duration::from_secs(300))))
-        .unwrap();
-    cluster.wait_backup_policy(2, true);
-    let baseline = runtime
-        .block_on(backup_client.backup(2, client.get_ts().into_inner(), false))
         .unwrap();
     let key_for_second_keyspace = i_to_keyspace_key(2);
     let region_id = client.get_region_by_key(&key_for_second_keyspace(0)).id;
@@ -1317,7 +1374,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             .get_state();
         (state.get_initial_snapshot().index, state.estimated_size)
     };
-    let (baseline_index, baseline_size) = region_backup(&baseline);
+    let (baseline_index, baseline_size) = region_backup(&recent);
 
     // Make the write large enough that dropping its Raft payload at refresh
     // outweighs any new backup progress entries.
@@ -1325,11 +1382,17 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     cluster.flush_memtable(region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
     let removed_backups = backups(1);
+    // Make backup and expiry due together. The first backup must extend the
+    // recent snapshot before GC expires its original manifest.
     runtime
         .block_on(pd_client.patch_keyspace_config(
             2,
             std::collections::HashMap::from([
                 (RAFT_LOG_BACKUP_INTERVAL.to_owned(), Some("2s".to_owned())),
+                (
+                    RAFT_LOG_BACKUP_RETENTION_POLICY.to_owned(),
+                    Some(r#"{"expire":"30s"}"#.to_owned()),
+                ),
                 (
                     RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL.to_owned(),
                     Some("2".to_owned()),
@@ -1339,12 +1402,15 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         ))
         .unwrap();
     wait.must_wait(
-        || backups(2).len() >= 3,
-        || "updated PD policy did not schedule two backups".into(),
+        || {
+            let checkpoints = backups(2);
+            checkpoints.len() >= 2 && checkpoints[0].value.backup_ts > recent.backup_ts
+        },
+        || "expected two scheduled backups and expiry of the original manifest".into(),
     );
     let checkpoints = backups(2);
-    let (incremental_index, incremental_size) = region_backup(&checkpoints[1].value);
-    let (refreshed_index, refreshed_size) = region_backup(&checkpoints[2].value);
+    let (incremental_index, incremental_size) = region_backup(&checkpoints[0].value);
+    let (refreshed_index, refreshed_size) = region_backup(&checkpoints[1].value);
     assert_eq!(incremental_index, baseline_index);
     assert!(refreshed_index > baseline_index);
     assert!(incremental_size > baseline_size);
@@ -1567,6 +1633,29 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         error
     );
 
+    // Resume after a long interruption. The retained manifest is old
+    // enough that intermediate Store exports may have lost GC protection.
+    runtime
+        .block_on(backup_client.set_backup_interval(6, Some(Duration::from_secs(2))))
+        .unwrap();
+    wait.must_wait(
+        || backups(6).len() >= 2,
+        || "worker did not resume backup after a long gap".into(),
+    );
+    let resumed = runtime
+        .block_on(dfs.read_backup_meta(&backups(6)[1].value))
+        .unwrap();
+    for region in &resumed.regions {
+        assert!(!region.has_missing_commit_record);
+        assert!(
+            region.get_state().get_initial_snapshot().segment_meta_id
+                > baseline.segment_meta_id_upper_bound
+        );
+    }
+    runtime
+        .block_on(backup_client.set_backup_interval(6, None))
+        .unwrap();
+
     // Expire the last manifest of an idle keyspace while other keyspaces still
     // have backups. The long interval keeps scheduled capture out of this step.
     runtime
@@ -1582,8 +1671,8 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .block_on(pd_client.patch_keyspace_config(
             3,
             std::collections::HashMap::from([(
-                RAFT_LOG_BACKUP_RETENTION.to_owned(),
-                Some("30s".to_owned()),
+                RAFT_LOG_BACKUP_RETENTION_POLICY.to_owned(),
+                Some(r#"{"expire":"30s"}"#.to_owned()),
             )]),
             None,
         ))

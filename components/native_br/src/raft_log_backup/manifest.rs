@@ -78,7 +78,8 @@ impl ResolvedBackupMeta {
         meta: RaftLogBackupMeta,
         concurrency: usize,
     ) -> Result<Self> {
-        let mut plan = ResolutionPlan::new(meta.regions.into_vec())?;
+        let mut plan =
+            ResolutionPlan::new(meta.regions.into_vec(), meta.segment_meta_id_upper_bound)?;
         let ids = plan
             .segment_ids(dfs, meta.segment_meta_id_upper_bound)
             .await?;
@@ -144,14 +145,55 @@ struct LoadedRegion {
     blocks: Vec<BlockRef>,
 }
 
+/// The snapshot and replay target are independently bounded by the export.
+pub(super) fn validate_state(region: &RegionMeta, upper_bound: u64) -> Result<()> {
+    let id = region.region_id;
+    let state = region.get_state();
+    let snapshot = state.get_initial_snapshot();
+    if snapshot.segment_meta_id == 0 {
+        return Err(
+            InvalidArchive(format!("Region {id} has no initial snapshot reference")).into(),
+        );
+    }
+    // Snapshot-only restores bypass the bounded metadata listing.
+    if snapshot.segment_meta_id >= upper_bound {
+        return Err(InvalidArchive(format!(
+            "snapshot segment {} is outside manifest upper bound {upper_bound}",
+            snapshot.segment_meta_id
+        ))
+        .into());
+    }
+    let exported = state.exported_index;
+    if snapshot.index > exported {
+        return Err(InvalidArchive(format!(
+            "Region {id} snapshot index {} exceeds exported index {exported}",
+            snapshot.index
+        ))
+        .into());
+    }
+    let target = state.replay_index();
+    if target > exported {
+        return Err(InvalidArchive(format!(
+            "Region {id} replay target {target} exceeds exported index {exported}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn replay_range(state: &RaftLogBackupRegionState) -> Option<RangeInclusive<u64>> {
+    let index = state.get_initial_snapshot().index;
+    let target = state.replay_index();
+    (index < target).then(|| index + 1..=target)
+}
+
 impl ResolutionPlan {
-    fn new(regions: Vec<RegionMeta>) -> Result<Self> {
+    fn new(regions: Vec<RegionMeta>, upper_bound: u64) -> Result<Self> {
         let mut pending_snapshots = BTreeMap::<u64, Vec<RegionMeta>>::new();
         let loaded = HashMap::with_capacity(regions.len());
         for region in regions {
-            let state = region.get_state();
-            Self::validate_state(region.region_id, state)?;
-            let id = state.get_initial_snapshot().segment_meta_id;
+            validate_state(&region, upper_bound)?;
+            let id = region.get_state().get_initial_snapshot().segment_meta_id;
             pending_snapshots.entry(id).or_default().push(region);
         }
         Ok(Self {
@@ -160,52 +202,13 @@ impl ResolutionPlan {
         })
     }
 
-    /// The snapshot and replay target are independently bounded by the export.
-    fn validate_state(id: u64, state: &RaftLogBackupRegionState) -> Result<()> {
-        let snapshot = state.get_initial_snapshot();
-        if snapshot.segment_meta_id == 0 {
-            return Err(
-                InvalidArchive(format!("Region {id} has no initial snapshot reference")).into(),
-            );
-        }
-        let exported = state.exported_index;
-        if snapshot.index > exported {
-            return Err(InvalidArchive(format!(
-                "Region {id} snapshot index {} exceeds exported index {exported}",
-                snapshot.index
-            ))
-            .into());
-        }
-        let target = state.replay_index();
-        if target > exported {
-            return Err(InvalidArchive(format!(
-                "Region {id} replay target {target} exceeds exported index {exported}"
-            ))
-            .into());
-        }
-        Ok(())
-    }
-
-    fn replay_range(state: &RaftLogBackupRegionState) -> Option<RangeInclusive<u64>> {
-        let index = state.get_initial_snapshot().index;
-        let target = state.replay_index();
-        (index < target).then(|| index + 1..=target)
-    }
-
     async fn segment_ids(&self, dfs: &dyn Dfs, upper_bound: u64) -> Result<Vec<u64>> {
-        // Check the bound even for snapshot-only restores, which bypass listing.
-        if let Some((&last, _)) = self.pending_snapshots.range(upper_bound..).next() {
-            return Err(InvalidArchive(format!(
-                "snapshot segment {last} is outside manifest upper bound {upper_bound}"
-            ))
-            .into());
-        }
         // Snapshot-only Regions need just their referenced segments. Each
         // replay tail starts in the segment carrying its initial snapshot.
         let first_tail = self.pending_snapshots.iter().find(|(_, regions)| {
             regions
                 .iter()
-                .any(|region| Self::replay_range(region.get_state()).is_some())
+                .any(|region| replay_range(region.get_state()).is_some())
         });
         let Some((&first, _)) = first_tail else {
             return Ok(self.pending_snapshots.keys().copied().collect());
@@ -255,7 +258,7 @@ impl ResolutionPlan {
                 let Some(region) = self.loaded.get_mut(&descriptor.region_id) else {
                     continue;
                 };
-                let Some(range) = Self::replay_range(region.meta.get_state()) else {
+                let Some(range) = replay_range(region.meta.get_state()) else {
                     continue;
                 };
                 let start = (*range.start()).max(descriptor.first_index);
@@ -288,7 +291,7 @@ impl ResolutionPlan {
             blocks,
         } in self.loaded.into_values()
         {
-            let logs = if let Some(range) = Self::replay_range(meta.get_state()) {
+            let logs = if let Some(range) = replay_range(meta.get_state()) {
                 let logs = ContinuousLogBlocks::of(
                     blocks,
                     [BlockEntryType::Preprocess, BlockEntryType::Ordinary].into(),

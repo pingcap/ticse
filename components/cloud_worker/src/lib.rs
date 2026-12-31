@@ -1485,6 +1485,12 @@ impl Config {
                 "txn-chunk-builder-memory-estimate-factor must be finite and at least 1.0".into(),
             );
         }
+        // Tokio's interval timer requires a nonzero period.
+        if self.native_br.raft_log_backup_enabled
+            && self.native_br.raft_log_backup_batch_interval.0.is_zero()
+        {
+            return Err("native-br.raft-log-backup-batch-interval must be positive".into());
+        }
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
         self.dfsgc.validate()?;

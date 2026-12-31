@@ -1066,29 +1066,48 @@ startup-only `native-br.raft-log-backup-enabled` setting starts the designated
 worker's scheduler and keyspace config provider. Scheduling waits for the first
 PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
 `pd.watch-keyspace-config` on each store.
-Each enabled keyspace runner serializes manifest GC with capture and publication.
-MVCC safe point renewal runs independently. Disabling backup stops both loops.
-Set `raft_log_backup_retention` to a positive duration such as `7d` to expire
-manifests older than that window by backup TSO. Missing, zero or invalid values
-disable deletion. The hourly scan can remove the last manifest. Without a
-retained manifest, the next backup must refresh snapshots because Store export
-state can outlive its files. DFS GC reclaims the underlying objects separately.
+The startup-only `native-br.raft-log-backup-batch-interval` (default `30s`)
+trades scheduling precision for larger batches. Backups due on the same tick
+share the initial PD GC state read, minimum TSO and Store barrier preparation.
+Each keyspace captures, validates and publishes independently so a slow capture
+does not hold up other manifests.
+An initial read-only manifest scan lets a keyspace reuse recent snapshots
+before joining a batch. When both operations are due, capture and publication
+precede manifest GC so retention work cannot consume the shared barrier
+deadline. Unpublished objects rely on DFS GC's minimum age and grace period.
+Disable stops admission and preserves GC protection until outstanding work
+finishes. A quick re-enable reuses that state to avoid overlapping a deletion.
+Set the PD keyspace config `raft_log_backup_retention_policy` to a JSON object
+such as `{"expire":"20m"}`. Expiry uses the backup TSO and can remove the last
+manifest. An absent policy or zero expiry disables deletion silently. Reading
+an invalid policy disables deletion and logs a warning with the keyspace ID.
+This includes unknown fields so older workers cannot partially apply future
+tiering rules. The startup-only `native-br.raft-log-backup-manifest-gc-interval`
+(default `1h`) controls scan cadence, subject to the batch tick.
+Store progress may outlive unpublished segments. Refresh snapshots when no
+manifest remains or the gap since the latest retained backup TSO reaches
+`native-br.raft-log-backup-max-incremental-interval` (startup only, default
+`24h`, zero always refreshes). Leave room for capture and publication within
+the DFS GC grace period. This precaution assumes bounded publication delays.
 Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
 `"10"` to request a refresh on every tenth successful scheduled backup. A
 missing, zero, or invalid value disables periodic refresh requests. The task
 keeps its count across config changes and starts at zero when recreated. The
 refresh republishes even idle Regions so their old segment metadata can expire.
-Scheduled capture uses PD's minimum TSO across groups so its cutoff is valid
-even when the source group's clock trails the default group. Unavailable or
-non-advancing timestamps use the backup retry path. Before capture, an effective
-GC safe point that has overtaken the retention timestamp raises the renewal
-target and logs an error. Successful manifest publication advances the renewal
-target to the backup timestamp.
-Each runner uses a unique checkpoint ID so cleanup for a disabled keyspace
-can overlap a new runner. Runner teardown removes the safe point when its
-policy is disabled. With backup enabled, the TTL preserves GC protection
-across worker handoff. The TTL also covers interrupted cleanup and renewals
-that PD applies after removal.
+A source TSO group can trail the default group. Each keyspace retries if
+the minimum TSO fails to advance past its own retention target. Only successful
+publication advances protection to the backup timestamp. If PD GC has
+already overtaken that target, renewal must follow the effective safe point.
+Renewal runs independently of capture and GC. Unique checkpoint IDs isolate
+cleanup after disable from later renewals. On worker handoff the TTL preserves
+protection and covers interrupted cleanup or delayed PD updates.
+
+**Known issue — Raft-log manifest expiry during restore or packing.**
+Selecting a restore point does not pin its manifest. Manifest GC can delete
+it before the restore or pack task [loads it from S3](../native_br/src/raft_log_backup/manifest.rs),
+causing the task to fail. We currently rely on the control plane to keep the
+selected backup within retention until the task finishes. Coordination inside
+TiBR is deferred.
 
 ### API surface (conceptual)
 

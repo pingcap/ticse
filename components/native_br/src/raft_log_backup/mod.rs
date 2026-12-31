@@ -26,7 +26,7 @@ mod source;
 #[cfg(test)]
 mod testing;
 
-pub use client::{RaftLogBackupClient, RaftLogBackupClientConfig};
+pub use client::{PreparedBackupBatch, RaftLogBackupClient, RaftLogBackupClientConfig};
 pub(crate) use manifest::ResolvedBackupMeta;
 pub use manifest::find_backup_for_pitr;
 pub use references::collect_backup_references;

@@ -1339,6 +1339,13 @@ pub struct NativeBrConfig {
     /// Startup-only role switch for the designated automatic Raft-log backup
     /// worker.
     pub raft_log_backup_enabled: bool,
+    /// Startup-only cadence for grouping due keyspaces under one Store barrier.
+    pub raft_log_backup_batch_interval: ReadableDuration,
+    /// Startup-only time between manifest sweeps on an enabled keyspace.
+    pub raft_log_backup_manifest_gc_interval: ReadableDuration,
+    /// Startup-only maximum gap since the latest published Raft-log backup.
+    /// Zero requests fresh snapshots for every scheduled backup.
+    pub raft_log_backup_max_incremental_interval: ReadableDuration,
     /// Interval for gathering backup requests as a batch.
     pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
@@ -1403,6 +1410,9 @@ impl Default for NativeBrConfig {
             backup_interval: ReadableDuration::ZERO,
             packed_backup_schedule_enabled: false,
             raft_log_backup_enabled: false,
+            raft_log_backup_batch_interval: ReadableDuration::secs(30),
+            raft_log_backup_manifest_gc_interval: ReadableDuration::hours(1),
+            raft_log_backup_max_incremental_interval: ReadableDuration::hours(24),
             backup_batch_interval: ReadableDuration::secs(15),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
@@ -1470,7 +1480,7 @@ impl NativeBrManager {
                 },
             )
             .expect("create Raft-log backup client failed");
-            RaftLogBackupController::new(runtime.handle(), pd_client.clone(), client)
+            RaftLogBackupController::new(runtime.handle(), client, &config.native_br)
         });
         let restore_concurrency = cmp::max(
             (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
@@ -1539,6 +1549,27 @@ impl NativeBrManager {
         let mut ori_config = self.config.write().unwrap();
         if ori_config.native_br.raft_log_backup_enabled != config.raft_log_backup_enabled {
             return Err("native-br.raft-log-backup-enabled requires restart".to_owned());
+        }
+        if ori_config
+            .native_br
+            .raft_log_backup_max_incremental_interval
+            != config.raft_log_backup_max_incremental_interval
+        {
+            return Err(
+                "native-br.raft-log-backup-max-incremental-interval requires restart".to_owned(),
+            );
+        }
+        if ori_config.native_br.raft_log_backup_batch_interval
+            != config.raft_log_backup_batch_interval
+        {
+            return Err("native-br.raft-log-backup-batch-interval requires restart".to_owned());
+        }
+        if ori_config.native_br.raft_log_backup_manifest_gc_interval
+            != config.raft_log_backup_manifest_gc_interval
+        {
+            return Err(
+                "native-br.raft-log-backup-manifest-gc-interval requires restart".to_owned(),
+            );
         }
         let schedule_enabled = ori_config.native_br.packed_backup_schedule_enabled;
         if config.packed_backup_schedule_enabled != schedule_enabled {

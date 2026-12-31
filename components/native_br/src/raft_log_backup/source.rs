@@ -146,6 +146,12 @@ pub trait BackupStorageExt: Dfs {
         keyspace_id: u32,
         meta: &'a RaftLogBackupMeta,
     ) -> impl Future<Output = Result<BackupMetaRef>> + Send + 'a;
+
+    /// Deletes only the named manifest. DFS GC reclaims unreferenced data.
+    fn delete_backup_meta<'a>(
+        &'a self,
+        backup: &'a BackupMetaRef,
+    ) -> impl Future<Output = Result<()>> + Send + 'a;
 }
 
 impl<T: Dfs + ?Sized> BackupStorageExt for T {
@@ -250,6 +256,12 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
         let data = tikv_util::box_try!(meta.write_to_bytes());
         self.put_object(key.clone(), data.into(), key).await?;
         Ok(backup)
+    }
+
+    async fn delete_backup_meta<'a>(&'a self, backup: &'a BackupMetaRef) -> Result<()> {
+        let key = backup.object_key(&self.get_prefix());
+        self.delete_object(key.clone(), key).await?;
+        Ok(())
     }
 }
 

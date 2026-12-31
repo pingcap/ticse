@@ -24,6 +24,12 @@ lazy_static! {
             exponential_buckets(0.001, 2.0, 22).unwrap()
         )
         .unwrap();
+    pub static ref RAFT_LOG_BACKUP_INCREMENTAL_INTERVAL_EXCEEDED: IntCounter =
+        register_int_counter!(
+            "native_br_raft_log_backup_incremental_interval_exceeded_total",
+            "Scheduled backup attempts reaching the maximum interval since the last retained Raft-log backup",
+        )
+        .unwrap();
     pub static ref RAFT_LOG_BACKUP_MANIFESTS: IntGauge = register_int_gauge!(
         "native_br_raft_log_backup_manifests",
         "Known retained Raft-log manifests across active keyspace runners",

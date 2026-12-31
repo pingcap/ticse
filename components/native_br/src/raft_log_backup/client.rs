@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use kvengine::dfs::Dfs;
 use kvproto::{errorpb, metapb::Store};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
@@ -27,9 +27,9 @@ use rfstore::store::raft_log_backup::exporting;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv_util::time::Instant;
-use txn_types::TimeStamp;
+use txn_types::{ClusterGcStates, TimeStamp};
 
-use super::{BackupMetaRef, BackupStorageExt, EnumerateBackupMetasOptions, keyspace_region_range};
+use super::{BackupMetaRef, BackupStorageExt, keyspace_region_range};
 use crate::{
     backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
     error::{Error, Result},
@@ -51,8 +51,8 @@ pub struct RaftLogBackupClientConfig {
     /// Maximum retry rounds after the first attempt. Zero disables retries;
     /// `usize::MAX` retries until the overall timeout.
     pub max_retries: usize,
-    /// Checks the cluster-wide commit barrier. Failure flags every captured
-    /// Region as potentially missing commit records.
+    /// Checks the cluster-wide commit barrier. Skipped or failed checks flag
+    /// every captured Region as potentially missing commit records.
     pub check_backup_ts: bool,
     /// Maximum time each Store waits for old transaction markers to be
     /// released.
@@ -86,6 +86,50 @@ pub struct RaftLogBackupClient {
     config: RaftLogBackupClientConfig,
 }
 
+/// One scheduled cutoff and its Store-wide commit barrier. Each keyspace
+/// independently captures Regions, verifies membership and publishes a
+/// manifest.
+pub struct PreparedBackupBatch {
+    client: Arc<RaftLogBackupClient>,
+    gc_states: ClusterGcStates,
+    backup_ts: TimeStamp,
+    barrier: CommitBarrier,
+}
+
+enum CommitBarrier {
+    // Both skipped and failed preparation leave commit completeness unknown.
+    Unverified,
+    Prepared(OnlineSnapshotBarrier, RestoreDeadline),
+}
+
+impl PreparedBackupBatch {
+    /// The minimum TSO across groups allocated before preparing the Stores.
+    pub fn backup_ts(&self) -> TimeStamp {
+        self.backup_ts
+    }
+
+    /// Effective GC boundary observed before allocating this batch's cutoff.
+    pub fn keyspace_gc_safe_point(&self, keyspace_id: u32) -> Result<u64> {
+        effective_gc_safe_point(&self.gc_states, keyspace_id)
+    }
+
+    /// Captures and publishes one keyspace using this batch's cutoff.
+    pub async fn backup(
+        &self,
+        keyspace_id: u32,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<BackupMetaRef> {
+        self.client
+            .backup_after_prepare(
+                keyspace_id,
+                self.backup_ts.into_inner(),
+                force_generate_initial_snapshot,
+                &self.barrier,
+            )
+            .await
+    }
+}
+
 impl RaftLogBackupClient {
     /// Binds backup storage, request policy and authentication to the routing
     /// PD client.
@@ -105,42 +149,30 @@ impl RaftLogBackupClient {
         })
     }
 
-    /// Removes expired manifests and counts the remaining backups in this
-    /// keyspace. Without a retention policy this only lists manifests.
-    /// DFS GC owns the underlying snapshots, segments and data files.
-    pub async fn gc_manifests(
-        &self,
-        keyspace_id: u32,
-        retention: Option<Duration>,
-    ) -> Result<usize> {
-        let cutoff = match retention {
-            Some(ttl) if !ttl.is_zero() => {
-                let now = self.pd_client.get_min_tso().await?;
-                Duration::from_millis(now.physical()).saturating_sub(ttl)
-            }
-            _ => Duration::ZERO,
-        };
-        let manifests = self
-            .dfs
-            .enumerate_backup_metas(EnumerateBackupMetasOptions::Keyspace {
-                keyspace_id,
-                min_ts: 0,
-            });
-        futures::pin_mut!(manifests);
-        let mut retained = 0;
-        while let Some(manifest) = manifests.try_next().await? {
-            let backup = manifest.value;
-            if Duration::from_millis(TimeStamp::new(backup.backup_ts).physical()) >= cutoff {
-                retained += 1;
-                continue;
-            }
-            let key = backup.object_key(&self.dfs.get_prefix());
-            self.dfs.delete_object(key.clone(), key).await?;
-            RAFT_LOG_BACKUP_MANIFEST_CHANGES
-                .with_label_values(&["expired"])
-                .inc();
-        }
-        Ok(retained)
+    /// Shares the backup client's PD connection with policy watches and
+    /// service safe point management.
+    pub fn pd_client(&self) -> &Arc<dyn PdClient> {
+        &self.pd_client
+    }
+
+    /// Returns the storage used to publish this client's manifests.
+    pub fn dfs(&self) -> &dyn Dfs {
+        self.dfs.as_ref()
+    }
+
+    /// Shares the initial PD read, minimum TSO and Store preparation among
+    /// the keyspaces scheduled together. A failed fence still allows capture
+    /// with a missing-commit warning on every affected Region.
+    pub async fn prepare_batch(self: Arc<Self>) -> Result<PreparedBackupBatch> {
+        let gc_states = self.pd_client.get_all_keyspaces_gc_states().await?;
+        let backup_ts = self.pd_client.get_min_tso().await?;
+        let barrier = self.prepare_barrier(backup_ts.into_inner()).await?;
+        Ok(PreparedBackupBatch {
+            client: self,
+            gc_states,
+            backup_ts,
+            barrier,
+        })
     }
 
     /// Publishes a complete keyspace checkpoint and returns its manifest
@@ -155,10 +187,47 @@ impl RaftLogBackupClient {
         backup_ts: u64,
         force_generate_initial_snapshot: bool,
     ) -> Result<BackupMetaRef> {
+        let barrier = self.prepare_barrier(backup_ts).await?;
+        self.backup_after_prepare(
+            keyspace_id,
+            backup_ts,
+            force_generate_initial_snapshot,
+            &barrier,
+        )
+        .await
+    }
+
+    async fn backup_after_prepare(
+        &self,
+        keyspace_id: u32,
+        backup_ts: u64,
+        force_generate_initial_snapshot: bool,
+        barrier: &CommitBarrier,
+    ) -> Result<BackupMetaRef> {
         let begin = Instant::now();
-        let regions = self
-            .capture_regions(keyspace_id, backup_ts, force_generate_initial_snapshot)
+        // A slow barrier must leave the full coverage retry budget available.
+        let mut regions = self
+            .load_log_backup_state_for(keyspace_id, force_generate_initial_snapshot)
             .await?;
+        // Validate after this keyspace's final capture, even if other members
+        // of the same batch have already published their manifests.
+        let missing = match barrier {
+            CommitBarrier::Unverified => true,
+            CommitBarrier::Prepared(barrier, deadline) => {
+                if let Err(err) = barrier.validate(self.pd_client.as_ref(), *deadline).await {
+                    warn!("raft-log backup could not verify the commit barrier";
+                        "keyspace_id" => keyspace_id, "backup_ts" => backup_ts, "err" => ?err);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if missing {
+            for region in &mut regions {
+                region.has_missing_commit_record = true;
+            }
+        }
         // Read after capture: even if GC protection expired during an outage,
         // the manifest must not promise history that GC could have removed.
         let safe_ts = self.keyspace_gc_safe_point(keyspace_id).await?;
@@ -175,17 +244,10 @@ impl RaftLogBackupClient {
 
     /// Followers can take leadership after capture, so complete Region coverage
     /// alone cannot prove that every Store fenced commits through backup_ts.
-    async fn capture_regions(
-        &self,
-        keyspace_id: u32,
-        backup_ts: u64,
-        force_generate_initial_snapshot: bool,
-    ) -> Result<Vec<RegionMeta>> {
-        let capture = self.load_log_backup_state_for(keyspace_id, force_generate_initial_snapshot);
+    async fn prepare_barrier(&self, backup_ts: u64) -> Result<CommitBarrier> {
         if !self.config.check_backup_ts {
-            return capture.await;
+            return Ok(CommitBarrier::Unverified);
         }
-
         let pd = self.pd_client.as_ref();
         let deadline = RestoreDeadline::after(self.config.timeout)?;
         // Both protocols fence commits through an inclusive timestamp. Online
@@ -202,43 +264,21 @@ impl RaftLogBackupClient {
             deadline,
         )
         .await;
-        // A slow barrier must leave the full coverage retry budget available.
-        let mut regions = capture.await?;
-        let result = match barrier {
-            Ok(barrier) => barrier.validate(pd, deadline).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = result {
-            warn!("raft-log backup could not verify the commit barrier";
-                "keyspace_id" => keyspace_id, "backup_ts" => backup_ts, "err" => ?err);
-            for region in &mut regions {
-                region.has_missing_commit_record = true;
+        Ok(match barrier {
+            Ok(barrier) => CommitBarrier::Prepared(barrier, deadline),
+            Err(err) => {
+                warn!("raft-log backup could not prepare the commit barrier";
+                    "backup_ts" => backup_ts, "err" => ?err);
+                CommitBarrier::Unverified
             }
-        }
-        Ok(regions)
+        })
     }
 
     /// Reads the effective GC boundary, including inherited cluster-level
     /// state.
     pub async fn keyspace_gc_safe_point(&self, keyspace_id: u32) -> Result<u64> {
-        let states = self
-            .pd_client
-            .get_all_keyspaces_gc_states()
-            .await?
-            .keyspace_gc_states;
-        let state = match states.get(&keyspace_id) {
-            Some(state) if state.is_keyspace_level_gc => Some(state),
-            Some(state) => Some(states.get(&txn_types::NULL_KEYSPACE_ID).unwrap_or(state)),
-            None if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID => {
-                states.get(&txn_types::NULL_KEYSPACE_ID)
-            }
-            None => None,
-        };
-        state
-            .map(|state| state.gc_safe_point.into_inner())
-            .ok_or_else(|| {
-                Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace_id}"))
-            })
+        let states = self.pd_client.get_all_keyspaces_gc_states().await?;
+        effective_gc_safe_point(&states, keyspace_id)
     }
 
     /// Builds and publishes one self-contained raft-log backup meta.
@@ -295,6 +335,23 @@ impl RaftLogBackupClient {
             "manifest_size" => meta.get_cached_size());
         Ok(backup)
     }
+}
+
+fn effective_gc_safe_point(gc_states: &ClusterGcStates, keyspace_id: u32) -> Result<u64> {
+    let states = &gc_states.keyspace_gc_states;
+    let state = match states.get(&keyspace_id) {
+        Some(state) if state.is_keyspace_level_gc => Some(state),
+        Some(state) => Some(states.get(&txn_types::NULL_KEYSPACE_ID).unwrap_or(state)),
+        None if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID => {
+            states.get(&txn_types::NULL_KEYSPACE_ID)
+        }
+        None => None,
+    };
+    state
+        .map(|state| state.gc_safe_point.into_inner())
+        .ok_or_else(|| {
+            Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace_id}"))
+        })
 }
 
 /// Successful, disjoint ranges, ordered by start key.

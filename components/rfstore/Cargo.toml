@@ -66,6 +66,7 @@ schema = { workspace = true }
 security = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
+serde_json = { workspace = true }
 serde_with = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }

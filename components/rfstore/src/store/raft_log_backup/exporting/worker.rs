@@ -700,9 +700,9 @@ impl Runner {
         {
             return RegionExportDelta::new_snap(ctx, "log_gc", None, size_limit);
         }
-        // GC retains all segment metadata from the oldest referenced snapshot
-        // onward. Give even idle Regions a new segment meta ID so an unchanged
-        // data sequence cannot keep that entire history alive.
+        // Even an idle Region can point to an old publication. Republish at
+        // the same data sequence so GC can retire its old snapshot and replay
+        // segments once the last manifest using them expires.
         if force_generate_initial_snapshot {
             return RegionExportDelta::new_snap(ctx, "forced_refresh", None, size_limit);
         }

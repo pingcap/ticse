@@ -716,17 +716,20 @@ pipeline. Architectural requirements for the replay/restore boundary:
   the effective PD GC state after Region capture, so they promise only history
   retained throughout capture. The
   [cloud-worker controller](../cloud_worker/src/raft_log_backup/mod.rs)
-  manages continuity between scheduled backups. Standalone callers manage
-  their own continuity.
+  manages continuity and manifest retention for scheduled backups. Keep
+  [archive operations](src/raft_log_backup/source.rs) independent of retention
+  policy so startup can discover existing backups without expiring them.
+  Standalone callers manage their own continuity.
   Workload policy mutation is gated by `testexport` to keep test controls out
   of the production client API.
 - With timestamp checks enabled, Raft-log backup shares the online snapshot
   barrier. Every active Store, including followers that may become leaders,
-  must fence commits through the inclusive cutoff before capture. The client
-  checks Store membership again after all capture retries. A failed barrier
-  or membership check marks every selected Region with `has_missing_commit_record`
-  because the affected ranges are unknown. This permits publication with
-  unproven timestamp completeness. Complete Region coverage remains mandatory.
+  must fence commits through the inclusive cutoff before capture. Preparation
+  applies across keyspaces at that cutoff. Each keyspace rechecks membership
+  after its own final capture using the original barrier deadline. Skipped or
+  failed preparation marks every Region in the batch with
+  `has_missing_commit_record`. Failed validation marks only the affected
+  keyspace. Complete Region coverage remains mandatory.
 - Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -789,12 +792,12 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   would change restore semantics.
 - Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
   concurrent jobs cannot fill the node's system temporary directory.
-- [GC reference collection](src/raft_log_backup/references.rs) retains every
-  segment metadata object at or above the oldest snapshot segment ID across
-  retained manifests. Each retained object protects all its data segments
-  regardless of their IDs or replay overlap.
-  Only manifest-selected snapshot ordinals contribute snapshot files, including
-  their parent chains. Callers own metadata I/O and concurrency.
+- [GC reference collection](src/raft_log_backup/references.rs) follows the
+  same per-Region publication bounds and replay indexes as restore. A shared
+  metadata object can outlive unrelated data segments it lists, so one
+  keyspace's retention need not pin another's history. Selected snapshot
+  ordinals protect their full parent chains. Unpublished exports rely on
+  DFS GC's minimum object age and grace period.
 - Manifest construction validates only that selected Region states form one
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
