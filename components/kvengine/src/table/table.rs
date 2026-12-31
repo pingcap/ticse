@@ -482,7 +482,9 @@ impl Value {
         user_meta_len: u8,
         buf: &[u8],
     ) -> Self {
-        assert!(buf.len() >= user_meta_len as usize);
+        if buf.len() < user_meta_len as usize {
+            storage_panic!("block value is shorter than user metadata");
+        }
         Self {
             ptr: buf.as_ptr(),
             meta,
@@ -752,6 +754,11 @@ pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
     (key, val, remained)
 }
 
+#[cold]
+pub(super) fn truncated_entry<T>(err: bytes::TryGetError) -> T {
+    storage_panic!("truncated block entry: {}", err)
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct LocalAddr {
     pub start: usize,
@@ -765,6 +772,18 @@ impl LocalAddr {
 
     pub fn get(self, buf: &[u8]) -> &[u8] {
         &buf[self.start..self.end]
+    }
+
+    /// SST and transaction blocks both prefix a key suffix with its u16 length.
+    /// Header validation doesn't check individual entry boundaries.
+    pub(super) fn split_entry(self, buf: &[u8]) -> (&[u8], &[u8]) {
+        let mut entry = buf
+            .get(self.start..self.end)
+            .unwrap_or_else(|| storage_panic!("invalid block entry offsets: {:?}", self));
+        let len = entry.try_get_u16_le().unwrap_or_else(truncated_entry) as usize;
+        entry
+            .split_at_checked(len)
+            .unwrap_or_else(|| storage_panic!("truncated block key"))
     }
 
     pub fn len(self) -> usize {
@@ -1298,6 +1317,12 @@ pub fn get_local_dir(dirs: &[PathBuf], file_id: u64) -> &PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "truncated block key")]
+    fn test_entry_key_cannot_extend_into_the_next_record() {
+        LocalAddr::new(0, 3).split_entry(&[2, 0, b'a', b'b']);
+    }
 
     #[test]
     fn test_next_version_with_stats_records_only_on_advance() {
