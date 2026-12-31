@@ -23,8 +23,11 @@ use bytes::{Bytes, buf::Buf};
 use kvengine::{
     LOCK_CF,
     read::Iterator,
-    table::columnar::{
-        Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx, is_version_column,
+    table::{
+        columnar::{
+            Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx, is_version_column,
+        },
+        schema_file::Schema,
     },
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
@@ -68,27 +71,18 @@ pub struct ColumnarScanner {
 }
 
 impl ColumnarScanner {
+    /// Builds a scanner after checking the reader's output projection.
     pub fn new(
         reader: Box<dyn ColumnarFilterReader>,
         output_offsets: Vec<i32>,
         keyspace_id: u32,
         start_range: Vec<u8>,
         handle_range: (Vec<u8>, Option<Vec<u8>>),
-    ) -> Self {
+    ) -> Result<Self> {
         let schema = reader.get_schema();
-        let mut eval_types = vec![];
-        for &offset in &output_offsets {
-            let col_tp = match offset {
-                HANDLE_OUTPUT_OFFSET => schema.handle_column.get_tp(),
-                VERSION_OUTPUT_OFFSET => schema.version_column.get_tp(),
-                _ => schema.columns[offset as usize].get_tp(),
-            };
-            let tp = FieldTypeTp::from_i32(col_tp).unwrap();
-            let eval_type = EvalType::try_from(tp).unwrap();
-            eval_types.push(eval_type);
-        }
+        let eval_types = Self::projection_types(schema, &output_offsets)?;
         let block = Block::new(schema);
-        Self {
+        Ok(Self {
             reader,
             keyspace_id,
             output_offsets,
@@ -98,11 +92,28 @@ impl ColumnarScanner {
             working_end_handle: None,
             _scan_backward_in_range: false,
             handle_range: Some(handle_range),
-        }
+        })
     }
-}
 
-impl ColumnarScanner {
+    fn projection_types(schema: &Schema, output_offsets: &[i32]) -> Result<Vec<EvalType>> {
+        let mut eval_types = Vec::with_capacity(output_offsets.len());
+        for &offset in output_offsets {
+            let column = match offset {
+                HANDLE_OUTPUT_OFFSET => &schema.handle_column,
+                VERSION_OUTPUT_OFFSET => &schema.version_column,
+                _ => usize::try_from(offset)
+                    .ok()
+                    .and_then(|index| schema.columns.get(index))
+                    .ok_or_else(|| other_err!("Invalid columnar output offset"))?,
+            };
+            let tp = FieldTypeTp::from_i32(column.get_tp())
+                .ok_or_else(|| other_err!("Invalid columnar field type"))?;
+            let eval_type = box_try!(EvalType::try_from(tp));
+            eval_types.push(eval_type);
+        }
+        Ok(eval_types)
+    }
+
     pub fn take_scanned_range(&mut self) -> IntervalRange {
         let mut range = IntervalRange::default();
         range.lower_inclusive = self.start_range.clone();
@@ -130,27 +141,41 @@ impl ColumnarScanner {
     }
 
     pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+        let mut columns = new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
+        let drained = self.scan_into(scan_rows, &mut columns).await;
+        if drained.is_err() {
+            // A failed decode can leave the columns at different lengths.
+            for column in &mut columns {
+                column.clear();
+            }
+        }
+        (columns.into(), drained)
+    }
+
+    async fn scan_into(
+        &mut self,
+        scan_rows: usize,
+        column_vec: &mut [LazyBatchColumn],
+    ) -> Result<bool> {
         if let Some((start_handle, end_handle)) = self.handle_range.take() {
             if self.reader.get_schema().is_common_handle() {
                 self.reader
                     .set_handle_range(&start_handle, &end_handle.unwrap())
                     .await
-                    .unwrap();
+                    .map_err(kvengine::Error::from)?;
             } else {
                 let end_handle = end_handle.as_ref().map(|h| h.as_slice().get_i64_le());
                 self.reader
                     .set_int_handle_range(start_handle.as_slice().get_i64_le(), end_handle)
                     .await
-                    .unwrap();
+                    .map_err(kvengine::Error::from)?;
             }
         }
-        let mut column_vec =
-            new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
         let read_size = self
             .reader
             .read_block(&mut self.block, scan_rows)
             .await
-            .unwrap();
+            .map_err(kvengine::Error::from)?;
         if read_size > 0 {
             let schema = self.reader.get_schema();
             let mut eval_ctx = EvalContext::default();
@@ -237,11 +262,13 @@ impl ColumnarScanner {
                     VectorValue::Enum(cv) => {
                         let elems = column_info.get_elems();
                         for row_idx in 0..read_size {
-                            cv.push(column_buf.get_value(row_idx).map(|mut v| {
-                                let value = v.get_u64_le();
-                                let name = Enum::get_value_name(value, elems);
-                                Enum::new(name.to_vec(), value)
-                            }));
+                            if let Some(mut data) = column_buf.get_value(row_idx) {
+                                let value = data.get_u64_le();
+                                let name = Enum::get_value_name(value, elems)?;
+                                cv.push_data(Enum::new(name.to_vec(), value));
+                            } else {
+                                cv.push_null();
+                            }
                         }
                     }
                     VectorValue::Set(cv) => {
@@ -265,8 +292,7 @@ impl ColumnarScanner {
                 }
             }
         }
-        // Update scanned keys end.
-        (LazyBatchColumnVec::from(column_vec), Ok(read_size == 0))
+        Ok(read_size == 0)
     }
 }
 
@@ -351,6 +377,16 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
 
+    // Readers use the requested field types to size their buffers before
+    // ColumnarScanner can check the final projection.
+    if schema
+        .columns
+        .iter()
+        .any(|column| FieldTypeTp::from_i32(column.get_tp()).is_none())
+    {
+        return Err(other_err!("Invalid columnar field type"));
+    }
+
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
     // Only the start key's API V2 prefix was validated above. Reject a short
@@ -418,13 +454,14 @@ fn build_columnar_scanner_internal(
             fts_start_handle,
             fts_end_handle,
         )?;
-        return Ok(Some(ColumnarScanner::new(
+        return ColumnarScanner::new(
             reader,
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        )));
+        )
+        .map(Some);
     }
 
     if ann_query.is_none() {
@@ -433,7 +470,7 @@ fn build_columnar_scanner_internal(
         executor.set_tbl_scan(table_scan.clone());
         let scan_ctx = TableScanCtx::new(executor, vec![]);
 
-        return Ok(snap
+        return snap
             .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
                 table_scan.get_columns(),
@@ -449,7 +486,8 @@ fn build_columnar_scanner_internal(
                     key_range.start.clone(),
                     (start_handle, end_handle),
                 )
-            }));
+            })
+            .transpose();
     }
 
     // Below is for vector search.
@@ -471,13 +509,14 @@ fn build_columnar_scanner_internal(
         end_handle.as_deref(),
         Arc::clone(&ann_query),
     )? {
-        return Ok(Some(ColumnarScanner::new(
+        return ColumnarScanner::new(
             Box::new(r),
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        )));
+        )
+        .map(Some);
     }
 
     // If vector index reader is not available, use columnar MVCC reader.
@@ -488,13 +527,14 @@ fn build_columnar_scanner_internal(
         start_ts,
         Some(Arc::clone(&ann_query)),
     )? {
-        Some(r) => Ok(Some(ColumnarScanner::new(
+        Some(r) => ColumnarScanner::new(
             r,
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
             (start_handle, end_handle),
-        ))),
+        )
+        .map(Some),
         None => Ok(None),
     }
 }
@@ -590,7 +630,7 @@ mod tests {
                 new_int_handle_column_info, new_version_column_info,
             },
             memtable::{CfTable, WriteBatch},
-            schema_file::{Schema, SchemaBufBuilder},
+            schema_file::SchemaBufBuilder,
         },
     };
     use tidb_query_datatype::{
@@ -600,6 +640,83 @@ mod tests {
     use tipb::ColumnInfo;
 
     use super::*;
+
+    fn single_column_schema(tp: i32) -> Schema {
+        let mut column = ColumnInfo::default();
+        column.set_column_id(1);
+        column.set_tp(tp);
+        let mut builder = SchemaBufBuilder::new(42);
+        builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![column],
+            vec![],
+            1,
+            vec![],
+            vec![],
+        );
+        Schema::new(builder.build())
+    }
+
+    #[test]
+    fn test_scanner_validates_projection_and_column_types() {
+        for (offset, tp) in [
+            (1, FieldTypeTp::LongLong as i32),
+            (-3, FieldTypeTp::LongLong as i32),
+            (0, i32::MAX),
+            (0, FieldTypeTp::Geometry as i32),
+        ] {
+            let schema = single_column_schema(tp);
+            ColumnarScanner::projection_types(&schema, &[offset]).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_enum_decode_error_discards_partial_batch() {
+        // The version column is filled before the ENUM column. Only zero
+        // can be resolved when the schema has no ENUM elements.
+        let schema = single_column_schema(FieldTypeTp::Enum as i32);
+        let table = CfTable::new();
+        let mut writes = WriteBatch::new();
+        for row in 0..2 {
+            let key = encode_row_key(schema.table_id, row);
+            let value = datum::encode_value(
+                &mut EvalContext::default(),
+                &[Datum::I64(1), Datum::U64(row as u64)],
+            )
+            .unwrap();
+            writes.put(InnerKey::from_inner_buf(&key), 0, &[], 100, &value);
+        }
+        table
+            .get_cf(WRITE_CF)
+            .put_batch(&mut writes, None, WRITE_CF);
+        let mut scanner = scanner_for_table(&schema, &table, vec![VERSION_OUTPUT_OFFSET, 0]);
+        let (batch, drained) = block_on(scanner.scan(8));
+        assert!(drained.unwrap_err().to_string().contains("ENUM"));
+        assert_eq!(batch.columns_len(), 2);
+        batch.assert_columns_equal_length();
+        assert_eq!(batch.rows_len(), 0);
+    }
+
+    fn scanner_for_table(schema: &Schema, table: &CfTable, offsets: Vec<i32>) -> ColumnarScanner {
+        let row_reader = ColumnarRowTableReader::new(
+            schema.clone(),
+            table.get_cf(WRITE_CF).new_iterator(false),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let reader = ColumnarMvccReader::new(Box::new(row_reader), schema, u64::MAX);
+        ColumnarScanner::new(
+            Box::new(reader),
+            offsets,
+            0,
+            vec![],
+            (i64::MIN.to_le_bytes().to_vec(), None),
+        )
+        .unwrap()
+    }
 
     #[test]
     fn test_version_projection_uses_dedicated_buffer_and_preserves_column_offsets() {
@@ -671,7 +788,7 @@ mod tests {
                         Datum::I64(2),
                         Datum::Bytes(b"value".to_vec()),
                         Datum::I64(3),
-                        Datum::U64(1),
+                        Datum::U64(u64::from(row != 0)),
                     ],
                 )
                 .unwrap();
@@ -680,22 +797,7 @@ mod tests {
             table
                 .get_cf(WRITE_CF)
                 .put_batch(&mut writes, None, WRITE_CF);
-            let row_reader = ColumnarRowTableReader::new(
-                schema.clone(),
-                table.get_cf(WRITE_CF).new_iterator(false),
-                None,
-                false,
-                None,
-            )
-            .unwrap();
-            let reader = ColumnarMvccReader::new(Box::new(row_reader), &schema, u64::MAX);
-            let mut scanner = ColumnarScanner::new(
-                Box::new(reader),
-                get_output_offsets(&scan),
-                0,
-                vec![],
-                (i64::MIN.to_le_bytes().to_vec(), None),
-            );
+            let mut scanner = scanner_for_table(&schema, &table, get_output_offsets(&scan));
             let (batch, drained) = block_on(scanner.scan(8));
             assert!(!drained.unwrap());
             assert_eq!(batch.rows_len(), versions.len());
@@ -709,7 +811,7 @@ mod tests {
                     } else if id == 1 {
                         ScalarValue::Int(Some(row as i64 + 10))
                     } else if id == 3 {
-                        ScalarValue::Enum(Some(Enum::new(b"first".to_vec(), 1)))
+                        ScalarValue::Enum(Some(Enum::new(b"first".to_vec(), u64::from(row != 0))))
                     } else {
                         ScalarValue::Bytes(Some(b"value".to_vec()))
                     };
