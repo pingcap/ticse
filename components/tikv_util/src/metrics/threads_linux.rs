@@ -824,7 +824,7 @@ mod tests {
         let usages = thread_info.get_cpu_usages();
         assert_eq!(usages["sharedcpu"], 0);
         let reads = usages[Work::Read.own_threads()];
-        assert!((50..=110).contains(&reads), "{:?}", usages);
+        assert!((50..=110).contains(&reads), "{usages:?}");
         drop(end);
         thread.join().unwrap();
     }

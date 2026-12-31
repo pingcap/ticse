@@ -184,11 +184,159 @@ impl Stopwatch {
     }
 }
 
+/// What the polls of each kind of work cost, for tests that hold a request to a
+/// budget. A poll inside another one belongs to the outer one's work.
+#[cfg(feature = "testexport")]
+pub mod costs {
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    use super::{CURRENT, WORKS, Work};
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Cost {
+        pub polls: u64,
+        pub allocations: u64,
+        pub bytes: u64,
+        /// Polls that a thread other than a worker asked for: the work came
+        /// back from that thread.
+        pub hand_offs: u64,
+        /// How often the kernel took the worker's thread off its CPU because a
+        /// poll waited: for a lock, a file or another thread. Linux only.
+        pub waits: u64,
+    }
+
+    static COSTS: [[AtomicU64; 5]; WORKS.len()] =
+        [const { [const { AtomicU64::new(0) }; 5] }; WORKS.len()];
+
+    thread_local! {
+        static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Since the process started.
+    pub fn of(work: Work) -> Cost {
+        let [polls, allocations, bytes, hand_offs, waits] = COSTS[work as usize]
+            .each_ref()
+            .map(|sum| sum.load(Ordering::Relaxed));
+        Cost {
+            polls,
+            allocations,
+            bytes,
+            hand_offs,
+            waits,
+        }
+    }
+
+    fn thread_waits() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the kernel fills the struct, for which zeros are valid.
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+                0
+            );
+            usage.ru_nvcsw as u64
+        }
+        #[cfg(not(target_os = "linux"))]
+        0
+    }
+
+    /// Passes a wake on and remembers whether it came from outside.
+    struct Noted {
+        waker: Waker,
+        from_outside: AtomicBool,
+    }
+
+    impl Wake for Noted {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if !IS_WORKER.get() {
+                self.from_outside.store(true, Ordering::Relaxed);
+            }
+            self.waker.wake_by_ref();
+        }
+    }
+
+    /// A task's waker for the tasks and threads that it waits for.
+    #[derive(Default)]
+    pub(super) struct Wakes(Option<Arc<Noted>>);
+
+    impl Wakes {
+        /// The waker to poll with, and whether this poll was asked for from
+        /// outside.
+        pub(super) fn waker(&mut self, waker: &Waker) -> (Waker, bool) {
+            let mut from_outside = false;
+            if let Some(noted) = &self.0 {
+                from_outside = noted.from_outside.swap(false, Ordering::Relaxed);
+                if noted.waker.will_wake(waker) {
+                    return (noted.clone().into(), from_outside);
+                }
+            }
+            let noted = Arc::new(Noted {
+                waker: waker.clone(),
+                from_outside: AtomicBool::new(false),
+            });
+            self.0 = Some(noted.clone());
+            (noted.into(), from_outside)
+        }
+    }
+
+    pub(super) struct Poll {
+        work: Work,
+        hand_off: bool,
+        /// `None` in the poll of another task.
+        before: Option<[u64; 3]>,
+    }
+
+    fn so_far() -> [u64; 3] {
+        let (count, bytes) = tikv_alloc::count::thread_allocated();
+        [count, bytes, thread_waits()]
+    }
+
+    impl Poll {
+        /// Call it before the poll becomes the current one.
+        pub(super) fn start(work: Work, hand_off: bool) -> Self {
+            IS_WORKER.set(true);
+            Self {
+                work,
+                hand_off,
+                before: CURRENT.get().is_none().then(so_far),
+            }
+        }
+    }
+
+    impl Drop for Poll {
+        fn drop(&mut self) {
+            let Some(before) = self.before else {
+                return;
+            };
+            let after = so_far();
+            let [count, bytes, waits] = [0, 1, 2].map(|i| after[i] - before[i]);
+            let more = [1, count, bytes, u64::from(self.hand_off), waits];
+            for (sum, more) in COSTS[self.work as usize].iter().zip(more) {
+                sum.fetch_add(more, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Measures the polls of a task that shares its thread.
 pub fn watch<F: Future>(work: Work, future: F) -> Watched<F> {
     Watched {
         work,
         duration: POLL_DURATION.with_label_values(&[work.name()]),
+        #[cfg(feature = "testexport")]
+        wakes: costs::Wakes::default(),
         future,
     }
 }
@@ -197,6 +345,8 @@ pub fn watch<F: Future>(work: Work, future: F) -> Watched<F> {
 pub struct Watched<F> {
     work: Work,
     duration: Histogram,
+    #[cfg(feature = "testexport")]
+    wakes: costs::Wakes,
     #[pin]
     future: F,
 }
@@ -206,6 +356,12 @@ impl<F: Future> Future for Watched<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.project();
+        #[cfg(feature = "testexport")]
+        let (waker, hand_off) = this.wakes.waker(cx.waker());
+        #[cfg(feature = "testexport")]
+        let cx = &mut Context::from_waker(&waker);
+        #[cfg(feature = "testexport")]
+        let _cost = costs::Poll::start(*this.work, hand_off);
         let outer = CURRENT.replace(Some(Current {
             work: *this.work,
             cause: "",

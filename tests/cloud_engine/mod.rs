@@ -45,6 +45,7 @@ mod meta_pack;
 mod native_backup;
 mod remote_compaction_service;
 mod replica_read;
+mod request_budget;
 mod rfengine;
 mod rfengine_online_config;
 mod rfstore;
