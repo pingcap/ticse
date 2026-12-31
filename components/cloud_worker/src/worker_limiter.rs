@@ -504,9 +504,16 @@ impl WorkerLimiter {
         if self.wait_timeout.is_zero() {
             return self.try_acquire_permit(keyspace_id);
         }
-        tokio::time::timeout(self.wait_timeout, self.acquire_permit(keyspace_id))
-            .await
-            .unwrap_or(Err(PermitError::QueueFull))
+        let Some(expiry) = tokio::time::Instant::now().checked_add(self.wait_timeout) else {
+            // An unrepresentable wait is still bounded by the request deadline.
+            return self.acquire_permit(keyspace_id).await;
+        };
+        match tokio::time::timeout_at(expiry, self.acquire_permit(keyspace_id)).await {
+            // Tokio polls the acquisition first when both futures are ready.
+            Ok(Ok(permit)) if tokio::time::Instant::now() < expiry => Ok(permit),
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(_)) | Err(_) => Err(self.queue_full_error()),
+        }
     }
 
     /// Admit a DAG without joining either semaphore queue.
@@ -693,6 +700,31 @@ mod tests {
         assert_eq!(limiter.wait_histogram.get_sample_count(), 5);
         drop(second);
         assert_eq!(limiter.global_semaphore.available_permits(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dag_rejects_permit_ready_after_wait_timeout() {
+        let wait = Duration::from_millis(100);
+        let limiter = dag_limiter(wait);
+        let first = limiter.acquire_dag_permit(1).await.unwrap();
+        let second = limiter.acquire_dag_permit(1).await.unwrap();
+
+        // Hold a keyspace permit while waiting for global capacity.
+        let mut waiting = Box::pin(limiter.acquire_dag_permit(2));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert_eq!(limiter.keyspace_semaphore(2).available_permits(), 1);
+
+        // Make both the timer and semaphore ready before polling again.
+        tokio::time::advance(wait + Duration::from_millis(1)).await;
+        drop(first);
+        assert_eq!(waiting.await.err(), Some(PermitError::QueueFull));
+        assert_eq!(limiter.wait_histogram.get_sample_count(), 3);
+        assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        assert_eq!(limiter.keyspace_semaphore(2).available_permits(), 2);
+        assert_eq!(limiter.global_semaphore.available_permits(), 1);
+        assert_eq!(limiter.lifecycle.0.state.lock().unwrap().outstanding, 1);
+        drop(limiter.acquire_dag_permit(2).await.unwrap());
+        drop(second);
     }
 
     #[tokio::test]
