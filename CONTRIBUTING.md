@@ -50,6 +50,17 @@ make format    # Format Rust code.
 make clippy    # Run the repository lint suite.
 ```
 
+### Building with Recent Toolchains
+
+The bundled gRPC C++ sources do not build as is with CMake 4 or with recent GCC
+versions such as GCC 16. If building `grpcio-sys` fails, set these variables
+before running `make` or `cargo`:
+
+```bash
+export CMAKE_POLICY_VERSION_MINIMUM=3.5  # CMake 4: accept older CMakeLists.txt files.
+export CXXFLAGS="-include cstdint"       # GCC 16: add an include missing in Abseil.
+```
+
 ## Testing Changes
 
 Run the narrowest tests that cover your change. Do not run the full workspace
