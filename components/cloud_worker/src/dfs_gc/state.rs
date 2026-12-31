@@ -41,6 +41,7 @@ pub struct Candidate {
 /// does not hold one key string per unreferenced object.
 #[derive(Debug, Default)]
 pub struct State {
+    /// Start time of the most recent round with a complete inventory.
     pub last_completed_at: Option<DateTime<Utc>>,
     pub candidates: BTreeMap<u64, Candidate>,
 }
@@ -56,19 +57,24 @@ impl State {
     /// appeared and expired unseen, so every object starts a new grace period.
     pub fn complete_round(
         &self,
-        now: DateTime<Utc>,
+        started: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
         absent: BTreeMap<u64, Object>,
         round_interval: chrono::Duration,
         max_round_gap: chrono::Duration,
         grace: chrono::Duration,
     ) -> Result<(Self, Vec<u64>)> {
+        ensure!(
+            observed_at >= started,
+            "clock moved backwards during GC round"
+        );
         let mut history = Some(&self.candidates);
         if let Some(last) = self.last_completed_at {
             ensure!(
-                now - last >= round_interval,
+                started - last >= round_interval,
                 "GC round is too early or clock moved backwards"
             );
-            if now - last > max_round_gap {
+            if started - last > max_round_gap {
                 history = None;
             }
         }
@@ -80,21 +86,23 @@ impl State {
                 .filter(|c| c.object == object);
             let candidate = match previous {
                 Some(previous) => {
-                    if now - previous.first_zero_ref >= grace {
+                    // Count only time between the first complete inventory
+                    // and the start of the current root scan.
+                    if started - previous.first_zero_ref >= grace {
                         ready.push(id);
                     }
                     previous.clone()
                 }
                 None => Candidate {
                     object,
-                    first_zero_ref: now,
+                    first_zero_ref: observed_at,
                 },
             };
             candidates.insert(id, candidate);
         }
         Ok((
             Self {
-                last_completed_at: Some(now),
+                last_completed_at: Some(started),
                 candidates,
             },
             ready,
@@ -130,6 +138,7 @@ mod tests {
     ) -> Result<(State, Vec<u64>)> {
         state.complete_round(
             at,
+            at,
             absent,
             Duration::hours(1),
             Duration::days(30),
@@ -145,6 +154,29 @@ mod tests {
         assert!(ready.is_empty());
         let (_, ready) = round(&state, now() + Duration::days(3), absent(written())).unwrap();
         assert_eq!(ready.len(), 1);
+    }
+
+    #[test]
+    fn test_gc_excludes_scan_time_from_short_grace() {
+        let scan = |state: &State, minutes| {
+            let started = now() + Duration::minutes(minutes);
+            state
+                .complete_round(
+                    started,
+                    started + Duration::minutes(20),
+                    absent(written()),
+                    Duration::hours(1),
+                    Duration::hours(4),
+                    Duration::minutes(75),
+                )
+                .unwrap()
+        };
+        let (state, _) = scan(&State::default(), 0);
+        // Only 60 minutes elapsed between the first inventory and the next scan.
+        let (state, ready) = scan(&state, 80);
+        assert!(ready.is_empty());
+        let (_, ready) = scan(&state, 160);
+        assert_eq!(ready, vec![1]);
     }
 
     #[test]
@@ -171,6 +203,7 @@ mod tests {
         let complete = |state: &State, at| {
             state
                 .complete_round(
+                    at,
                     at,
                     absent(written()),
                     Duration::hours(1),

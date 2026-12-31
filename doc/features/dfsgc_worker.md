@@ -168,6 +168,10 @@ pending work, and retained backup manifests remain roots for as long as their
 owners reference them. A file that such a task publishes after it was first
 seen unreferenced simply stops being a candidate.
 
+The grace period starts when a complete scan first confirms that the SST has
+no references. GC can reclaim it only if a later scan starts after the grace
+period has elapsed and confirms the same object is still unreferenced.
+
 Candidate history lives only in memory. A restart starts a full new grace
 period for every object. So does a gap of more than
 `3 * round-interval + 2 * round-timeout` (four hours by default, about one

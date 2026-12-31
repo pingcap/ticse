@@ -364,10 +364,11 @@ impl Worker {
                 ),
             ));
         }
+        let observed_at = Utc::now();
         let ready = self
-            .advance_history(started, absent)
+            .advance_history(started, observed_at, absent)
             .map_err(|e| (Stage::NotDue, e))?;
-        summary.record_candidates(&self.state, &ready, started);
+        summary.record_candidates(&self.state, &ready, observed_at);
         self.report_rereferenced(&summary);
         observe_phase("candidates", &mut phase);
 
@@ -562,6 +563,7 @@ impl Worker {
     fn advance_history(
         &mut self,
         started: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
         absent: BTreeMap<u64, Object>,
     ) -> Result<Vec<u64>> {
         let round_interval = self.config.round_interval.0;
@@ -571,6 +573,7 @@ impl Worker {
         let max_round_gap = 2 * (round_interval + self.config.round_timeout.0) + round_interval;
         let (next, ready) = self.state.complete_round(
             started,
+            observed_at,
             absent,
             chrono::Duration::from_std(round_interval)?,
             chrono::Duration::from_std(max_round_gap)?,
