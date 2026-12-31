@@ -272,6 +272,13 @@ mod tests {
                     for (method, path, expected) in [
                         (Method::POST, "/config", protected_status),
                         (Method::PUT, "/config/reload", protected_status),
+                        (Method::POST, "/encryption/gen-meta", protected_status),
+                        (
+                            Method::POST,
+                            "/encryption/gen-meta?mode=switch_cmek",
+                            protected_status,
+                        ),
+                        (Method::POST, "/encryption/gen-meta/", protected_status),
                         (Method::GET, "/metrics", StatusCode::OK),
                         (Method::GET, "/status?full=true", StatusCode::OK),
                         (Method::GET, "/metrics?full=true", StatusCode::OK),
@@ -319,6 +326,18 @@ mod tests {
             request(&mut sender, Method::POST, "/config").await,
             StatusCode::OK
         );
+        for path in [
+            "/encryption/gen-meta",
+            "/encryption/gen-meta?mode=switch_cmek",
+            "/encryption/gen-meta/",
+            "/encryption/gen-meta-suffix",
+        ] {
+            assert_eq!(
+                request(&mut sender, Method::POST, path).await,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
         drop(sender);
         task.await.unwrap().unwrap();
         shutdown_tx.send(()).unwrap();

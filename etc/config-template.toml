@@ -1427,6 +1427,15 @@
 # key-path = ""
 # cert-allowed-cn = []
 #
+## Additional custom KMS targets permitted by /encryption/gen-meta. Changes require
+## a restart and cannot be applied through /config. With no endpoint in the
+## request, the vendor uses its normal deployment configuration. Custom targets
+## match region and endpoint exactly (including trailing slashes); vendor names
+## are case-insensitive. HTTP is supported for trusted local KMS emulators.
+# trusted-kms-endpoints = [
+#   { vendor = "aws", region = "us-east-1", endpoint = "http://127.0.0.1:4566" },
+# ]
+#
 ## Avoid outputing data (e.g. user keys) to info log. It currently does not avoid printing
 ## user data altogether, but greatly reduce those logs.
 ## Default is false.
