@@ -23,11 +23,12 @@ use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
 use crate::{
     USER_META_SIZE, UserMeta, table,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
-        Value, encode_val_to_outer_val_owner,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, LocalAddr,
+        OwnedInnerKey, Result, Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         format, search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
+        table::truncated_entry,
     },
 };
 
@@ -1573,11 +1574,8 @@ impl TxnChunkBlockIterator {
         InnerKey::from_inner_buf(&self.key_buf[..self.common_prefix_len])
     }
 
-    // The block envelope has been checked. Entry offsets and suffix lengths
-    // use the layout emitted by TxnChunkBuilder.
-    fn split_entry(mut record: &[u8]) -> (&[u8], &[u8]) {
-        let key_len = record.get_u16_le() as usize;
-        record.split_at(key_len)
+    fn entry_addr(&self, i: usize) -> LocalAddr {
+        LocalAddr::new(self.get_entry_off(i), self.get_entry_off(i + 1))
     }
 
     fn seek(&mut self, key: InnerKey<'_>) {
@@ -1588,8 +1586,7 @@ impl TxnChunkBlockIterator {
             cmp::Ordering::Greater => self.num_keys,
             cmp::Ordering::Equal if suffix.is_empty() => 0,
             cmp::Ordering::Equal => search(self.num_keys, |i| {
-                let record = &self.block_data[self.get_entry_off(i)..self.get_entry_off(i + 1)];
-                Self::split_entry(record).0 >= suffix
+                self.entry_addr(i).split_entry(&self.block_data).0 >= suffix
             }),
         };
         self.set_idx(idx as i32);
@@ -1602,18 +1599,16 @@ impl TxnChunkBlockIterator {
             return;
         }
 
-        let idx = i as usize;
-        let start = self.get_entry_off(idx);
-        let end = self.get_entry_off(idx + 1);
-        let (suffix, mut payload) = Self::split_entry(&self.block_data[start..end]);
+        let addr = self.entry_addr(i as usize);
+        let (suffix, mut payload) = addr.split_entry(&self.block_data);
         self.key_buf.truncate(self.common_prefix_len);
         self.key_buf.extend_from_slice(suffix);
-        self.op = payload.get_u8();
+        self.op = payload.try_get_u8().unwrap_or_else(truncated_entry);
         if self.format_version >= TXN_FILE_FORMAT_V2 {
-            self.pessimistic_action = payload.get_u8();
+            self.pessimistic_action = payload.try_get_u8().unwrap_or_else(truncated_entry);
         }
-        self.val_start = end - payload.len();
-        self.val_end = end;
+        self.val_start = addr.end - payload.len();
+        self.val_end = addr.end;
     }
 
     fn valid(&self) -> bool {

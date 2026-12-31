@@ -23,7 +23,7 @@ use log_wrappers::Value as LogValue;
 use super::{BLOCK_FORMAT_V1, cache_item::DataBlockHandle};
 use crate::table::{
     InnerKey, LocalAddr, search,
-    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
+    table::{self, Value, is_old_version, truncated_entry},
 };
 
 /// Parses and navigates one BlockV1 body without copying its values.
@@ -142,9 +142,7 @@ impl BlockIterator {
             return false;
         }
         let entry_addr = self.get_entry_addr((self.idx + 1) as usize);
-        let entry_data = entry_addr.get(self.b.chunk());
-        let diff_key_len = LittleEndian::read_u16(entry_data) as usize;
-        self.key_with_suffix_equals(key, &entry_data[2..2 + diff_key_len])
+        self.key_with_suffix_equals(key, entry_addr.split_entry(&self.b).0)
     }
 
     fn key_with_suffix_equals(&self, key: InnerKey<'_>, diff_key: &[u8]) -> bool {
@@ -266,32 +264,19 @@ impl BlockIterator {
         if !self.valid() {
             return;
         }
-        let cur_entry_addr = self.get_entry_addr(i as usize);
-        let entry_data = cur_entry_addr.get(self.b.chunk());
-
-        let diff_key_len = LittleEndian::read_u16(entry_data) as usize;
-        let diff_key_start = cur_entry_addr.start + 2;
-        self.diff_key_addr = LocalAddr::new(diff_key_start, diff_key_start + diff_key_len);
-        let mut field_off = 2 + diff_key_len;
-        self.meta = entry_data[field_off];
-        field_off += 1;
-        {
-            let version = Value::get_version(&entry_data[field_off..]);
-            self.ver = version;
-            field_off += VALUE_VERSION_LEN;
-        }
-        if is_old_version(self.meta) {
-            let version = Value::get_version(&entry_data[field_off..]);
-            self.old_ver = version;
-            field_off += VALUE_VERSION_LEN;
+        let addr = self.get_entry_addr(i as usize);
+        let (suffix, mut fields) = addr.split_entry(&self.b);
+        let key_start = addr.start + 2;
+        self.diff_key_addr = LocalAddr::new(key_start, key_start + suffix.len());
+        self.meta = fields.try_get_u8().unwrap_or_else(truncated_entry);
+        self.ver = fields.try_get_u64_le().unwrap_or_else(truncated_entry);
+        self.old_ver = if is_old_version(self.meta) {
+            fields.try_get_u64_le().unwrap_or_else(truncated_entry)
         } else {
-            self.old_ver = 0;
-        }
-        self.user_meta_len = entry_data[field_off];
-        field_off += 1;
-        let val_start = cur_entry_addr.start + field_off;
-        let val_end = cur_entry_addr.end;
-        self.val_addr = LocalAddr::new(val_start, val_end);
+            0
+        };
+        self.user_meta_len = fields.try_get_u8().unwrap_or_else(truncated_entry);
+        self.val_addr = LocalAddr::new(addr.end - fields.len(), addr.end);
     }
 
     pub(super) fn next(&mut self) {
