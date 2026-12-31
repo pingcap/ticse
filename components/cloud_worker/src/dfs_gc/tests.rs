@@ -380,6 +380,37 @@ async fn test_complete_round_moves_only_canonical_unreferenced_ssts() {
 }
 
 #[tokio::test]
+async fn test_segments_without_manifests_observe_min_age_and_grace() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
+    let dfs = Arc::new(TestDfs::default());
+    let mut data = object(&dfs, 11);
+    data.key = dfs.file_key(11, FileType::RaftLogSegment);
+    let mut meta = object(&dfs, 12);
+    meta.key = dfs.file_key(12, FileType::RaftLogSegmentMeta);
+    meta.last_modified = Utc::now().to_rfc3339();
+    *dfs.objects.lock().unwrap() = vec![object(&dfs, LIVE), data.clone(), meta.clone()];
+    let mut worker = worker(dfs.clone(), store, false);
+
+    let first = worker.round().await.unwrap();
+    assert_eq!(first.segment.candidate.objects, 1);
+    assert_eq!(first.segment_meta.too_young.objects, 1);
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+
+    // Simulate complete rounds observing the data file throughout grace.
+    worker.state.last_completed_at = Some(Utc::now() - chrono::Duration::hours(2));
+    worker
+        .state
+        .candidates
+        .get_mut(&(FileType::RaftLogSegment, 11))
+        .unwrap()
+        .first_zero_ref = Utc::now() - chrono::Duration::days(4);
+    let next = worker.round().await.unwrap();
+    assert_eq!(next.segment.eligible.objects, 1);
+    assert_eq!(*dfs.deletes.lock().unwrap(), vec![data.key]);
+    assert!(dfs.keys().contains(&meta.key));
+}
+
+#[tokio::test]
 async fn test_failed_copy_keeps_the_original_and_its_candidate() {
     let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs {

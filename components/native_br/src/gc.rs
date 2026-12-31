@@ -55,9 +55,8 @@ pub struct RetainedSstObject {
 pub struct RetainedRoots {
     /// SSTs can be copied to another bucket or object key.
     pub ssts: HashSet<RetainedSstObject>,
-    /// Local segment data and metadata. Without a published Raft-log manifest
-    /// the first backup may still be uploading, so skip segment GC entirely.
-    pub segments: Option<HashSet<(FileType, u64)>>,
+    /// Local segment data and metadata selected by published manifests.
+    pub segments: HashSet<(FileType, u64)>,
 }
 
 #[derive(Clone)]
@@ -171,7 +170,7 @@ impl RetainedRootCollector {
                 FileType::RaftLogSegment | FileType::RaftLogSegmentMeta => true,
                 _ => false,
             });
-            roots.segments = Some(references);
+            roots.segments = references;
         }
 
         // A failed scan never publishes partial cache contents. Removed manifests

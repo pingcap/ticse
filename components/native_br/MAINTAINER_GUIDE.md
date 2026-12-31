@@ -402,9 +402,9 @@ conflicting references.
 backup manifests. Packed roots retain their exact content bucket and object
 key; unpacked roots use the target cluster's rewritten IDs, including parent
 snapshots. Raft-log roots use canonical keys in the manifest's cluster
-namespace after its cluster ID is validated. Segment GC requires a published
-Raft-log manifest and retains both metadata and data from
-[`collect_backup_references`](src/raft_log_backup/references.rs). Only unchanged nonempty ETags
+namespace after its cluster ID is validated. A complete scan with no Raft-log
+manifests leaves segment roots empty so unused files can age out even after
+backup stops. Only unchanged nonempty ETags
 permit packed-manifest cache reuse. Listing or metadata
 errors abort the collection, and a failed collection must block the namespace's
 deletion round. Lightweight manifests are not roots: their complete file

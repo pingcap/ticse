@@ -34,12 +34,12 @@ GC has already moved; see
 [Restoring an old restore point](#restoring-an-old-restore-point).
 
 Published Raft-log backup manifests under `raft_log_backup/` protect their
-SST references in this DFS namespace. GC retains every SegmentMeta from the
-oldest initial snapshot onward and all data segments those publications reference.
-An inline initial snapshot retains all publications. Without a Raft-log manifest,
-GC skips both segment types and resets their candidate history. SST GC continues.
-Data uploaded before its metadata becomes visible relies on the same minimum
-age and grace period as other in-flight writes. Store roots for active export state
+SST references in this DFS namespace. Each Region protects its initial snapshot
+metadata and the data and metadata needed for replay. A shared metadata object
+can list additional data files that GC can reclaim independently.
+When the last manifest expires, both segment types continue through the usual
+minimum age and zero-reference grace period. These windows also protect exports
+awaiting publication. Store roots for active export state
 and committed Raft entries that recovery or export still replays remain a
 TODO in `collect_dfs_gc_file_ids`.
 
@@ -121,7 +121,7 @@ metrics. Gauges describe the last completed round; counters accumulate.
   `eligible`. These five states add up to every canonical SST. `recycled`
   counts the SSTs in the recycle path that have not expired yet.
 - `raft_log_objects{kind,state}` and `raft_log_bytes{kind,state}` split canonical
-  `segment` and `segment_meta` objects into `skipped`, `retained`, `too_young`,
+  `segment` and `segment_meta` objects into `retained`, `too_young`,
   `candidate` and `eligible`. Summing over states gives the inventory by kind.
 - `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the SST backlog
   by time since an object first lost all roots; in `dryrun` mode this is the

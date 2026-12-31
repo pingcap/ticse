@@ -310,7 +310,7 @@ impl Worker {
                 started,
                 &live,
                 &durable_keys,
-                durable.segments.as_ref(),
+                &durable.segments,
                 &mut summary,
             )
             .await
@@ -428,7 +428,7 @@ impl Worker {
         started: DateTime<Utc>,
         live: &HashSet<u64>,
         durable_keys: &HashSet<&str>,
-        segments: Option<&HashSet<FileId>>,
+        segments: &HashSet<FileId>,
         summary: &mut RoundSummary,
     ) -> Result<(BTreeMap<FileId, Object>, Vec<String>)> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
@@ -455,14 +455,9 @@ impl Worker {
                 let referenced = if kind == FileType::Sst {
                     store_ref || durable_keys.contains(key)
                 } else {
-                    let Some(roots) = segments else {
-                        // No published manifest: discard prior segment history as well.
-                        if original.is_none() {
-                            summary.raft_log(kind).skipped.add(listed.size);
-                        }
-                        continue;
-                    };
-                    roots.contains(&file)
+                    // Before the first manifest and after the last one expires,
+                    // in-flight exports rely on minimum age and zero-ref grace.
+                    segments.contains(&file)
                 };
                 if let Some(original) = original {
                     if kind == FileType::Sst {
@@ -731,10 +726,8 @@ impl Usage {
     }
 }
 
-/// Segment inventory includes objects awaiting the first backup manifest.
 #[derive(Debug, Default)]
 struct RaftLogUsage {
-    skipped: Usage,
     retained: Usage,
     too_young: Usage,
     candidate: Usage,
@@ -841,7 +834,6 @@ impl RoundSummary {
             ("segment_meta", &self.segment_meta),
         ] {
             for (state, usage) in [
-                ("skipped", stats.skipped),
                 ("retained", stats.retained),
                 ("too_young", stats.too_young),
                 ("candidate", stats.candidate),
