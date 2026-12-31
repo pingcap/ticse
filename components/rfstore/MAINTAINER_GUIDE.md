@@ -612,8 +612,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. The worker waits for the progress commands to
   apply before accepting the next flush or estimating the backlog again.
-- Every proposed export state is complete and independently recoverable from
-  already published objects. Once the objects are published, the worker submits
+- At proposal time, every export state must be recoverable from already
+  published objects. For DFS GC, the persisted state is a
+  [weak reference](../native_br/MAINTAINER_GUIDE.md#raft-log-backup-and-restore)
+  whose objects can expire. Once the objects are published, the worker submits
   the progress command through the normal Raft proposal path even if the backup
   policy changed. All replicas process committed commands independently of local
   backup policy.

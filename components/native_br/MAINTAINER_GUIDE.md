@@ -792,12 +792,24 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   would change restore semantics.
 - Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
   concurrent jobs cannot fill the node's system temporary directory.
-- [GC reference collection](src/raft_log_backup/references.rs) follows the
-  same per-Region publication bounds and replay indexes as restore. A shared
-  metadata object can outlive unrelated data segments it lists, so one
-  keyspace's retention need not pin another's history. Selected snapshot
-  ordinals protect their full parent chains. Unpublished exports rely on
-  DFS GC's minimum object age and grace period.
+- For DFS GC, treat Raft export progress as a **weak reference**. It can outlive
+  the last backup after export stops. Making it a GC root would let idle Regions
+  pin archive files indefinitely. Files that Store recovery still needs to
+  replay committed entries must remain protected independently of export.
+- A retained manifest in S3 holds **strong references** to the initial snapshots,
+  their parent chains and the files needed for replay.
+  [GC reference collection](src/raft_log_backup/references.rs) follows the same
+  per-Region bounds as restore. Sharing a segment metadata object across
+  keyspaces does not pin unrelated data segments it lists.
+- Reusing export progress is like `Weak::upgrade()`. The snapshot and all its
+  dependencies must survive through manifest publication. If reuse fails,
+  rebuild the initial snapshot and replay tail. The
+  [scheduler](../cloud_worker/src/raft_log_backup/mod.rs) approximates this
+  upgrade. It forces a refresh when the inventory is empty or unknown, or the
+  gap since the latest retained backup reaches the configured limit. Otherwise
+  it assumes publication completes within DFS GC's minimum object age and
+  grace period. Checking object existence alone cannot prevent reclamation
+  between the check and publication.
 - Manifest construction validates only that selected Region states form one
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
