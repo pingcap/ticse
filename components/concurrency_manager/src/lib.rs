@@ -405,14 +405,14 @@ impl ConcurrencyManager {
         }
 
         match self.action_on_invalid_max_ts_update.load() {
-            ActionOnInvalidMaxTs::Panic if tso_confirmed => {
+            ActionOnInvalidMaxTs::Panic if tso_confirmed => tikv_util::with_fatal_panic(|| {
                 panic!(
                     "invalid max_ts update: {} exceeds the limit {}, source={}",
                     new_ts,
                     limit.limit.into_inner(),
                     source
-                );
-            }
+                )
+            }),
             ActionOnInvalidMaxTs::Error if tso_confirmed => Err(InvalidMaxTsUpdate {
                 attempted_ts: new_ts,
                 limit: limit.limit,

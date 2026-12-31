@@ -807,6 +807,15 @@ where
 }
 
 pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, timeout: Duration) {
+    // A successful retry can hide a recovered coprocessor panic.
+    assert_eq!(
+        tikv_util::metrics::CRITICAL_ERROR
+            .with_label_values(&["coprocessor_panic"])
+            .get(),
+        0,
+        "unexpected coprocessor panic"
+    );
+
     let mut success_shards = HashSet::new();
     try_wait_result(
         || {
@@ -1065,6 +1074,11 @@ fn get_log_level() -> slog::Level {
 pub(crate) fn test_id() -> String {
     std::env::var("TEST_ID").unwrap_or_default()
 }
+
+// Allow chunk uploads to outlast overlapping worker rejection windows.
+const TXN_UPLOAD_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+const TIKV_WORKERS_COUNT: usize = 2;
+const COP_WORKERS_COUNT: usize = 2;
 
 #[cfg(test)]
 mod tests {

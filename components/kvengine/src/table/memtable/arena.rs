@@ -255,17 +255,16 @@ impl ArenaSegment {
 
     #[inline(always)]
     fn get_block(&self, block_idx: usize) -> &ArenaBlock {
-        unsafe {
-            if let Some(block) = self.blocks[block_idx].load(Ordering::Acquire).as_ref() {
-                block
-            } else {
-                panic!(
+        self.blocks
+            .get(block_idx)
+            .and_then(|block| unsafe { block.load(Ordering::Acquire).as_ref() })
+            .unwrap_or_else(|| {
+                storage_panic!(
                     "failed to get block idx {}, max {}",
                     block_idx,
                     self.block_idx.load(Ordering::Acquire),
-                );
-            }
-        }
+                )
+            })
     }
 
     fn get_bytes(&self, addr: ArenaAddr) -> &[u8] {

@@ -52,12 +52,7 @@ pub(crate) fn verify_scheduled_online_pack(cluster: &ServerCluster, runtime: &Ru
 
     // Install one recurring schedule through the worker's HTTP API.
     let pd = cluster.get_pd_client();
-    let scheduler = cluster
-        .tikv_worker_configs()
-        .values()
-        .find(|config| config.native_br.packed_backup_schedule_enabled)
-        .expect("scheduled pack worker");
-    let endpoints = vec![scheduler.addr.clone()];
+    let endpoints = vec![cluster.tikv_api_endpoint().to_owned()];
     let security = pd.get_security_mgr();
     let api = NativeBrSvcClient::new(
         pd.get_cluster_id().unwrap(),

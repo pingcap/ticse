@@ -516,14 +516,7 @@ fn test_remote_analyze_counts_unflushed_rows() {
     })
     .pd_server_cnt(1)
     .build_ext();
-    cluster.start_tikv_workers(
-        worker_ids,
-        TikvWorkerOptions {
-            // The harness uses this size to budget memory for the last worker.
-            kv_target_file_size: ReadableSize::mb(1),
-            ..Default::default()
-        },
-    );
+    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
 

@@ -1337,6 +1337,24 @@ fn coprocessor_capacity_rejection(
         .unwrap())
 }
 
+fn coprocessor_error_response(
+    err: tikv::coprocessor::Error,
+    accept_pb: bool,
+) -> hyper::Response<hyper::Body> {
+    let response = hyper::Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR);
+    if accept_pb {
+        let error = tikv::coprocessor::make_error_response(err);
+        response
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(hyper::Body::from(error.write_to_bytes().unwrap()))
+            .unwrap()
+    } else {
+        response
+            .body(hyper::Body::from(format!("{err:?}")))
+            .unwrap()
+    }
+}
+
 fn coprocessor_execution_error_response(
     err: ExecutionError,
     outcome: &RemoteCopOutcomeRecorder,
@@ -1344,16 +1362,10 @@ fn coprocessor_execution_error_response(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     if matches!(err, ExecutionError::Deadline) {
         outcome.record_failure(RemoteCopFailureType::process_timeout);
-        let err = tikv::coprocessor::Error::DeadlineExceeded;
-        if accept_pb {
-            let response = tikv::coprocessor::make_error_response(err);
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                .body(hyper::Body::from(response.write_to_bytes().unwrap()))
-                .unwrap());
-        }
-        return http_response!(StatusCode::INTERNAL_SERVER_ERROR, format!("{:?}", err));
+        return Ok(coprocessor_error_response(
+            tikv::coprocessor::Error::DeadlineExceeded,
+            accept_pb,
+        ));
     }
     let (status, reason) = match err {
         ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull) => (
@@ -1440,8 +1452,13 @@ async fn handle_remote_coprocessor_internal(
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
     }
 
-    if set_topn_paging_size(&mut cop_req, ctx.config.cop_topn_max_pushdown_rows) {
-        REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc();
+    match set_topn_paging_size(&mut cop_req, ctx.config.cop_topn_max_pushdown_rows) {
+        Ok(true) => REMOTE_COPR_TOPN_PAGING_REWRITE_TOTAL.inc(),
+        Ok(false) => {}
+        Err(err) => {
+            outcome.record_failure(RemoteCopFailureType::process_error);
+            return Ok(coprocessor_error_response(err, accept_pb));
+        }
     }
     let req_type = cop_req.get_tp();
     let query_digest = decode_query_digest(cop_req.get_context().get_resource_group_tag());
@@ -1587,27 +1604,16 @@ async fn handle_remote_coprocessor_internal(
                     .body(body)
                     .unwrap());
             }
-            error!("{} remote coprocessor failed, error {:?}", tag, err);
+            if !matches!(err, tikv::coprocessor::Error::Panicked) {
+                error!("{} remote coprocessor failed, error {:?}", tag, err);
+            }
             let reason = if matches!(&err, tikv::coprocessor::Error::DeadlineExceeded) {
                 RemoteCopFailureType::process_timeout
             } else {
                 RemoteCopFailureType::process_error
             };
             outcome.record_failure(reason);
-            if accept_pb {
-                let cop_resp = tikv::coprocessor::make_error_response(err);
-                let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
-                return Ok(hyper::Response::builder()
-                    .status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(body)
-                    .unwrap());
-            } else {
-                return http_response!(
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{:?}", err)
-                );
-            }
+            return Ok(coprocessor_error_response(err, accept_pb));
         }
 
         let finish_time = Instant::now_coarse();
@@ -1718,25 +1724,28 @@ async fn handle_remote_coprocessor_internal(
 fn set_topn_paging_size(
     cop_req: &mut kvproto::coprocessor::Request,
     max_pushdown_rows: u64,
-) -> bool {
+) -> Result<bool, tikv::coprocessor::Error> {
     if max_pushdown_rows == 0
         || cop_req.get_tp() != REQ_TYPE_DAG
         || cop_req.get_paging_size() != u32::MAX as u64
     {
-        return false;
+        return Ok(false);
     }
 
-    // Leave malformed DAG requests unchanged so the normal request parser
-    // produces the canonical coprocessor error response.
-    let mut dag = DagRequest::default();
-    if dag.merge_from_bytes(cop_req.get_data()).is_err() {
-        return false;
-    }
-    if let Some(paging_size) = large_topn_paging_size(&dag, max_pushdown_rows) {
+    // This compatibility check decodes the DAG before the worker's normal
+    // execution boundary. Leave parse errors to the canonical request parser.
+    let data = cop_req.get_data();
+    let paging_size = tikv_util::catch_cop_panic(|| {
+        let mut dag = DagRequest::default();
+        dag.merge_from_bytes(data).ok()?;
+        large_topn_paging_size(&dag, max_pushdown_rows)
+    })
+    .map_err(|_| tikv::coprocessor::Error::Panicked)?;
+    if let Some(paging_size) = paging_size {
         cop_req.set_paging_size(paging_size);
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 pub(crate) fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
@@ -2170,6 +2179,20 @@ mod tests {
     }
 
     #[test]
+    fn test_cop_panic_response_is_a_non_retryable_coprocessor_error() {
+        let response = coprocessor_error_response(tikv::coprocessor::Error::Panicked, true);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.headers().is_content_type_protobuf());
+        let body =
+            futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+        let mut error = kvproto::coprocessor::Response::default();
+        error.merge_from_bytes(&body).unwrap();
+        assert_eq!(error.get_other_error(), "coprocessor request panicked");
+        assert!(!error.has_region_error());
+        assert!(error.get_data().is_empty());
+    }
+
+    #[test]
     fn test_pool_unavailable_marks_capacity_rejections_for_all_request_types() {
         for request_type in [
             RemoteCopRequestType::Dag,
@@ -2257,21 +2280,21 @@ mod tests {
     #[test]
     fn test_set_topn_paging_size_for_large_topn() {
         let mut req = topn_request(50_001, false);
-        assert!(set_topn_paging_size(&mut req, 50_000));
+        assert!(set_topn_paging_size(&mut req, 50_000).unwrap());
         assert_eq!(req.get_paging_size(), 50_000);
     }
 
     #[test]
     fn test_keep_paging_size_for_topn_at_threshold() {
         let mut req = topn_request(50_000, false);
-        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert!(!set_topn_paging_size(&mut req, 50_000).unwrap());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
     }
 
     #[test]
     fn test_keep_paging_size_for_partition_topn() {
         let mut req = topn_request(50_001, true);
-        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert!(!set_topn_paging_size(&mut req, 50_000).unwrap());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
     }
 
@@ -2280,7 +2303,7 @@ mod tests {
         let mut req = topn_request(50_001, false);
         req.set_paging_size(128);
 
-        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert!(!set_topn_paging_size(&mut req, 50_000).unwrap());
         assert_eq!(req.get_paging_size(), 128);
     }
 
@@ -2288,7 +2311,7 @@ mod tests {
     fn test_zero_threshold_disables_topn_bypass() {
         let mut req = topn_request(50_001, false);
 
-        assert!(!set_topn_paging_size(&mut req, 0));
+        assert!(!set_topn_paging_size(&mut req, 0).unwrap());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
     }
 
@@ -2299,7 +2322,7 @@ mod tests {
         req.set_paging_size(u32::MAX as u64);
         req.set_data(vec![0xff]);
 
-        assert!(!set_topn_paging_size(&mut req, 0));
+        assert!(!set_topn_paging_size(&mut req, 0).unwrap());
         assert_eq!(req.get_paging_size(), u32::MAX as u64);
         assert_eq!(req.get_data(), &[0xff]);
     }
@@ -2311,7 +2334,7 @@ mod tests {
         req.set_paging_size(50_000);
         req.set_data(vec![0xff]);
 
-        assert!(!set_topn_paging_size(&mut req, 50_000));
+        assert!(!set_topn_paging_size(&mut req, 50_000).unwrap());
         assert_eq!(req.get_paging_size(), 50_000);
         assert_eq!(req.get_data(), &[0xff]);
     }

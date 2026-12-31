@@ -162,7 +162,9 @@ impl SsTable {
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter().expect("load filter");
+            let filter = self
+                .get_filter()
+                .unwrap_or_else(|e| storage_panic!("load filter: {:?}", e));
             if !filter.contains(&key_hash) {
                 return Ok(table::Value::new());
             }
@@ -1425,7 +1427,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_filter()
-            .unwrap_or_else(|| unreachable!("filter cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("filter cache key resolved to another item type")))
     }
 
     #[cfg(test)]
@@ -1452,7 +1454,7 @@ impl BlockCache {
         };
         Ok(res?
             .into_index()
-            .unwrap_or_else(|| unreachable!("index cache key resolved to another item type")))
+            .unwrap_or_else(|| storage_panic!("index cache key resolved to another item type")))
     }
 
     pub fn try_get_with(
@@ -1471,9 +1473,9 @@ impl BlockCache {
             }),
             Self::None => return init(),
         };
-        Ok(res?
-            .into_raw_block()
-            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
+        Ok(res?.into_raw_block().unwrap_or_else(|| {
+            storage_panic!("data block cache key resolved to non-block metadata")
+        }))
     }
 
     pub fn weighted_size(&self) -> u64 {
@@ -2536,6 +2538,15 @@ mod tests {
         let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
+    }
+
+    #[test]
+    fn test_cop_corrupt_sst_requires_restart() {
+        let file = build_test_table_file(&generate_key_values("key", 2), ReadMode::Sync);
+        table::tests::check_corrupt_read("test_cop_corrupt_sst_requires_restart", &*file, |file| {
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let _ = table.new_iterator(false, false).rewind();
+        });
     }
 
     #[test]

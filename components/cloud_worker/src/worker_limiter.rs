@@ -272,6 +272,8 @@ struct LifecycleInner {
     changed: Condvar,
     // Signals admission closure (`Draining` or `Drained`), not drain completion.
     closed: CancellationToken,
+    #[cfg(feature = "testexport")]
+    permit_failpoint: String,
 }
 
 /// Worker-wide admission boundary, independent of transport and concurrency.
@@ -282,6 +284,8 @@ pub(crate) struct WorkerLifecycle(Arc<LifecycleInner>);
 
 impl Default for WorkerLifecycle {
     fn default() -> Self {
+        #[cfg(feature = "testexport")]
+        static NEXT_INSTANCE: AtomicI64 = AtomicI64::new(0);
         Self(Arc::new(LifecycleInner {
             state: Mutex::new(LifecycleState {
                 phase: WorkerPhase::Accepting,
@@ -289,6 +293,11 @@ impl Default for WorkerLifecycle {
             }),
             changed: Condvar::new(),
             closed: CancellationToken::new(),
+            #[cfg(feature = "testexport")]
+            permit_failpoint: format!(
+                "worker_acquire_permit/{}",
+                NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+            ),
         }))
     }
 }
@@ -357,6 +366,12 @@ impl WorkerLifecycle {
             state = self.0.changed.wait(state).unwrap();
         }
         state.phase = WorkerPhase::Drained;
+    }
+
+    /// All concurrency queues of one worker share this failpoint.
+    #[cfg(feature = "testexport")]
+    pub fn permit_failpoint(&self) -> &str {
+        &self.0.permit_failpoint
     }
 }
 
@@ -496,12 +511,15 @@ impl WorkerLimiter {
 
     /// Admit a DAG without joining either semaphore queue.
     fn try_acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+        #[cfg(feature = "testexport")]
+        fail::fail_point!(self.lifecycle.permit_failpoint(), |_| Err(
+            self.queue_full_error()
+        ));
+
         let _timer = self.wait_histogram.start_timer();
         let classify = |err| match err {
-            tokio::sync::TryAcquireError::NoPermits if self.lifecycle.is_accepting() => {
-                PermitError::QueueFull
-            }
-            _ => PermitError::Closed,
+            tokio::sync::TryAcquireError::NoPermits => self.queue_full_error(),
+            tokio::sync::TryAcquireError::Closed => PermitError::Closed,
         };
         let keyspace = self
             .keyspace_semaphore(keyspace_id)
@@ -519,9 +537,24 @@ impl WorkerLimiter {
         })
     }
 
+    fn queue_full_error(&self) -> PermitError {
+        // A full queue can still contain waiters that have not woken up
+        // since closure. Do not classify new requests as saturated then.
+        if self.lifecycle.is_accepting() {
+            PermitError::QueueFull
+        } else {
+            PermitError::Closed
+        }
+    }
+
     /// Acquire a permit for the given keyspace id.
     /// Distinguish closure from exhaustion of the bounded wait queue.
     pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
+        #[cfg(feature = "testexport")]
+        fail::fail_point!(self.lifecycle.permit_failpoint(), |_| Err(
+            self.queue_full_error()
+        ));
+
         // Overflow check.
         debug_assert!(self.max_queue_size <= i64::MAX as u64);
         // Try to increment waiting count atomically if it's below max_queue_size
@@ -536,13 +569,7 @@ impl WorkerLimiter {
             })
             .is_err()
         {
-            // A full queue can still contain waiters that have not woken up
-            // since closure. Do not classify new requests as saturated then.
-            return Err(if self.lifecycle.is_accepting() {
-                PermitError::QueueFull
-            } else {
-                PermitError::Closed
-            });
+            return Err(self.queue_full_error());
         }
 
         defer!({

@@ -20,6 +20,7 @@ mod tiflash;
 pub mod tpc;
 pub mod txn;
 pub mod util;
+pub mod worker;
 pub use cluster::*;
 pub use peer_move::{move_region_to_voter_stores, wait_region_state};
 pub mod sync_diff_inspector;

@@ -2186,8 +2186,7 @@ fn run_test_restore_packed_backup(
     })
     .pd(pd)
     .build();
-    let mut opt = TikvWorkerOptions::default();
-    opt.kv_target_file_size = ReadableSize::mb(1);
+    let opt = TikvWorkerOptions::default();
     cluster.start_tikv_workers(alloc_node_id_vec(1), opt);
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();

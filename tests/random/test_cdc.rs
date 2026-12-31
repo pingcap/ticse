@@ -28,6 +28,7 @@ use test_cloud_server::{
     ticdc::{CdcServer, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
+    worker::WorkerChaos,
 };
 use test_pd_client::PdClientExt;
 use tikv_util::{info, time::Instant};
@@ -88,7 +89,7 @@ fn test_random_cdc() {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf, &switches, keyspace_count);
-    let mut cluster = prepare_cluster(
+    let (mut cluster, pools) = prepare_cluster(
         &dfs_config,
         &security_conf,
         NODES_COUNT,
@@ -101,7 +102,7 @@ fn test_random_cdc() {
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     // Start the CSE and upstream TiDB components before enabling CDC.
-    let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+    let tikv_worker_addr = pools.tikv_workers_endpoint().to_owned();
     start_components(
         &tc,
         tikv_worker_addr,
@@ -150,6 +151,7 @@ fn test_random_cdc() {
 
     let client = cluster.new_client();
     let downstream_conn = downstream.conn_params();
+    let chaos = WorkerChaos::start(&cluster, "cdc");
     let mut sync_differs = Vec::with_capacity(cases.len());
     for case in &cases {
         // Create each keyspace changefeed and prepare its TPCC and sync-diff inputs.
@@ -218,6 +220,7 @@ fn test_random_cdc() {
         }
     }
 
+    drop(chaos);
     // Stop workloads and verify TPCC data through the upstream TiDBs.
     info!("stop CDC TPCC workloads");
     running.stop();

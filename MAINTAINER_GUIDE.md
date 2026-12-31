@@ -494,13 +494,20 @@ Why two paths exist:
 
 ### 8.2 Read pools and isolation
 
-cloud_server isolates read execution through a dedicated read pool.
-The read pool is backed by a Yatp thread pool.
-This avoids blocking gRPC threads with storage IO.
+cloud_server uses a Yatp read pool to keep storage IO off gRPC threads.
 
-Why this matters:
-- Read amplification and scan workloads can stall if not isolated.
-- The read pool improves tail latency under load.
+Coprocessor parsing and each local or remote execution own a
+[panic recovery boundary](src/coprocessor/interceptors/mod.rs). The
+[fatal hook](components/tikv_util/src/lib.rs) allows unwinding only during
+the guarded call or poll, including inline storage reads. Use
+[`storage_panic!`](components/kvengine/src/lib.rs) for storage failures
+that require a restart to release open handles to unlinked SSTs or transaction
+chunks. This retains region recording without setting a persistent panic mark.
+Recovery discards the handler and its results before error conversion. Never
+reuse the cursor or collect statistics from that handler. A panic during
+Analyze merge invalidates the entire batch. Spawned tasks need their own boundary.
+Worker snapshot reconstruction, IA prefetch, explicit panic marks and
+allocation failures retain fatal handling.
 
 Transactional point gets normally execute API checks, snapshot acquisition, and
 synchronous value reads in the gRPC request future when the snapshot is ready

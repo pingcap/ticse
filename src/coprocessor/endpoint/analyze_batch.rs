@@ -275,6 +275,15 @@ impl<E: Engine> Endpoint<E> {
             })
             .collect::<Vec<_>>();
         let (top, children) = futures::join!(top_result, join_all(child_results));
+        // A task can panic while finishing its local stats after the worker
+        // has merged its data. We can no longer remove just that item.
+        if matches!(top, Err(Error::Panicked))
+            || children
+                .iter()
+                .any(|(_, result)| matches!(result, Err(Error::Panicked)))
+        {
+            return make_error_response(Error::Panicked).into();
+        }
         // As in V1, TiDB gets the store's timing, and the worker's scan details.
         if let Ok(mut top) = top {
             response.exec_details = mem::take(&mut top.exec_details);
