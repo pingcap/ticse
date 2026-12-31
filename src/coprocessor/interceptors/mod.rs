@@ -30,15 +30,15 @@ impl<T, F: Future<Output = Result<T>>> Future for CatchCopPanic<F> {
     type Output = Result<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Keep the large output out of catch_unwind's return value. A pending
-        // poll only needs to return the discriminant.
-        let mut result = Poll::Pending;
+        // Keep the large output out of catch_unwind's return value and
+        // construct Pending directly instead of copying a whole Poll.
+        let mut result = None;
         catch_cop_panic(|| {
             if let Poll::Ready(output) = self.project().0.poll(cx) {
-                result = Poll::Ready(output);
+                result = Some(output);
             }
         })?;
-        result
+        result.map_or(Poll::Pending, Poll::Ready)
     }
 }
 

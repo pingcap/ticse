@@ -3446,11 +3446,7 @@ mod tests {
 
         let (copr, _pool) = remote_analyze_test_btree_endpoint();
         let mut scope = TestTrackerScope::new();
-        let token = scope.insert(RequestInfo::new(
-            &kvrpcpb::Context::default(),
-            RequestType::CoprocessorDag,
-            1,
-        ));
+        let token = scope.insert(RequestInfo::default());
         scope.set(token);
         let collected = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&collected);
@@ -3506,11 +3502,7 @@ mod tests {
         let mut request = make_batch_dag_request(1, kvrpcpb::CommandPri::Normal, 0);
         request.clear_tasks();
         let mut scope = TestTrackerScope::new();
-        let token = scope.insert(RequestInfo::new(
-            request.get_context(),
-            RequestType::CoprocessorDag,
-            request.get_start_ts(),
-        ));
+        let token = scope.insert(RequestInfo::default());
         scope.set(token);
         let mut db9 = Db9DagRequest::default();
         db9.set_codec_version(db9::DB9_CODEC_VERSION);

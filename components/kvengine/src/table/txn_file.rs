@@ -194,6 +194,12 @@ pub struct TxnFile {
     inner: Arc<TxnFileInner>,
 }
 
+// A checksum failure can unlink a file still held by the shared chunk.
+#[cold]
+fn txn_read_failed<T>(err: Error) -> T {
+    storage_panic!("failed to read txn chunk entry: {:?}", err)
+}
+
 impl TxnFile {
     pub fn new(id: TxnFileId, mut chunks: Vec<TxnChunk>, txn_ctx: TxnCtx) -> Result<Self> {
         debug_assert!(
@@ -242,15 +248,12 @@ impl TxnFile {
             return Ok((0, Value::new()));
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
-            if let Some(chunk_iter) = chunk
-                .get_value(key)
-                .expect("failed to read txn chunk entry")
-            {
+            if let Some(chunk_iter) = chunk.get_value(key).unwrap_or_else(txn_read_failed) {
                 let mut file_iter = TxnFileIterator::new(self.clone(), false);
                 file_iter.chunk_iter = Some(chunk_iter);
                 file_iter.chunk_idx = i;
                 file_iter.sync_val();
-                let op = file_iter.get_op().expect("invalid txn operation");
+                let op = file_iter.get_op().unwrap_or_else(txn_read_failed);
                 let value = file_iter.value();
                 return Ok((op, encode_val_to_outer_val_owner(value, outer_val_owner)));
             }
@@ -266,14 +269,14 @@ impl TxnFile {
         Ok(self.chunks.iter().any(|chunk| {
             chunk
                 .get_value(key)
-                .expect("failed to read txn chunk entry")
+                .unwrap_or_else(txn_read_failed)
                 .is_some()
         }))
     }
 
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> Result<bool> {
         for chunk in &self.chunks {
-            let hash_index = chunk.load_hash_index().unwrap();
+            let hash_index = chunk.load_hash_index().unwrap_or_else(txn_read_failed);
             if hash_index.any_exists(key_hashes) {
                 return Ok(true);
             }
@@ -1039,7 +1042,7 @@ impl SkipOpTxnFileIterator {
 
     fn should_skip(&self) -> bool {
         if self.inner.valid() && (self.skip_lock || self.skip_check_not_exist) {
-            let op = self.inner.get_op().expect("invalid txn operation");
+            let op = self.inner.get_op().unwrap_or_else(txn_read_failed);
             if self.skip_lock && op == OP_LOCK {
                 return true;
             }
@@ -1152,18 +1155,16 @@ impl TxnFileIterator {
         {
             chunk_iter
                 .seek(self.file.upper_bound())
-                .expect("failed to read txn chunk entry");
+                .unwrap_or_else(txn_read_failed);
             if chunk_iter.valid() && chunk_iter.key() == self.file.upper_bound() {
-                chunk_iter.next().expect("failed to read txn chunk entry");
+                chunk_iter.next().unwrap_or_else(txn_read_failed);
             }
         } else if !self.reverse && chunk_idx == 0 && key < self.file.lower_bound() {
             chunk_iter
                 .seek(self.file.lower_bound())
-                .expect("failed to read txn chunk entry");
+                .unwrap_or_else(txn_read_failed);
         } else {
-            chunk_iter
-                .seek(key)
-                .expect("failed to read txn chunk entry");
+            chunk_iter.seek(key).unwrap_or_else(txn_read_failed);
         }
         self.chunk_iter = Some(chunk_iter);
         self.sync_val();
@@ -1194,7 +1195,7 @@ impl TxnFileIterator {
             // op of the lock may be different for each entry, it's at the first byte of the
             // lock prefix we need to sync it.
             self.val_buf[0] =
-                Self::op_to_lock_op(chunk_iter.get_op().expect("invalid txn lock operation"));
+                Self::op_to_lock_op(chunk_iter.get_op().unwrap_or_else(txn_read_failed));
             self.val_buf
                 .truncate(self.file.txn_ctx.lock_val_prefix.len());
             self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
@@ -1221,7 +1222,7 @@ impl Iterator for TxnFileIterator {
             return Ok(());
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
-        chunk_iter.next().expect("failed to read txn chunk entry");
+        chunk_iter.next().unwrap_or_else(txn_read_failed);
         if !chunk_iter.valid() {
             if self.reverse {
                 if self.chunk_idx == 0 {
@@ -1238,9 +1239,7 @@ impl Iterator for TxnFileIterator {
             }
             let mut new_chunk_iter =
                 TxnChunkIterator::new(self.file.chunks[self.chunk_idx].clone(), self.reverse);
-            new_chunk_iter
-                .rewind()
-                .expect("failed to read txn chunk entry");
+            new_chunk_iter.rewind().unwrap_or_else(txn_read_failed);
             self.chunk_iter = Some(new_chunk_iter);
         }
         self.sync_val();
@@ -3415,6 +3414,21 @@ mod tests {
                 expect
             );
         }
+    }
+
+    #[test]
+    fn test_cop_corrupt_txn_chunk_requires_restart() {
+        let txn = new_clone_with_ref_test_txn_file();
+        crate::table::tests::check_corrupt_read(
+            "test_cop_corrupt_txn_chunk_requires_restart",
+            &*txn.chunks[0].file,
+            |file| {
+                let chunk =
+                    TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+                let file = TxnFile::new(txn.id(), vec![chunk], txn.txn_ctx.clone()).unwrap();
+                let _ = file.get_value(file.smallest(), &mut vec![]);
+            },
+        );
     }
 
     #[test]

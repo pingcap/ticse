@@ -478,7 +478,9 @@ impl Value {
         user_meta_len: u8,
         buf: &[u8],
     ) -> Self {
-        assert!(buf.len() >= user_meta_len as usize);
+        if buf.len() < user_meta_len as usize {
+            storage_panic!("block value is shorter than user metadata");
+        }
         Self {
             ptr: buf.as_ptr(),
             meta,

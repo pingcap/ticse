@@ -2567,32 +2567,11 @@ mod tests {
 
     #[test]
     fn test_cop_corrupt_sst_requires_restart() {
-        const DIR: &str = "TIKV_TEST_CORRUPT_SST_DIR";
-        if let Ok(dir) = std::env::var(DIR) {
-            let file = file::LocalFile::open(1, new_filename(1, Path::new(&dir))).unwrap();
-            let table =
-                SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
-            let mut iter = table.new_iterator(false, false);
-            tikv_util::set_panic_hook(false, &dir);
-            tikv_util::set_current_region_thread_local(42);
-            let _ = tikv_util::catch_cop_panic(std::panic::AssertUnwindSafe(|| iter.rewind()));
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = new_filename(1, dir.path());
         let file = build_test_table_file(&generate_key_values("key", 2), ReadMode::Sync);
-        let mut bytes = file.mmap2().unwrap().to_vec();
-        bytes[0] ^= 1; // Corrupt the first data block's checksum.
-        std::fs::write(&path, bytes).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("test_cop_corrupt_sst_requires_restart")
-            .env(DIR, dir.path())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(!path.exists());
-        assert!(tikv_util::panic_region_file_path(dir.path(), 42).exists());
-        assert!(!tikv_util::panic_mark_file_exists(dir.path()));
+        table::tests::check_corrupt_read("test_cop_corrupt_sst_requires_restart", &*file, |file| {
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let _ = table.new_iterator(false, false).rewind();
+        });
     }
 
     #[test]
