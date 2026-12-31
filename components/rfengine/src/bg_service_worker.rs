@@ -692,23 +692,18 @@ impl CompactWorker {
         }
         let mut file = fs::File::create(filename)?;
         if let Some(rate_limiter) = &self.rate_limiter {
-            let synced_size = file_system::write_all_with_rate_limiter(
+            file_system::write_all_with_rate_limiter(
                 &mut file,
                 &self.buf,
                 rate_limiter,
                 WRITE_RLOG_BATCH_SIZE,
             )?;
-            let remained_size = self.buf.len() - synced_size;
-            if remained_size > 0 {
-                // `write_all_with_rate_limiter` syncs only full batches. Sync
-                // the remaining tail so returned metadata always points to a
-                // durable rlog file.
-                file.sync_data()?;
-            }
         } else {
             file.write_all(&self.buf)?;
-            file.sync_data()?;
         }
+        // Both paths persist the complete file here, so returned metadata always
+        // points to a durable rlog file without paying one fsync per write chunk.
+        file.sync_data()?;
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
