@@ -1,6 +1,10 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use anyhow::bail;
 use bytes::Bytes;
@@ -32,8 +36,10 @@ fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> Encryption
     enc_key.to_encryption_state()
 }
 
-#[test]
-fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
+#[rstest]
+#[case::existing(false)]
+#[case::incoming(true)]
+fn test_txn_file_conflict_lock_returns_shared_lock_wrapper(#[case] scan_incoming: bool) {
     ::test_util::init_log_for_test();
     let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();
@@ -97,7 +103,48 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
     )
     .unwrap();
 
+    if scan_incoming {
+        // Put an unrelated SST in the lock CF so the cost heuristic scans the incoming
+        // keys.
+        use crate::shard::{ShardCf, ShardCfBuilder, ShardDataBuilder};
+        let padding = super::new_table(&engine, 7001, 1000, 6000, 1, false, &mut Vec::new());
+        let shard = engine.get_shard(1).unwrap();
+        let mut cf = ShardCfBuilder::new(LOCK_CF);
+        cf.add_table(padding, 1);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_cfs([
+            ShardCf::new(WRITE_CF),
+            cf.build(),
+            ShardCf::new(crate::EXTRA_CF),
+        ]);
+        shard.set_data(data.build());
+    }
     let snap = engine.get_snap_access(1).unwrap();
+    assert_eq!(
+        conflict_txn_file.size()
+            < engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .get_cf(LOCK_CF)
+                .size() as usize,
+        scan_incoming
+    );
+    if scan_incoming {
+        // The 50 misses before the shared lock must yield even when all
+        // lookups complete synchronously. Resume at the next unvisited key.
+        let mut scan = std::pin::pin!(snap.get_txn_file_conflict_lock_async(&conflict_txn_file));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let _guard = tikv_util::task_reschedule::PollRescheduleContextGuard::new(
+                std::time::Instant::now(),
+                Duration::ZERO,
+            );
+            assert!(scan.as_mut().poll(&mut cx).is_pending());
+        }
+        let (key, _) = futures::executor::block_on(scan).unwrap();
+        assert_eq!(key, kb.i_to_outer_key(300));
+    }
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
