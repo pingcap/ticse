@@ -1319,6 +1319,11 @@ Main steps (simplified):
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
 
+The v1x packed and direct Raft-log restore tasks have no persisted task
+metadata for TTL cleanup. Their blocking jobs own temporary directories on
+the worker data volume so cleanup follows the restore even if the async
+caller stops waiting. The ordinary restore path retains its task metadata.
+
 Progress reporting:
 - Each restore step maps to a progress percentage.
 - Progress is monotonic by design.

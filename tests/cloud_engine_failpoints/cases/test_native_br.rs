@@ -1270,6 +1270,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     config.native_br.raft_log_backup_enabled = true;
     config.native_br.raft_log_backup_batch_interval = ReadableDuration::secs(1);
     config.native_br.raft_log_backup_max_incremental_interval = ReadableDuration::minutes(5);
+    let br_dir = std::path::Path::new(&config.data_dir).join("native_br");
     // Enable Store marker draining for the missing-commit assertion.
     config.native_br.backup_delay = ReadableDuration::secs(1);
     // Seed S3 before worker startup. Both keyspaces should discover their
@@ -1531,6 +1532,14 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     );
 
     // Packed restore must include the write after the lookup cutoff.
+    let work_dirs = || {
+        std::fs::read_dir(&br_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let initial_dirs = work_dirs();
     runtime
         .block_on(br_client.restore_packed_backup(4, &packed.path, "ks4", None))
         .unwrap();
@@ -1632,6 +1641,10 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         "unexpected restore error: {}",
         error
     );
+
+    // Both successful restores and the rejected PiTR task must release
+    // their local files before the terminal task state becomes visible.
+    assert_eq!(work_dirs(), initial_dirs);
 
     // Resume after a long interruption. The retained manifest is old
     // enough that intermediate Store exports may have lost GC protection.

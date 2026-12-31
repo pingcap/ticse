@@ -2385,7 +2385,6 @@ pub mod v1x {
                 let restore_cfg = cfg.to_restore_config();
                 let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
                 let target_keyspace = pd_control.get_keyspace_by_name(&restore.keyspace).await?;
-                let working_path = br_cx.working_path(restore.id);
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
@@ -2396,11 +2395,12 @@ pub mod v1x {
                 )
                 .await?;
                 let restored = spawn_blocking(move || {
+                    let work_dir = box_try!(tempfile::tempdir_in(&br_cx.data_dir));
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
                         target_keyspace.id,
                         source,
-                        Some(working_path),
+                        Some(work_dir.path().to_owned()),
                         dfs,
                         restore_cfg,
                         pd_cli,
@@ -2474,14 +2474,14 @@ pub mod v1x {
                 restore.max_throughput,
                 restore.id,
             );
-            let working_path = br_cx.working_path(restore.id);
             let context = br_cx.clone();
             let restored = spawn_blocking(move || {
+                let work_dir = box_try!(tempfile::tempdir_in(&context.data_dir));
                 raft_log_backup::restore_keyspace(
                     &backup,
                     target.id,
                     truncate_ts,
-                    working_path,
+                    work_dir.path().to_owned(),
                     raft_log_backup::RestoreContext {
                         dfs: context.dfs.clone(),
                         config: restore_cfg,
