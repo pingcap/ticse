@@ -13004,6 +13004,7 @@ name = "yatp-sim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "api_version",
  "clap 3.2.22",
  "cpu-time",
  "kvproto",
@@ -13013,8 +13014,13 @@ dependencies = [
  "resource_control",
  "serde",
  "serde_json",
+ "tidb_query_common",
+ "tidb_query_datatype",
+ "tidb_query_executors",
  "tikv",
  "tikv_util",
+ "tipb",
+ "tipb_helper",
  "toml",
  "workspace-hack",
  "yatp",
