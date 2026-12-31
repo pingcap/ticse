@@ -1537,7 +1537,9 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
-- IA storage-size samples always report the full IA KV size. The deprecated
+- PD heartbeats use a one-byte floor for IA and total KV size when the shard
+  storage class allows IA, so PD can identify those regions before they have
+  IA data. Local storage-size samples use the measured estimates. The deprecated
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
@@ -1635,7 +1637,9 @@ Merge sequence (prepare and commit).
 - Leader proposes `PrepareMerge` with min index check.
 - Preprocess validates sibling regions and shard compatibility.
 - `ApplyResult::PrepareMerge` updates region metadata.
-- Leader proposes `CommitMerge` after merge conditions hold.
+- While merging, the source leader eagerly broadcasts the committed initial-flush index.
+- Persistence of the Ready that makes source metadata merge-ready triggers a local merge check.
+  The target leader proposes `CommitMerge` once the checks pass. The base tick retries pending merges.
 - Source change set is prepared in background.
 - Apply commits merge and emits `ExecResult::CommitMerge`.
 - Store FSM updates target region and destroys source peer when safe.

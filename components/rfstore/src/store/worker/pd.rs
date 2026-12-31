@@ -143,6 +143,9 @@ impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
 }
 
 pub struct HeartbeatTask {
+    /// Whether the shard storage class allows IA, even before data reaches that
+    /// tier.
+    pub can_be_ia: bool,
     pub term: u64,
     pub region: metapb::Region,
     pub peer: metapb::Peer,
@@ -3662,6 +3665,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        can_be_ia: hb_task.can_be_ia,
                         approximate_ia_kv_size: hb_task.approximate_ia_kv_size,
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,

@@ -1557,10 +1557,10 @@ impl ReadPoolHandle {
         )
     }
 
-    /// Whether coprocessor requests should retain the pre-fairness global
-    /// concurrency limit. The keyspace fair queue uses its keyspace-aware task
-    /// limiter instead, so the process-global semaphore must not sit in front
-    /// of fair scheduling.
+    /// Whether streaming coprocessor requests should retain the pre-fairness
+    /// global concurrency limit. The keyspace fair queue uses its
+    /// keyspace-aware task limiter instead, so the process-global semaphore
+    /// must not sit in front of fair scheduling.
     pub(crate) fn uses_coprocessor_concurrency_limiter(&self) -> bool {
         matches!(
             self,
@@ -2295,6 +2295,13 @@ impl ConfigManager for ReadPoolConfigManager {
             "change" => ?change,
         );
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The config worker applies every change. Only its notice of a new
+        // pool size to the split controller can be dropped; the pool itself is
+        // still resized.
+        change.clone()
     }
 }
 

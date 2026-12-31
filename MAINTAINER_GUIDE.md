@@ -301,7 +301,7 @@ Many bugs come from moving work earlier or later in the lifecycle.
 ### 5.1 cloud_server lifecycle
 
 High-level sequence (simplified):
-1) Parse config and create server context.
+1) Parse config and retain its CLI overrides and early-consumer settings with the server context.
 2) Initialize engines (kvengine and rfengine) and supporting IO.
 3) Build rfstore, routers, and worker systems.
 4) Register gRPC services and create the gRPC server.
@@ -440,9 +440,11 @@ Why this design exists:
 - `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
   and requires the separated YATP scheduler. It reuses the read pool's generic
   fair queue and poll recorder with an independent ledger and no read CPU gate.
-- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
-  independently of request diagnostics and RPC lifetime. High-priority
-  internal work must remain accepted; its priority applies within a keyspace.
+- Preserve keyspace and task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. Ready slices run in
+  FIFO order within each dedicated keyspace or shared lane. Yielded commands
+  can retain scheduler latches and rejoin the tail. Internal work must remain
+  accepted, and command priority still controls flow-control exemptions.
 - Batch-command and MVCC-scan checkpoints require asynchronous execution of
   both read and write commands, including local snapshots. They run between
   completed keys or iterator operations, outside short-lived lock guards.
@@ -683,6 +685,11 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
 ## 9. Background IO, ChangeSets, and determinism
 
 Most performance-critical work happens in background IO.
@@ -907,6 +914,15 @@ Design rationale:
 
 - Handles transaction chunk file creation for file-based transactions.
 - Integrates with DFS and local caching.
+- Dedicated txn admission precedes metadata and body polling. Uploads receive the
+  whole body, validate CRC32, then build under shared admission for receive
+  capacity plus a configurable builder/output allowance. Receive storage drops
+  before finalization and its capacity charge is released; the builder/output
+  allowance stays held. These estimates are not a peak heap bound. After the
+  builder drops, only output capacity remains charged through DFS completion,
+  including after an HTTP disconnect; admission also remains held.
+  See the
+  [worker invariants](components/cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder).
 
 Design rationale:
 - Large transaction artifacts should not block CSE node resources.
@@ -1118,6 +1134,8 @@ rfengine invariants:
 - Dependent tracking must gate truncation and destruction.
 
 kvengine invariants:
+- Preserve the [ordered local directories](components/kvengine/MAINTAINER_GUIDE.md#242-file-naming-and-directories)
+  across restarts because their positions determine file placement.
 - ChangeSets must be applied in strict sequence order.
 - meta_seq must not move backward or skip ahead of change sets.
 - SnapVersion for memtables must be monotonically increasing per shard.

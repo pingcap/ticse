@@ -230,7 +230,8 @@ Key steps.
 - Initialize logging (`setup::initial_logger`).
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
-- Build `SecurityManager` for TLS and certificate validation.
+- Apply environment overrides before building `SecurityManager`, so TLS consumers
+  and the effective security config use the same certificate paths.
 - Build gRPC environment with thread count from CPU quota.
 - Connect to PD and fetch the cluster id.
 - Choose DFS implementation based on config.
@@ -318,12 +319,49 @@ Important invariant.
 cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
 
+Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
+overrides, and validation, never `prepare` or `init_config` (which initialize and
+persist). File-based reload requires an original startup config path; never adopt
+validation's generated `last_tikv.toml` fallback. Retain parsed CLI defaults and
+the pre-validation memory throttling threshold alongside the validated config.
+TLS uses the environment-overridden security config and is compared through the
+validated config.
+Validation never publishes compression metrics; startup publishes the active
+settings after the persisted-config compatibility check, not while validating
+candidates or historical settings. Serde-visible comparison
+(`tikv::config::reload`) must precede the partial online diff. Serde alone controls
+field visibility and precision: omitted fields, even runtime-affecting ones, are
+not compared, and no round-trip or typed-equality coverage check is performed.
+Candidate validation remains separate; diagnostics expose field paths, never
+comparison values. Override diagnostics match names literally rather than
+duplicating compatibility migrations, so legacy names may be missing or retain
+their old spelling; effective config resolution still applies compatibility.
+
+`PUT /config/reload` ([ReloadContext::reload](src/config_reload.rs)) takes
+`ConfigController::lock_updates`, the lock that `POST /config` takes, before it
+reads the startup file, and holds it until the reload is applied; otherwise a
+persisting POST could land between hashing and applying. It compares the digest
+of the exact bytes before parsing and resolves those bytes. `UpdateGuard::reload`
+compares the candidate with the live config, dispatches only changes accepted by
+the manager dry runs (in module name order), and rejects the whole file before
+applying anything if any other field changed. Reload never writes the file, so a
+later persisting `POST /config` makes the mounted file differ from its published
+digest. Once the controller can no longer prove what the managers run, no later
+reload reports `reloaded` or `unchanged` until restart: see
+`ReloadError::RuntimeStateUncertain`, which the restart-only engine switches of
+`/build_columnar` and `/build_fts_index` also set. The operator contract and
+rollout protocol are in
+[config-hot-reload.md](../../doc/features/config-hot-reload.md).
+
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Quota and overload config managers are registered only when read-pool
   keyspace fairness was disabled at startup.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
+- The DFS manager replaces the configured compaction endpoint on the open
+  engine. The dedicated Analyze and SQL Checksum route is updated separately
+  by the kvengine config manager.
 
 Why this matters.
 - Cloud workloads require safe online tuning without restarts.
@@ -480,13 +518,13 @@ IO metrics flusher.
   Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
-### Kubernetes disk capacity check
-On Kubernetes, startup checks disk capacity for the data dir.
-If capacity is too low, startup fails fast.
-
-Why this exists.
-- Prevents booting a pod before volumes are properly mounted.
-- Avoids silent data loss from running on ephemeral filesystem.
+### Kubernetes data volumes
+Before persisting the immutable directory layout, [startup](src/setup.rs)
+checks that extra directories use distinct disks, separate from the primary
+data directory, KV database and container root. The local device resolver
+groups partitions by parent disk when Linux sysfs exposes that mapping and
+otherwise uses the filesystem device number. The primary data directory
+retains its minimum capacity check before engine initialization.
 
 ### Panic regions and blacklist escalation
 cloud_server uses panic region files to build a blacklist.
@@ -586,10 +624,16 @@ Where it matters.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
-for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
-without a permit; work that remains active after that must hold one of the
-configured permits. Streaming work acquires a permit before execution. The
-default permit count is the larger of the available CPU count and four.
+for streaming coprocessor work on the regular YATP read pool. Streaming work
+acquires a permit before execution. The default permit count is the larger of
+the available CPU count and four.
+
+Unary coprocessor work never waits for this semaphore. It used to acquire a
+permit only after 5ms of execution, but by then it may hold shared resources,
+such as an IA segment loading lock. If a permit holder then waits for that
+resource, neither side can progress, and the request deadline does not break
+the cycle (issue #7372). Streaming work does not have this problem because it
+acquires its permit before holding any other resource.
 
 When keyspace fairness is enabled, the endpoint does not install this
 process-global semaphore. The fair YATP path instead uses
@@ -1000,7 +1044,8 @@ Key behaviors.
   replaced on online updates.
   Stream placement is selected at creation, so changes apply to new streams.
   `handle_batch_commands` accepts request and response `CodecMethod` strategies
-  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  and routes both directions through `CodecHandle::codec_stream` only when
+  heavy codec is enabled at RPC entry. The dispatcher
   uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
   its default backend. Codec handles retain submission state weakly and upgrade
   only around submission; single
@@ -1009,17 +1054,18 @@ Key behaviors.
   The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
   protobuf handler uses inline passthrough strategies because its marshallers
   perform serialization. Both preserve gRPC errors and response write flags.
-  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
-  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  A stream created with `heavy-codec` disabled runs every message inline.
+  A stream created with it enabled checks the current task setting and size
+  threshold per message. Offload also requires a keyspace ID.
   Requests use raw body length; responses reuse the batch's payload estimate.
   The codec returns actual processed bytes for scheduling: raw input length for
   decoding and serialized output length for encoding. Only inline work counts
   toward the accumulated 256 KiB checkpoint in each direction.
 
-  All streams and both codec directions for a keyspace share a semaphore
+  Heavy codec offloads for a keyspace share a semaphore across streams and directions
   controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
-  The registry holds only weak references to keyspace contexts. A stream with a
-  keyspace ID holds a strong reference from creation until input EOF or stream
+  The registry holds only weak references to keyspace contexts. A heavy-codec
+  stream with a keyspace ID holds a strong reference until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy
   codec offloads for that keyspace can then reuse the context and its limiters,
   avoiding repeated allocation between calls. Pending offloads also hold a

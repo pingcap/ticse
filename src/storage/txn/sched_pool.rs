@@ -27,8 +27,9 @@ use tikv_util::{
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
         self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKeyResolver,
-        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata,
-        YatpKeyspaceFairQueue, YatpPoolBuilder, keyspace_metrics_key_resolver,
+        KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
+        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        keyspace_metrics_key_resolver,
     },
 };
 use tracker::TrackedFuture;
@@ -189,7 +190,9 @@ impl SchedPool {
         let (pool, fair_queue) = if fairness_config.enabled {
             // Writes use their own ledger without the read pool's CPU gate or
             // per-keyspace task cap. Internal force_spawn must remain accepted.
+            // Yielded commands can hold latches and rejoin the FIFO tail.
             let (pool, queue) = builder
+                .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
                 .max_active_keyspaces(fairness_config.max_active_keyspaces)
                 .build_keyspace_fair_pool(None);
             (
@@ -297,7 +300,7 @@ impl SchedPool {
     pub fn spawn<F>(
         &self,
         future: F,
-        priority: CommandPri,
+        _priority: CommandPri,
         keyspace_id: u32,
         task_id: u64,
     ) -> Result<(), yatp_pool::Full>
@@ -346,14 +349,10 @@ impl SchedPool {
                 if fair_queue.is_none() {
                     return pool.spawn(future);
                 }
-                // Priority orders tasks within the selected tenant. It does
-                // not bypass the outer keyspace virtual-time ordering.
-                let fixed_level = match priority {
-                    CommandPri::High => Some(0),
-                    CommandPri::Normal => None,
-                    CommandPri::Low => Some(2),
-                };
-                let mut extras = Extras::new_multilevel(task_id, fixed_level);
+                // The custom YATP runner needs per-task timing from these
+                // extras. FIFO preserves the command ID without using levels
+                // or attaching accumulated execution history.
+                let mut extras = Extras::new_multilevel(task_id, None);
                 yatp_pool::set_task_meta(
                     &mut extras,
                     &TaskMetadata {
@@ -470,7 +469,7 @@ pub fn set_tls_feature_gate(feature_gate: FeatureGate) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         sync::{Arc, mpsc},
         thread,
@@ -484,6 +483,10 @@ mod tests {
         fairness::FairnessRecorder,
         task_reschedule::is_reschedule_context_active,
         yatp_pool::{KeyspaceFairnessLedger, KeyspaceGroupKey},
+    };
+    use yatp::{
+        queue::{PopResult, TaskCell as _, TaskQueue},
+        task::future::TaskCell,
     };
 
     use super::*;
@@ -520,6 +523,7 @@ mod tests {
         })
         .thread_count(1, 1, 1)
         .name_prefix(name)
+        .keyspace_queue_policy(KeyspaceQueuePolicy::Fifo)
         .build_keyspace_fair_pool(None);
         SchedPool::Yatp {
             pool: FuturePool::from_pool(pool, name, 1, usize::MAX),
@@ -531,6 +535,66 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_preserves_fifo_on_requeue() {
+        assert_fifo_on_requeue(0, [7; 4]);
+        // K=2 sends both unpromoted keyspaces to one shared lane.
+        assert_fifo_on_requeue(2, [7, 8, 7, 8]);
+    }
+
+    fn assert_fifo_on_requeue(max_active_keyspaces: usize, keyspaces: [u32; 4]) {
+        let pool = SchedPool::new_yatp(
+            TestEngineBuilder::new().build().unwrap(),
+            1,
+            TestReporter::default(),
+            latest_feature_gate(),
+            "sched-fair-fifo",
+            SchedulerKeyspaceFairnessConfig {
+                enabled: true,
+                max_active_keyspaces,
+                ..Default::default()
+            },
+            false,
+        );
+        let SchedPool::Yatp {
+            pool,
+            fair_queue: Some(queue),
+            ..
+        } = pool
+        else {
+            panic!("expected a fair YATP pool");
+        };
+        // Use the production constructor, then stop workers so they cannot
+        // consume tasks while checking the configured queue's ordering.
+        pool.shutdown();
+        let tasks = [(1, None), (2, Some(0)), (3, Some(2)), (4, None)];
+        for (keyspace_id, (id, fixed_level)) in keyspaces.iter().copied().zip(tasks) {
+            let mut extras = Extras::new_multilevel(id, fixed_level);
+            yatp_pool::set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id,
+                    fair_cpu_admission: None,
+                },
+            );
+            queue.push(TaskCell::new(std::future::pending::<()>(), extras));
+        }
+        for (index, expected_id) in [1, 2, 3, 4, 1].iter().copied().enumerate() {
+            let PopResult::Ready(mut task) = queue.pop() else {
+                panic!("expected a ready scheduler task");
+            };
+            let extras = task.task_cell.mut_extras();
+            assert_eq!(extras.task_id(), expected_id);
+            // FIFO must not attach execution history that could demote a
+            // command while it continues holding scheduler latches.
+            assert!(extras.running_time().is_none());
+            if index == 0 {
+                queue.push(task.task_cell);
+            }
+        }
+        assert!(queue.pop().is_empty());
     }
 
     #[test]
@@ -630,7 +694,19 @@ mod tests {
 
     #[test]
     fn test_scheduler_keyspace_fairness_checkpoint_yields_to_waiting_tenant() {
-        let pool = new_fair_pool("sched-fair-checkpoint", 100);
+        assert_yields_to_waiting_tenant(
+            "sched-fair-checkpoint",
+            tikv_util::cooperative_checkpoint(),
+        );
+    }
+
+    /// Run work in an expired first poll with another tenant queued on the
+    /// only worker. The other tenant must run before the work completes.
+    pub fn assert_yields_to_waiting_tenant(
+        name: &str,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let pool = new_fair_pool(name, 100);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
@@ -644,7 +720,7 @@ mod tests {
                 while start.elapsed() < Duration::from_millis(1) {
                     std::hint::spin_loop();
                 }
-                tikv_util::cooperative_checkpoint().await;
+                work.await;
                 tx.send(1).unwrap();
             },
             CommandPri::Normal,

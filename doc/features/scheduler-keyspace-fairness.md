@@ -42,26 +42,28 @@ The read pool keeps its own configuration, workers and virtual-time ledger.
 
 ## Execution contract
 
-`SchedulerPool::spawn` carries the keyspace, priority and command ID into the
+`SchedulerPool::spawn` carries the keyspace and command ID into the
 YATP task metadata. Normal request execution uses the keyspace corrected by
 the scheduler's latch construction from API V2 keys. Internal callbacks without
 a tenant context retain the default keyspace; tenant continuations retain their
 command context. The metadata survives async waits and wakeups.
 
-The pool reuses `YatpKeyspaceFairQueue`, with a multilevel queue inside each
-group, and `KeyspaceFairnessRecorder`, shared with the read pool. With
-`max-active-keyspaces`, keyspaces in one shared lane share its multilevel queue.
-Slices queued before promotion migrate to the dedicated group when popped. Every poll
-is charged, including internal work and work after a pipelined RPC response.
-Async snapshot, flow-control and raft waits between polls are excluded. No read
-CPU controller or per-keyspace task cap is installed. Existing scheduler
+The pool reuses `YatpKeyspaceFairQueue` and `KeyspaceFairnessRecorder` from the
+read pool. Ready slices run in FIFO order within each group. Yielded or woken
+slices join the tail and can still hold scheduler latches. With
+`max-active-keyspaces`, keyspaces sharing a lane use one FIFO. When a keyspace
+is promoted, slices from its old lane migrate to its dedicated group when popped.
+
+Every poll is charged, including internal work and work after a pipelined RPC
+response. Async snapshot, flow-control and raft waits between polls are excluded.
+No read CPU controller or per-keyspace task cap is installed. Existing scheduler
 write-byte backpressure and flow control continue to bound write resources.
 
-High priority affects ordering within the selected keyspace, not ordering
-between keyspaces. Internal `force_spawn` work remains accepted. Pool TLS engine
-initialization, IO tagging, task tracking, statistics flushing and scaling use
-the existing scheduler/FuturePool lifecycle. Submissions periodically maintain
-the queue to remove inactive keyspace groups.
+Command priority still controls flow-control exemptions. Internal
+`force_spawn` work remains accepted.
+Pool TLS engine initialization, IO tagging, task tracking, statistics flushing
+and scaling use the existing scheduler/FuturePool lifecycle. Submissions
+periodically maintain the queue to remove inactive keyspace groups.
 
 Both read and write commands select asynchronous execution for local snapshots
 when cooperative safe points are active. Otherwise the synchronous fast path
@@ -81,6 +83,7 @@ that context.
 | MVCC by start timestamp or key | WRITE_CF timestamp search and WRITE_CF/EXTRA_CF history scans |
 | Transaction commit-record lookup | WRITE_CF history scan, including lookups inside single-key commands |
 | Foreground txn-file command loops | Every 32 rollback/status keys, linear-match steps, or skipped versions |
+| Txn-file prewrite | Every 32 candidates in persisted lock, write, EXTRA_CF and constraint scans, including misses |
 
 Storage scans use the existing CloudReader physical-entry cadence (512 by
 default). They check after seeking/advancing, including when no result matches
@@ -101,8 +104,8 @@ checking, shared-lock decoding, and synchronous request preparation/encoding
 can exceed it. In-memory pessimistic-lock scans remain synchronous under the
 lock-table read guard to preserve their existing view; they check the budget
 after releasing that guard, including when all locks were filtered out.
-Txn-file construction and engine-level constraint scans also contain synchronous
-work. Cleanup, transaction heartbeat and transaction
+Txn-file construction and individual constraint lookups can also exceed the
+slice. Cleanup, transaction heartbeat and transaction
 status checks have no command-level key batch; their MVCC history lookups use
 the scan checkpoints above. The test-only Pause command retains its explicit
 blocking behavior.

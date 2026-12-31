@@ -596,6 +596,8 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
+    // Restart-only: each peer captures it in its `Lease` when created.
+    #[online_config(skip)]
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
@@ -791,6 +793,8 @@ pub struct Config {
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
@@ -999,6 +1003,13 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    /// Returns the heartbeat interval, or `None` if the tick count does not fit
+    /// in `u32` or multiplying it by the base tick interval overflows.
+    pub fn checked_raft_heartbeat_interval(&self) -> Option<Duration> {
+        let ticks = u32::try_from(self.raft_heartbeat_ticks).ok()?;
+        self.raft_base_tick_interval.0.checked_mul(ticks)
     }
 
     pub fn raft_election_timeout(&self) -> Duration {

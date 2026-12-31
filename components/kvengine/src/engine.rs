@@ -48,7 +48,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
-    metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
+    metrics::{CompactionMetrics, ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
     table::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
@@ -195,8 +195,10 @@ impl Engine {
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
             per_keyspace_configs,
+            l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
             compact_tx,
+            compaction_metrics: Default::default(),
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -479,7 +481,7 @@ impl Engine {
         );
     }
 
-    /// Refreshes the Store limiter from live memtable memory accounting.
+    /// Refreshes the Store limiter from live and GC-retained memtable usage.
     ///
     /// This deliberately avoids disk inspection and per-file statistics so a
     /// foreground controller can refresh memory pressure independently of the
@@ -504,6 +506,12 @@ impl Engine {
                 usage = usage.saturating_add(memtable.memory_usage());
             }
         }
+        // Read the retirement charge before rechecking the live set. If a
+        // scanned shard was transferred to GC, discard the overlapping sample.
+        let retired_usage = match self.retired_files.try_lock() {
+            Ok(retired) => retired.memory_usage.used(),
+            Err(_) => return,
+        };
         let shards = self.shards.pin();
         if versions.iter().any(|id_ver| {
             shards
@@ -514,7 +522,7 @@ impl Engine {
             return;
         }
         drop(shards);
-        self.update_memtables_usage(usage, observed_at);
+        self.update_memtables_usage(usage.saturating_add(retired_usage), observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -587,8 +595,11 @@ pub struct EngineCore {
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
+    /// SST compression type for memtable flushes, independent of compaction.
+    pub(crate) l0_flush_compression: u8,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_metrics: Mutex<CompactionMetrics>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -1550,7 +1561,7 @@ impl EngineCore {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
             let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
@@ -1565,7 +1576,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
+            shard.set_compacting(false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -1584,10 +1595,33 @@ impl EngineCore {
         self.try_trigger_compact(shard);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
+    /// Queue eligible work using the priority already published by the shard.
+    pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
+        }
+    }
+
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for remote compaction.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Remove a worker registration and reschedule work using the remaining
+    /// routes.
+    pub fn deregister_remote_compactor(&self, url: &str) {
+        if self.comp_client.remove_registered_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
         }
     }
 
@@ -1596,8 +1630,7 @@ impl EngineCore {
     /// status.
     #[cfg(any(test, feature = "testexport"))]
     pub fn is_shard_compacting(&self, shard_id: u64) -> Option<bool> {
-        self.get_shard(shard_id)
-            .map(|shard| load_bool(&shard.compacting))
+        self.get_shard(shard_id).map(|shard| shard.is_compacting())
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
@@ -2140,7 +2173,15 @@ mod tests {
         batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
         table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
         let bytes = table.memory_usage();
-        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
+        let usage = || {
+            engine.refresh_store_memtable_pressure();
+            let sampled = engine.store_limiter.pressure_snapshot().unwrap().usage;
+            assert_eq!(
+                sampled,
+                engine.collect_store_usage_stats().mem_tables_memory_usage
+            );
+            sampled
+        };
         assert!(bytes > 0);
         assert_eq!(usage(), bytes);
 
@@ -2255,6 +2296,24 @@ mod tests {
 
         engine.refresh_store_memtable_pressure();
         assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_retirement() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let _retiring = engine.retired_files.lock().unwrap();
+        engine.refresh_store_memtable_pressure();
+        assert_eq!(
+            engine
+                .store_limiter
+                .pressure_snapshot()
+                .unwrap()
+                .observed_at,
+            before.observed_at
+        );
     }
 
     #[test]

@@ -241,8 +241,8 @@ impl Default for RpcWorkerConfig {
 /// Shared RPC worker settings that can change online.
 ///
 /// Clones share the same state, updated by the server configuration manager.
-/// Stream placement is read when each task is spawned, so online changes
-/// apply to streams created afterwards. Codec settings are read per message.
+/// Stream placement and eligibility for heavy codec are selected at stream
+/// creation. Eligible streams read the offload settings for each message.
 #[derive(Clone, Debug)]
 pub struct RpcWorkerRuntimeConfig {
     tasks: Arc<AtomicU8>,
@@ -582,7 +582,7 @@ impl Config {
             .0
     }
 
-    /// Validates the configuration and returns an error if it is misconfigured.
+    /// Validates and normalizes the configuration without publishing metrics.
     pub fn validate(&mut self) -> Result<()> {
         if self.rpc_worker.heavy_codec_threshold < ReadableSize::kb(1) {
             return Err(box_err!(
@@ -726,10 +726,14 @@ impl Config {
             self.heavy_load_threshold = 75;
         }
 
+        Ok(())
+    }
+
+    /// Publishes compression metrics from the active configuration, never a
+    /// candidate or historical configuration.
+    pub fn record_compression_metrics(&self) {
         GRPC_COMPRESSION_TYPE_FOR_MSG.set(self.grpc_compression_type as i64);
         GRPC_COMPRESSION_TYPE_FOR_RAFT.set(self.raft_client_grpc_compression_type as i64);
-
-        Ok(())
     }
 
     /// Gets configured grpc compression algorithm.
@@ -828,6 +832,12 @@ impl ConfigManager for ServerConfigManager {
 
         info!("server configuration changed"; "change" => ?c);
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Changes are published to the shared config or to atomics, which
+        // consumers read on use. `snap_max_*` have no readers either way.
+        change.clone()
     }
 }
 

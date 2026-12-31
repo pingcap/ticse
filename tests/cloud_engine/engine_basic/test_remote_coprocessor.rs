@@ -1,12 +1,22 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    future::ready,
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use cloud_server::mock_kv_engine::TestKvEngine;
 use codec::prelude::NumberEncoder;
+use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
+use hyper::service::{make_service_fn, service_fn};
 use kvengine::{
-    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
+    KvEngineConfig, STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
@@ -25,10 +35,11 @@ use kvproto::{
     kvrpcpb::{ApiVersion, Context},
 };
 use protobuf::Message;
+use resource_metering::ResourceTagFactory;
 use rfstore::store::RegionSnapshot;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
@@ -47,11 +58,17 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::{
-    coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
-    server::config::RpcWorkerTasks,
+    config::CoprReadPoolConfig,
+    coprocessor::{
+        Endpoint, Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        readpool_impl, remote_dispatcher::decode_remote_cop_request,
+    },
+    read_pool::ReadPool,
+    server::{Config, config::RpcWorkerTasks},
 };
+use tikv_kv::{Engine, Snapshot};
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, VersionTrack},
     deadline::Deadline,
     info,
     memory::MemoryLimiter,
@@ -61,7 +78,8 @@ use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
 use crate::{
-    alloc_node_id, alloc_node_id_vec, rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
+    alloc_node_id, alloc_node_id_vec, kvengine_online_config::update_config,
+    rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
 };
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
@@ -302,6 +320,335 @@ fn test_analyze(#[case] enable_ia: bool) {
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+struct ScriptedStatisticsWorker {
+    url: String,
+    requests: Arc<Mutex<Vec<i64>>>,
+}
+
+impl ScriptedStatisticsWorker {
+    fn start(runtime: &tokio::runtime::Runtime, data: u8, fail_first_checksum: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let service = service_fn(move |req: hyper::Request<hyper::Body>| {
+            let recorded = recorded.clone();
+            async move {
+                let body = hyper::body::to_bytes(req.into_body()).await.unwrap();
+                let (request_bytes, ..) = decode_remote_cop_request(&body).unwrap();
+                let mut request = Request::default();
+                request.merge_from_bytes(request_bytes).unwrap();
+                let tp = request.get_tp();
+                let mut requests = recorded.lock().unwrap();
+                let fail = fail_first_checksum
+                    && tp == REQ_TYPE_CHECKSUM
+                    && !requests.contains(&REQ_TYPE_CHECKSUM);
+                requests.push(tp);
+                let response = if fail {
+                    hyper::Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(hyper::Body::from("busy"))
+                        .unwrap()
+                } else {
+                    let mut response = coppb::Response::default();
+                    response.set_data(vec![data]);
+                    hyper::Response::new(hyper::Body::from(response.write_to_bytes().unwrap()))
+                };
+                Ok::<_, Infallible>(response)
+            }
+        });
+        let make_service = make_service_fn(move |_| ready(Ok::<_, Infallible>(service.clone())));
+        let server = {
+            let _guard = runtime.enter();
+            hyper::Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+        };
+        runtime.spawn(server);
+        Self {
+            url: format!("http://{addr}/coprocessor"),
+            requests,
+        }
+    }
+
+    fn take_requests(&self) -> Vec<i64> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+#[test]
+fn test_remote_statistics_keep_selected_worker() {
+    use std::sync::mpsc;
+
+    use kvproto::kvrpcpb::CommandPri;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dedicated = ScriptedStatisticsWorker::start(&runtime, 9, true);
+    let ordinary = ScriptedStatisticsWorker::start(&runtime, 10, false);
+    let config = Arc::new(VersionTrack::new(KvEngineConfig {
+        remote_worker_addr: dedicated.url.clone(),
+        remote_coprocessor_addr: ordinary.url.clone(),
+        remote_coprocessor_min_blocks_size: usize::MAX,
+        ..Default::default()
+    }));
+
+    let mut engine = TestKvEngine::new().unwrap();
+    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
+    let snap = snapshot.get_kvengine_snap().unwrap();
+    let keyspace_id = snap.get_keyspace_id();
+    let region_id = snap.get_id();
+    let pool_config = CoprReadPoolConfig {
+        normal_concurrency: 1,
+        ..CoprReadPoolConfig::default_for_test()
+    };
+    let read_pool = ReadPool::from(readpool_impl::build_read_pool_for_test(
+        &pool_config,
+        engine,
+    ));
+    let handle = read_pool.handle();
+    let mut endpoint = Endpoint::<TestKvEngine>::new(
+        &Config::default(),
+        handle.clone(),
+        ConcurrencyManager::new(1.into()),
+        None,
+        ResourceTagFactory::new_for_test(),
+        Arc::new(SecurityManager::default()),
+    );
+    endpoint.set_remote_url(config.clone());
+
+    let mut request = Request::default();
+    request.set_start_ts(u64::MAX);
+    request.mut_context().set_api_version(ApiVersion::V2);
+    request.mut_context().set_region_id(region_id);
+    request.mut_context().set_keyspace_id(keyspace_id);
+    request.mut_context().set_priority(CommandPri::Normal);
+
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    let mut batch = request.clone();
+    batch.set_tp(REQ_TYPE_ANALYZE);
+    batch.set_data(analyze.write_to_bytes().unwrap());
+    let mut child = coppb::StoreBatchTask::default();
+    child.set_task_id(7);
+    child.set_region_id(region_id);
+    batch.mut_tasks().push(child);
+    let mut checksum = request;
+    checksum.set_tp(REQ_TYPE_CHECKSUM);
+    checksum.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+
+    for req in [batch, checksum] {
+        config
+            .update(|cfg| {
+                cfg.remote_worker_addr.clone_from(&dedicated.url);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        // Keep snapshot preparation behind a barrier while the online address
+        // changes, then release the read-pool thread.
+        let (started, waiting) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        handle
+            .spawn(
+                async move {
+                    started.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                },
+                CommandPri::Normal,
+                keyspace_id,
+                0,
+            )
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let in_flight = endpoint.parse_and_handle_unary_request(req.clone(), None);
+        config
+            .update(|cfg| {
+                cfg.remote_worker_addr.clear();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+
+        let response = block_on(in_flight);
+        assert_eq!(response.get_data(), &[9], "{:?}", &*response);
+        if req.get_tp() == REQ_TYPE_ANALYZE {
+            assert_eq!(response.get_batch_responses().len(), 1);
+            assert_eq!(response.get_batch_responses()[0].get_task_id(), 7);
+            assert_eq!(response.get_batch_responses()[0].get_data(), &[9]);
+        }
+        assert_eq!(dedicated.take_requests(), vec![req.get_tp(); 2]);
+        assert!(ordinary.take_requests().is_empty());
+
+        let mut next = req;
+        next.take_tasks();
+        let tp = next.get_tp();
+        let response = block_on(endpoint.parse_and_handle_unary_request(next, None));
+        assert_eq!(response.get_data(), &[10], "{:?}", &*response);
+        assert_eq!(ordinary.take_requests(), vec![tp]);
+        assert!(dedicated.take_requests().is_empty());
+    }
+}
+
+struct RecordingCopProxy {
+    url: String,
+    request_types: Arc<Mutex<Vec<i64>>>,
+}
+
+impl RecordingCopProxy {
+    fn start(runtime: &tokio::runtime::Runtime, worker_id: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_uri: hyper::Uri = tikv_worker_cop_url(worker_id).parse().unwrap();
+        let request_types = Arc::new(Mutex::new(Vec::new()));
+
+        let recorded = request_types.clone();
+        let client = hyper::Client::new();
+        let proxy = service_fn(move |req: hyper::Request<hyper::Body>| {
+            let recorded = recorded.clone();
+            let client = client.clone();
+            let worker_uri = worker_uri.clone();
+            async move {
+                let (mut parts, body) = req.into_parts();
+                let body = hyper::body::to_bytes(body).await?;
+                let (request_bytes, ..) = decode_remote_cop_request(&body).unwrap();
+                let mut cop_request = Request::default();
+                cop_request.merge_from_bytes(request_bytes).unwrap();
+                recorded.lock().unwrap().push(cop_request.get_tp());
+
+                parts.uri = worker_uri;
+                parts.headers.remove(http::header::HOST);
+                client
+                    .request(hyper::Request::from_parts(parts, hyper::Body::from(body)))
+                    .await
+            }
+        });
+        let make_proxy = make_service_fn(move |_| ready(Ok::<_, Infallible>(proxy.clone())));
+        let server = {
+            let _guard = runtime.enter();
+            hyper::Server::from_tcp(listener).unwrap().serve(make_proxy)
+        };
+        runtime.spawn(server);
+
+        Self {
+            url: format!("http://{addr}/coprocessor"),
+            request_types,
+        }
+    }
+
+    fn take_request_types(&self) -> Vec<i64> {
+        std::mem::take(&mut *self.request_types.lock().unwrap())
+    }
+}
+
+#[test]
+fn test_remote_analyze_checksum_worker_routing() {
+    let worker_ids = alloc_node_id_vec(2);
+    let proxy_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dedicated_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[0]);
+    let ordinary_worker = RecordingCopProxy::start(&proxy_runtime, worker_ids[1]);
+    let node = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node], |_, conf| {
+        conf.kvengine.remote_worker_addr = dedicated_worker.url.clone();
+        conf.kvengine.remote_coprocessor_addr = ordinary_worker.url.clone();
+        // These requests must offload even with the scan-size threshold out of reach.
+        conf.kvengine.remote_coprocessor_min_blocks_size = ReadableSize::gb(1).0 as usize;
+        conf.kvengine.remote_coprocessor_load_aware = false;
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.start_tikv_workers(
+        worker_ids,
+        TikvWorkerOptions {
+            // The harness uses this size to budget memory for the last worker.
+            kv_target_file_size: ReadableSize::mb(1),
+            ..Default::default()
+        },
+    );
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let table = ProductTable::new();
+    let mut row_cache = RowCache::new(&table);
+    row_cache.add_rows(&[(1, Some("a"), 1), (2, Some("b"), 2), (3, Some("c"), 3)]);
+    Insert::new(&mut client, false).execute(row_cache);
+
+    let mut col_req = tipb::AnalyzeColumnsReq::default();
+    col_req.set_columns_info(table.columns_info().into());
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    analyze.set_col_req(col_req);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+    // Remote Analyze on this release reads the persisted files.
+    let region_id = client.get_region_id(range.get_start());
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
+
+    let mut req = Request::default();
+    req.set_tp(REQ_TYPE_ANALYZE);
+    // TiDB analyzes at the maximum timestamp unless
+    // `tidb_enable_analyze_snapshot` is on.
+    req.set_start_ts(u64::MAX);
+    req.set_ranges(vec![range.clone()].into());
+    req.set_data(analyze.write_to_bytes().unwrap());
+    let mut checksum = Request::default();
+    checksum.set_tp(REQ_TYPE_CHECKSUM);
+    checksum.set_start_ts(client.get_ts().into_inner());
+    checksum.set_ranges(vec![range].into());
+    checksum.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+
+    // Check worker receipt and row counts across the online route changes.
+    let status_addr = cluster.status_addr(node);
+    let expected_requests = [REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM];
+    for (route_to_clear, dedicated_requests, ordinary_requests) in [
+        (None, &expected_requests[..], &[][..]),
+        (
+            Some("kvengine.remote-worker-addr"),
+            &[],
+            &expected_requests[..],
+        ),
+        (Some("kvengine.remote-coprocessor-addr"), &[], &[]),
+    ] {
+        if let Some(route) = route_to_clear {
+            update_config(status_addr.clone(), route, "");
+        }
+        let resp = client.simple_cop_request(req.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
+
+        let resp = client.simple_cop_request(checksum.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut checksum_resp = tipb::ChecksumResponse::default();
+        checksum_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(checksum_resp.get_total_kvs(), 3);
+
+        assert_eq!(
+            dedicated_worker.take_request_types(),
+            dedicated_requests,
+            "dedicated worker after clearing {route_to_clear:?}"
+        );
+        assert_eq!(
+            ordinary_worker.take_request_types(),
+            ordinary_requests,
+            "ordinary worker after clearing {route_to_clear:?}"
+        );
+    }
+    drop(proxy_runtime);
 }
 
 #[test]

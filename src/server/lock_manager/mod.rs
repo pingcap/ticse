@@ -335,6 +335,56 @@ mod tests {
     use super::*;
     use crate::storage::lock_manager::LockDigest;
 
+    #[test]
+    fn test_reload_requires_restart_only_for_queued_wait_for_lock_timeout() {
+        use crate::config::{ConfigController, Module, ReloadError, TikvConfig};
+
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        // The waiter manager and deadlock detector are not started, so a
+        // queued timeout stays queued.
+        let lock_mgr = LockManager::new(&current.pessimistic_txn);
+        let wake_up_delay_ms = lock_mgr.wake_up_delay_duration_ms.clone();
+        let cfg_controller = ConfigController::new(current.clone());
+        cfg_controller.register(Module::PessimisticTxn, Box::new(lock_mgr.config_manager()));
+        let reload =
+            |candidate: &TikvConfig| cfg_controller.lock_updates().reload(candidate, vec![]);
+        assert_eq!(reload(&current), Ok(vec![]));
+
+        // The timeout is only queued, so it requires a restart, also when a
+        // synchronous field changes with it.
+        let mut candidate = current.clone();
+        candidate.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::secs(2);
+        let timeout = || {
+            Err(ReloadError::RestartRequired(vec![
+                "pessimistic-txn.wait-for-lock-timeout".to_owned(),
+            ]))
+        };
+        assert_eq!(reload(&candidate), timeout());
+        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(37);
+        assert_eq!(reload(&candidate), timeout());
+        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 20);
+        assert_eq!(cfg_controller.get_current(), current);
+
+        // A synchronous field alone applies at once.
+        let mut candidate = current.clone();
+        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(37);
+        assert_eq!(
+            reload(&candidate),
+            Ok(vec!["pessimistic-txn.wake-up-delay-duration".to_owned()])
+        );
+        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 37);
+
+        // `POST /config` still queues the timeout, which does not stop later
+        // reloads.
+        cfg_controller
+            .update_config("pessimistic-txn.wait-for-lock-timeout", "2s")
+            .unwrap();
+        candidate.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::secs(2);
+        assert_eq!(cfg_controller.get_current(), candidate);
+        assert_eq!(reload(&candidate), Ok(vec![]));
+    }
+
     fn start_lock_manager() -> LockManager {
         let mut coprocessor_host = CoprocessorHost::default();
 

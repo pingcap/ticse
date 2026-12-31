@@ -29,7 +29,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_table_id},
     },
 };
 use tikv_util::{
@@ -62,8 +62,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
-            filter::TableScanCtx, is_version_column,
+            HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
+            is_version_column,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -73,7 +73,7 @@ use crate::{
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
-        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT, TxnFileScanBudget},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -2057,13 +2057,16 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(
+    /// Find the first conflicting lock, scanning the smaller side.
+    #[maybe_async::both]
+    pub async fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
     ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
         if txn_file.is_empty() {
             return None;
         }
+        let mut budget = TxnFileScanBudget::default();
         if txn_file.size() < self.data.get_cf(LOCK_CF).size() as usize {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
@@ -2090,6 +2093,7 @@ impl SnapAccessCore {
                     return Some((key, conflict_lock));
                 }
                 txn_file_iter.next();
+                budget.on_entry().await;
             }
             return None;
         }
@@ -2117,6 +2121,7 @@ impl SnapAccessCore {
                 return Some((key, conflict_lock));
             }
             lock_iter.next();
+            budget.on_entry().await;
         }
         None
     }
@@ -2138,6 +2143,7 @@ impl SnapAccessCore {
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
+        let mut budget = TxnFileScanBudget::default();
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
@@ -2163,6 +2169,7 @@ impl SnapAccessCore {
                 }
             }
             next!(write_iter).await;
+            budget.on_entry().await;
         }
         self.get_txn_file_extra_cf_conflict_write(txn_file).await
     }
@@ -2191,7 +2198,10 @@ impl SnapAccessCore {
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
         iter.seek(lower_bound).await;
+        let mut budget = TxnFileScanBudget::default();
         while iter.valid() {
+            // Include tombstones and side data skipped by the early continues.
+            budget.on_entry().await;
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
@@ -3406,6 +3416,43 @@ impl Iterator {
             .observe(duration_to_sec(timer.saturating_elapsed()));
     }
 
+    /// Advances within the current range to a raw outer-key boundary, inclusive
+    /// forward and exclusive backward. The boundary must use this snapshot's
+    /// keyspace. Probes at most `max_nexts` distinct keys before seeking, and
+    /// resolves visibility and values only on the remaining side. Returns
+    /// whether a seek was performed.
+    #[maybe_async::both]
+    pub async fn advance_to(&mut self, outer_boundary: &[u8], max_nexts: usize) -> bool {
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        let reversed = self.reversed;
+        let before_boundary = |key: InnerKey<'_>| {
+            if reversed {
+                key >= boundary
+            } else {
+                key < boundary
+            }
+        };
+        if !self.valid() || !before_boundary(self.inner.key()) {
+            return false;
+        }
+        self.val = table::Value::new();
+        for _ in 0..max_nexts {
+            next!(self.inner, &mut self.iter_stats).await;
+            if self.is_inner_key_over_bound() || !before_boundary(self.inner.key()) {
+                self.parse_item().await;
+                return false;
+            }
+        }
+
+        let (mut lower, mut upper) = self.current_inner_range_owned();
+        if reversed {
+            upper = upper.min(OwnedInnerKey::from(boundary));
+        } else {
+            lower = lower.max(OwnedInnerKey::from(boundary));
+        }
+        self.set_inner_range((lower, upper)).await
+    }
+
     fn update_item(&mut self) {
         self.is_blob_value_record = false;
         self.key.truncate(self.data.keyspace_prefix_len());
@@ -3585,7 +3632,6 @@ impl Iterator {
     // set the new range of the iterator, it the range is monotonic, we can avoid
     // seek. return true if seek is performed.
     #[maybe_async::both]
-    #[allow(clippy::collapsible_else_if)]
     pub async fn set_range(
         &mut self,
         outer_lower_bound_include: Bytes,
@@ -3605,6 +3651,12 @@ impl Iterator {
                 InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
             )),
         );
+        self.set_inner_range(range).await
+    }
+
+    #[maybe_async::both]
+    #[allow(clippy::collapsible_else_if)]
+    async fn set_inner_range(&mut self, range: (OwnedInnerKey, OwnedInnerKey)) -> bool {
         let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
         // Sample completion before positioning any source. A batch that is still
@@ -4898,9 +4950,10 @@ impl CloudColumnarReader {
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             reader.set_handle_range(start, end).await?;
         } else {
-            let start =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end = decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
             reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
@@ -4948,13 +5001,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle =
-                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
+            self.reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
     }

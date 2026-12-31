@@ -157,8 +157,10 @@ Rules of thumb:
 - kvengine stores `InnerKey` derived from outer keys.
 - In API v2, outer keys include a keyspace prefix; `InnerKey` strips it for
   internal ordering.
-- Range end keys are exclusive; keyspace-boundary end keys need special
-  handling.
+- Ranges are half-open in byte order. Handle keyspace ends before decoding
+  row keys. Columnar conversion and scans must [round both integer bounds](src/table/columnar/mod.rs)
+  to the first row at or after each key. A split at `row(h) + 0x00` leaves
+  `h` with the left shard, even when both shards share an SST.
 - `txn_types::Key::from_raw` is for raw keys at TiKV public interfaces. In API
   v2 that means the outer key, including the keyspace prefix when one exists.
   Do not feed `InnerKey`, `OwnedInnerKey`, kvengine iterator keys, or buffers
@@ -621,6 +623,8 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 
@@ -960,6 +964,10 @@ Why:
 
 - Normal flush converts one immutable memtable into one or more L0 tables.
 - L0 can be split into multiple files if configured.
+- `kvengine.enable-l0-lz4-compression` defaults to false and requires restart.
+  It enables LZ4 for all CFs in newly flushed L0s, including split WRITE_CF
+  files and initial flushes. Each SST footer records its compression type.
+  Compaction keeps its own compression policy.
 - Flush emits a ChangeSet with L0Create entries and properties.
 - For CMEK/keyspace-aware shards, builders may run only after the task resolves
   to a Ready key or Disabled state. Pending state must not be treated as
@@ -1055,14 +1063,30 @@ Why:
 
 Fallback behavior:
 
-- If no remote compactor is configured, compaction runs locally.
+- The configured URL and periodic worker registrations supply endpoints to
+  both routing modes. Clearing the URL or deregistering a worker removes only
+  that source, even when both use the same URL. The client picks a worker when
+  it sends the first request. An empty pool at dispatch sends legacy work to
+  the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
+- Temporary failures trigger retries with exponential backoff. Each retry
+  selects an eligible endpoint after its delay; changing the route does not
+  cancel a request already sent.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+  compaction. `Clear` marks a result obsolete. The worker's finish guard
+  reports completion even if the future is dropped before polling, allowing
+  the runner to release the slot exactly once. On discarded completion, the
+  runner clears the compacting flag for the same shard version and retries its
+  published priority if the shard is ready. Reusing that priority preserves
+  work published by a concurrent flush.
+- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
+  total limit. Overflow waits for capacity or an eligible endpoint. The task
+  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
+  the configured local fallback policy after remote errors and retain the
+  remote slot through inline fallback. Restore compaction runs locally. Other
+  unscoped calls use legacy routing.
 
 Why:
 
@@ -1501,6 +1525,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1688,6 +1717,9 @@ Why:
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
   and are governed by normal main-queue trimming.
+- [Disk reads](src/ia/manager.rs) take DFS permits before segment memory.
+  Local writes and eviction can release memory without a DFS slot. Memory
+  stores reserve first so quota waiters leave DFS available to admitted reads.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1774,6 +1806,15 @@ Why:
   across accounts. Copy-source routes must prove equivalence to ordinary reads
   before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
+- Azure DFS uses Azure identity credentials or SAS connection strings. With
+  `AZURE_CLIENT_ID` set, an unused account key is ignored; configurations that
+  select SharedKey and `UseDevelopmentStorage` are rejected. Azurite tests require
+  an `AZURITE_CONNECTION_STRING` containing a SAS token and explicit Blob endpoint.
+  Uploads remain single Put Blob operations and downloads use sequential
+  16 MiB ranges. Operation deadlines bound transfers; the transport only adds
+  a 20-second connection timeout, avoiding the SDK's 60-second upload cap.
+  Directory listing and synchronous cross-account copy headers are applied by
+  request policy; logical deletion uses Blob tags and list cursors remain exclusive.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.
@@ -1806,7 +1847,9 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
-- Local directories can be multiple; files are distributed by hash.
+- File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
+  [critical config check](../../src/config.rs) preserves both membership and
+  order across restarts. Changing either would remap existing files.
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
@@ -1881,10 +1924,10 @@ Why:
   which pairs one memory observation with the existing rate curve and process
   pressure. Sampling starts before the memory scan; older samples are rejected,
   and snapshot/rate publication is serialized. Reads never renew freshness.
-  Refresh memory through
-  `Engine::refresh_store_memtable_pressure`, independently of slow disk/file
-  statistics; this is live usage, not per-tenant allocation/reclamation or an
-  estimate of unapplied writes. Disabled enforcement stays unlimited.
+  `Engine::refresh_store_memtable_pressure` combines live memtable usage with
+  GC's outstanding retirement charges. A busy retirement mutex or changed shard
+  set skips the sample. This Store-wide estimate excludes unapplied writes.
+  Disabled enforcement stays unlimited.
 
 Why:
 
@@ -1935,7 +1978,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Block-cache lookup and miss counters cover data blocks, filters, and indexes.
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve
