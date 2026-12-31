@@ -2304,9 +2304,25 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
+                            // TODO: Consider restoring deleted marks on definite Raft rejection
+                            // (e.g. RaftEntryTooLarge), including for PessimisticLock below.
+                            // Otherwise, a later leader transfer may skip and lose the old
+                            // memory lock. This is acceptable for now: in-memory pessimistic
+                            // locks may be lost, and MVCC conflict checks still protect
+                            // transaction correctness.
                             Modify::Put(cf, key, ..) | Modify::Delete(cf, key)
                                 if *cf == CF_LOCK =>
                             {
+                                locks.get_mut(key).map(|(_, deleted)| {
+                                    *deleted = true;
+                                    key.to_owned()
+                                })
+                            }
+                            // A Raft fallback may overwrite CF_LOCK with a larger
+                            // for_update_ts while an older in-memory lock still exists.
+                            // Remove the stale copy after apply so a delayed rollback
+                            // checks the newer lock and cannot delete it.
+                            Modify::PessimisticLock(key, _) => {
                                 locks.get_mut(key).map(|(_, deleted)| {
                                     *deleted = true;
                                     key.to_owned()

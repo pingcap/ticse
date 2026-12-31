@@ -8893,6 +8893,101 @@ mod tests {
     }
 
     #[test]
+    fn test_raft_fallback_removes_stale_in_memory_pessimistic_lock() {
+        let txn_ext = Arc::new(TxnExt::default());
+        // Use the asynchronous apply worker so on_applied can acquire the lock
+        // table after the scheduler releases its submission guard.
+        let builder = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            TestKvEngine::new().unwrap(),
+            MockLockManager::new(),
+        )
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true);
+        let in_memory_peer_size_limit = builder.in_memory_peer_size_limit.clone();
+        let storage = builder.build_for_txn(txn_ext.clone()).unwrap();
+        let key = Key::from_raw(b"k1");
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)],
+                    10,
+                    10,
+                    false,
+                    false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("initial in-memory lock request timed out");
+
+        {
+            let locks = txn_ext.pessimistic_locks.read();
+            let (lock, deleted) = locks.get(&key).expect("expected an in-memory lock");
+            assert_eq!(lock.for_update_ts, TimeStamp::from(10));
+            assert!(!deleted);
+        }
+
+        // Make overwriting the existing in-memory lock exceed the peer quota so the
+        // next request falls back to Raft.
+        in_memory_peer_size_limit.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)],
+                    10,
+                    20,
+                    false,
+                    false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("Raft fallback request timed out");
+
+        // In-memory mode waits for apply on fallback. Read the underlying engine
+        // without TxnExt to verify the persisted lock independently of the table.
+        let mut engine = storage.get_engine().engine;
+        let mut load_persisted_lock = || {
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+            reader.load_lock(&key).unwrap().unwrap().left().unwrap()
+        };
+        let lock = load_persisted_lock();
+        assert_eq!(lock.for_update_ts, TimeStamp::from(20));
+
+        // Applying the fallback lock must remove the old in-memory lock so the
+        // newer lock in CF_LOCK is visible.
+        assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
+
+        // A delayed rollback for the first acquisition must preserve the newer lock.
+        delete_pessimistic_lock(&storage, key.clone(), 10, 10);
+        assert_eq!(load_persisted_lock(), lock);
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::with_defaults(
+                    vec![(
+                        Mutation::make_put(key.clone(), b"v".to_vec()),
+                        DoPessimisticCheck,
+                    )],
+                    key.to_raw().unwrap(),
+                    10.into(),
+                    20.into(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("pessimistic prewrite request timed out");
+    }
+
+    #[test]
     fn test_in_memory_pessimistic_lock_persists_shared_lock() {
         let txn_ext = Arc::new(TxnExt::default());
         let mut storage = TestStorageBuilder::<_, _, ApiV1>::from_engine_and_lock_mgr(
