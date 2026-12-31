@@ -9,6 +9,7 @@ use std::{
 
 use api_version::KvFormat;
 use concurrency_manager::ConcurrencyManager;
+use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
 use pd_client::{Error as PdError, FeatureGate, INVALID_ID, PdClient};
@@ -34,15 +35,35 @@ use tikv::{
         txn::flow_controller::FlowController,
     },
 };
+<<<<<<< HEAD
 use tikv_util::{
     quota_limiter::QuotaLimiter,
     worker::{LazyWorker, Worker},
 };
+=======
+use tikv_util::worker::{LazyWorker, Worker};
+use txn_types::TimeStamp;
+>>>>>>> d45f2ab9d4 (native_br: fix online snapshot (#7335))
 
 use super::{RaftKv, server::Result};
 
 const MAX_CHECK_CLUSTER_BOOTSTRAPPED_RETRY_COUNT: u64 = 60;
 const CHECK_CLUSTER_BOOTSTRAPPED_RETRY_SECONDS: u64 = 3;
+
+/// Fetches a default-group TSO for Store startup, retrying transient PD errors.
+pub(super) fn get_startup_tso(pd: &dyn PdClient) -> pd_client::Result<TimeStamp> {
+    const MAX_ATTEMPTS: usize = 10;
+    for attempt in 1..MAX_ATTEMPTS {
+        match block_on(pd.get_tso()) {
+            Ok(ts) => return Ok(ts),
+            Err(err) => {
+                warn!("failed to get startup timestamp from PD"; "attempt" => attempt, "err" => ?err)
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    block_on(pd.get_tso())
+}
 
 /// Creates a new storage engine which is backed by the Raft consensus
 /// protocol.
@@ -200,6 +221,11 @@ impl Node {
         // Put store only if the cluster is bootstrapped.
         info!("put store to PD"; "store" => ?&self.store);
         let status = self.pd_client.put_store(self.store.clone())?;
+        if concurrency_manager.get_latest_backup_ts().is_some() {
+            // Snapshots that missed this Store selected their default-group TSO
+            // before registration. Fence those timestamps before starting Raft.
+            concurrency_manager.replace_backup_ts(get_startup_tso(self.pd_client.as_ref())?);
+        }
         self.load_all_stores(status);
 
         self.start_store(
