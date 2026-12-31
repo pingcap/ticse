@@ -1095,6 +1095,8 @@ impl ServerCluster {
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
                 native_br: NativeBrConfig {
+                    packed_backup_schedule_enabled: idx == first_worker_idx
+                        && opts.packed_backup_schedule_enabled,
                     backup_interval: ReadableDuration(backup_interval),
                     backup_delay: ReadableDuration(opts.backup_delay),
                     backup_batch_interval: ReadableDuration::secs(1),
@@ -1872,6 +1874,8 @@ pub struct TikvWorkerOptions {
     pub streaming_min_streamed_input_size: ReadableSize,
 
     pub backup_interval: Duration,
+    /// Enables the packed backup scheduler on the first worker.
+    pub packed_backup_schedule_enabled: bool,
     pub backup_delay: Duration,
     pub backup_skip_keyspace_meta: bool,
 
@@ -1901,6 +1905,7 @@ impl Default for TikvWorkerOptions {
             streaming_enabled: false,
             streaming_min_streamed_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
+            packed_backup_schedule_enabled: false,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
