@@ -502,6 +502,20 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
+Coprocessor parsing and each local or remote unary execution have a
+[panic recovery boundary](src/coprocessor/interceptors/mod.rs). The
+[fatal hook](components/tikv_util/src/lib.rs) allows unwinding only during
+the guarded call or poll. Each StoreBatch item has its own guard. Discard
+a failed handler and its results without collecting statistics from it.
+Spawned tasks need their own boundary. Snapshot reconstruction and IA
+prefetch on the worker stay outside the guard.
+
+Inline reads run inside the guard. Use
+[`storage_panic!`](components/kvengine/src/lib.rs) for storage failures
+that require a restart to release handles to unlinked SSTs, blobs, or
+transaction chunks. This records the affected region without setting a
+persistent panic mark. Explicit panic marks and allocation failures remain fatal.
+
 Transactional point gets normally execute API checks, snapshot acquisition, and
 synchronous value reads in the gRPC request future. Setting
 `storage.enable-get-in-read-pool` to true online moves the entire storage-side

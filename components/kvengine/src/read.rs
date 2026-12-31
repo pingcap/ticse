@@ -608,6 +608,19 @@ pub struct SnapAccessCore {
     read_columnar: bool,
 }
 
+#[cold]
+fn panic_on_blob_read_error(blob_ref: &BlobRef, err: table::Error) -> ! {
+    // A checksum failure unlinks the local file. Restart to drop handles to
+    // the corrupt inode, even if this read runs inside a coprocessor poll.
+    if matches!(err, table::Error::InvalidChecksum(_)) {
+        storage_panic!("corrupt blob {:?}: {:?}", blob_ref, err);
+    }
+    panic!(
+        "failed to get blob, blob_ref: {:?}, err: {:?}",
+        blob_ref, err
+    )
+}
+
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
@@ -849,7 +862,7 @@ impl SnapAccessCore {
         blob_table
             .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
             .await
-            .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
+            .unwrap_or_else(|e| panic_on_blob_read_error(&blob_ref, e))
     }
 
     /// get an Item by key. Caller need to call is_some() before get_value.
@@ -1454,7 +1467,9 @@ impl SnapAccessCore {
         }
         snap.blob_id_map = self.data.blob_tbl_map.id_map.clone();
         for (k, v) in self.data.blob_tbl_map.files.iter() {
-            assert_eq!(k, &v.id());
+            if *k != v.id() {
+                storage_panic!("blob table key {} does not match file ID {}", k, v.id());
+            }
             count += 1;
             // FIXME: Overlap check
             snap.mut_blob_creates().push(v.to_blob_create());
@@ -3361,9 +3376,9 @@ impl Iterator {
                     self.is_blob_value_record = true;
                     self.iter_stats.total_size += blob_ref.original_len as usize;
                 }
-                return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
-                    panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
-                });
+                return prefetcher
+                    .get(&blob_ref)
+                    .unwrap_or_else(|e| panic_on_blob_read_error(&blob_ref, e));
             }
         }
         self.val.get_value()
@@ -3485,9 +3500,7 @@ impl Iterator {
         let blob = blob_table
             .get_by_ref(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
             .await
-            .unwrap_or_else(|e| {
-                panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
-            });
+            .unwrap_or_else(|e| panic_on_blob_read_error(&blob_ref, e));
         // record extra blob value length.
         self.iter_stats.total_size += blob.len();
         self.owned_blob = Some(blob);
@@ -6809,6 +6822,59 @@ mod tests {
                 start, end, upper_inclusive
             );
         }
+    }
+
+    fn check_corrupt_blob_read(test: &str, read: impl FnOnce(SnapAccess)) {
+        let key = InnerKey::from_inner_buf(b"blob-key");
+        let mut blobs = BlobTableBuilder::new_with_checksum_type(
+            2,
+            NO_COMPRESSION,
+            0,
+            0,
+            1024,
+            None,
+            ChecksumType::Crc32c,
+        );
+        let blob_ref = blobs.add_blob(key, 10, b"value", None).unwrap();
+        let source = InMemFile::new(2, blobs.finish());
+        table::check_corrupt_read(test, &source, |file| {
+            let blob = BlobTable::new(file).unwrap();
+            let mut sst = new_table_builder_for_test(1);
+            let mut val = table::Value::new_with_meta_version(OP_PUT, 10, 0, b"");
+            val.set_blob_ref();
+            sst.add(key, &val, Some(blob_ref)).unwrap();
+            let mut buf = vec![];
+            sst.finish(0, &mut buf).unwrap();
+            let file = Arc::new(InMemFile::new(1, buf.into()));
+            let table = SsTable::new(file, new_test_cache(), EncryptionState::Disabled).unwrap();
+            read(new_snap_access_with_sst_and_blobs(table, vec![blob]));
+        });
+    }
+
+    #[test]
+    fn test_cop_corrupt_blob_point_read() {
+        check_corrupt_blob_read("test_cop_corrupt_blob_point_read", |snap| {
+            let _ = snap.get(WRITE_CF, b"blob-key", 10);
+        });
+    }
+
+    #[test]
+    fn test_cop_corrupt_blob_prefetched_scan() {
+        check_corrupt_blob_read("test_cop_corrupt_blob_prefetched_scan", |snap| {
+            let mut iter = snap.new_delta_iterator(false, 0);
+            iter.rewind();
+            let _ = iter.val();
+        });
+    }
+
+    #[test]
+    fn test_cop_corrupt_blob_eager_scan() {
+        check_corrupt_blob_read("test_cop_corrupt_blob_eager_scan", |snap| {
+            let mut iter = snap.new_delta_iterator(false, 0);
+            // Mixed local and remote blob tables disable synchronous prefetch.
+            iter.blob_prefetcher = None;
+            iter.rewind();
+        });
     }
 
     #[test]

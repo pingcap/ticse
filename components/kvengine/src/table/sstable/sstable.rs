@@ -613,7 +613,8 @@ impl SsTableCore {
     }
 
     pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
-        self.try_load_index(fill_cache).expect("load index")
+        self.try_load_index(fill_cache)
+            .unwrap_or_else(|e| storage_panic!("load index: {:?}", e))
     }
 
     pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
@@ -622,12 +623,15 @@ impl SsTableCore {
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load old index")
+                .unwrap_or_else(|e| storage_panic!("load old index: {:?}", e))
         } else if let Some(index) = self.cache.get_cached_index(&key) {
             index
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            Arc::new(
+                self.init_index(offset, length)
+                    .unwrap_or_else(|e| storage_panic!("load old index: {:?}", e)),
+            )
         }
     }
 
@@ -760,6 +764,10 @@ impl SsTableCore {
                         content.len(),
                     ) as usize
                 };
+                // Invalid or unsized frames report a sentinel larger than Vec can hold.
+                if capacity > isize::MAX as usize {
+                    storage_panic!("invalid ZSTD frame size in SST {}", self.id());
+                }
                 let mut block = Vec::<u8>::with_capacity(capacity);
                 unsafe {
                     let result = zstd_sys::ZSTD_decompress(
@@ -768,12 +776,14 @@ impl SsTableCore {
                         content.as_ptr() as *const libc::c_void,
                         content.len(),
                     );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
+                    if zstd_sys::ZSTD_isError(result) != 0 || result != capacity {
+                        storage_panic!("failed to decompress SST block in file {}", self.id());
+                    }
+                    block.set_len(result);
                 }
                 Ok(Bytes::from(block))
             }
-            _ => panic!("unknown compression type {}", compression_type),
+            _ => storage_panic!("unknown compression type {}", compression_type),
         }
     }
 
@@ -827,7 +837,7 @@ impl SsTableCore {
                 };
                 self.decode_filter(&filter_data)
             })
-            .expect("load filter")
+            .unwrap_or_else(|e| storage_panic!("load filter: {:?}", e))
     }
 
     fn filter_cache_key(&self) -> BlockCacheKey {
@@ -842,10 +852,12 @@ impl SsTableCore {
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        data.try_get_u32_le().unwrap_or_else(table::truncated_entry);
+        let format = data.try_get_u32_le().unwrap_or_else(table::truncated_entry);
+        let len = data.try_get_u32_le().unwrap_or_else(table::truncated_entry);
+        if format != AUX_INDEX_BINARY_FUSE8 || len as usize != data.len() {
+            storage_panic!("invalid SST filter in file {}", self.id());
+        }
         Ok(data)
     }
 
@@ -1332,7 +1344,7 @@ impl BlockCache {
         };
         match res? {
             CacheItem::Filter(filter) => Ok(filter),
-            _ => unreachable!(),
+            _ => storage_panic!("filter cache key resolved to another item type"),
         }
     }
 
@@ -1360,7 +1372,7 @@ impl BlockCache {
         };
         match res? {
             CacheItem::Index(index) => Ok(index),
-            _ => unreachable!(),
+            _ => storage_panic!("index cache key resolved to another item type"),
         }
     }
 
@@ -1382,7 +1394,7 @@ impl BlockCache {
         };
         match res? {
             CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
+            _ => storage_panic!("data block cache key resolved to another item type"),
         }
     }
 
@@ -1424,7 +1436,7 @@ impl BlockCache {
         };
         match res? {
             CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
+            _ => storage_panic!("data block cache key resolved to another item type"),
         }
     }
 
@@ -2232,6 +2244,15 @@ mod tests {
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut buf).unwrap();
         Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
+    }
+
+    #[test]
+    fn test_cop_corrupt_sst_requires_restart() {
+        let file = build_test_table_file(&generate_key_values("key", 2));
+        crate::table::check_corrupt_read("test_cop_corrupt_sst_requires_restart", &*file, |file| {
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            table.new_iterator(false, false).rewind();
+        });
     }
 
     #[test]

@@ -46,7 +46,9 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
-        RequestHandler, Result, decode_query_digest, metrics::*,
+        RequestHandler, Result, decode_query_digest,
+        interceptors::{CatchCopPanic, catch_cop_panic},
+        metrics::*,
     },
     rpc_worker::{CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType},
     server::{
@@ -164,7 +166,7 @@ pub async fn remote_request(
     let client = remote_ctx.client.clone();
     remote_ctx
         .runtime
-        .spawn(async move {
+        .spawn(CatchCopPanic(async move {
             tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
                 let response = client
                     .request(req)
@@ -188,7 +190,7 @@ pub async fn remote_request(
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
-        })
+        }))
         .await
         .map_err(|err| Error::Other(format!("{tag} join remote request task failed: {err:?}")))?
 }
@@ -298,7 +300,7 @@ impl RemoteCopRpcCodec {
         let ((output, _quota), _) = timeout_at(deadline, dispatch)
             .await?
             .map_err(|err| Error::Other(err.to_string()))?;
-        Ok(output)
+        output
     }
 }
 
@@ -1177,13 +1179,15 @@ fn decode_remote_response(body: &[u8]) -> ProtobufResult<Response> {
 /// delivery.
 type WithBodyQuota<T> = (T, OwnedAllocated);
 
-impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<ProtobufResult<Response>>>
+impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<Result<ProtobufResult<Response>>>>
     for RemoteCopCodec
 {
     fn codec(
         (body, quota): WithBodyQuota<Vec<u8>>,
-    ) -> (WithBodyQuota<ProtobufResult<Response>>, usize) {
-        ((decode_remote_response(&body), quota), body.len())
+    ) -> (WithBodyQuota<Result<ProtobufResult<Response>>>, usize) {
+        // A codec task can run outside the request's read-pool poll.
+        let decoded = catch_cop_panic(|| decode_remote_response(&body));
+        ((decoded, quota), body.len())
     }
 
     fn estimate_offload(&self, (body, _): &WithBodyQuota<Vec<u8>>) -> bool {

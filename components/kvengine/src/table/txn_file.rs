@@ -11,11 +11,12 @@ use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
 use crate::{
     USER_META_SIZE, UserMeta, table,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
-        Value, encode_val_to_outer_val_owner,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, LocalAddr,
+        OwnedInnerKey, Result, Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         format, search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
+        table::truncated_entry,
     },
 };
 
@@ -272,7 +273,9 @@ impl TxnFile {
 
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
-            let hash_index = chunk.load_hash_index().unwrap();
+            let hash_index = chunk
+                .load_hash_index()
+                .unwrap_or_else(|e| storage_panic!("load txn hash index: {:?}", e));
             if hash_index.any_exists(key_hashes) {
                 return true;
             }
@@ -577,7 +580,9 @@ impl TxnChunk {
 
     fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
         let key_hash = farmhash::fingerprint64(key.deref());
-        let hash_index = self.load_hash_index().unwrap();
+        let hash_index = self
+            .load_hash_index()
+            .unwrap_or_else(|e| storage_panic!("load txn hash index: {:?}", e));
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
             iter.locate_key(key_addr);
@@ -964,7 +969,7 @@ impl TxnChunkInner {
             raw_hash_idx_data,
             self.footer.checksum_type,
         )
-        .unwrap();
+        .unwrap_or_else(|e| storage_panic!("invalid txn hash index: {:?}", e));
         Ok(TxnChunkHashIndex::new(hash_idx_data))
     }
 }
@@ -1312,7 +1317,7 @@ impl TxnChunkIterator {
                 self.block_iter.set_block(block_key, block);
             }
             Err(err) => {
-                panic!("load block failed, err {:?}, chunk {:?}", err, self.chunk);
+                storage_panic!("load block failed, err {:?}, chunk {:?}", err, self.chunk);
             }
         }
     }
@@ -1460,14 +1465,17 @@ impl TxnChunkBlockIterator {
     }
 
     fn set_block(&mut self, block_key: &[u8], mut block: Bytes) {
-        self.num_keys = block.get_u32_le() as usize;
-        let common_prefix_len = block.get_u16_le() as usize;
+        self.num_keys = block.try_get_u32_le().unwrap_or_else(truncated_entry) as usize;
+        let common_prefix_len = block.try_get_u16_le().unwrap_or_else(truncated_entry) as usize;
+        let offsets_len = (self.num_keys + 1) * U32_SIZE;
+        if common_prefix_len > block_key.len() || offsets_len > block.len() {
+            storage_panic!("invalid transaction block header");
+        }
         self.key_buf.truncate(0);
         self.key_buf
             .extend_from_slice(&block_key[..common_prefix_len]);
         self.common_prefix_len = common_prefix_len;
-        self.entry_offs = block.slice(..(self.num_keys + 1) * U32_SIZE);
-        block.advance(self.entry_offs.len());
+        self.entry_offs = block.split_to(offsets_len);
         self.block_data = block;
     }
 
@@ -1499,40 +1507,32 @@ impl TxnChunkBlockIterator {
         };
         let diff_key = &key[common_prefix.len()..];
         let found_idx = search(self.num_keys, |i| {
-            let entry_start = self.get_entry_off(i);
-            let entry_end = self.get_entry_off(i + 1);
-            let mut entry = &self.block_data[entry_start..entry_end];
-            let key_len = entry.get_u16_le() as usize;
-            &entry[..key_len] >= diff_key
+            self.entry_addr(i).split_entry(&self.block_data).0 >= diff_key
         });
         self.set_idx(found_idx as i32);
     }
 
     fn set_idx(&mut self, i: i32) {
         self.entry_idx = i;
-        if self.entry_idx < 0 || self.entry_idx >= self.num_keys as i32 {
+        if i < 0 || i >= self.num_keys as i32 {
             self.err = Some(table::Error::Eof);
-        } else {
-            self.err = None;
+            return;
         }
-        if self.err.is_none() {
-            let entry_start = self.get_entry_off(self.entry_idx as usize);
-            let entry_end = self.get_entry_off(self.entry_idx as usize + 1);
-            let mut entry = &self.block_data[entry_start..entry_end];
-            let key_len = entry.get_u16_le() as usize;
-            let diff_key = &entry[..key_len];
-            entry.advance(key_len);
-            self.key_buf.truncate(self.common_prefix_len);
-            self.key_buf.extend_from_slice(diff_key);
-            self.op = entry.get_u8();
-            let mut pessimistic_action_len = 0;
-            if self.format_version >= TXN_FILE_FORMAT_V2 {
-                self.pessimistic_action = entry.get_u8();
-                pessimistic_action_len = 1;
-            }
-            self.val_start = entry_start + 2 + key_len + 1 + pessimistic_action_len;
-            self.val_end = entry_end;
+        self.err = None;
+        let addr = self.entry_addr(i as usize);
+        let (suffix, mut payload) = addr.split_entry(&self.block_data);
+        self.key_buf.truncate(self.common_prefix_len);
+        self.key_buf.extend_from_slice(suffix);
+        self.op = payload.try_get_u8().unwrap_or_else(truncated_entry);
+        if self.format_version >= TXN_FILE_FORMAT_V2 {
+            self.pessimistic_action = payload.try_get_u8().unwrap_or_else(truncated_entry);
         }
+        self.val_start = addr.end - payload.len();
+        self.val_end = addr.end;
+    }
+
+    fn entry_addr(&self, i: usize) -> LocalAddr {
+        LocalAddr::new(self.get_entry_off(i), self.get_entry_off(i + 1))
     }
 
     fn valid(&self) -> bool {
@@ -2561,6 +2561,21 @@ mod tests {
 
     fn build_txn_chunk(start: usize, end: usize, id: u64) -> TxnChunk {
         build_txn_chunk_ext(start, end, id, |_| OP_PUT, None, BLOCK_SIZE_DEF)
+    }
+
+    #[test]
+    fn test_cop_corrupt_txn_chunk_requires_restart() {
+        let txn = new_clone_with_ref_test_txn_file();
+        crate::table::check_corrupt_read(
+            "test_cop_corrupt_txn_chunk_requires_restart",
+            &*txn.chunks[0].file,
+            |file| {
+                let chunk =
+                    TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+                let file = TxnFile::new(txn.id(), vec![chunk], txn.txn_ctx.clone()).unwrap();
+                let _ = file.get_value(file.smallest(), &mut vec![]);
+            },
+        );
     }
 
     fn new_clone_with_ref_test_txn_file() -> TxnFile {
