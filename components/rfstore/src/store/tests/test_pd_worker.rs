@@ -26,7 +26,10 @@ use yatp::task::future;
 use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
-    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines},
+    store::{
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask, SplitValidator,
+        tests::new_test_engines,
+    },
 };
 
 struct TestPdRunnerSuite {
@@ -38,7 +41,10 @@ struct TestPdRunnerSuite {
 }
 
 impl TestPdRunnerSuite {
-    fn with_pd_client(pd_client: Arc<dyn PdClient>) -> TestPdRunnerSuite {
+    fn with_pd_client(
+        pd_client: Arc<dyn PdClient>,
+        split_validator: SplitValidator,
+    ) -> TestPdRunnerSuite {
         let (peer_sender, _) = tikv_util::mpsc::unbounded();
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -63,6 +69,7 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             Arc::default(),
+            split_validator,
             pd_worker.scheduler(),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
@@ -92,6 +99,48 @@ impl Drop for TestPdRunnerSuite {
     fn drop(&mut self) {
         self.pd_worker.stop();
         self.background_worker.stop();
+    }
+}
+
+#[test]
+fn test_change_split_updates_shared_split_validator() {
+    struct MockPdClient {
+        handler_tx: std::sync::mpsc::Sender<Box<dyn Fn(RegionHeartbeatResponse) + Send>>,
+    }
+    impl GetSecurityManager for MockPdClient {}
+    impl PdClient for MockPdClient {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(1)
+        }
+
+        fn handle_region_heartbeat_response(
+            &self,
+            _store_id: u64,
+            handler: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
+        ) -> PdFuture<()> {
+            self.handler_tx.send(handler).unwrap();
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
+    let validator = SplitValidator::default();
+    let suite =
+        TestPdRunnerSuite::with_pd_client(Arc::new(MockPdClient { handler_tx }), validator.clone());
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id: 1,
+            keyspace_id: None,
+        })
+        .unwrap();
+    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for enabled in [false, true] {
+        let mut response = RegionHeartbeatResponse::default();
+        response.set_region_id(1);
+        response.mut_change_split().set_auto_split_enabled(enabled);
+        handler(response);
+        assert_eq!(validator.is_disabled(1), !enabled);
     }
 }
 
@@ -134,7 +183,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
         call_count: AtomicUsize::new(0),
     });
 
-    let suite = TestPdRunnerSuite::with_pd_client(pd.clone());
+    let suite = TestPdRunnerSuite::with_pd_client(pd.clone(), SplitValidator::default());
     for _i in 0..5 {
         suite
             .pd_worker
