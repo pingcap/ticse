@@ -197,10 +197,8 @@ struct Worker {
     bucket: String,
     state: State,
     backups: RetainedRootCollector,
-    /// Set once a referenced SST was found only in the recycle path. Root
-    /// collection missed a file in use, so no candidate can be trusted: every
-    /// later round fails until the worker restarts.
-    halted: bool,
+    /// Preserve the first unsafe observation across rounds until restart.
+    halt_reason: Option<Stage>,
 }
 
 impl Worker {
@@ -222,7 +220,7 @@ impl Worker {
             bucket,
             state: State::default(),
             backups: RetainedRootCollector::default(),
-            halted: false,
+            halt_reason: None,
         })
     }
 
@@ -291,9 +289,9 @@ impl Worker {
     /// history advances only after every root source and the complete
     /// inventory succeeded.
     async fn round(&mut self) -> std::result::Result<RoundSummary, (Stage, anyhow::Error)> {
-        if self.halted {
+        if let Some(reason) = self.halt_reason {
             return Err((
-                Stage::RecycledInUse,
+                reason,
                 anyhow!("DFS GC is halted; restart the worker after the investigation"),
             ));
         }
@@ -343,12 +341,24 @@ impl Worker {
             .await
             .map_err(|e| (Stage::Listing, e))?;
         if let Some(key) = lost {
-            self.halted = true;
+            self.halt_reason = Some(Stage::RecycledInUse);
             return Err((
                 Stage::RecycledInUse,
                 anyhow!(
                     "referenced SST {key} exists only in the recycle path; DFS GC is halted, \
                      restore it and restart the worker"
+                ),
+            ));
+        }
+        // A root that reappears after grace calls the entire batch into
+        // question. Keep the previous inventory intact for investigation.
+        if summary.rereferenced_eligible > 0 && self.config.mode != DfsGcMode::Dryrun {
+            self.halt_reason = Some(Stage::RereferencedEligible);
+            self.report_rereferenced(&summary);
+            return Err((
+                Stage::RereferencedEligible,
+                anyhow!(
+                    "previously eligible SSTs are referenced again. DFS GC is halted until restart"
                 ),
             ));
         }
@@ -387,8 +397,7 @@ impl Worker {
     }
 
     /// Reports the candidates of the previous complete round that a root
-    /// references again. Called once per complete round, after the history
-    /// advanced, so that no candidate is reported twice.
+    /// references again. Report once when advancing history or halting GC.
     fn report_rereferenced(&self, summary: &RoundSummary) {
         DFS_GC_REREFERENCED_OBJECTS
             .with_label_values(&["candidate"])
@@ -397,8 +406,8 @@ impl Worker {
             .with_label_values(&["eligible"])
             .inc_by(summary.rereferenced_eligible);
         if summary.rereferenced_eligible > 0 {
-            error!("SSTs that DFS GC found eligible are referenced again; root collection \
-                    missed them for the whole grace period";
+            error!("SSTs previously eligible for DFS GC are referenced again";
+                "mode" => self.config.mode.as_str(),
                 "count" => summary.rereferenced_eligible,
                 "sample" => ?summary.rereferenced_eligible_sample);
         }
@@ -459,7 +468,6 @@ impl Worker {
     ) -> Result<(BTreeMap<u64, Object>, Vec<String>)> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
         let grace = chrono::Duration::from_std(self.config.zero_ref_grace.0)?;
-        let last_completed_at = self.state.last_completed_at;
         let prefix = self.dfs.get_prefix();
         let mut absent = BTreeMap::new();
         let mut recycled_roots = Vec::new();
@@ -494,12 +502,6 @@ impl Worker {
                     } else {
                         summary.backup_only_ref.add(listed.size);
                     }
-                    if let Some(candidate) = self.state.candidates.get(&id) {
-                        // Whether the previous complete round found it eligible.
-                        let eligible = last_completed_at
-                            .is_some_and(|last| last - candidate.first_zero_ref >= grace);
-                        summary.record_rereferenced(listed.key, eligible);
-                    }
                     continue;
                 }
                 let modified: DateTime<Utc> = DateTime::parse_from_rfc3339(&listed.last_modified)
@@ -524,6 +526,21 @@ impl Worker {
                     cursor = next;
                 }
                 None => break,
+            }
+        }
+
+        // A successful delete leaves no key to list. Check the previous
+        // candidates against current roots even when the original is gone.
+        if let Some(last) = self.state.last_completed_at {
+            for (id, candidate) in &self.state.candidates {
+                // The listing already ruled out both kinds of roots for these IDs.
+                if absent.contains_key(id) {
+                    continue;
+                }
+                let key = self.dfs.file_key(*id, FileType::Sst);
+                if live.contains(id) || durable_keys.contains(key.as_str()) {
+                    summary.record_rereferenced(key, last - candidate.first_zero_ref >= grace);
+                }
             }
         }
         Ok((absent, recycled_roots))
@@ -706,6 +723,8 @@ enum Stage {
     /// A referenced SST exists only in the recycle path. GC halts and needs
     /// an operator: restore the recycled objects, then restart the worker.
     RecycledInUse,
+    /// A previous round could have reclaimed an SST that is now referenced.
+    RereferencedEligible,
 }
 
 impl Stage {
@@ -718,6 +737,7 @@ impl Stage {
             Stage::NamespaceMismatch => "namespace_mismatch",
             Stage::TopologyChanged => "topology_changed",
             Stage::RecycledInUse => "recycled_in_use",
+            Stage::RereferencedEligible => "rereferenced_eligible",
         }
     }
 }
@@ -770,8 +790,7 @@ struct RoundSummary {
     eligible: Usage,
     /// Candidates of the previous complete round that a root references
     /// again: still within the grace period in that round, or already
-    /// eligible. An eligible one means root collection missed a file in use
-    /// for the whole grace period.
+    /// eligible. The latter can signal a missed root or a late publication.
     rereferenced_candidates: u64,
     rereferenced_eligible: u64,
     /// Keys of the first `READY_SAMPLE_SIZE` eligible ones, for the log.

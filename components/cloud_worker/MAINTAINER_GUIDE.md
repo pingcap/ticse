@@ -1535,6 +1535,11 @@ idempotent. `dfs-gc.mode` is `dryrun` by default. In `move` mode GC copies an
 eligible SST to the recycle path and then deletes the original;
 [`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and backs
 `cse-ctl dfs-gc-restore`. In `delete` mode GC deletes the SST without a copy.
+If a previously eligible SST regains a reference, halt `move` and `delete`
+before advancing history or reclaiming any SST. Keep observing in `dryrun`.
+A referenced SST found only in the recycle path halts every mode. Preserve
+the halt reason across rounds until the worker restarts.
+
 Lightweight backups are not roots, so GC also runs while they are taken. See
 [DFS GC](../../doc/features/dfsgc_worker.md).
 

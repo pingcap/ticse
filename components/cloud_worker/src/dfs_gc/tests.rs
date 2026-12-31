@@ -335,7 +335,7 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
             candidates,
         },
         backups: RetainedRootCollector::default(),
-        halted: false,
+        halt_reason: None,
     }
 }
 
@@ -343,8 +343,9 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
 async fn test_gc_thread_waits_for_online_pack_and_releases_lock_after_round() {
     let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs::default());
-    *dfs.objects.lock().unwrap() = vec![object(&dfs, LIVE), object(&dfs, 11)];
+    dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
     let lifecycle = WorkerLifecycle::default();
     let _shutdown = lifecycle.close_on_drop();
     let gate = Arc::new(tokio::sync::RwLock::new(()));
@@ -476,10 +477,12 @@ async fn test_raft_log_roots_protect_live_and_retained_snapshots_and_dependencie
         segment: Some(SegmentMeta::encode(segment).unwrap()),
         ..Default::default()
     });
-    *dfs.objects.lock().unwrap() = [LIVE, 11, 12, 13, 14, 15]
-        .map(|id| object(&dfs, id))
-        .to_vec();
+    dfs.objects.lock().unwrap().push(object(&dfs, 15));
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects
+        .lock()
+        .unwrap()
+        .extend([LIVE, 11, 12, 13, 14].map(|id| object(&dfs, id)));
     let summary = worker.round().await.unwrap();
     assert_eq!(summary.backup_manifests, 1);
     assert_eq!(summary.backup_only_ref.objects, 4);
@@ -583,9 +586,12 @@ async fn test_complete_round_moves_only_canonical_unreferenced_ssts() {
     foreign.key = format!("another-cluster/{}", foreign.key);
     let mut copied = object(&dfs, 14);
     copied.key = format!("cluster/packed_backup/{}", copied.key);
-    *dfs.objects.lock().unwrap() =
-        vec![dead.clone(), live.clone(), foreign.clone(), copied.clone()];
+    dfs.objects.lock().unwrap().push(dead.clone());
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects
+        .lock()
+        .unwrap()
+        .extend([live.clone(), foreign.clone(), copied.clone()]);
     worker.round().await.unwrap();
 
     // The copy lands in the recycle path, without the original's tags,
@@ -710,8 +716,9 @@ async fn test_delete_mode_removes_the_sst_without_a_recycled_copy() {
     let dfs = Arc::new(TestDfs::default());
     let dead = object(&dfs, 11);
     let live = object(&dfs, 12);
-    *dfs.objects.lock().unwrap() = vec![dead.clone(), live.clone()];
+    dfs.objects.lock().unwrap().push(dead.clone());
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(live.clone());
     worker.config.mode = DfsGcMode::Delete;
 
     let summary = worker.round().await.unwrap();
@@ -751,10 +758,11 @@ async fn test_referenced_sst_left_only_in_recycle_path_halts_gc_until_restart() 
     let dead = object(&dfs, 11);
     dfs.objects.lock().unwrap().push(dead.clone());
     let mut restarted = worker(dfs.clone(), store.clone(), false);
+    dfs.objects.lock().unwrap().push(object(&dfs, 12));
     let mut worker = worker(dfs.clone(), store, false);
 
-    // Store roots reference 12, but only its recycled copy exists.
-    dfs.objects.lock().unwrap().push(recycled(&dfs, 12));
+    // The missing original takes precedence over a returning reference.
+    *dfs.objects.lock().unwrap() = vec![dead.clone(), recycled(&dfs, 12)];
     let before = format!("{:?}", worker.state);
     assert_eq!(worker.round().await.unwrap_err().0, Stage::RecycledInUse);
     assert!(dfs.copies.lock().unwrap().is_empty());
@@ -915,9 +923,9 @@ async fn test_round_summary_classifies_every_canonical_sst() {
     let dfs = Arc::new(TestDfs::default());
     let eligible = object(&dfs, 11);
     let live = object(&dfs, 12);
-    // Already candidates when the round starts, so their grace has elapsed.
-    *dfs.objects.lock().unwrap() = vec![eligible.clone(), live.clone()];
+    dfs.objects.lock().unwrap().push(eligible.clone());
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(live);
     // Observed for the first time in this round.
     let mut candidate = object(&dfs, 13);
     candidate.size = 70;
@@ -951,12 +959,73 @@ async fn test_round_summary_classifies_every_canonical_sst() {
 }
 
 #[tokio::test]
-async fn test_candidate_referenced_again_is_reported_by_its_state() {
+async fn test_eligible_sst_referenced_again_halts_entire_batch_until_restart() {
+    for mode in [DfsGcMode::Move, DfsGcMode::Delete] {
+        let (store, server) = root_server(StatusCode::OK, true, &[12]).await;
+        let dfs = Arc::new(TestDfs::default());
+        // Both SSTs passed grace last round. Only 12 has regained a root.
+        *dfs.objects.lock().unwrap() = vec![object(&dfs, 11), object(&dfs, 12)];
+        let mut gc = worker(dfs.clone(), store, false);
+        gc.config.mode = mode;
+        let before = format!("{:?}", gc.state);
+        assert_eq!(gc.round().await.unwrap_err().0, Stage::RereferencedEligible);
+        assert_eq!(format!("{:?}", gc.state), before);
+
+        // Later rounds must return the same reason without fetching roots.
+        drop(server);
+        assert_eq!(gc.round().await.unwrap_err().0, Stage::RereferencedEligible);
+        assert!(dfs.copies.lock().unwrap().is_empty());
+        assert!(dfs.deletes.lock().unwrap().is_empty());
+
+        // A fresh worker observes 11 for a full grace period again.
+        let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
+        let mut restarted = worker(dfs.clone(), store, false);
+        restarted.config.mode = mode;
+        restarted.state = State::default();
+        let summary = restarted.round().await.unwrap();
+        assert_eq!(summary.candidate.objects, 1);
+        assert_eq!(summary.eligible.objects, 0);
+        assert!(dfs.copies.lock().unwrap().is_empty());
+        assert!(dfs.deletes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_reference_to_deleted_sst_halts_before_deleting_another_sst() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE, 12]).await;
+    let dfs = Arc::new(TestDfs::default());
+    let eligible = object(&dfs, 11);
+    *dfs.objects.lock().unwrap() = vec![eligible.clone(), object(&dfs, 12)];
+    let mut gc = worker(dfs.clone(), store, false);
+    gc.config.mode = DfsGcMode::Delete;
+    // The previous round deleted 12. There is no original or recycled copy.
+    *dfs.objects.lock().unwrap() = vec![eligible, object(&dfs, LIVE)];
+    assert_eq!(gc.round().await.unwrap_err().0, Stage::RereferencedEligible);
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_reference_returning_within_grace_does_not_halt_reclamation() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
+    let dfs = Arc::new(TestDfs::default());
+    *dfs.objects.lock().unwrap() = vec![object(&dfs, 11), object(&dfs, 12)];
+    let mut gc = worker(dfs.clone(), store, false);
+    gc.state.candidates.get_mut(&12).unwrap().first_zero_ref =
+        Utc::now() - chrono::Duration::hours(3);
+    let summary = gc.round().await.unwrap();
+    assert_eq!(summary.rereferenced_candidates, 1);
+    assert_eq!(summary.rereferenced_eligible, 0);
+    assert_eq!(*dfs.deletes.lock().unwrap(), [object(&dfs, 11).key]);
+}
+
+#[tokio::test]
+async fn test_dryrun_reports_references_returning_before_and_after_grace() {
     let (store, _server) = root_server(StatusCode::OK, true, &[11, 12, 13]).await;
     let dfs = Arc::new(TestDfs::default());
     let missed = object(&dfs, 11);
     *dfs.objects.lock().unwrap() = vec![missed.clone(), object(&dfs, 12), object(&dfs, 13)];
     let mut worker = worker(dfs.clone(), store, false);
+    worker.config.mode = DfsGcMode::Dryrun;
     // The previous round, two hours ago, found 11 eligible. 12 had been a
     // candidate for a day, and 13 was one hour short of the grace period.
     for (id, unreferenced_for) in [(12, 24), (13, 73)] {

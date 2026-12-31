@@ -105,8 +105,8 @@ Before setting `mode = "move"`:
   (30 days) and shorten it only after moves have proven safe. Where old
   lightweight restore points must stay usable, keep it at least as long as the
   PITR retention;
-- alert on missing-SST read errors and on
-  `round_total{result="recycled_in_use"}`;
+- alert on missing-SST read errors and on increases in
+  `round_total{result=~"rereferenced_eligible|recycled_in_use"}`;
 - grant the worker `PutObject` and `DeleteObject` in addition to list and get;
 - rehearse the recovery below once.
 
@@ -122,7 +122,8 @@ metrics. Gauges describe the last completed round; counters accumulate.
 
 - `round_total{result}`: `success`, `delete_failed`, `timeout`, or the first
   failed step (`not_due`, `store_roots`, `backup_roots`, `listing`,
-  `namespace_mismatch`, `topology_changed`, `recycled_in_use`).
+  `namespace_mismatch`, `topology_changed`, `rereferenced_eligible`,
+  `recycled_in_use`).
   `last_success_timestamp_seconds` and `round_duration_seconds{phase}` show
   progress and slow phases.
 - `objects{state}` and `bytes{state}` split canonical SSTs into `store_ref`
@@ -137,9 +138,9 @@ metrics. Gauges describe the last completed round; counters accumulate.
   the previous complete round and are referenced now. `candidate` ones were
   still within the grace period in that round: a file published late, such as
   a compaction result, or a peer that one scan missed. `eligible` ones had
-  passed the grace period, so root collection missed a file in use; each round
-  logs a sample of them. In `move` and `delete` mode an eligible SST is reclaimed in the round
-  that finds it eligible, so this state is mainly a `dryrun` signal.
+  passed the grace period in the previous complete round. GC logs a sample
+  and counts them once. In `dryrun` it continues observing. In `move` and
+  `delete` it halts before reclaiming any SST in the batch.
 - `deleted_objects_total`, `deleted_bytes_total`, and
   `delete_failures_total{reason}` (the failed step, `copy` or `delete`) report
   the SSTs removed from their original keys, by a move or a delete.
@@ -235,13 +236,25 @@ In `delete` mode the copy is skipped: an eligible SST is deleted at its original
 key under the same eligibility rules. A failed delete stops the round in both
 modes.
 
-Every round also checks the recycle path. A referenced SST that is missing at
-its original key and present in the recycle path fails the round with
-`recycled_in_use` and halts GC: root collection missed a file in use, so no
-candidate can be trusted. Every later round fails with the same result until
-the object is restored and the worker is restarted. This catches a file that
-was missing from the roots when it was moved and is reported later. A file that
-the roots never report shows up only as read errors.
+## When GC halts
+
+- `rereferenced_eligible` means a Store or backup now references an SST
+  eligible in the previous complete inventory. In `move` or `delete`, GC
+  stops the whole batch before updating history, copying or deleting. Check
+  whether the logged keys still exist and investigate missed references or
+  delayed publication. Even an SST deleted in the last round can trigger this
+  check while its candidate record survives. A reference returning within
+  grace only removes that SST from the candidate list.
+- `recycled_in_use` means the original is missing and only the recycled copy
+  remains. All modes halt. Protect the copies from expiration and follow the
+  recovery procedure below.
+
+Later rounds report the same failure until the TiBR worker restarts. Both
+the halt reason and candidate history live in memory. An automatic restart
+also clears them. Switch to `dryrun` before restarting for investigation.
+Re-enable destructive GC only after resolving the cause. Each fresh worker
+must observe a full grace period again. A reference that never appears in
+the inventory may surface only as a read error.
 
 Archived packages, lightweight backup manifests, WAL, Raft segments, blobs,
 columnar files and vector/FTS files are outside this SST reclamation scope; DFS
