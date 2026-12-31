@@ -287,6 +287,20 @@ impl RestoreDeadline {
         Ok(cmp::min(timeout, self.remaining(phase)?))
     }
 
+    /// Bounds a cancellable asynchronous phase by the remaining attempt time.
+    /// Do not use this to detach blocking work that must be drained on failure.
+    pub(crate) async fn run<T>(
+        self,
+        phase: &str,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::time::timeout(self.remaining(phase)?, future)
+            .await
+            .map_err(|_| -> Error {
+                box_err!("online snapshot attempt deadline exceeded during {}", phase)
+            })?
+    }
+
     /// Returns a child deadline capped by both this deadline and `timeout`.
     pub(crate) fn capped(self, timeout: Duration) -> Result<Self> {
         let child = Self::after(timeout)?;
@@ -1389,7 +1403,8 @@ fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()
     Ok(())
 }
 
-fn check_packed_backup_meta_ts(packed: &PackedBackup, truncate_ts: u64) -> Result<()> {
+/// Checks that the requested timestamp is covered by the packed manifest.
+pub(crate) fn check_packed_backup_meta_ts(packed: &PackedBackup, truncate_ts: u64) -> Result<()> {
     if truncate_ts < packed.safe_ts || truncate_ts > packed.backup_ts {
         return Err(Error::PitrTsError(
             truncate_ts,
@@ -1413,12 +1428,23 @@ pub struct BackupShard {
 
 /// A source leader snapshot captured by the online branch protocol.
 #[derive(Clone)]
-pub(crate) struct OnlineSnapshotShard {
+pub(crate) struct OnlineSnapshotShard<M = Vec<u8>> {
     pub(crate) leader: metapb::Peer,
     pub(crate) region: metapb::Region,
     pub(crate) change_set: pb::ChangeSet,
-    pub(crate) mem_table_data: Vec<u8>,
+    pub(crate) mem_table_data: M,
 }
+
+/// Captured bytes retained within an online pack's shared memory budget, or
+/// spilled to its temporary directory when that budget cannot fit them. A spill
+/// file is removed when its capture is discarded or consumed.
+pub(crate) enum OnlinePackMemTableData {
+    Memory(Vec<u8>),
+    File(tempfile::TempPath),
+}
+
+/// An online pack capture backed by retained bytes or a local spill file.
+pub(crate) type OnlinePackSnapshotShard = OnlineSnapshotShard<OnlinePackMemTableData>;
 
 impl fmt::Debug for BackupShard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2809,7 +2835,7 @@ impl BackupCluster {
 
     /// Builds the normal restore-side temporary KVEngine directly from online
     /// source snapshots, without reconstructing per-Store rfengines.
-    fn of_online_snapshots(
+    pub(crate) fn of_online_snapshots(
         keyspace_id: u32,
         snapshots: Vec<OnlineSnapshotShard>,
         path: PathBuf,
@@ -2820,6 +2846,76 @@ impl BackupCluster {
         target_keyspace_id: u32,
         truncate_ts: u64,
         master_key: Option<MasterKey>,
+    ) -> Result<Self> {
+        Self::of_online_snapshot_data(
+            keyspace_id,
+            snapshots,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+            Ok,
+            None,
+        )
+    }
+
+    /// Loads one captured Region at a time and flushes it before loading the
+    /// next. Resolve locks only after every Region is installed, because
+    /// transaction primaries and secondaries can live in different Regions.
+    pub(crate) fn of_online_pack_snapshots(
+        keyspace_id: u32,
+        snapshots: Vec<OnlinePackSnapshotShard>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+        deadline: RestoreDeadline,
+    ) -> Result<Self> {
+        let flush_timeout = restore_conf.timeout_wait_flush.0;
+        Self::of_online_snapshot_data(
+            keyspace_id,
+            snapshots,
+            path,
+            pd_client,
+            pd_control,
+            dfs,
+            restore_conf,
+            target_keyspace_id,
+            truncate_ts,
+            master_key,
+            |data| match data {
+                OnlinePackMemTableData::Memory(data) => Ok(data),
+                OnlinePackMemTableData::File(path) => {
+                    let data = box_try!(fs::read(&path));
+                    box_try!(path.close());
+                    Ok(data)
+                }
+            },
+            Some((deadline, flush_timeout)),
+        )
+    }
+
+    fn of_online_snapshot_data<M>(
+        keyspace_id: u32,
+        snapshots: Vec<OnlineSnapshotShard<M>>,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        pd_control: Option<PdControl>,
+        dfs: Arc<dyn Dfs>,
+        restore_conf: RestoreConfig,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+        master_key: Option<MasterKey>,
+        mut load_mem_table_data: impl FnMut(M) -> Result<Vec<u8>>,
+        flush_each_shard: Option<(RestoreDeadline, Duration)>,
     ) -> Result<Self> {
         if snapshots.is_empty() {
             return Err(Error::BackupEmptyForKeyspace(keyspace_id));
@@ -2870,6 +2966,9 @@ impl BackupCluster {
 
         let engine = cluster.get_kvengine();
         for snapshot in snapshots {
+            if let Some((deadline, _)) = flush_each_shard {
+                deadline.remaining("online pack memtable loading")?;
+            }
             let shard_id = snapshot.change_set.get_shard_id();
             let shard_ver = snapshot.change_set.get_shard_ver();
             let snap = snapshot.change_set.get_snapshot();
@@ -2886,6 +2985,7 @@ impl BackupCluster {
                     err
                 )
             })?;
+            let mem_table_data = load_mem_table_data(snapshot.mem_table_data)?;
             let mem_tbls =
                 cluster
                     .dfs
@@ -2893,7 +2993,7 @@ impl BackupCluster {
                     .block_on(kvengine::SnapAccess::construct_memtables(
                         shard_id,
                         shard_ver,
-                        &snapshot.mem_table_data,
+                        &mem_table_data,
                         &engine.get_txn_chunk_manager(),
                         encryption_key,
                     ))?;
@@ -2901,11 +3001,82 @@ impl BackupCluster {
             engine
                 .get_shard_with_ver(shard_id, shard_ver)?
                 .install_memtables_for_restore(mem_tbls)?;
+            drop(mem_table_data);
             if needs_flush {
-                cluster.shards_need_flush.insert(shard_id);
+                if let Some((deadline, timeout)) = flush_each_shard {
+                    let shard = engine.get_shard_with_ver(shard_id, shard_ver)?;
+                    engine.flush_shard_for_restore(&shard)?;
+                    let timeout = deadline.cap_timeout(timeout, "online pack Region flush")?;
+                    let begin = Instant::now_coarse();
+                    loop {
+                        let errors = cluster.meta_applier.as_ref().unwrap().take_errors();
+                        if !errors.is_empty() {
+                            return Err(box_err!(
+                                "online pack Region {} flush failed: {:?}",
+                                shard_id,
+                                errors
+                            ));
+                        }
+                        let stats = shard.get_stats();
+                        if stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
+                        {
+                            break;
+                        }
+                        if begin.saturating_elapsed() >= timeout {
+                            return Err(box_err!(
+                                "online pack Region {} flush timed out",
+                                shard_id
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    cluster.shards_need_flush.insert(shard_id);
+                }
             }
         }
         Ok(cluster)
+    }
+
+    /// Resolves locks and persists memtables for either packed-backup source.
+    /// Keep source shard metadata and versions intact; schema preparation,
+    /// derived-index decisions, and timestamp truncation belong to restoration.
+    pub(crate) async fn prepare_pack(
+        &mut self,
+        deadline: Option<RestoreDeadline>,
+        flush_timeout: Duration,
+        reporter: &dyn crate::packing::ReportPackBackupStepTrait,
+    ) -> Result<TimeStamp> {
+        use crate::packing::PackBackupStep;
+
+        check_restore_deadline(deadline, "packed backup lock resolution")?;
+        reporter.report_step(PackBackupStep::ResolveLock);
+        let resolver = LockResolver::new(
+            self.tag(),
+            self.get_kvengine(),
+            self.truncate_ts,
+            RESOLVE_LOCKS_BATCH_SIZE,
+            self.get_shard_meta_getter(),
+        );
+        let resolved = match deadline {
+            Some(deadline) => {
+                deadline
+                    .run("packed backup lock resolution", resolver.resolve_locks())
+                    .await?
+            }
+            None => resolver.resolve_locks().await?,
+        };
+        self.add_shards_need_flush(&resolved.resolved_shards);
+        reporter.report_step(PackBackupStep::FlushShard);
+        let flush_timeout = match deadline {
+            Some(deadline) => deadline.cap_timeout(flush_timeout, "packed backup flush")?,
+            None => flush_timeout,
+        };
+        self.flush_shards(flush_timeout)?;
+        check_restore_deadline(deadline, "packed backup materialization completion")?;
+        Ok(resolved
+            .resolved_ts
+            .unwrap_or_else(|| TimeStamp::from(self.truncate_ts)))
     }
 
     pub fn tag(&self) -> &str {

@@ -1414,6 +1414,7 @@ impl Config {
                 .online_snapshot_max_unaligned_voter_peers,
             online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
             online_snapshot_capture_concurrency: self.native_br.online_snapshot_capture_concurrency,
+            online_pack_memtable_memory_limit: self.native_br.online_pack_memtable_memory_limit,
             online_snapshot_placement_concurrency: self
                 .native_br
                 .online_snapshot_placement_concurrency,

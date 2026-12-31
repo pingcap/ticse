@@ -1071,6 +1071,12 @@ impl Dfs for AzureFs {
         self.prefix.clone()
     }
 
+    fn copy_source_is_local(&self) -> bool {
+        // Container names are scoped to an account. An external copy endpoint
+        // cannot establish that its files are also readable through this client.
+        self.copy_source.is_none()
+    }
+
     fn get_storage_name(&self) -> String {
         self.container_client
             .url()
@@ -1307,6 +1313,19 @@ mod tests {
         let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), "")));
         let client = dfs.core.blob_client("/prod/ab/file.sst");
         assert_eq!(client.url(), dfs.core.blob_client("prod/ab/file.sst").url());
+    }
+
+    #[test]
+    fn test_cross_account_copy_source_is_not_local() {
+        let mut dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), "")));
+        assert!(dfs.copy_source_is_local());
+
+        Arc::get_mut(&mut dfs.core).unwrap().copy_source = Some(super::CrossAccountSource {
+            endpoint: "https://source.blob.core.windows.net".into(),
+            credential: super::DefaultAzureCredential::new().unwrap(),
+            token: Default::default(),
+        });
+        assert!(!dfs.copy_source_is_local());
     }
 
     #[tokio::test]
