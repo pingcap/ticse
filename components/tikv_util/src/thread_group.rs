@@ -41,6 +41,17 @@ pub fn set_properties(props: Option<GroupProperties>) {
     })
 }
 
+/// Sets the properties of a thread that several groups take turns on. Cheap if
+/// the thread has them already.
+pub fn change_properties(props: &Option<GroupProperties>) {
+    PROPERTIES.with(|p| {
+        let id = |props: &Option<GroupProperties>| props.as_ref().map(|p| Arc::as_ptr(&p.inner));
+        if id(&p.borrow()) != id(props) {
+            p.replace(props.clone());
+        }
+    })
+}
+
 /// Checks if the system is shutdown.
 pub fn is_shutdown(ensure_set: bool) -> bool {
     PROPERTIES.with(|p| {

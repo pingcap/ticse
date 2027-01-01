@@ -5,7 +5,10 @@ use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
 use paste::paste;
-use tikv_util::{cooperative_checkpoint, cooperative_safe_points_active, time::Instant};
+use tikv_util::{
+    cooperative_checkpoint, cooperative_safe_points_active, poll_watch::in_request_task,
+    time::Instant, yatp_pool::YatpDispatchContext,
+};
 use yatp::task::future::reschedule;
 
 use super::{OwnedKvPair, OwnedKvPairEntry, Storage, range::*, ranges_iter::*};
@@ -27,7 +30,8 @@ pub struct ScanRescheduleOptions {
     /// Number of completed point-get or scan-next operations between
     /// cooperative checkpoints. Zero disables these caller-owned checks.
     pub check_keys: usize,
-    /// Wall time a coroutine may run between yields in the legacy checker.
+    /// Wall time a coroutine may run between yields in the legacy checker. On
+    /// threads that other kinds of work need too, it yields earlier.
     ///
     /// This bounds only the legacy path. When a cooperative safe-point context
     /// is active the read pool owns the slice instead, and this value is
@@ -118,13 +122,22 @@ impl RescheduleChecker {
         }
     }
 
+    fn slice_exhausted(&self) -> bool {
+        // The coarse clock can be a whole kernel tick late, and the time since
+        // `prev_start` includes what the scan waited. Neither matters much on
+        // the threads of a read pool.
+        match YatpDispatchContext::current_slice() {
+            Some((start, limit)) => start.elapsed() > self.max_time_slice.min(limit),
+            None => self.prev_start.saturating_elapsed() > self.max_time_slice,
+        }
+    }
+
     #[inline(always)]
     async fn check_reschedule(&mut self, force_check: bool) {
         self.prev_key_count += 1;
-        if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS))
-            && self.prev_start.saturating_elapsed() > self.max_time_slice
+        if (force_check || self.prev_key_count.is_multiple_of(CHECK_KEYS)) && self.slice_exhausted()
         {
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if in_request_task() || tokio::runtime::Handle::try_current().is_ok() {
                 tokio::task::yield_now().await;
             } else {
                 reschedule().await;
@@ -599,7 +612,7 @@ mod tests {
     use std::time::Instant as StdInstant;
 
     use api_version::ApiV1;
-    use futures::executor::block_on;
+    use futures::{FutureExt, executor::block_on};
     use tikv_util::task_reschedule::{DEFAULT_MAX_TIME_SLICE_US, PollRescheduleContextGuard};
 
     use super::*;
@@ -741,6 +754,57 @@ mod tests {
             reschedule: ScanRescheduleOptions::default(),
         });
         assert_eq!(scanner.rescheduler.max_time_slice, Duration::from_millis(3));
+    }
+
+    #[test]
+    fn test_slice_on_shared_threads() {
+        use std::{
+            sync::{Arc, mpsc::channel},
+            thread,
+        };
+
+        use tikv_util::yatp_pool::{TaskMetadata, Turns};
+
+        let scanner = || {
+            RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+                storage: create_storage(),
+                ranges: vec![IntervalRange::from(("foo", "foo_3a")).into()],
+                scan_backward_in_range: false,
+                is_key_only: false,
+                load_commit_ts: false,
+                reschedule: ScanRescheduleOptions {
+                    max_time_slice: Duration::from_secs(60),
+                    ..Default::default()
+                },
+            })
+        };
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(|task| {
+                thread::spawn(|| block_on(task));
+            }),
+        );
+        let metadata = TaskMetadata {
+            keyspace_id: 0,
+            fair_cpu_admission: None,
+        };
+        let (tx, rx) = channel();
+        turns.spawn(metadata, 1, None, async move {
+            let mut scanner = scanner();
+            // The setting would allow this much.
+            thread::sleep(Duration::from_millis(10));
+            let mut next = Box::pin(scanner.next());
+            tx.send(futures::poll!(&mut next).is_pending()).unwrap();
+            next.await.unwrap().unwrap();
+            // The same limit holds for the slices of fair pools.
+            let poll_start = StdInstant::now() - Duration::from_millis(10);
+            let _guard = PollRescheduleContextGuard::new(poll_start, Duration::from_secs(60));
+            let check = cooperative_checkpoint().now_or_never();
+            tx.send(check.is_none()).unwrap();
+        });
+        assert!(rx.recv().unwrap());
+        assert!(rx.recv().unwrap());
     }
 
     #[test]

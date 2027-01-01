@@ -1,9 +1,12 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use api_version::KvFormat;
@@ -21,9 +24,14 @@ use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, datum},
     expr::EvalContext,
 };
+use tikv_util::yatp_pool::YatpDispatchContext;
 use tipb::{ColumnInfo, FieldType};
 
-use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
+use crate::{
+    interface::*,
+    runner::{BATCH_INITIAL_SIZE, BATCH_MAX_SIZE},
+    util::columnar_scanner::ColumnarScanner,
+};
 
 /// Common interfaces for table scan and index scan implementations.
 pub trait ScanExecutorImpl: Send {
@@ -76,6 +84,44 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     /// With it, `fill_column_vec` skips a visible row with probability
     /// `1 - keep_rate` before `process_kv_pair` fills the column vectors.
     row_sampler: Option<RowSampler>,
+
+    batch_limit: BatchLimit,
+}
+
+/// Limits batches by the time they take, on threads that other kinds of work
+/// need too.
+///
+/// What reads the rows of a batch processes all of them without a check, so
+/// expensive rows need small batches. The scan is the one place that all rows
+/// come from.
+#[derive(Default)]
+struct BatchLimit {
+    max_rows: usize,
+    last_rows: usize,
+    /// The longest time that the last batch kept a thread, from asking for it
+    /// until this task asks a scan for the next one.
+    longest_ns: Arc<AtomicU64>,
+}
+
+impl BatchLimit {
+    /// Returns how many rows to read when asked for `scan_rows`.
+    fn next(&mut self, scan_rows: usize) -> usize {
+        let Some(max_slice) = YatpDispatchContext::record_holds(&self.longest_ns) else {
+            return scan_rows;
+        };
+        let longest = Duration::from_nanos(self.longest_ns.swap(0, Ordering::Relaxed));
+        let slices = longest.as_secs_f64() / max_slice.as_secs_f64();
+        if self.last_rows == 0 {
+            self.max_rows = BATCH_INITIAL_SIZE;
+        } else if slices < 1.5 {
+            // A check inside a scan ends a poll a bit after its slice.
+            self.max_rows = self.max_rows.max(self.last_rows * 2).min(BATCH_MAX_SIZE);
+        } else if slices > 3.0 {
+            self.max_rows = (self.last_rows / 2).max(1);
+        }
+        self.last_rows = scan_rows.min(self.max_rows);
+        self.last_rows
+    }
 }
 
 struct RowSampler {
@@ -196,6 +242,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             is_ended: false,
             paging_drain: None,
             row_sampler: None,
+            batch_limit: BatchLimit::default(),
         })
     }
 
@@ -339,6 +386,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
             };
         }
 
+        let scan_rows = self.batch_limit.next(scan_rows);
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
                 columnar_scanner.scan(scan_rows).await
@@ -409,5 +457,138 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         // The cache key omits the read timestamp. Skip scans can miss newer
         // writes that would otherwise prevent reuse at a later timestamp.
         self.columnar_scanner.is_none() && self.skip_scan.is_none() && self.scanner.can_be_cached()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use api_version::ApiV1;
+    use futures::channel::oneshot;
+    use tidb_query_common::storage::test_fixture::FixtureStorage;
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp, codec::table, expr::EvalConfig};
+    use tikv_util::yatp_pool::{TaskMetadata, Turns};
+    use tipb::TableScan;
+    use tokio::{runtime::Builder, task::yield_now};
+
+    use super::*;
+    use crate::BatchTableScanExecutor;
+
+    type TestScan = BatchTableScanExecutor<FixtureStorage, ApiV1>;
+
+    fn new_scan() -> TestScan {
+        let mut handle = ColumnInfo::default();
+        handle.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+        handle.set_pk_handle(true);
+        let mut scan = TableScan::default();
+        scan.set_columns(vec![handle].into());
+        let mut range = KeyRange::default();
+        range.set_start(table::encode_row_key(1, 0));
+        range.set_end(table::encode_row_key(1, i64::MAX));
+        let rows: Vec<_> = (0..20000)
+            .map(|id| (table::encode_row_key(1, id), vec![]))
+            .collect();
+        BatchTableScanExecutor::new(
+            FixtureStorage::from(rows),
+            Arc::new(EvalConfig::default()),
+            scan,
+            vec![range],
+            None,
+            false,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap()
+    }
+
+    /// Asks for 1024 rows and returns how many came.
+    async fn next(scan: &mut TestScan) -> usize {
+        let batch = scan.next_batch(BATCH_MAX_SIZE).await;
+        batch.is_drained.unwrap();
+        batch.logical_rows.len()
+    }
+
+    #[test]
+    fn test_costly_rows_get_small_batches_on_shared_threads() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(move |task| {
+                handle.spawn(task);
+            }),
+        );
+        let metadata = TaskMetadata {
+            keyspace_id: 0,
+            fair_cpu_admission: None,
+        };
+        let us = Duration::from_micros;
+
+        // 32 rows take 1.6 ms, more than three slices. What reads them can
+        // give up the thread before it asks for more.
+        for yields in [false, true] {
+            let (tx, rx) = oneshot::channel();
+            turns.spawn(metadata, 1, None, async move {
+                let (mut scan, mut sizes) = (new_scan(), vec![]);
+                for _ in 0..12 {
+                    let rows = next(&mut scan).await;
+                    sizes.push(rows);
+                    thread::sleep(us(50) * rows as u32);
+                    if yields {
+                        yield_now().await;
+                    }
+                }
+                tx.send(sizes).unwrap();
+            });
+            let sizes = runtime.block_on(rx).unwrap();
+            assert_eq!(sizes[..2], [32, 16]);
+            assert!(sizes.iter().all(|&rows| rows <= 32), "{:?}", sizes);
+        }
+
+        // Every row takes four slices.
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            let (mut scan, mut sizes) = (new_scan(), vec![]);
+            for _ in 0..8 {
+                let rows = next(&mut scan).await;
+                sizes.push(rows);
+                thread::sleep(us(1200) * rows as u32);
+            }
+            tx.send(sizes).unwrap();
+        });
+        assert_eq!(runtime.block_on(rx).unwrap(), [32, 16, 8, 4, 2, 1, 1, 1]);
+
+        // Of two scans in a request, only the one whose rows are costly gets
+        // small batches.
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            let (mut costly, mut cheap) = (new_scan(), new_scan());
+            let (mut costly_sizes, mut most_cheap) = (vec![], 0);
+            for _ in 0..12 {
+                let rows = next(&mut costly).await;
+                costly_sizes.push(rows);
+                thread::sleep(us(50) * rows as u32);
+                most_cheap = most_cheap.max(next(&mut cheap).await);
+            }
+            tx.send((costly_sizes, most_cheap)).unwrap();
+        });
+        let (costly, most_cheap) = runtime.block_on(rx).unwrap();
+        assert_eq!(costly[..2], [32, 16]);
+        assert!(costly.iter().all(|&rows| rows <= 32), "{:?}", costly);
+        assert!(most_cheap > 32, "{}", most_cheap);
+
+        // A scan never reads more than it is asked for, and reads all of that
+        // on threads of its own.
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            let batch = new_scan().next_batch(5).await;
+            tx.send(batch.logical_rows.len()).unwrap();
+        });
+        assert_eq!(runtime.block_on(rx).unwrap(), 5);
+        assert_eq!(runtime.block_on(next(&mut new_scan())), 1024);
     }
 }

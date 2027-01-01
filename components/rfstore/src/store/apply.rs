@@ -3613,6 +3613,7 @@ impl ApplyContext {
             if let Err(err) = router.peer_sender.force_send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }
+            router.lodging.raft_waker().wake();
         }
     }
 

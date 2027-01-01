@@ -91,6 +91,8 @@
 #[macro_use]
 extern crate lazy_static;
 
+#[cfg(feature = "testexport")]
+pub mod count;
 pub mod error;
 pub mod trace;
 
@@ -127,8 +129,12 @@ mod imp;
 
 pub use crate::{imp::*, trace::*};
 
+#[cfg(not(feature = "testexport"))]
 #[global_allocator]
 static ALLOC: imp::Allocator = imp::allocator();
+#[cfg(feature = "testexport")]
+#[global_allocator]
+static ALLOC: count::Counted<imp::Allocator> = count::Counted(imp::allocator());
 
 /// Returns the usable bytes of this Vec's live backing allocation when jemalloc
 /// is active.
@@ -139,8 +145,9 @@ pub fn vec_allocated_bytes<T>(buf: &Vec<T>) -> Option<usize> {
         if buf.capacity() == 0 || std::mem::size_of::<T>() == 0 {
             return Some(0);
         }
-        // SAFETY: ALLOC is Jemalloc in this build. The borrowed global-allocator Vec
-        // owns a live, nonzero allocation, and as_ptr() points to its base.
+        // SAFETY: ALLOC passes on to Jemalloc in this build. The borrowed
+        // global-allocator Vec owns a live, nonzero allocation, and as_ptr()
+        // points to its base.
         Some(unsafe { tikv_jemallocator::usable_size(buf.as_ptr()) })
     }
     #[cfg(not(all(unix, not(fuzzing), feature = "jemalloc")))]

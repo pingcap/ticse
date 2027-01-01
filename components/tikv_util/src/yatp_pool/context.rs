@@ -9,7 +9,11 @@
 //! dispatch.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,12 +40,27 @@ enum YatpDispatchTlsState {
 }
 
 /// Optional dispatch information available before `Runner::handle` starts.
+#[derive(Default)]
 pub(super) struct YatpDispatchPrepareContext {
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     pub fair_queue_waited_task_slices: Option<u64>,
     /// Keyspace fair-queue group the task was popped from.
     pub fair_queue_group: Option<KeyspaceGroupKey>,
+}
+
+/// Where to record how long a task keeps its threads.
+struct Holds {
+    longest_ns: Arc<AtomicU64>,
+    /// Since when the task has kept this thread for what is recorded here.
+    since: Instant,
+}
+
+impl Holds {
+    fn record(&self, now: Instant) {
+        let held = now.saturating_duration_since(self.since).as_nanos() as u64;
+        self.longest_ns.fetch_max(held, Ordering::Relaxed);
+    }
 }
 
 /// Information associated with the current task dispatch on a YATP worker.
@@ -57,6 +76,13 @@ pub struct YatpDispatchContext {
     /// This is captured at the beginning of `Runner::handle`, immediately
     /// before the task is dispatched to the wrapped runner.
     dispatch_start_time: Instant,
+    /// How long the task may keep the thread, if other kinds of work need it
+    /// too.
+    max_slice: Option<Duration>,
+    /// See [`YatpDispatchContext::record_holds`].
+    holds: RefCell<Option<Holds>>,
+    /// See [`YatpDispatchContext::charge`].
+    charged: Cell<Duration>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     fair_queue_waited_task_slices: Option<u64>,
@@ -83,29 +109,34 @@ impl YatpDispatchContext {
     /// This reads the current scheduling time from the task's YATP extras and
     /// merges any supplementary information previously stored by `prepare`.
     pub(super) fn install(task_cell: &mut TaskCell) -> YatpDispatchContextGuard {
-        YATP_DISPATCH_CONTEXT.with(|current| {
-            let extras = task_cell.mut_extras();
-            let schedule_time = extras.schedule_time();
-            let mut ctx = YatpDispatchContext {
-                schedule_time,
-                dispatch_start_time: Instant::now(),
-                fair_queue_waited_task_slices: None,
-                fair_queue_group: None,
-            };
-            match current.borrow_mut().take() {
-                Some(YatpDispatchTlsState::Prepare(p)) => {
-                    ctx.fair_queue_waited_task_slices = p.fair_queue_waited_task_slices;
-                    ctx.fair_queue_group = p.fair_queue_group;
-                }
-                Some(YatpDispatchTlsState::Context(_)) => {
-                    debug_assert!(false, "YATP task dispatch must not be nested");
-                }
-                None => {}
+        let prepared = YATP_DISPATCH_CONTEXT.with(|current| match current.borrow_mut().take() {
+            Some(YatpDispatchTlsState::Prepare(prepared)) => prepared,
+            Some(YatpDispatchTlsState::Context(_)) => {
+                debug_assert!(false, "YATP task dispatch must not be nested");
+                Default::default()
             }
-            _ = current
-                .borrow_mut()
-                .replace(YatpDispatchTlsState::Context(ctx));
+            None => Default::default(),
         });
+        let schedule_time = task_cell.mut_extras().schedule_time();
+        Self::install_at(schedule_time, Instant::now(), None, prepared)
+    }
+
+    /// Installs the context for one poll of a task, wherever it runs.
+    pub(super) fn install_at(
+        schedule_time: Option<Instant>,
+        dispatch_start_time: Instant,
+        max_slice: Option<Duration>,
+        prepared: YatpDispatchPrepareContext,
+    ) -> YatpDispatchContextGuard {
+        YATP_DISPATCH_CONTEXT.set(Some(YatpDispatchTlsState::Context(YatpDispatchContext {
+            schedule_time,
+            dispatch_start_time,
+            max_slice,
+            holds: RefCell::default(),
+            charged: Cell::default(),
+            fair_queue_waited_task_slices: prepared.fair_queue_waited_task_slices,
+            fair_queue_group: prepared.fair_queue_group,
+        })));
         YatpDispatchContextGuard
     }
 
@@ -148,6 +179,70 @@ impl YatpDispatchContext {
     #[inline]
     pub fn dispatch_start_time(&self) -> Instant {
         self.dispatch_start_time
+    }
+
+    /// Returns when the task on this thread started and how long it may keep
+    /// the thread, or `None` if only its pool's settings limit that.
+    #[inline]
+    pub fn current_slice() -> Option<(Instant, Duration)> {
+        Self::with_tls(|ctx| ctx.and_then(|ctx| Some((ctx.dispatch_start_time, ctx.max_slice?))))
+    }
+
+    /// From now on, records in `longest_ns` the longest time that the task on
+    /// this thread keeps a thread without a break, also in its later
+    /// dispatches. This ends the recording that was started before, so a task
+    /// can find out which of its steps are long.
+    ///
+    /// Returns how long the task may keep a thread, or `None`, and records
+    /// nothing, if only its pool's settings limit that.
+    pub fn record_holds(longest_ns: &Arc<AtomicU64>) -> Option<Duration> {
+        Self::with_tls(|ctx| {
+            let ctx = ctx?;
+            let max_slice = ctx.max_slice?;
+            let now = Instant::now();
+            let previous = ctx.holds.borrow_mut().replace(Holds {
+                longest_ns: longest_ns.clone(),
+                since: now,
+            });
+            if let Some(previous) = previous {
+                previous.record(now);
+            }
+            Some(max_slice)
+        })
+    }
+
+    /// Continues what `pause_recording` returned at the end of the task's last
+    /// dispatch.
+    pub(super) fn resume_recording(longest_ns: Option<Arc<AtomicU64>>) {
+        let Some(longest_ns) = longest_ns else { return };
+        Self::with_tls(|ctx| {
+            if let Some(ctx) = ctx {
+                let since = ctx.dispatch_start_time;
+                *ctx.holds.borrow_mut() = Some(Holds { longest_ns, since });
+            }
+        })
+    }
+
+    /// Records the end of a dispatch.
+    pub(super) fn pause_recording() -> Option<Arc<AtomicU64>> {
+        let holds = Self::with_tls(|ctx| ctx?.holds.take())?;
+        holds.record(Instant::now());
+        Some(holds.longest_ns)
+    }
+
+    /// Counts `cpu_time`, which another thread spent for the task on this
+    /// thread, as the CPU time of this dispatch.
+    pub fn charge(cpu_time: Duration) {
+        Self::with_tls(|ctx| {
+            if let Some(ctx) = ctx {
+                ctx.charged.set(ctx.charged.get() + cpu_time);
+            }
+        })
+    }
+
+    /// Returns the CPU time that other threads spent for this dispatch.
+    pub fn charged() -> Duration {
+        Self::with_tls(|ctx| ctx.map_or(Duration::ZERO, |ctx| ctx.charged.get()))
     }
 
     /// Returns the time from entering the YATP queue until the worker starts

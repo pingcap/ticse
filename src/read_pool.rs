@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
+use arc_swap::ArcSwapOption;
 use cpu_time::ThreadTime;
 use dashmap::DashMap;
 use file_system::{IoType, set_io_type};
@@ -36,7 +37,7 @@ use tikv_util::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
         KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceQueuePolicy,
-        KeyspaceTaskObserver, PoolTicker, YatpDispatchContext, YatpKeyspaceFairQueue,
+        KeyspaceTaskObserver, PoolTicker, TaskMetadata, YatpDispatchContext, YatpKeyspaceFairQueue,
         YatpPoolBuilder, keyspace_metrics_key_resolver,
     },
 };
@@ -51,7 +52,7 @@ use crate::{
     storage::{
         kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
         metrics::set_tls_has_read_stats_ticker,
-        txn::sched_pool,
+        txn::sched_pool::{self, ReadLodging},
     },
 };
 
@@ -276,6 +277,7 @@ pub enum ReadPool {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
+        lodging: Arc<ArcSwapOption<ReadLodging>>,
     },
 }
 
@@ -787,10 +789,7 @@ impl ActiveTrackerMetricsObserverState {
     fn record_task_finished(&mut self) {
         self.state.record_poll_end(
             true,
-            &TaskPollProfile {
-                cpu_time: self.poll_cpu_timer.elapsed(),
-                wall_time: self.poll_wall_timer.elapsed(),
-            },
+            &TaskPollProfile::new(self.poll_cpu_timer, self.poll_wall_timer),
         );
     }
 }
@@ -900,10 +899,21 @@ pub fn sync_read_pool_metrics_to_current_tracker(done: bool) {
 
 /// Execution time measured around one invocation of a task future's `poll`.
 pub struct TaskPollProfile {
-    /// Thread CPU time consumed by this poll.
+    /// CPU time consumed by this poll, including what another thread spent on
+    /// the work that this poll took back from it.
     pub cpu_time: Duration,
-    /// Wall time spent inside this poll.
+    /// Wall time spent inside this poll and on such work.
     pub wall_time: Duration,
+}
+
+impl TaskPollProfile {
+    fn new(cpu_timer: ThreadTime, wall_timer: StdInstant) -> Self {
+        let charged = YatpDispatchContext::charged();
+        Self {
+            cpu_time: cpu_timer.elapsed() + charged,
+            wall_time: wall_timer.elapsed() + charged,
+        }
+    }
 }
 
 #[pin_project(PinnedDrop)]
@@ -1020,10 +1030,7 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         on_end(
             req_tracker_observer,
             result.is_ready(),
-            TaskPollProfile {
-                cpu_time: cpu_timer.elapsed(),
-                wall_time: wall_timer.elapsed(),
-            },
+            TaskPollProfile::new(cpu_timer, wall_timer),
         );
         result
     }
@@ -1136,6 +1143,7 @@ impl ReadPool {
                 max_tasks,
                 keyspace_task_limiter,
                 pool_size,
+                lodging,
             } => ReadPoolHandle::Yatp {
                 pool_name: pool_name.clone(),
                 remote: pool.remote().clone(),
@@ -1156,6 +1164,7 @@ impl ReadPool {
                 max_tasks: max_tasks.clone(),
                 keyspace_task_limiter: keyspace_task_limiter.clone(),
                 pool_size: pool_size.clone(),
+                lodging: lodging.clone(),
             },
         }
     }
@@ -1183,10 +1192,31 @@ pub enum ReadPoolHandle {
         max_tasks: Arc<AtomicUsize>,
         keyspace_task_limiter: Option<KeyspaceTaskLimiter>,
         pool_size: Arc<AtomicUsize>,
+        lodging: Arc<ArcSwapOption<ReadLodging>>,
     },
 }
 
 impl ReadPoolHandle {
+    /// Moves the pool's tasks to other threads, or back with `None`. Only the
+    /// unified pool can move.
+    pub fn lodge_with(&self, reads: Option<ReadLodging>) -> bool {
+        let ReadPoolHandle::Yatp { lodging, .. } = self else {
+            return false;
+        };
+        lodging.store(reads.map(Arc::new));
+        true
+    }
+
+    pub(crate) fn keyspace_fair_queue(&self) -> Option<&YatpKeyspaceFairQueue> {
+        match self {
+            ReadPoolHandle::Yatp {
+                keyspace_fair_queue,
+                ..
+            } => keyspace_fair_queue.as_deref(),
+            ReadPoolHandle::FuturePools { .. } => None,
+        }
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1258,6 +1288,7 @@ impl ReadPoolHandle {
                 running_tasks,
                 max_tasks,
                 keyspace_task_limiter,
+                lodging,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();
@@ -1309,7 +1340,12 @@ impl ReadPoolHandle {
                     }
                 };
 
+                let lodging = lodging.load();
                 if let Some((keyspace_metrics, resolve_key)) = keyspace_metrics.as_ref() {
+                    let resolve_key = match lodging.as_deref() {
+                        Some(lodging) => lodging.turns().metrics_key_resolver(),
+                        None => resolve_key.clone(),
+                    };
                     // In active-set mode, long-tail keyspaces share one
                     // metrics target so label cardinality stays bounded.
                     // The observer resolves the handle weakly on every poll so
@@ -1317,7 +1353,7 @@ impl ReadPoolHandle {
                     f.set_keyspace_inner_metrics(Some((
                         keyspace_metrics.clone(),
                         keyspace_id,
-                        resolve_key.clone(),
+                        resolve_key,
                     )));
                 }
                 if track_task_count {
@@ -1339,7 +1375,10 @@ impl ReadPoolHandle {
                         f.set_enable_req_tracker_metrics(true);
                     }
                     f.set_fairness_recorder(
-                        Some(queue.get_fairness_ledger()),
+                        Some(match lodging.as_deref() {
+                            Some(lodging) => lodging.turns().fairness_ledger(),
+                            None => queue.get_fairness_ledger(),
+                        }),
                         fairness_use_wall_time.load(Ordering::Relaxed),
                         fairness_slice_precharge_us.load(Ordering::Relaxed),
                         fairness_max_time_slice_us.load(Ordering::Relaxed),
@@ -1358,20 +1397,30 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_cell = TaskCell::new(
-                    TrackedFuture::new_with_tracking(
-                        async move {
-                            let _keyspace_task_permit = keyspace_task_permit;
-                            tikv_util::init_task_local(f).await;
-                            if track_task_count {
-                                running_tasks.dec();
-                            }
-                        },
-                        tracked,
-                    ),
-                    extras,
+                let task = TrackedFuture::new_with_tracking(
+                    async move {
+                        let _keyspace_task_permit = keyspace_task_permit;
+                        tikv_util::init_task_local(f).await;
+                        if track_task_count {
+                            running_tasks.dec();
+                        }
+                    },
+                    tracked,
                 );
-                remote.spawn(task_cell);
+                match lodging.as_deref() {
+                    Some(lodging) => {
+                        let metadata = TaskMetadata {
+                            // Without fairness all keyspaces share a queue.
+                            keyspace_id: match keyspace_fair_queue {
+                                Some(_) => keyspace_id,
+                                None => 0,
+                            },
+                            fair_cpu_admission,
+                        };
+                        lodging.spawn(task, metadata, task_id, fixed_level)
+                    }
+                    None => remote.spawn(TaskCell::new(task, extras)),
+                }
             }
         }
         Ok(())
@@ -1783,6 +1832,7 @@ fn finish_yatp_read_pool<T: PoolTicker>(
             None
         },
         pool_size: Arc::new(AtomicUsize::new(config.max_thread_count)),
+        lodging: Arc::default(),
     }
 }
 
@@ -2172,8 +2222,9 @@ mod tests {
     use futures::{channel::oneshot, executor::block_on};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{
-        fairness::FairnessRecorder, task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
-        yatp_pool::KeyspaceGroupKey,
+        fairness::FairnessRecorder,
+        task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        yatp_pool::{KeyspaceGroupKey, Turns},
     };
     use tracker::{
         GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, clear_tls_tracker_token,
@@ -3465,6 +3516,41 @@ mod tests {
         );
         assert!(poll_cpu_recorder.observed_nanos.load(Ordering::SeqCst) > 0);
         assert_eq!(poll_cpu_recorder.finishes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_poll_counts_cpu_time_of_other_threads() {
+        const CHARGED: Duration = Duration::from_secs(1);
+
+        let recorder = Arc::new(TestPollCpuRecorder {
+            observed_nanos: AtomicU64::new(0),
+            finishes: AtomicUsize::new(0),
+        });
+        let mut f =
+            ObserveReadPoolTaskFuture::new(async { YatpDispatchContext::charge(CHARGED) }, 1);
+        f.set_poll_cpu_recorder(Some(
+            recorder.clone() as Arc<dyn ReadPoolTaskPollCpuRecorder>
+        ));
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(|task| {
+                thread::spawn(|| block_on(task));
+            }),
+        );
+        let metadata = TaskMetadata {
+            keyspace_id: 1,
+            fair_cpu_admission: None,
+        };
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            f.await;
+            tx.send(()).unwrap();
+        });
+        block_on(rx).unwrap();
+        let nanos = recorder.observed_nanos.load(Ordering::SeqCst) as u128;
+        assert!(nanos >= CHARGED.as_nanos(), "{}", nanos);
+        assert!(nanos < 2 * CHARGED.as_nanos(), "{}", nanos);
     }
 
     #[test]

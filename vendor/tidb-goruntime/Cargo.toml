@@ -1,0 +1,25 @@
+# Written by update.py.
+[package]
+name = "tidb-goruntime"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# Names that the copied modules test for. Neither is used here.
+count-allocations = []
+lock-count = []
+
+[dependencies]
+async-task = "4.7"
+corosensei = "0.3.4"
+crossbeam-channel = "0.5"
+event-listener = "5.4"
+libc = "0.2"
+lock_api = "0.4"
+mio = { version = "1", default-features = false, features = ["os-poll", "os-ext", "net"] }
+parking_lot = "0.12"
+rustix = { version = "1.1", features = ["process", "system", "time"] }
+stacker = "0.1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

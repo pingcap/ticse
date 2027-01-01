@@ -174,6 +174,11 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         .get_peer_stats(stopped_peer_id)
         .last_idx;
 
+    // A follower truncates its applied logs without regard to other peers. If the
+    // target store does so before it leads, the restarted peer gets a snapshot
+    // instead of logs, and nothing is fetched.
+    fail::cfg("on_raft_log_gc_tick", "return()").unwrap();
+
     cluster.stop_node(stopped_node_id);
     let large_value = vec![b'y'; 1024];
     client.put_kv(2..1000, i_to_key, |_| large_value.clone());
@@ -240,4 +245,5 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
     client.put_kv(1000..1100, i_to_key, |i| format!("v{i}").into_bytes());
     client.verify_data_with_ref_store();
     cluster.stop();
+    fail::remove("on_raft_log_gc_tick");
 }

@@ -2821,6 +2821,35 @@ impl TikvConfig {
                     .into(),
             );
         }
+        if self.server.shared_worker_count > 0
+            && !(self.storage.use_separated_scheduler_pool && self.storage.scheduler_use_tokio)
+        {
+            return Err(
+                "shared workers need storage.use-separated-scheduler-pool and \
+                storage.scheduler-use-tokio"
+                    .into(),
+            );
+        }
+        if self.server.shared_worker_count > 0 && self.server.limits_grpc_memory() {
+            warn!(
+                "server.shared-worker-count has no effect with server.grpc-memory-pool-quota: \
+                only gRPC keeps to the quota, so the store runs no shared workers";
+                "configured" => self.server.shared_worker_count,
+                "quota" => ?self.server.grpc_memory_pool_quota,
+            );
+            self.server.shared_worker_count = 0;
+        }
+        // A worker without a core of its own keeps its connections and its queue
+        // waiting while another one runs.
+        let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
+        if self.server.shared_worker_count > cores {
+            warn!(
+                "server.shared-worker-count is more than the store's CPU cores and is lowered";
+                "configured" => self.server.shared_worker_count,
+                "cores" => cores,
+            );
+            self.server.shared_worker_count = cores;
+        }
 
         if self.cfg_path.is_empty() {
             self.cfg_path = Path::new(&self.storage.data_dir)
@@ -4046,6 +4075,10 @@ impl ConfigController {
         let incoming = self.get_current();
         let mut updated = incoming.clone();
         updated.update(diff)?;
+        // Before `validate`, which takes the shared workers off for a limit.
+        incoming
+            .server
+            .check_online_memory_quota(updated.server.grpc_memory_pool_quota)?;
         updated.adjust_cpu_limited_worker_counts();
         // Other config values might still be adjusted in `validate`.
         updated.validate()?;
@@ -6092,6 +6125,57 @@ mod tests {
         assert_eq!(cfg_controller.get_current(), cfg);
     }
 
+    /// Shared workers can't keep to a limit on gRPC's memory, so no running
+    /// store takes one. It stays as it was.
+    #[test]
+    fn test_no_online_memory_quota_with_shared_workers() {
+        for workers in [0, 1] {
+            let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+            cfg.server.shared_worker_count = workers;
+            cfg.validate().unwrap();
+            let controller = ConfigController::new(cfg.clone());
+            let server = Arc::new(VersionTrack::new(cfg.server.clone()));
+            let admission =
+                TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+            let rpc_worker = RpcWorkerRuntimeConfig::new(
+                &cfg.server.rpc_worker,
+                cfg.readpool.unified.max_thread_count,
+            );
+            controller.register(
+                Module::Server,
+                Box::new(ServerConfigManager::new(
+                    server.clone(),
+                    ResourceQuota::new(None),
+                    admission,
+                    rpc_worker,
+                    Box::new(DummyCfgMgr),
+                )),
+            );
+            let mut limited = cfg.clone();
+            limited.server.grpc_memory_pool_quota = ReadableSize::gb(32);
+            let result = controller.update_config("server.grpc-memory-pool-quota", "32GB");
+            if workers == 0 {
+                result.unwrap();
+                assert_eq!(controller.get_current(), limited);
+                continue;
+            }
+            let err = result.unwrap_err().to_string();
+            for name in ["grpc-memory-pool-quota", "shared-worker-count", "restart"] {
+                assert!(err.contains(name), "{}", err);
+            }
+            assert_eq!(controller.get_current(), cfg);
+            assert!(!server.value().limits_grpc_memory());
+            // A reload of the file finds it too, and works after the refusal.
+            let reload = |cfg: &TikvConfig| controller.lock_updates().reload(cfg, vec![]);
+            assert!(matches!(
+                reload(&limited),
+                Err(ReloadError::RestartRequired(_))
+            ));
+            assert_eq!(controller.get_current(), cfg);
+            reload(&cfg).unwrap();
+        }
+    }
+
     #[test]
     fn test_config_adjustments_are_idempotent() {
         // Repeated compatibility and CPU-limit adjustments should have the same
@@ -6374,6 +6458,31 @@ mod tests {
             cfg.memory_usage_limit.unwrap(),
             ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
         );
+    }
+
+    #[test]
+    fn test_validate_shared_workers() {
+        let mut cfg = TikvConfig::default();
+        assert_eq!(cfg.server.grpcio_threads(), cfg.server.grpc_concurrency);
+        cfg.server.shared_worker_count = 1;
+        cfg.validate().unwrap();
+        assert_eq!(cfg.server.shared_worker_count, 1);
+        assert_eq!(cfg.server.grpcio_threads(), 1);
+        // No more workers than cores.
+        cfg.server.shared_worker_count = usize::MAX;
+        cfg.validate().unwrap();
+        let cores = (SysQuota::cpu_cores_quota() as usize).max(1);
+        assert_eq!(cfg.server.shared_worker_count, cores);
+        // None with a limit on gRPC's memory.
+        let unlimited = cfg.server.grpc_memory_pool_quota;
+        cfg.server.grpc_memory_pool_quota = ReadableSize::gb(32);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.server.shared_worker_count, 0);
+        assert_eq!(cfg.server.grpcio_threads(), cfg.server.grpc_concurrency);
+        cfg.server.grpc_memory_pool_quota = unlimited;
+        cfg.server.shared_worker_count = 1;
+        cfg.storage.scheduler_use_tokio = false;
+        cfg.validate().unwrap_err();
     }
 
     #[test]

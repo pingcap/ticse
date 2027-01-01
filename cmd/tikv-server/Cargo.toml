@@ -6,6 +6,7 @@ edition = "2018"
 publish = false
 
 [features]
+goruntime-trial = ["cloud_server/goruntime-trial"]
 default = ["cloud-aws", "cloud-gcp", "cloud-azure"]
 tcmalloc = ["tikv/tcmalloc"]
 jemalloc = ["tikv/jemalloc"]

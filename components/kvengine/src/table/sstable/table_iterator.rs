@@ -18,7 +18,7 @@ use std::{fmt, sync::Arc};
 
 use bytes::{Buf, BytesMut};
 
-use super::{BlockIterator, DataBlockSection, Index, SsTable};
+use super::{BlockIterator, DataBlockSection, Index, SsTable, sstable::expect_or_not_ready};
 use crate::table::{
     InnerKey, Iterator,
     file::FillOrigin,
@@ -35,7 +35,8 @@ enum IterState {
 /// Navigates an SST and its MVCC history using independent block cursors.
 pub struct TableIterator {
     t: SsTable,
-    idx: Arc<Index>,
+    // Loaded by the first move, which can return `NotReady`.
+    idx: Option<Arc<Index>>,
     old_idx: Option<Arc<Index>>,
     b_pos: i32,
     bi: BlockIterator,
@@ -70,9 +71,15 @@ impl fmt::Debug for TableIterator {
 impl TableIterator {
     /// Creates a cursor with the requested scan direction and cache policy.
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t
-            .try_load_index(fill_cache)
-            .unwrap_or_else(|e| storage_panic!("load index: {:?}", e));
+        Self::with_index(t, None, reversed, fill_cache)
+    }
+
+    pub(super) fn with_index(
+        t: SsTable,
+        idx: Option<Arc<Index>>,
+        reversed: bool,
+        fill_cache: bool,
+    ) -> Self {
         Self {
             t,
             idx,
@@ -110,7 +117,7 @@ impl TableIterator {
             .t
             .load_data_block(
                 DataBlockSection::Current,
-                &self.idx,
+                self.idx.as_ref().unwrap(),
                 b_pos as usize,
                 &mut self.block_buf,
                 &mut self.decryption_buf,
@@ -162,7 +169,7 @@ impl TableIterator {
 
     // Rewind and block transitions enter a block from the same direction.
     fn enter_block(&mut self, b_pos: i32) -> table::Result<()> {
-        if b_pos < 0 || b_pos as usize >= self.idx.num_blocks() {
+        if b_pos < 0 || b_pos as usize >= self.load_idx()?.num_blocks() {
             return Ok(());
         }
         self.set_block(b_pos)?;
@@ -202,20 +209,27 @@ impl TableIterator {
             && self.old_bi.next_key_equals(self.key())
     }
 
-    fn get_old_idx(&mut self) -> Arc<Index> {
-        if self.old_idx.is_none() {
-            let old_idx = self
-                .t
-                .try_load_old_index(self.fill_cache)
-                .unwrap_or_else(|e| storage_panic!("load old index: {:?}", e));
-            self.old_idx = Some(old_idx);
+    fn load_idx(&mut self) -> table::Result<&Index> {
+        if self.idx.is_none() {
+            let idx = expect_or_not_ready(self.t.try_load_index(self.fill_cache), "load index")?;
+            self.idx = Some(idx);
         }
-        self.old_idx.as_ref().unwrap().clone()
+        Ok(self.idx.as_ref().unwrap())
+    }
+
+    fn get_old_idx(&mut self) -> table::Result<Arc<Index>> {
+        if let Some(old_idx) = &self.old_idx {
+            return Ok(old_idx.clone());
+        }
+        let old_idx =
+            expect_or_not_ready(self.t.try_load_old_index(self.fill_cache), "load old index")?;
+        self.old_idx = Some(old_idx.clone());
+        Ok(old_idx)
     }
 
     fn seek_old_block(&mut self) -> table::Result<()> {
         assert!(self.iter_state == IterState::NewVersion);
-        let old_idx = self.get_old_idx();
+        let old_idx = self.get_old_idx()?;
         let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
@@ -324,7 +338,7 @@ impl table::Iterator for TableIterator {
     fn rewind(&mut self) -> table::Result<()> {
         self.reset();
         let first = if self.reversed {
-            self.idx.num_blocks() as i32 - 1
+            self.load_idx()?.num_blocks() as i32 - 1
         } else {
             0
         };
@@ -335,13 +349,14 @@ impl table::Iterator for TableIterator {
         self.reset();
         // The index gives the first block starting strictly after the target.
         // Check its predecessor first, then handle a gap between blocks.
-        let idx = self.idx.seek_block(key);
+        let index = self.load_idx()?;
+        let (idx, num_blocks) = (index.seek_block(key), index.num_blocks());
         if idx > 0 {
             self.set_block_for_seek(idx - 1)?;
             self.bi.seek(key);
             self.sync_block_iterator();
         }
-        if !self.valid && idx < self.idx.num_blocks() {
+        if !self.valid && idx < num_blocks {
             self.set_block_for_seek(idx)?;
             self.bi.seek_to_first();
             self.sync_block_iterator();

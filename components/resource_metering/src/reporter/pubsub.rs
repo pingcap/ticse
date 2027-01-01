@@ -12,7 +12,7 @@ use kvproto::{
     resource_usage_agent::{ResourceMeteringRequest, ResourceUsageRecord},
     resource_usage_agent_grpc::ResourceMeteringPubSub,
 };
-use tikv_util::{info, warn};
+use tikv_util::{info, rpc_peer::client_peer, warn};
 
 use super::DataSinkRegHandle;
 use crate::{
@@ -48,7 +48,7 @@ impl ResourceMeteringPubSub for PubSubService {
         _: ResourceMeteringRequest,
         mut sink: ServerStreamingSink<ResourceUsageRecord>,
     ) {
-        info!("accept a new subscriber"; "from" => ?ctx.peer());
+        info!("accept a new subscriber"; "from" => ?client_peer(&ctx));
 
         // The `tx` is for the reporter and the `rx` is for the gRPC stream sender.
         //

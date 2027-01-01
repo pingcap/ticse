@@ -17,6 +17,8 @@ use prometheus::{
 };
 
 use crate::{
+    poll_watch::WORKS,
+    shared_cpu::SharedCpu,
     sys::thread::{self, Pid, THREAD_NAME_HASHMAP},
     time::Instant,
 };
@@ -425,6 +427,8 @@ pub struct ThreadInfoStatistics {
     tid_retriever: TidRetriever,
     metrics_rate: ThreadMetrics,
     metrics_total: ThreadMetrics,
+    shared: SharedCpu,
+    shared_rate: [f64; WORKS.len()],
 }
 
 impl ThreadInfoStatistics {
@@ -438,6 +442,8 @@ impl ThreadInfoStatistics {
             tid_retriever: TidRetriever::new(pid),
             metrics_rate: ThreadMetrics::default(),
             metrics_total: ThreadMetrics::default(),
+            shared: SharedCpu::default(),
+            shared_rate: Default::default(),
         };
 
         thread_stats.record();
@@ -499,10 +505,32 @@ impl ThreadInfoStatistics {
         }
 
         self.tid_names.retain(|&k, _| tids.contains(&k));
+
+        let before = WORKS.map(|work| self.shared.seconds(work));
+        self.shared.update();
+        for (work, before) in WORKS.iter().copied().zip(before) {
+            let used = self.shared.seconds(work) - before;
+            self.shared_rate[work as usize] = if time_delta > 0.0 {
+                used * 100.0 / time_delta
+            } else {
+                0.0
+            };
+        }
     }
 
+    /// CPU usage in percent, by thread name. What each kind of work uses on
+    /// shared threads counts for the threads it would have to itself.
     pub fn get_cpu_usages(&self) -> HashMap<String, u64> {
-        collect_metrics_by_name(&self.tid_names, &self.metrics_rate.cpu_times)
+        let mut own = self.metrics_rate.cpu_times.clone();
+        own.retain(|tid, _| !self.shared.includes(*tid));
+        let mut usages = collect_metrics_by_name(&self.tid_names, &own);
+        for work in WORKS {
+            let rate = self.shared_rate[work as usize] as u64;
+            if rate > 0 {
+                *usages.entry(work.own_threads().to_owned()).or_default() += rate;
+            }
+        }
+        usages
     }
 
     pub fn get_read_io_rates(&self) -> HashMap<String, u64> {
@@ -765,6 +793,40 @@ mod tests {
             }
         }
         panic!();
+    }
+
+    #[test]
+    fn test_shared_thread_counts_for_the_threads_it_replaces() {
+        use crate::poll_watch::{Work, watch};
+
+        let mut thread_info = ThreadInfoStatistics::new();
+        let (sent, polled) = sync::mpsc::channel();
+        let (end, wait) = sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("sharedcpu".to_owned())
+            .spawn_wrapper(move || {
+                futures::executor::block_on(watch(Work::Read, async {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_millis(500) {
+                        std::hint::spin_loop();
+                    }
+                }));
+                sent.send(thread::thread_id()).unwrap();
+                let _ = wait.recv();
+            })
+            .unwrap();
+        let tid = polled.recv().unwrap();
+        thread_info.record();
+        // The list of threads is only read again after a while.
+        thread_info.tid_names.insert(tid, "sharedcpu".to_owned());
+        thread_info.metrics_rate.cpu_times.insert(tid, 100.0);
+
+        let usages = thread_info.get_cpu_usages();
+        assert_eq!(usages["sharedcpu"], 0);
+        let reads = usages[Work::Read.own_threads()];
+        assert!((50..=110).contains(&reads), "{:?}", usages);
+        drop(end);
+        thread.join().unwrap();
     }
 
     fn get_thread_name(stat: &str) -> Result<(&str, usize)> {

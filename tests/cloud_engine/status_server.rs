@@ -20,7 +20,7 @@ use hyper::{Body, Client, Request};
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::{ServerCluster, ServerClusterBuilder};
+use test_cloud_server::{ServerCluster, ServerClusterBuilder, own_threads};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     logger::get_log_level,
@@ -199,6 +199,9 @@ fn publish_config(path: &std::path::Path, config: &tikv::config::TikvConfig) -> 
 #[test]
 fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
     test_util::init_log_for_test();
+    // `TEST_SHARED_WORKERS` changes the config after the file is published, and
+    // reload would rightly ask for a restart.
+    let _own_threads = own_threads();
     let node_id = alloc_node_id();
     let config_dir = tempfile::tempdir().unwrap();
     let config_path = config_dir.path().join("tikv.toml");

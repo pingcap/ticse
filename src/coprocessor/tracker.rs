@@ -11,6 +11,7 @@ use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
+    yatp_pool::YatpDispatchContext,
 };
 
 use super::metrics::*;
@@ -179,7 +180,11 @@ impl<E: Engine> Tracker<E> {
     pub fn on_finish_item(&mut self) {
         if let TrackerState::ItemBegan(at) = self.current_stage {
             let now = Instant::now();
-            self.total_process_time += now - at;
+            // Work on another thread is processing, although this request was
+            // suspended meanwhile.
+            let charged = YatpDispatchContext::charged();
+            self.total_process_time += now - at + charged;
+            self.total_suspend_time = self.total_suspend_time.saturating_sub(charged);
             self.current_stage = TrackerState::ItemFinished(now);
         } else {
             unreachable!()
@@ -436,10 +441,16 @@ impl<E: Engine> HeapSize for Tracker<E> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
+    use futures::{channel::oneshot, executor::block_on};
     use pd_client::BucketMeta;
     use raftstore::store::{RegionPeerId, util::build_key_range};
     use tikv_kv::BTreeEngine;
-    use tikv_util::codec::bytes::encode_bytes_maybe_empty;
+    use tikv_util::{
+        codec::bytes::encode_bytes_maybe_empty,
+        yatp_pool::{TaskMetadata, Turns},
+    };
 
     use super::*;
     use crate::coprocessor::tests::req_ctx;
@@ -505,6 +516,45 @@ mod tests {
                 assert_eq!(bytes, expected_bytes.as_ref().map(|bytes| bytes.as_slice()));
             });
         }
+    }
+
+    #[test]
+    fn test_process_time_counts_cpu_time_of_other_threads() {
+        const CHARGED: Duration = Duration::from_secs(1);
+
+        let turns = Turns::new(
+            1,
+            None,
+            Arc::new(|task| {
+                thread::spawn(|| block_on(task));
+            }),
+        );
+        let metadata = TaskMetadata {
+            keyspace_id: 0,
+            fair_cpu_admission: None,
+        };
+        let (tx, rx) = oneshot::channel();
+        turns.spawn(metadata, 1, None, async move {
+            let req = req_ctx(kvrpcpb::Context::default(), &[], true);
+            let mut tracker = Tracker::<BTreeEngine>::new(req, ReqTag::select, Duration::ZERO);
+            tracker.on_scheduled();
+            tracker.on_snapshot_finished();
+            tracker.on_slow_down();
+            tracker.on_begin_all_items();
+            tracker.on_begin_item();
+            tracker.on_finish_item();
+            // The request waited for the other thread a little longer than
+            // that one worked.
+            tracker.total_suspend_time = CHARGED + Duration::from_millis(1);
+            tracker.on_begin_item();
+            YatpDispatchContext::charge(CHARGED);
+            tracker.on_finish_item();
+            tx.send((tracker.total_process_time, tracker.total_suspend_time))
+                .unwrap();
+        });
+        let (process_time, suspend_time) = block_on(rx).unwrap();
+        assert!(process_time >= CHARGED, "{:?}", process_time);
+        assert!(suspend_time < CHARGED, "{:?}", suspend_time);
     }
 
     #[test]

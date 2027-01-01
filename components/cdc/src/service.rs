@@ -20,7 +20,10 @@ use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode};
 use kvproto::cdcpb::{
     ChangeData, ChangeDataEvent, ChangeDataRequest, ChangeDataRequest_oneof_request,
 };
-use tikv_util::{error, info, memory::MemoryQuota, timer::GLOBAL_TIMER_HANDLE, warn, worker::*};
+use tikv_util::{
+    error, info, memory::MemoryQuota, rpc_peer::client_peer, timer::GLOBAL_TIMER_HANDLE, warn,
+    worker::*,
+};
 
 use crate::{
     channel::{CDC_CHANNEL_CAPACITY, Sink, channel},
@@ -280,10 +283,10 @@ impl Service {
         let conn_id = ConnId::new();
         let (event_sink, mut event_drain) =
             channel(conn_id, CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
-        let conn = Conn::new(conn_id, event_sink, ctx.peer());
+        let conn = Conn::new(conn_id, event_sink, client_peer(&ctx));
 
         if let Err(e) = self.scheduler.schedule(Task::OpenConn { conn }) {
-            let peer = ctx.peer();
+            let peer = client_peer(&ctx);
             error!("cdc connection initiate failed"; "error" => ?e, "downstream" => ?peer, "conn_id" => ?conn_id);
             ctx.spawn(async move {
                 let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", e));
@@ -294,9 +297,9 @@ impl Service {
             return;
         }
 
-        info!("cdc connection created"; "downstream" => ctx.peer(), "conn_id" => ?conn_id);
+        info!("cdc connection created"; "downstream" => client_peer(&ctx), "conn_id" => ?conn_id);
 
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let scheduler = self.scheduler.clone();
         let recv_req = async move {
             let mut stream = stream.map_err(|e| format!("{:?}", e));
@@ -307,7 +310,7 @@ impl Service {
         };
 
         let scheduler = self.scheduler.clone();
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         ctx.spawn(async move {
             if let Err(e) = recv_req.await {
                 warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
@@ -322,9 +325,9 @@ impl Service {
 
         let last_flush_time = Arc::new(AtomicCell::new(Instant::now()));
         let last_flush_time_for_forward = last_flush_time.clone();
-        let peer_for_watchdog = ctx.peer();
+        let peer_for_watchdog = client_peer(&ctx);
 
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
         // Create cancelCh for eventDrain.forward exit signal

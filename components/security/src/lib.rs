@@ -3,10 +3,15 @@
 
 mod http;
 mod metrics;
+mod rpc;
 
-pub use crate::http::{
-    Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection, RestfulClient,
-    Result as HttpResult, TlsAcceptor, TlsPeerIdentity, TlsStream, is_http_client_authorized,
+pub use crate::{
+    http::{
+        Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection,
+        RestfulClient, Result as HttpResult, TlsAcceptor, TlsPeerIdentity, TlsStream,
+        is_http_client_authorized,
+    },
+    rpc::{RpcAcceptor, RpcConnector},
 };
 
 #[macro_use]

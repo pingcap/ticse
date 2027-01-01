@@ -68,13 +68,14 @@ use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
     mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
+    rpc_peer::client_peer,
     time::{Instant, nanos_to_secs},
     worker::Scheduler,
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, set_tls_trace_ctx, set_tls_tracker_token,
-    with_tls_tracker,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, TrackerToken, set_tls_trace_ctx,
+    set_tls_tracker_token, with_tls_tracker,
 };
 use txn_types::{self, Key};
 
@@ -148,7 +149,7 @@ impl std::fmt::Display for CallerInfo<'_> {
         // to the caller description without changing the log consumers.
         f.write_str("{peer:")?;
         match self {
-            CallerInfo::Rpc(ctx) => write!(f, "{:?}", ctx.peer())?,
+            CallerInfo::Rpc(ctx) => write!(f, "{:?}", client_peer(ctx))?,
             CallerInfo::Resolved(peer) => write!(f, "{:?}", peer)?,
         }
         f.write_str("}")
@@ -602,7 +603,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
+        let peer = client_peer(&ctx);
         let txn_protocol_admission = self.txn_protocol_admission.clone();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
@@ -618,6 +619,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             .try_for_each(move |mut req| {
                 let request_ids = req.take_request_ids();
                 let requests: Vec<_> = req.take_requests().into();
+                #[cfg(feature = "goruntime-trial")]
+                shared::count("grpcio", &requests);
                 let queue = storage.get_readpool_queue_per_worker();
                 let mut batcher = batch_builder.build(queue, request_ids.len());
                 GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
@@ -970,6 +973,41 @@ macro_rules! set_total_time {
     };
 }
 
+pub(crate) mod shared;
+
+fn receive_batch_raft<T: RaftStoreRouter>(
+    ch: &T,
+    store_id: u64,
+    mut batch: BatchRaftMessage,
+) -> Result<(), RaftStoreError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let elapsed = nanos_to_secs(now.saturating_sub(batch.last_observed_time));
+    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+    let len = batch.get_msgs().len();
+    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+    for msg in batch.take_msgs().into_iter() {
+        let to_store_id = msg.get_to_peer().get_store_id();
+        if to_store_id != store_id {
+            return Err(RaftStoreError::StoreNotMatch {
+                to_store_id,
+                my_store_id: store_id,
+            });
+        }
+        if msg.get_message().get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
+            && msg.get_message().get_reject()
+        {
+            RAFT_APPEND_REJECTS.inc();
+        }
+        ch.send_raft_msg(msg);
+    }
+    Ok(())
+}
+
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
     handle_request!(kv_get, future_get, GetRequest, GetResponse, has_time_detail);
     handle_request!(kv_scan, future_scan, ScanRequest, ScanResponse);
@@ -1085,7 +1123,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, ctx.peer(), req, &self.txn_protocol_admission);
+        let future = future_copr(
+            &self.copr,
+            client_peer(&ctx),
+            req,
+            &self.txn_protocol_admission,
+        );
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -1137,192 +1180,19 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn unsafe_destroy_range(
         &mut self,
         ctx: RpcContext<'_>,
-        mut req: UnsafeDestroyRangeRequest,
+        req: UnsafeDestroyRangeRequest,
         sink: UnarySink<UnsafeDestroyRangeResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
-        let start = req.take_start_key();
-        let end = req.take_end_key();
-        // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as
-        // start, or MAX_KEY as end here.
-        if start.is_empty()
-            || end.is_empty()
-            // All unsafe destroy range issued by TiDB are prefix range.
-            // To simplify the logic, we only handle prefix delete range.
-            || !tidb_query_common::util::is_prefix_next(&start, &end)
-        {
+        let Some(destroy) = future_unsafe_destroy_range(&self.storage, &self.ch, req) else {
             ctx.spawn(
                 sink.fail(RpcStatus::new(RpcStatusCode::INVALID_ARGUMENT))
                     .unwrap_or_else(|e| error!("kv rpc failed"; "err" => ?e)),
             );
             return;
-        }
-        let prefix = start.clone();
-        let (callback, future) = paired_future_callback();
-        self.ch.send_store_msg(StoreMsg::GetRegionsInRange {
-            start,
-            end,
-            callback,
-        });
-        let ch = self.ch.clone();
-        let kv = self.storage.get_engine().kv_engine().unwrap();
-        let store_id = kv.get_engine_id();
-        let cleanup_keyspace = ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
+        };
         let task = async move {
-            let mut resp = UnsafeDestroyRangeResponse::default();
-            let regions = future.await?;
-            info!(
-                "{} unsafe_destroy_range: range prefix {:?} for regions {:?}",
-                store_id, prefix, regions
-            );
-            let mut region_futures = vec![];
-            let set_snapshot_error =
-                |resp: &mut UnsafeDestroyRangeResponse, region: RegionIdVer, phase, err| {
-                    warn!(
-                        "{} unsafe_destroy_range: failed to check region snapshot {} delete prefix",
-                        store_id, phase;
-                        "region_id" => region.id(),
-                        "region_ver" => region.ver(),
-                        "err" => %err,
-                    );
-                    let mut errpb = kvproto::errorpb::Error::default();
-                    errpb.set_message(format!(
-                        "failed to check region {} snapshot {} delete range: {}",
-                        region.id(),
-                        phase,
-                        err
-                    ));
-                    resp.set_region_error(errpb);
-                };
-            for region in &regions {
-                tikv_util::set_current_region(region.id());
-                let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
-                    Ok(Some(snap)) => snap,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        set_snapshot_error(&mut resp, *region, "before", err);
-                        break;
-                    }
-                };
-                // Retiring a whole keyspace must also revisit empty shards:
-                // encryption metadata or files hidden by DeletePrefix may remain.
-                if !cleanup_keyspace {
-                    match has_data_in_prefix!(snap, &prefix) {
-                        Ok(false) => continue,
-                        Ok(true) => {}
-                        Err(err) => {
-                            set_snapshot_error(&mut resp, *region, "before", err.into());
-                            break;
-                        }
-                    }
-                }
-
-                let region = *region;
-                let ch = ch.clone();
-                let prefix = prefix.clone();
-                let region_task = async move {
-                    let tag = PeerTag::new(store_id, region);
-                    info!(
-                        "{} unsafe_destroy_range: request delete prefix {:?}",
-                        tag, prefix
-                    );
-                    let (cb, fu) = paired_future_callback();
-                    let callback = Callback::write(Box::new(move |res| {
-                        cb(res);
-                    }));
-                    ch.send_casual_msg(
-                        region.id(),
-                        CasualMessage::DeletePrefix {
-                            region_version: region.ver(),
-                            prefix,
-                            callback,
-                        },
-                    );
-                    match fu.await {
-                        Ok(mut res) => {
-                            if res.response.get_header().has_error() {
-                                return Err(res.response.mut_header().take_error());
-                            }
-                        }
-                        Err(e) => {
-                            // Should happen only when TiKV is stopping.
-                            // Can be ignored as the request is sent to all stores.
-                            info!(
-                                "{} unsafe_destroy_range: request delete prefix canceled: {:?}",
-                                tag, e
-                            );
-                        }
-                    }
-                    Ok(())
-                };
-                region_futures.push(region_task);
-            }
-
-            tikv_util::set_current_region(0);
-            if !resp.has_region_error() {
-                if let Err(e) = futures::future::join_all(region_futures)
-                    .await
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    resp.set_region_error(e);
-                }
-            }
-            if !resp.has_region_error() {
-                // Wait and check if all regions have applied delete prefix.
-                let mut regions_applied = false;
-                for i in 1..=5 {
-                    let mut applied = true;
-                    for region in &regions {
-                        tikv_util::set_current_region(region.id());
-                        let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
-                            Ok(Some(snap)) => snap,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                set_snapshot_error(&mut resp, *region, "after", err);
-                                applied = false;
-                                break;
-                            }
-                        };
-                        match has_data_in_prefix!(snap, &prefix) {
-                            Ok(false) => continue,
-                            Ok(true) => {}
-                            Err(err) => set_snapshot_error(&mut resp, *region, "after", err.into()),
-                        }
-                        applied = false;
-                        break;
-                    }
-                    tikv_util::set_current_region(0);
-                    if resp.has_region_error() {
-                        break;
-                    }
-                    if !applied {
-                        let deadline = std::time::Instant::now() + Duration::from_secs(i);
-                        let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
-                        continue;
-                    }
-                    regions_applied = true;
-                    break;
-                }
-                if regions_applied {
-                    // At last, make sure all shards exists and not split.
-                    for region in &regions {
-                        let res = kv.get_shard_with_ver(region.id(), region.ver());
-                        if res.is_err() {
-                            let mut errpb = kvproto::errorpb::Error::default();
-                            errpb.set_message(format!(
-                                "region {} changed during delete range",
-                                region.id()
-                            ));
-                            errpb.set_epoch_not_match(kvproto::errorpb::EpochNotMatch::default());
-                            resp.set_region_error(errpb);
-                            break;
-                        }
-                    }
-                } else {
-                    resp.set_error("some region failed to delete range".to_string());
-                }
-            }
+            let resp = destroy.await?;
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .unsafe_destroy_range
@@ -1400,37 +1270,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let store_id = self.store_id;
         let ch = self.ch.clone();
         ctx.spawn(async move {
-            let res = stream
-                .map_err(Error::from)
-                .try_for_each(move |mut batch_msg| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
-                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
-
-                    let len = batch_msg.get_msgs().len();
-                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                    for msg in batch_msg.take_msgs().into_iter() {
-                        let to_store_id = msg.get_to_peer().get_store_id();
-                        if to_store_id != store_id {
-                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                                to_store_id,
-                                my_store_id: store_id,
-                            }));
-                        }
-                        if msg.get_message().get_msg_type()
-                            == raft::eraftpb::MessageType::MsgAppendResponse
-                            && msg.get_message().get_reject()
-                        {
-                            RAFT_APPEND_REJECTS.inc();
-                        }
-                        ch.send_raft_msg(msg);
-                    }
-                    future::ok(())
-                });
+            let res = stream.map_err(Error::from).try_for_each(move |batch| {
+                future::ready(receive_batch_raft(&ch, store_id, batch).map_err(Error::from))
+            });
             let status = match res.await {
                 Err(e) => {
                     let msg = format!("{:?}", e);
@@ -1449,60 +1291,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn split_region(
         &mut self,
         ctx: RpcContext<'_>,
-        mut req: SplitRegionRequest,
+        req: SplitRegionRequest,
         sink: UnarySink<SplitRegionResponse>,
     ) {
         forward_unary!(self.proxy, split_region, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-
-        let region_id = req.get_context().get_region_id();
-        let (cb, f) = paired_future_callback();
-        let mut split_keys = if !req.get_split_key().is_empty() {
-            vec![Key::from_raw(req.get_split_key()).into_encoded()]
-        } else {
-            req.take_split_keys()
-                .into_iter()
-                .map(|x| Key::from_raw(&x).into_encoded())
-                .collect()
-        };
-        split_keys.sort();
-        let req = CasualMessage::SplitRegion {
-            region_epoch: req.take_context().take_region_epoch(),
-            split_keys,
-            callback: Callback::write(cb),
-            source: SplitSource::Peer(ctx.peer()),
-        };
-
-        self.ch.send_casual_msg(region_id, req);
-
+        let split = future_split_region(&self.ch, client_peer(&ctx), req);
         let task = async move {
-            let mut res = f.await?;
-            let mut resp = SplitRegionResponse::default();
-            if let Some(key_errs) = res.key_errors {
-                resp.set_errors(key_errs.into());
-            } else if res.response.get_header().has_error() {
-                resp.set_region_error(res.response.mut_header().take_error());
-            } else {
-                let admin_resp = res.response.mut_admin_response();
-                let regions: Vec<_> = admin_resp.mut_splits().take_regions().into();
-                if regions.len() < 2 {
-                    error!(
-                        "invalid split response";
-                        "region_id" => region_id,
-                        "resp" => ?admin_resp
-                    );
-                    resp.mut_region_error().set_message(format!(
-                        "Internal Error: invalid response: {:?}",
-                        admin_resp
-                    ));
-                } else {
-                    if regions.len() == 2 {
-                        resp.set_left(regions[0].clone());
-                        resp.set_right(regions[1].clone());
-                    }
-                    resp.set_regions(regions.into());
-                }
-            }
+            let resp = split.await?;
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .split_region
@@ -1638,7 +1434,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             return;
         };
         let begin_instant = Instant::now();
-        let addr = ctx.peer();
+        let addr = client_peer(&ctx);
         let ts = request.get_ts();
         let leaders = request.take_regions().into();
         let (cb, resp) = paired_future_callback();
@@ -1976,7 +1772,12 @@ fn response_batch_commands_request<F, T>(
             }
         }
     };
-    poll_future_notify(task);
+    match label {
+        // These read where they are polled. Other requests only wait here for
+        // work that runs elsewhere.
+        GrpcTypeKind::kv_get | GrpcTypeKind::kv_batch_get => shared::start_read(task),
+        _ => poll_future_notify(task),
+    }
 }
 
 fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
@@ -2560,6 +2361,16 @@ async fn future_handle_empty(
     Ok(res)
 }
 
+/// Removes a request's tracker when its future ends, also if the client gives
+/// up and the future is dropped halfway or before its first poll.
+struct RemoveTracker(TrackerToken);
+
+impl Drop for RemoveTracker {
+    fn drop(&mut self) {
+        GLOBAL_TRACKERS.remove(self.0);
+    }
+}
+
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
@@ -2589,6 +2400,7 @@ fn future_get<L: LockManager, F: KvFormat>(
         RequestType::KvGet,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2601,6 +2413,7 @@ fn future_get<L: LockManager, F: KvFormat>(
     );
 
     async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
@@ -2632,7 +2445,6 @@ fn future_get<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     }
     .boxed()
@@ -2687,6 +2499,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
         RequestType::KvScan,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2709,6 +2522,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
     );
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let mut resp = ScanResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -2742,7 +2556,6 @@ fn future_scan<L: LockManager, F: KvFormat>(
                 }
             }
         }
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -2776,6 +2589,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         RequestType::KvBatchGet,
         req.get_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2786,6 +2600,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -2824,7 +2639,6 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -2858,6 +2672,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         RequestType::KvScanLock,
         req.get_max_version(),
     )));
+    let remove_tracker = RemoveTracker(tracker);
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2874,6 +2689,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     );
 
     Box::pin(async move {
+        let _remove_tracker = remove_tracker;
         let v = v.await;
         let mut resp = ScanLockResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -2890,7 +2706,6 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
                     .set_read_pool_task_details(details);
             }
         });
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
     })
 }
@@ -2899,6 +2714,251 @@ async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
     let mut resp = GcResponse::default();
     resp.set_region_error(unimplemented_region_error());
     Ok(resp)
+}
+
+/// Returns `None` if the range is not one that may be destroyed.
+fn future_unsafe_destroy_range<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat>(
+    storage: &Storage<RaftKv, L, F>,
+    ch: &T,
+    mut req: UnsafeDestroyRangeRequest,
+) -> Option<impl Future<Output = ServerResult<UnsafeDestroyRangeResponse>>> {
+    let start = req.take_start_key();
+    let end = req.take_end_key();
+    // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as
+    // start, or MAX_KEY as end here.
+    if start.is_empty()
+        || end.is_empty()
+        // All unsafe destroy range issued by TiDB are prefix range.
+        // To simplify the logic, we only handle prefix delete range.
+        || !tidb_query_common::util::is_prefix_next(&start, &end)
+    {
+        return None;
+    }
+    let prefix = start.clone();
+    let (callback, future) = paired_future_callback();
+    ch.send_store_msg(StoreMsg::GetRegionsInRange {
+        start,
+        end,
+        callback,
+    });
+    let ch = ch.clone();
+    let kv = storage.get_engine().kv_engine().unwrap();
+    let store_id = kv.get_engine_id();
+    let cleanup_keyspace = ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
+    Some(async move {
+        let mut resp = UnsafeDestroyRangeResponse::default();
+        let regions = future.await?;
+        info!(
+            "{} unsafe_destroy_range: range prefix {:?} for regions {:?}",
+            store_id, prefix, regions
+        );
+        let mut region_futures = vec![];
+        let set_snapshot_error =
+            |resp: &mut UnsafeDestroyRangeResponse, region: RegionIdVer, phase, err| {
+                warn!(
+                    "{} unsafe_destroy_range: failed to check region snapshot {} delete prefix",
+                    store_id, phase;
+                    "region_id" => region.id(),
+                    "region_ver" => region.ver(),
+                    "err" => %err,
+                );
+                let mut errpb = kvproto::errorpb::Error::default();
+                errpb.set_message(format!(
+                    "failed to check region {} snapshot {} delete range: {}",
+                    region.id(),
+                    phase,
+                    err
+                ));
+                resp.set_region_error(errpb);
+            };
+        for region in &regions {
+            tikv_util::set_current_region(region.id());
+            let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                Ok(Some(snap)) => snap,
+                Ok(None) => continue,
+                Err(err) => {
+                    set_snapshot_error(&mut resp, *region, "before", err);
+                    break;
+                }
+            };
+            // Retiring a whole keyspace must also revisit empty shards:
+            // encryption metadata or files hidden by DeletePrefix may remain.
+            if !cleanup_keyspace {
+                match has_data_in_prefix!(snap, &prefix) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(err) => {
+                        set_snapshot_error(&mut resp, *region, "before", err.into());
+                        break;
+                    }
+                }
+            }
+
+            let region = *region;
+            let ch = ch.clone();
+            let prefix = prefix.clone();
+            let region_task = async move {
+                let tag = PeerTag::new(store_id, region);
+                info!(
+                    "{} unsafe_destroy_range: request delete prefix {:?}",
+                    tag, prefix
+                );
+                let (cb, fu) = paired_future_callback();
+                let callback = Callback::write(Box::new(move |res| {
+                    cb(res);
+                }));
+                ch.send_casual_msg(
+                    region.id(),
+                    CasualMessage::DeletePrefix {
+                        region_version: region.ver(),
+                        prefix,
+                        callback,
+                    },
+                );
+                match fu.await {
+                    Ok(mut res) => {
+                        if res.response.get_header().has_error() {
+                            return Err(res.response.mut_header().take_error());
+                        }
+                    }
+                    Err(e) => {
+                        // Should happen only when TiKV is stopping.
+                        // Can be ignored as the request is sent to all stores.
+                        info!(
+                            "{} unsafe_destroy_range: request delete prefix canceled: {:?}",
+                            tag, e
+                        );
+                    }
+                }
+                Ok(())
+            };
+            region_futures.push(region_task);
+        }
+
+        tikv_util::set_current_region(0);
+        if !resp.has_region_error() {
+            if let Err(e) = futures::future::join_all(region_futures)
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+            {
+                resp.set_region_error(e);
+            }
+        }
+        if !resp.has_region_error() {
+            // Wait and check if all regions have applied delete prefix.
+            let mut regions_applied = false;
+            for i in 1..=5 {
+                let mut applied = true;
+                for region in &regions {
+                    tikv_util::set_current_region(region.id());
+                    let snap = match kv.try_get_snap_access(region.id(), region.ver()) {
+                        Ok(Some(snap)) => snap,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            set_snapshot_error(&mut resp, *region, "after", err);
+                            applied = false;
+                            break;
+                        }
+                    };
+                    match has_data_in_prefix!(snap, &prefix) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => set_snapshot_error(&mut resp, *region, "after", err.into()),
+                    }
+                    applied = false;
+                    break;
+                }
+                tikv_util::set_current_region(0);
+                if resp.has_region_error() {
+                    break;
+                }
+                if !applied {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(i);
+                    let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
+                    continue;
+                }
+                regions_applied = true;
+                break;
+            }
+            if regions_applied {
+                // At last, make sure all shards exists and not split.
+                for region in &regions {
+                    let res = kv.get_shard_with_ver(region.id(), region.ver());
+                    if res.is_err() {
+                        let mut errpb = kvproto::errorpb::Error::default();
+                        errpb.set_message(format!(
+                            "region {} changed during delete range",
+                            region.id()
+                        ));
+                        errpb.set_epoch_not_match(kvproto::errorpb::EpochNotMatch::default());
+                        resp.set_region_error(errpb);
+                        break;
+                    }
+                }
+            } else {
+                resp.set_error("some region failed to delete range".to_string());
+            }
+        }
+        Ok(resp)
+    })
+}
+
+fn future_split_region<T: RaftStoreRouter>(
+    ch: &T,
+    peer: String,
+    mut req: SplitRegionRequest,
+) -> impl Future<Output = ServerResult<SplitRegionResponse>> {
+    let region_id = req.get_context().get_region_id();
+    let (cb, f) = paired_future_callback();
+    let mut split_keys = if !req.get_split_key().is_empty() {
+        vec![Key::from_raw(req.get_split_key()).into_encoded()]
+    } else {
+        req.take_split_keys()
+            .into_iter()
+            .map(|x| Key::from_raw(&x).into_encoded())
+            .collect()
+    };
+    split_keys.sort();
+    let req = CasualMessage::SplitRegion {
+        region_epoch: req.take_context().take_region_epoch(),
+        split_keys,
+        callback: Callback::write(cb),
+        source: SplitSource::Peer(peer),
+    };
+
+    ch.send_casual_msg(region_id, req);
+
+    async move {
+        let mut res = f.await?;
+        let mut resp = SplitRegionResponse::default();
+        if let Some(key_errs) = res.key_errors {
+            resp.set_errors(key_errs.into());
+        } else if res.response.get_header().has_error() {
+            resp.set_region_error(res.response.mut_header().take_error());
+        } else {
+            let admin_resp = res.response.mut_admin_response();
+            let regions: Vec<_> = admin_resp.mut_splits().take_regions().into();
+            if regions.len() < 2 {
+                error!(
+                    "invalid split response";
+                    "region_id" => region_id,
+                    "resp" => ?admin_resp
+                );
+                resp.mut_region_error().set_message(format!(
+                    "Internal Error: invalid response: {:?}",
+                    admin_resp
+                ));
+            } else {
+                if regions.len() == 2 {
+                    resp.set_left(regions[0].clone());
+                    resp.set_right(regions[1].clone());
+                }
+                resp.set_regions(regions.into());
+            }
+        }
+        Ok(resp)
+    }
 }
 
 fn future_delete_range<L: LockManager, F: KvFormat>(
@@ -3106,6 +3166,7 @@ macro_rules! txn_command_future {
                 RequestType::Unknown,
                 0,
             )));
+            let remove_tracker = RemoveTracker($tracker);
             set_tls_tracker_token($tracker);
             with_tls_tracker(|tracker| {
                 tracker.metrics.grpc_req_size = $req.compute_size() as u64;
@@ -3114,9 +3175,7 @@ macro_rules! txn_command_future {
             let res = storage.sched_txn_command($req.into(), cb);
 
             Box::pin(async move {
-                defer!{{
-                    GLOBAL_TRACKERS.remove($tracker);
-                }};
+                let _remove_tracker = remove_tracker;
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,

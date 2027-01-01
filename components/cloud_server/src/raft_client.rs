@@ -38,10 +38,15 @@ use tikv::server::{self, Config, StoreAddrResolver, load_statistics::ThreadLoadP
 use tikv_util::{
     config::{Tracker, VersionTrack},
     lru::LruCache,
+    poll_watch::Work,
     time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use yatp::{ThreadPool, task::future::TaskCell};
+
+use crate::service::shared::{Dialer, Packing};
+
+pub(crate) mod shared;
 
 static CONN_ID: AtomicI32 = AtomicI32::new(0);
 
@@ -188,13 +193,8 @@ trait Buffer {
     fn push(&mut self, msg: (RaftMessage, Instant));
     /// Checks if the batch is empty.
     fn empty(&self) -> bool;
-    /// Flushes the message to grpc.
-    ///
-    /// `sender` should be able to accept messages.
-    fn flush(
-        &mut self,
-        sender: &mut ClientCStreamSender<Self::OutputMessage>,
-    ) -> grpcio::Result<()>;
+    /// Takes the next message to send out of a buffer that isn't empty.
+    fn take(&mut self) -> (Self::OutputMessage, WriteFlags);
 
     /// If the buffer is not full, suggest whether sender should wait
     /// for next message.
@@ -288,7 +288,7 @@ impl Buffer for BatchMessageBuffer {
     }
 
     #[inline]
-    fn flush(&mut self, sender: &mut ClientCStreamSender<BatchRaftMessage>) -> grpcio::Result<()> {
+    fn take(&mut self) -> (BatchRaftMessage, WriteFlags) {
         let mut batch_msgs = BatchRaftMessage::default();
         self.batch.drain(..).for_each(|(msg, time)| {
             RAFT_MESSAGE_DURATION
@@ -302,16 +302,12 @@ impl Buffer for BatchMessageBuffer {
             .as_nanos() as u64;
         batch_msgs.last_observed_time = now;
 
-        let res = Pin::new(sender).start_send((
-            batch_msgs,
-            WriteFlags::default().buffer_hint(self.overflowing.is_some()),
-        ));
-
+        let flags = WriteFlags::default().buffer_hint(self.overflowing.is_some());
         self.size = 0;
         if let Some(more) = self.overflowing.take() {
             self.push(more);
         }
-        res
+        (batch_msgs, flags)
     }
 
     #[inline]
@@ -361,15 +357,10 @@ impl Buffer for MessageBuffer {
     }
 
     #[inline]
-    fn flush(&mut self, sender: &mut ClientCStreamSender<RaftMessage>) -> grpcio::Result<()> {
-        if let Some(msg) = self.batch.pop_front() {
-            Pin::new(sender).start_send((
-                msg,
-                WriteFlags::default().buffer_hint(!self.batch.is_empty()),
-            ))
-        } else {
-            Ok(())
-        }
+    fn take(&mut self) -> (RaftMessage, WriteFlags) {
+        let msg = self.batch.pop_front().unwrap();
+        let flags = WriteFlags::default().buffer_hint(!self.batch.is_empty());
+        (msg, flags)
     }
 }
 
@@ -389,19 +380,14 @@ fn grpc_error_is_unimplemented(e: &grpcio::Error) -> bool {
     }
 }
 
-/// Struct tracks the lifetime of a `raft` or `batch_raft` RPC.
-struct AsyncRaftSender<M, B> {
-    sender: ClientCStreamSender<M>,
+/// Batches the messages of a queue for the transport that sends them.
+struct Outbox<B> {
     queue: Arc<Queue>,
     buffer: B,
-    addr: String,
     flush_timeout: Option<Delay>,
 }
 
-impl<M, B> AsyncRaftSender<M, B>
-where
-    B: Buffer<OutputMessage = M>,
-{
+impl<B: Buffer> Outbox<B> {
     fn fill_msg(&mut self, ctx: &Context<'_>) {
         while !self.buffer.full() {
             let msg_with_time = match self.queue.pop(ctx) {
@@ -411,6 +397,46 @@ where
             self.buffer.push(msg_with_time);
         }
     }
+
+    /// Waits until the messages in the buffer should be sent.
+    fn poll_due(&mut self, ctx: &mut Context<'_>) -> Poll<()> {
+        // Only set up a timer if buffer is not full.
+        if !self.buffer.full() {
+            if self.flush_timeout.is_none() {
+                // Only set up a timer if necessary.
+                if let Some(wait_time) = self.buffer.wait_hint() {
+                    self.flush_timeout = Some(Delay::new(wait_time));
+                }
+            }
+
+            // It will be woken up again when the timer fires or new messages are enqueued.
+            if let Some(timeout) = &mut self.flush_timeout {
+                if Pin::new(timeout).poll(ctx).is_pending() {
+                    return Poll::Pending;
+                } else {
+                    RAFT_MESSAGE_FLUSH_COUNTER.delay.inc_by(1);
+                }
+            } else {
+                RAFT_MESSAGE_FLUSH_COUNTER.eof.inc_by(1);
+            }
+        } else if self.flush_timeout.is_some() {
+            RAFT_MESSAGE_FLUSH_COUNTER.full_after_delay.inc_by(1);
+        } else {
+            RAFT_MESSAGE_FLUSH_COUNTER.full.inc_by(1);
+        }
+
+        // So either enough messages are batched up or don't need to wait or wait
+        // timeouts.
+        self.flush_timeout.take();
+        Poll::Ready(())
+    }
+}
+
+/// Struct tracks the lifetime of a `raft` or `batch_raft` RPC.
+struct AsyncRaftSender<M, B> {
+    sender: ClientCStreamSender<M>,
+    outbox: Outbox<B>,
+    addr: String,
 }
 
 impl<M, B> Future for AsyncRaftSender<M, B>
@@ -422,41 +448,14 @@ where
     fn poll(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
         let s = &mut *self;
         loop {
-            s.fill_msg(ctx);
-            if !s.buffer.empty() {
+            s.outbox.fill_msg(ctx);
+            if !s.outbox.buffer.empty() {
                 // Then it's the first time visit this block since last flush.
-                if s.flush_timeout.is_none() {
+                if s.outbox.flush_timeout.is_none() {
                     ready!(Pin::new(&mut s.sender).poll_ready(ctx))?;
                 }
-                // Only set up a timer if buffer is not full.
-                if !s.buffer.full() {
-                    if s.flush_timeout.is_none() {
-                        // Only set up a timer if necessary.
-                        if let Some(wait_time) = s.buffer.wait_hint() {
-                            s.flush_timeout = Some(Delay::new(wait_time));
-                        }
-                    }
-
-                    // It will be woken up again when the timer fires or new messages are enqueued.
-                    if let Some(timeout) = &mut s.flush_timeout {
-                        if Pin::new(timeout).poll(ctx).is_pending() {
-                            return Poll::Pending;
-                        } else {
-                            RAFT_MESSAGE_FLUSH_COUNTER.delay.inc_by(1);
-                        }
-                    } else {
-                        RAFT_MESSAGE_FLUSH_COUNTER.eof.inc_by(1);
-                    }
-                } else if s.flush_timeout.is_some() {
-                    RAFT_MESSAGE_FLUSH_COUNTER.full_after_delay.inc_by(1);
-                } else {
-                    RAFT_MESSAGE_FLUSH_COUNTER.full.inc_by(1);
-                }
-
-                // So either enough messages are batched up or don't need to wait or wait
-                // timeouts.
-                s.flush_timeout.take();
-                ready!(Poll::Ready(s.buffer.flush(&mut s.sender)))?;
+                ready!(s.outbox.poll_due(ctx));
+                Pin::new(&mut s.sender).start_send(s.outbox.buffer.take())?;
                 continue;
             }
 
@@ -523,6 +522,7 @@ pub struct ConnectionBuilder<S, R> {
     resolver: S,
     router: R,
     loads: Arc<ThreadLoadPool>,
+    shared: Option<Arc<shared::RaftRoute>>,
 }
 
 impl<S, R> ConnectionBuilder<S, R> {
@@ -541,7 +541,13 @@ impl<S, R> ConnectionBuilder<S, R> {
             resolver,
             router,
             loads,
+            shared: None,
         }
+    }
+
+    pub(crate) fn with_shared_workers(mut self, shared: Option<Arc<shared::RaftRoute>>) -> Self {
+        self.shared = shared;
+        self
     }
 }
 
@@ -551,6 +557,7 @@ struct StreamBackEnd<S, R> {
     store_id: u64,
     queue: Arc<Queue>,
     builder: ConnectionBuilder<S, R>,
+    route: Option<shared::Route>,
 }
 
 impl<S, R> StreamBackEnd<S, R>
@@ -605,6 +612,68 @@ where
             .inc_by(msgs.len() as u64);
     }
 
+    /// The store can't be reached now.
+    fn unreachable(&self, first_time: &mut bool) {
+        // Clears pending messages to avoid consuming high memory when one node is
+        // shutdown.
+        self.clear_pending_message("unreachable");
+
+        // broadcast is time consuming operation which would blocks raftstore, so report
+        // unreachable only once until being connected again.
+        if *first_time {
+            *first_time = false;
+            self.builder.router.broadcast_unreachable(self.store_id);
+        }
+    }
+
+    /// An established stream ended.
+    fn disconnected(&self, addr: &str) {
+        error!("connection abort"; "store_id" => self.store_id, "addr" => addr);
+        REPORT_FAILURE_MSG_COUNTER
+            .with_label_values(&["unreachable", &self.store_id.to_string()])
+            .inc_by(1);
+        self.builder.router.broadcast_unreachable(self.store_id);
+    }
+
+    /// Gives the queue up when messages should go another way.
+    fn until_rerouted(
+        &self,
+        call: impl Future<Output = ()> + Send + 'static,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let route = self.route.clone();
+        async move {
+            if let Some(mut route) = route {
+                tokio::select! {
+                    () = call => {},
+                    _ = route.changed() => {},
+                }
+                return;
+            }
+            call.await
+        }
+    }
+
+    fn outbox<B>(&self, buffer: B) -> Outbox<B> {
+        Outbox {
+            queue: self.queue.clone(),
+            buffer,
+            flush_timeout: None,
+        }
+    }
+
+    /// Prepares to send from the shared workers, if they are to do it now.
+    fn shared_link(&mut self, addr: &str) -> Option<shared::Link> {
+        let shared = self.builder.shared.as_ref()?;
+        let worker = self.route.as_mut()?.borrow_and_update().clone()?;
+        let cfg = self.builder.cfg.value();
+        Some(shared::Link {
+            addr: shared.listener(addr),
+            dialer: Dialer::new(worker, Work::Network, &self.builder.security_mgr, &cfg),
+            connect_timeout: cfg.raft_client_max_backoff.0,
+            packing: Packing::of_raft_messages(&cfg),
+        })
+    }
+
     fn connect(&self, addr: &str) -> Channel {
         info!("server: new connection with tikv endpoint"; "addr" => addr, "store_id" => self.store_id);
 
@@ -632,19 +701,18 @@ where
         let mut call = RaftCall {
             sender: AsyncRaftSender {
                 sender: batch_sink,
-                queue: self.queue.clone(),
-                buffer: BatchMessageBuffer::new(&self.builder.cfg, self.builder.loads.clone()),
+                outbox: self.outbox(BatchMessageBuffer::new(
+                    &self.builder.cfg,
+                    self.builder.loads.clone(),
+                )),
                 addr,
-                flush_timeout: None,
             },
             receiver: batch_stream,
             lifetime: Some(tx),
             store_id: self.store_id,
         };
         // TODO: verify it will be notified if client is dropped while env still alive.
-        client.spawn(async move {
-            call.poll().await;
-        });
+        client.spawn(self.until_rerouted(async move { call.poll().await }));
         rx
     }
 
@@ -654,18 +722,14 @@ where
         let mut call = RaftCall {
             sender: AsyncRaftSender {
                 sender: sink,
-                queue: self.queue.clone(),
-                buffer: MessageBuffer::new(),
+                outbox: self.outbox(MessageBuffer::new()),
                 addr,
-                flush_timeout: None,
             },
             receiver: stream,
             lifetime: Some(tx),
             store_id: self.store_id,
         };
-        client.spawn(async move {
-            call.poll().await;
-        });
+        client.spawn(self.until_rerouted(async move { call.poll().await }));
         rx
     }
 }
@@ -700,7 +764,7 @@ async fn maybe_backoff(backoff: Duration, last_wake_time: &mut Option<Instant>) 
 ///
 /// Every failure during the process should trigger retry automatically.
 async fn start<S, R>(
-    back_end: StreamBackEnd<S, R>,
+    mut back_end: StreamBackEnd<S, R>,
     conn_id: usize,
     pool: Arc<Mutex<ConnectionPool>>,
 ) where
@@ -737,6 +801,32 @@ async fn start<S, R>(
             }
         };
 
+        if let Some(link) = back_end.shared_link(&addr) {
+            let outbox = back_end.outbox(BatchMessageBuffer::new(
+                &back_end.builder.cfg,
+                back_end.builder.loads.clone(),
+            ));
+            let end = tokio::select! {
+                end = link.run(outbox) => end,
+                _ = back_end.route.as_mut().unwrap().changed() => {
+                    shared::End::Disconnected("moved to other threads".into())
+                }
+            };
+            addr_channel = None;
+            match end {
+                shared::End::Unreachable(err) => {
+                    error!("raft client can't connect"; "store_id" => back_end.store_id, "addr" => &addr, "err" => err);
+                    back_end.unreachable(&mut first_time);
+                }
+                shared::End::Disconnected(err) => {
+                    info!("raft stream ended"; "store_id" => back_end.store_id, "err" => err);
+                    back_end.disconnected(&addr);
+                    first_time = false;
+                }
+            }
+            continue;
+        }
+
         // reuse channel if the address is the same.
         if addr_channel
             .as_ref()
@@ -749,20 +839,7 @@ async fn start<S, R>(
         debug!("connecting to store"; "store_id" => back_end.store_id, "addr" => %addr);
         if !channel.wait_for_connected(backoff_duration).await {
             error!("wait connect timeout"; "store_id" => back_end.store_id, "addr" => addr);
-
-            // Clears pending messages to avoid consuming high memory when one node is
-            // shutdown.
-            back_end.clear_pending_message("unreachable");
-
-            // broadcast is time consuming operation which would blocks raftstore, so report
-            // unreachable only once until being connected again.
-            if first_time {
-                first_time = false;
-                back_end
-                    .builder
-                    .router
-                    .broadcast_unreachable(back_end.store_id);
-            }
+            back_end.unreachable(&mut first_time);
             continue;
         }
         debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
@@ -784,14 +861,7 @@ async fn start<S, R>(
             }
             // Err(_) should be tx is dropped
             Ok(RaftCallRes::Disconnected) | Err(_) => {
-                error!("connection abort"; "store_id" => back_end.store_id, "addr" => addr);
-                REPORT_FAILURE_MSG_COUNTER
-                    .with_label_values(&["unreachable", &back_end.store_id.to_string()])
-                    .inc_by(1);
-                back_end
-                    .builder
-                    .router
-                    .broadcast_unreachable(back_end.store_id);
+                back_end.disconnected(&addr);
                 addr_channel = None;
                 first_time = false;
             }
@@ -910,6 +980,7 @@ where
                         store_id,
                         queue: queue.clone(),
                         builder: self.builder.clone(),
+                        route: self.builder.shared.as_ref().map(|shared| shared.watch()),
                     };
                     self.future_pool
                         .spawn(start(back_end, conn_id, self.pool.clone()));

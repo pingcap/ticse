@@ -18,7 +18,6 @@ use tikv::{
     },
 };
 use tikv_util::{
-    future::poll_future_notify,
     mpsc::future::{Sender, WakePolicy},
     time::Instant,
 };
@@ -339,7 +338,7 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
             }
         }
     };
-    poll_future_notify(f);
+    super::kv::shared::start_read(f);
 }
 
 #[cfg(test)]

@@ -302,7 +302,7 @@ pub fn is_http_client_authorized(
             .is_some_and(|cn| match_peer_names(&config.cert_allowed_cn, cn))
 }
 
-fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str> {
+pub(crate) fn certificate_common_name<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a str> {
     // Supported client certificates, including renewals, must encode CNs as
     // UTF8String or PrintableString. `as_str()` does not decode legacy
     // DirectoryString encodings (BMPString, TeletexString, UniversalString),
@@ -539,19 +539,19 @@ where
     io::Error::other(err)
 }
 
-fn load_certs(filename: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certs(filename: &str) -> io::Result<Vec<CertificateDer<'static>>> {
     let certfile = fs::File::open(filename)?;
     let mut reader = io::BufReader::new(certfile);
     rustls_pemfile::certs(&mut reader).collect()
 }
 
-fn load_key(filename: &str) -> io::Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_key(filename: &str) -> io::Result<PrivateKeyDer<'static>> {
     let keyfile = fs::File::open(filename)?;
     let mut reader = io::BufReader::new(keyfile);
     rustls_pemfile::private_key(&mut reader)?.ok_or_else(|| error("no private keys found"))
 }
 
-fn load_root_store(filename: &str) -> io::Result<rustls::RootCertStore> {
+pub(crate) fn load_root_store(filename: &str) -> io::Result<rustls::RootCertStore> {
     let ca_certs = load_certs(filename)?;
     let mut store = rustls::RootCertStore::empty();
     for cert in ca_certs {
@@ -560,7 +560,7 @@ fn load_root_store(filename: &str) -> io::Result<rustls::RootCertStore> {
     Ok(store)
 }
 
-fn rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -1046,7 +1046,7 @@ impl RestfulClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         convert::TryInto,
         io::{Read, Write},
@@ -1095,7 +1095,7 @@ mod tests {
 
     // Generate certificates at test time so validity never depends on checked-in
     // fixture dates. Every leaf has a localhost SAN independent of its subject CN.
-    fn test_certificate(
+    pub(crate) fn test_certificate(
         issuer: Option<&(Certificate, KeyPair)>,
         cn: Option<&str>,
     ) -> (Certificate, KeyPair) {

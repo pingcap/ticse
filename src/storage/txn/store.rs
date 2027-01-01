@@ -115,7 +115,8 @@ pub trait Store: Send {
         None
     }
 
-    /// Returns whether the underlying snapshot can be read synchronously.
+    /// Returns whether the snapshot can be read synchronously: all of it is
+    /// local, and this thread may wait for the disk.
     ///
     /// An async method is also required for a local snapshot when that method
     /// contains cooperative safe points that its synchronous counterpart
@@ -150,7 +151,8 @@ pub trait Scanner: Send {
         Ok(())
     }
 
-    /// Returns whether the underlying snapshot can be read synchronously.
+    /// Returns whether the snapshot can be read synchronously: all of it is
+    /// local, and this thread may wait for the disk.
     fn is_snapshot_sync(&self) -> bool;
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.

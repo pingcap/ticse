@@ -25,7 +25,7 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, SplitSource, StoreMsg, StoreRouter,
+        SignificantMsg, SplitSource, StoreLodging, StoreMsg, StoreRouter,
         cmd_resp::message_error,
         metrics::{CHANNEL_FULL_COUNTER_VEC, RAFT_ROUTER_RAFT_MESSAGE_DROPPED_TOTAL},
     },
@@ -74,6 +74,12 @@ pub trait RaftStoreRouter: StoreRouter + ProposalRouter + CasualRouter + Send + 
     /// Broadcast an `StoreUnreachable` event to all Raft groups.
     fn broadcast_unreachable(&self, store_id: u64) {
         self.send_store_msg(StoreMsg::StoreUnreachable { store_id });
+    }
+
+    /// Where the Raft loop and the apply tasks can run besides their own
+    /// threads.
+    fn lodging(&self) -> Option<Arc<StoreLodging>> {
+        None
     }
 }
 
@@ -160,6 +166,7 @@ pub fn raft_router_peer_channel(cap: usize) -> (RaftRouterSender, RaftRouterRece
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,
     pub(crate) peer_sender: RaftRouterSender,
+    pub(crate) lodging: Arc<StoreLodging>,
 }
 
 impl RaftRouter {
@@ -167,6 +174,7 @@ impl RaftRouter {
         Self {
             store_sender,
             peer_sender,
+            lodging: Arc::default(),
         }
     }
 
@@ -175,6 +183,7 @@ impl RaftRouter {
             warn!("send failed {:?}", err);
             return false;
         }
+        self.lodging.raft_waker().wake();
         true
     }
 
@@ -212,6 +221,7 @@ impl RaftRouter {
                 ));
             }
         }
+        self.lodging.raft_waker().wake();
     }
 
     pub(crate) fn send_store_engine_change_set(&self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -272,11 +282,15 @@ pub(crate) fn region_missing_response(region_id: u64, reason: &str) -> RaftCmdRe
 }
 
 impl RaftStoreRouter for RaftRouter {
+    fn lodging(&self) -> Option<Arc<StoreLodging>> {
+        Some(self.lodging.clone())
+    }
+
     fn send_raft_msg(&self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
         match self.peer_sender.try_send((region_id, Box::new(raft_msg))) {
-            Ok(()) => {}
+            Ok(()) => self.lodging.raft_waker().wake(),
             Err(TrySendError::Full(_)) => {
                 CHANNEL_FULL_COUNTER_VEC
                     .with_label_values(&["normal"])

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Reads measured rows by the rules of "How the gate is read" and says what each one is worth.
+
+  gate.py BASE ARM RUN...   RUN = a directory with rows.jsonl (one window a line; warmed=1: an unrecorded window ran first)
+  gate.py --self-test
+
+For each load it compares ARM with BASE over pairs of windows of the same run and repetition. For CPU
+per request, throughput and p99 it prints one of
+  better     the difference is on the better side by more than two standard errors
+  not worse  within two standard errors of zero, and the error is small enough to say so
+  worse      on the worse side by more than two standard errors
+  not read   anything else: neither a pass nor a fail; the rule that decided is printed
+A gate row (--gate LOAD) also needs at least 10% less CPU."""
+import argparse, json, sys
+from pathlib import Path
+from statistics import mean, stdev
+
+# Measure: (which sign is worse, largest standard error in % that still allows "not worse")
+MEASURES = {'cpu': (1, 2.0), 'tps': (-1, 2.0), 'p99': (1, 5.0)}
+GATE_CPU = -10.0
+
+
+def windows(run):
+    """(load, repetition, arm, measures) in the order they ran."""
+    for line in (Path(run) / 'rows.jsonl').read_text().splitlines():
+        row = json.loads(line)
+        stats = row['stats']
+        cpu = sum(d[k] for name, d in row['delta'].items() if name.startswith('kv') for k in ('user', 'kernel'))
+        load = f"{row['w']} {row['n']} clients, {row['rate'] or 'full'}{'/s' if row['rate'] else ' load'}"
+        if row['flood']:
+            load += f", beside {row['flood']} scans"
+        yield load, row['rep'], row['arm'], row.get('warmed', 0), {'cpu': cpu * 1e6 / stats['tx'], 'tps': stats['tps'], 'p99': stats['p99']}
+
+
+def pairs(runs, base, arm):
+    """load -> [(base first?, base window, arm window)]; and how many pairs held a fresh cluster's first window."""
+    out, dropped = {}, {}
+    for run in runs:
+        seen = {}
+        for place, (load, rep, name, warmed, values) in enumerate(run):
+            if name in (base, arm):
+                seen.setdefault((load, rep), {})[name] = (place + (warmed and 1), values)
+        for (load, _), pair in seen.items():
+            if len(pair) != 2:
+                continue
+            (at, x), (bt, y) = pair[base], pair[arm]
+            if 0 in (at, bt):
+                dropped[load] = dropped.get(load, 0) + 1
+            else:
+                out.setdefault(load, []).append((at < bt, x, y))
+    return out, dropped
+
+
+def read(measure, found, gate=False):
+    """(verdict, the rule that decided, mean difference in %, standard error in %)"""
+    worse, limit = MEASURES[measure]
+    diffs = [100 * (y[measure] / x[measure] - 1) for _, x, y in found]
+    if len(diffs) < 2:
+        return 'not read', 'fewer than two pairs', mean(diffs) if diffs else 0.0, float('nan')
+    middle, error = mean(diffs), stdev(diffs) / len(diffs) ** .5
+    first = sum(order for order, _, _ in found)
+    if 2 * first != len(found):
+        return 'not read', f'orders are unequal, {first} to {len(found) - first}', middle, error
+    if abs(middle) <= 2 * error:
+        if error > limit:
+            return 'not read', f'the error is above {limit:g}%', middle, error
+        verdict, rule = 'not worse', 'within two errors of zero'
+    elif middle * worse > 0:
+        verdict, rule = 'worse', 'more than two errors from zero'
+    else:
+        verdict, rule = 'better', 'more than two errors from zero'
+    if gate and measure == 'cpu' and verdict in ('better', 'not worse') and middle > GATE_CPU:
+        return 'too little', f'a gate row needs {GATE_CPU:g}%', middle, error
+    return verdict, rule, middle, error
+
+
+def report(runs, base, arm, gates=()):
+    found, dropped = pairs(runs, base, arm)
+    print(f'| Load ({arm} against {base}) | Pairs | Measure | Before | After | Difference | Reading | Rule |\n|---|---|---|---|---|---|---|---|')
+    for load in sorted(set(found) | set(dropped)):
+        rows = found.get(load, [])
+        note = f'{len(rows)}' + (f' ({dropped[load]} dropped: first window of a cluster)' if load in dropped else '')
+        if not rows:
+            print(f'| {load} | {note} | | | | | not read | no pairs left |')
+            continue
+        for measure in MEASURES:
+            verdict, rule, middle, error = read(measure, rows, load.split()[0] in gates)
+            before, after = (mean(r[i][measure] for r in rows) for i in (1, 2))
+            print(f'| {load} | {note} | {measure} | {before:.1f} | {after:.1f} | {middle:+.1f}% ±{error:.1f} | **{verdict}** | {rule} |')
+
+
+def self_test():
+    def rows(diffs, orders=None, measure='cpu'):
+        orders = orders or [i % 2 == 0 for i in range(len(diffs))]
+        flat = {'cpu': 100.0, 'tps': 100.0, 'p99': 100.0}
+        return [(o, flat, {**flat, measure: 100.0 + d}) for o, d in zip(orders, diffs)]
+    cases = [
+        ('cpu', [-12, -11, -12, -11], None, 'better'), ('cpu', [12, 11, 12, 11], None, 'worse'),
+        ('cpu', [1, -1, 1, -1], None, 'not worse'), ('cpu', [16, -8, 14, -10], None, 'not read'),
+        ('tps', [-5, -6, -5, -6], None, 'worse'), ('tps', [5, 6, 5, 6], None, 'better'),
+        ('p99', [6, -6, 7, -5], None, 'not worse'), ('p99', [40, -20, 35, -30], None, 'not read'),
+        ('cpu', [-12, -11, -12, -11], [True, True, True, False], 'not read'), ('cpu', [-12], None, 'not read'),
+    ]
+    for measure, diffs, orders, want in cases:
+        got = read(measure, rows(diffs, orders, measure))[0]
+        assert got == want, (measure, diffs, orders, got, want)
+    assert read('cpu', rows([-6, -5, -6, -5]), gate=True)[0] == 'too little'
+    assert read('cpu', rows([-12, -11, -12, -11]), gate=True)[0] == 'better'
+    flat = {'cpu': 1.0, 'tps': 1.0, 'p99': 1.0}
+    run = [('w', 0, 'a', 0, flat), ('w', 0, 'b', 0, flat), ('w', 1, 'b', 0, flat), ('w', 1, 'a', 0, flat)]
+    kept, dropped = pairs([run], 'a', 'b')
+    assert [order for order, _, _ in kept['w']] == [False] and dropped == {'w': 1}, 'the first window of a cluster is not used'
+    run = [(load, rep, arm, 1, values) for load, rep, arm, _, values in run]
+    kept, dropped = pairs([run], 'a', 'b')
+    assert [order for order, _, _ in kept['w']] == [True, False] and not dropped, 'a warmed cluster keeps its first pair'
+    print('ok')
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument('--self-test', action='store_true')
+    cli.add_argument('--gate', action='append', default=[], metavar='LOAD')
+    cli.add_argument('names', nargs='*')
+    args = cli.parse_args()
+    if args.self_test:
+        sys.exit(self_test())
+    if len(args.names) < 3:
+        cli.error('BASE ARM RUN...')
+    base, arm, *dirs = args.names
+    report([list(windows(d)) for d in dirs], base, arm, args.gate)

@@ -4,7 +4,10 @@
 use std::collections::VecDeque;
 
 use bytes::{Buf, Bytes};
-use kvengine::{Item, LOCK_CF, SnapAccess, UserMeta, ValueCacheValue, WRITE_CF, read};
+use kvengine::{
+    Item, LOCK_CF, SnapAccess, UserMeta, ValueCacheValue, WRITE_CF, read,
+    table::file::local_reads_deferred,
+};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::Statistics;
 use tikv_util::{Either, txn_debug};
@@ -272,8 +275,9 @@ impl super::Store for CloudStore {
         Some(self.snapshot.clone())
     }
 
+    // On a shared worker the async calls wait for the disk elsewhere.
     fn is_snapshot_sync(&self) -> bool {
-        self.snapshot.is_sync()
+        self.snapshot.is_sync() && !local_reads_deferred()
     }
 
     fn get_read_ts(&self) -> u64 {
@@ -387,11 +391,15 @@ impl CloudStore {
             error!("get key out of snapshot range"; "err" => %err, "start_ts" => start_ts);
             return Err(mvcc::ErrorInner::Kv(err.into()).into());
         }
-        let item = snap.get(
-            LOCK_CF,
-            &raw_key,
-            snap.get_mem_table_snap_version().into_inner(),
-        )?;
+        let lock_version = snap.get_mem_table_snap_version().into_inner();
+        // Locks are always in local files. Only a thread that must not wait for
+        // the disk pays for the detour.
+        #[allow(clippy::if_same_then_else)]
+        let item = if local_reads_deferred() {
+            snap.get(LOCK_CF, &raw_key, lock_version).await
+        } else {
+            snap.get(LOCK_CF, &raw_key, lock_version)
+        }?;
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -1839,7 +1847,7 @@ impl super::Scanner for CloudStoreScanner {
     }
 
     fn is_snapshot_sync(&self) -> bool {
-        self.snap.is_sync()
+        self.snap.is_sync() && !local_reads_deferred()
     }
 
     fn met_newer_ts_data(&self) -> NewerTsCheckState {

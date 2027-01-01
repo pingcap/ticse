@@ -141,7 +141,7 @@ impl<E: Engine> Endpoint<E> {
         if is_remote {
             // Share the request's CPU recorder with offloaded decodes.
             handler.set_codec_metering(CodecTaskMetering {
-                resource_tag,
+                resource_tag: resource_tag.clone(),
                 cpu_recorder: poll_cpu_recorder
                     .clone()
                     .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
@@ -227,7 +227,8 @@ impl<E: Engine> Endpoint<E> {
             async {
                 let output = handler.handle_request().await?;
                 let response = output
-                    .into_response()
+                    .finish(&resource_tag)
+                    .await
                     .unwrap_or_else(|failure| make_error_response(failure.error).into());
                 Ok(HandlerOutput::ready_traced(response))
             },

@@ -2047,7 +2047,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
+    timeout_at(deadline, async move {
         let mut backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
         loop {

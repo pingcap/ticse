@@ -231,6 +231,11 @@ impl TikvServer {
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
+
+    /// Returns the controller behind the gRPC health service.
+    pub fn get_health_controller(&self) -> &HealthController {
+        self.servers.as_ref().unwrap().server.health_controller()
+    }
 }
 
 impl TikvServer {
@@ -280,7 +285,7 @@ impl TikvServer {
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(config.server.grpc_concurrency)
+                .cq_count(config.server.grpcio_threads())
                 .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());

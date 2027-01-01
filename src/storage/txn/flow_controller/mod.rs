@@ -3,9 +3,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures::compat::Future01CompatExt;
 use kvengine::limiter::{RegionLimiter, StoreLimiter};
-use tikv_util::{deadline::Deadline, time::Instant as TiInstant, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{deadline::Deadline, task_timer::wait_until, time::Instant as TiInstant};
 
 pub mod tenant;
 mod tenant_policy;
@@ -172,11 +171,7 @@ impl FlowControlHelper {
             // Refund the remaining charges before pacing the timeout response.
             self.refund_legacy();
             if TiInstant::now_coarse() < deadline {
-                GLOBAL_TIMER_HANDLE
-                    .delay(Deadline::new(deadline).to_std_instant())
-                    .compat()
-                    .await
-                    .expect("global timer unexpectedly failed");
+                wait_until(Deadline::new(deadline).to_std_instant()).await;
             }
         }
         result

@@ -15,11 +15,17 @@
 //! Synchronous reads from async-backed files return the missing file range.
 //! Each retry can reuse ranges loaded during the same operation.
 
-use std::{cell::RefCell, fmt, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    sync::Arc,
+    time::Instant,
+};
 
 use bytes::Bytes;
 
 use super::{Error, Result, file::File};
+use crate::metrics::ENGINE_DEFERRED_READ_DURATION;
 
 /// Which reader owns the failure policy for a deferred file read.
 #[derive(Clone, Copy)]
@@ -63,6 +69,21 @@ impl fmt::Debug for FileRange {
     }
 }
 
+thread_local! {
+    static CAN_RETRY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread runs an operation of [`with_not_ready_retry`].
+pub(super) fn can_retry() -> bool {
+    CAN_RETRY.get()
+}
+
+fn run_retryable<T>(operation: impl FnOnce() -> T) -> T {
+    let outer = CAN_RETRY.replace(true);
+    tikv_util::defer!(CAN_RETRY.set(outer));
+    operation()
+}
+
 tokio::task_local! {
     static READS: RefCell<FilledReads>;
 }
@@ -77,14 +98,19 @@ struct FilledReads {
 impl FilledReads {
     fn run<T>(&mut self, operation: impl FnOnce() -> T) -> T {
         READS.sync_scope(RefCell::new(std::mem::take(self)), || {
-            let result = operation();
+            let result = run_retryable(operation);
             *self = READS.with(RefCell::take);
             result
         })
     }
 
     async fn load_range(&mut self, not_ready: FileRange) -> Result<()> {
-        let bytes = match (not_ready.load().await, not_ready.origin) {
+        let began = Instant::now();
+        let loaded = not_ready.load().await;
+        if not_ready.file.is_sync() {
+            ENGINE_DEFERRED_READ_DURATION.observe(began.elapsed().as_secs_f64());
+        }
+        let bytes = match (loaded, not_ready.origin) {
             (Ok(bytes), _) => bytes,
             (Err(err), FillOrigin::CurrentSstBlock) => {
                 storage_panic!("failed to load block: {}, {:?}", err, not_ready)
@@ -103,7 +129,7 @@ impl FilledReads {
 /// file range and retries. The operation must resume or safely repeat its
 /// last step. Other operation errors propagate immediately.
 pub async fn with_not_ready_retry<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut not_ready = match operation() {
+    let mut not_ready = match run_retryable(&mut operation) {
         Err(Error::NotReady(not_ready)) => not_ready,
         result => return result,
     };
@@ -175,7 +201,7 @@ fn read_cached(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> 
 }
 
 pub(super) fn read(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<Bytes> {
-    if file.is_sync() {
+    if !file.defers_misses() {
         return file.read(offset, length);
     }
     if let Some(bytes) = replayed(file, offset, length) {
@@ -186,8 +212,18 @@ pub(super) fn read(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<B
     Ok(bytes.into())
 }
 
-pub(super) fn read_at(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> {
+/// Reads the meta (index, filter) of a table. Files that aren't local keep it
+/// on the local disk and serve it themselves.
+pub(super) fn read_table_meta(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<Bytes> {
     if file.is_sync() {
+        read(file, offset, length)
+    } else {
+        file.read_table_meta(offset, length)
+    }
+}
+
+pub(super) fn read_at(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> {
+    if !file.defers_misses() {
         return file.read_at(buf, offset);
     }
     if let Some(bytes) = replayed(file, offset, buf.len()) {

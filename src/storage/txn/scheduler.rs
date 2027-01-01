@@ -38,7 +38,7 @@ use api_version::{ApiV2, api_v2::DEFAULT_KEYSPACE_ID};
 use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
-use futures::{StreamExt, compat::Future01CompatExt};
+use futures::StreamExt;
 use kvengine::{IoType, ToEncryptionState};
 use kvproto::{
     deadlock::WaitForEntry,
@@ -62,8 +62,8 @@ use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
     deadline::Deadline,
     sys::thread::ThreadBuildWrapper,
+    task_timer::wait_until,
     time::{Instant, duration_to_sec},
-    timer::GLOBAL_TIMER_HANDLE,
     txn_debug,
 };
 use tokio::sync::mpsc;
@@ -1193,11 +1193,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 Ok(()) => {
                     SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
                     // Check deadline in background.
-                    GLOBAL_TIMER_HANDLE
-                        .delay(deadline.to_std_instant())
-                        .compat()
-                        .await
-                        .unwrap();
+                    wait_until(deadline.to_std_instant()).await;
                     let cb = sched.inner.try_own_and_take_cb(cid);
                     if let Some(cb) = cb {
                         cb.execute(ProcessResult::Failed {

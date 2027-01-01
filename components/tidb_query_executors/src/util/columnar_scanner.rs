@@ -45,7 +45,7 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
-use tikv_util::{buffer_vec::BufferVec, info};
+use tikv_util::{buffer_vec::BufferVec, info, poll_watch::in_request_task};
 use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
 use txn_types::{Key, TsSet};
 
@@ -390,14 +390,10 @@ fn build_columnar_scanner_internal(
     check_locks(&mut lock_iter, start_ts)?;
 
     if let Some(fts_query) = fts_query {
-        // `SnapAccessCore::new_fts_reader` blocks on a small async stub (to cooperate
-        // with `maybe_async`), so we must have a Tokio runtime handle here. If
-        // there is no runtime in the current context, fall back to row-based
-        // scan by returning `None`.
-        let runtime = match tokio::runtime::Handle::try_current() {
-            Ok(rt) => rt,
-            Err(_) => return Ok(None),
-        };
+        // The threads of the unified read pool scan the rows instead.
+        if !in_request_task() && tokio::runtime::Handle::try_current().is_err() {
+            return Ok(None);
+        }
         // For `SnapAccessCore::new_fts_reader` bounds:
         // - int handles are taken from the *row key* bytes (memcomparable i64)
         // - common handles are taken from the *row key* bytes (raw handle)
@@ -410,7 +406,6 @@ fn build_columnar_scanner_internal(
             .filter(|pk| !pk.is_empty())
             .map(Bytes::copy_from_slice);
         let reader = snap.new_fts_reader(
-            &runtime,
             table_id,
             fts_query,
             schema.clone(),

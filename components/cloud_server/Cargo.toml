@@ -6,6 +6,7 @@ edition = "2018"
 publish = false
 
 [features]
+goruntime-trial = []
 tcmalloc = ["tikv/tcmalloc"]
 jemalloc = ["tikv/jemalloc"]
 mimalloc = ["tikv/mimalloc"]
@@ -46,15 +47,22 @@ engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }
+flate2 = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 futures-timer = { workspace = true }
 grpcio = { workspace = true }
 grpcio-health = { workspace = true }
+h2 = { workspace = true }
 health_controller = { workspace = true }
 hex = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+http1 = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+hyper1 = { workspace = true, features = ["client", "http2", "server"] }
 itertools = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
@@ -104,6 +112,7 @@ sst_importer = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tidb-goruntime = { path = "../../vendor/tidb-goruntime" }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }

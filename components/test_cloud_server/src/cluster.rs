@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs, ops,
     path::{Path, PathBuf},
@@ -22,7 +23,7 @@ use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use health_controller::space_usage::reset_update_storage_stats_interval;
+use health_controller::{HealthController, space_usage::reset_update_storage_stats_interval};
 use hyper::{Body, Request, http};
 use kvengine::{
     ShardStats, dfs,
@@ -47,7 +48,7 @@ use pd_client::{PdClient, check_regions_boundary, pd_control};
 use raftstore::RegionInfoAccessor;
 use rand::prelude::*;
 use rfstore::{
-    RaftStoreRouter,
+    RaftRouter, RaftStoreRouter,
     store::{
         Callback, CustomBuilder, StoreMsg,
         cmd_resp::message_error,
@@ -102,6 +103,28 @@ pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
     AbsoluteOrPercentSize::Percent(20.0);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+thread_local! {
+    static OWN_THREADS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Keeps the stores that this thread starts off shared workers.
+#[must_use]
+pub struct OwnThreads(());
+
+/// For tests about the threads that shared workers replace, or that hold one
+/// of them. They run without shared workers also when `TEST_SHARED_WORKERS` is
+/// set.
+pub fn own_threads() -> OwnThreads {
+    OWN_THREADS.set(true);
+    OwnThreads(())
+}
+
+impl Drop for OwnThreads {
+    fn drop(&mut self) {
+        OWN_THREADS.set(false);
+    }
+}
 
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
@@ -251,6 +274,17 @@ impl ServerCluster {
             config
         });
         update_conf(node_id, &mut config);
+        // Runs any suite with shared workers, where its settings allow them.
+        if let Ok(count) = std::env::var("TEST_SHARED_WORKERS") {
+            // A panic in a store ends the process, and only the log tells why.
+            test_util::init_log_for_test();
+            if config.storage.use_separated_scheduler_pool
+                && config.storage.scheduler_use_tokio
+                && !OWN_THREADS.get()
+            {
+                config.server.shared_worker_count = count.parse().unwrap();
+            }
+        }
         if is_new {
             config.add_test_extra_dir();
         }
@@ -267,7 +301,7 @@ impl ServerCluster {
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(config.server.grpc_concurrency)
+                .cq_count(config.server.grpcio_threads())
                 .name_prefix(thd_name!(format!("{}-{}", GRPC_SERVER_THREAD, node_id)))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
@@ -283,9 +317,10 @@ impl ServerCluster {
                 .build(),
         );
 
+        let security_mgr = Arc::new(SecurityManager::new(&config.security).unwrap());
         let mut server = TikvServer::setup(
             config,
-            self.security_mgr.clone(),
+            security_mgr.clone(),
             env,
             pd_client,
             dfs,
@@ -304,9 +339,8 @@ impl ServerCluster {
                 .keepalive_time(Duration::from_secs(1))
                 .keepalive_timeout(Duration::from_secs(1))
                 .max_reconnect_backoff(Duration::from_secs(1))
-                .initial_reconnect_backoff(Duration::from_secs(1))
-                .connect(&addr);
-            e.insert(channel);
+                .initial_reconnect_backoff(Duration::from_secs(1));
+            e.insert(security_mgr.connect(channel, &addr));
         }
         self.servers.insert(node_id, server);
     }
@@ -450,6 +484,14 @@ impl ServerCluster {
 
     pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
         self.servers.get(&node_id).map(TikvServer::get_raft_kv)
+    }
+
+    pub fn get_raft_router(&self, node_id: u16) -> RaftRouter {
+        self.servers.get(&node_id).unwrap().get_raft_router()
+    }
+
+    pub fn get_health_controller(&self, node_id: u16) -> &HealthController {
+        self.servers.get(&node_id).unwrap().get_health_controller()
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {

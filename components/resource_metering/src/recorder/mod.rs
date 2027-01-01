@@ -28,7 +28,7 @@ mod sub_recorder;
 
 pub use self::{
     collector_reg::{CollectorGuard, CollectorId, CollectorRegHandle},
-    localstorage::{LocalStorage, LocalStorageRef, STORAGE},
+    localstorage::{LocalStorage, LocalStorageRef, STORAGE, SharedUse},
     sub_recorder::{
         cpu::CpuRecorder,
         summary::{

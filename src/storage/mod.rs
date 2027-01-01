@@ -399,6 +399,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.engine.snapshot(Default::default()).unwrap()
     }
 
+    pub fn read_pool(&self) -> &ReadPoolHandle {
+        &self.read_pool
+    }
+
     pub fn get_readpool_queue_per_worker(&self) -> usize {
         self.read_pool.get_queue_size_per_worker()
     }
@@ -4177,6 +4181,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            lodging: Arc::default(),
             pool_name: "batch-get-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
@@ -4274,6 +4279,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            lodging: Arc::default(),
             pool_name: "scan-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
@@ -4380,6 +4386,7 @@ mod tests {
             });
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         storage.read_pool = ReadPoolHandle::Yatp {
+            lodging: Arc::default(),
             pool_name: "scan-lock-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),

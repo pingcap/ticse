@@ -63,13 +63,17 @@ pub mod memory;
 pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
+pub mod poll_watch;
 pub mod retry;
 pub mod rolling_retriever;
+pub mod rpc_peer;
 pub mod semaphore;
+pub mod shared_cpu;
 pub mod store;
 pub mod stream;
 pub mod sys;
 pub mod task_reschedule;
+pub mod task_timer;
 pub mod thread_group;
 pub mod time;
 pub mod timer;
@@ -215,6 +219,7 @@ pub fn with_fatal_panic<T>(f: impl FnOnce() -> T) -> T {
 #[inline]
 fn async_task_context_is_active() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
+        || poll_watch::in_request_task()
         || yatp_pool::YatpDispatchContext::with_tls(|ctx| ctx.is_some())
 }
 
@@ -940,6 +945,19 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_request_task_ignores_the_region_of_its_thread() {
+        set_current_region_thread_local(11);
+        futures::executor::block_on(poll_watch::watch(poll_watch::Work::Read, async {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            assert!(poll_watch::in_request_task());
+            assert_eq!(get_current_region(), 0);
+        }));
+        assert!(!poll_watch::in_request_task());
+        assert_eq!(get_current_region(), 11);
+        set_current_region_thread_local(0);
+    }
 
     #[test]
     fn test_current_region_task_local_without_tokio_runtime() {

@@ -403,6 +403,14 @@ pub struct Config {
     pub grpc_gzip_compression_level: usize,
     #[online_config(skip)]
     pub grpc_min_message_size_to_compress: usize,
+    /// How many threads serve requests all the way: connections, reads,
+    /// commands, the Raft loop and apply. 0 gives each of these threads of its
+    /// own. The store lowers it to the number of its CPU cores.
+    /// With shared workers, `grpc_concurrency` and `rpc_worker` have no effect
+    /// on TiDB's requests. They cannot keep to a `grpc_memory_pool_quota`: with
+    /// one, the store runs none.
+    #[online_config(skip)]
+    pub shared_worker_count: usize,
     #[online_config(skip)]
     pub grpc_concurrency: usize,
     #[online_config(skip)]
@@ -547,6 +555,7 @@ impl Default for Config {
             raft_client_grpc_compression_type: GrpcCompressionType::None,
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
+            shared_worker_count: 0,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
             grpc_raft_conn_num: *DEFAULT_GRPC_RAFT_CONN_NUM,
@@ -595,6 +604,34 @@ impl Default for Config {
 }
 
 impl Config {
+    /// How many threads grpcio gets. With shared workers it has little left to
+    /// do.
+    pub fn grpcio_threads(&self) -> usize {
+        match self.shared_worker_count {
+            0 => self.grpc_concurrency,
+            _ => 1,
+        }
+    }
+
+    /// Whether `grpc_memory_pool_quota` is a limit. It is none by default.
+    pub fn limits_grpc_memory(&self) -> bool {
+        self.grpc_memory_pool_quota.0 < DEFAULT_GRPC_MEMORY_POOL_QUOTA
+    }
+
+    /// Refuses a limit on gRPC's memory while the store runs shared workers,
+    /// which cannot keep to it.
+    pub fn check_online_memory_quota(&self, quota: ReadableSize) -> Result<()> {
+        if self.shared_worker_count > 0 && quota.0 < DEFAULT_GRPC_MEMORY_POOL_QUOTA {
+            return Err(box_err!(
+                "server.grpc-memory-pool-quota cannot limit a running store with \
+                server.shared-worker-count = {}, since only gRPC keeps to it. Set it in the \
+                configuration file and restart the store, which then runs no shared workers",
+                self.shared_worker_count
+            ));
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn heavy_load_wait_duration(&self) -> Duration {
         self.heavy_load_wait_duration
@@ -865,7 +902,17 @@ impl ConfigManager for ServerConfigManager {
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
         // Changes are published to the shared config or to atomics, which
         // consumers read on use. `snap_max_*` have no readers either way.
-        change.clone()
+        let mut change = change.clone();
+        if let Some(quota) = change.get("grpc_memory_pool_quota") {
+            let quota = self
+                .config
+                .value()
+                .check_online_memory_quota(quota.clone().into());
+            if quota.is_err() {
+                change.remove("grpc_memory_pool_quota");
+            }
+        }
+        change
     }
 }
 

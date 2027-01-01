@@ -435,6 +435,7 @@ clippy: pre-clippy
 	@./scripts/check-dashboards
 	@./scripts/check-docker-build
 	@./scripts/check-license
+	@./scripts/check-shared-workers
 	@./scripts/check-workspace-hack
 	@./scripts/clippy-all
 
