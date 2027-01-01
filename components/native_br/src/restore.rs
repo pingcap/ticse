@@ -486,6 +486,9 @@ pub struct RestoreConfig {
     pub dfs: DFSConfig,
     pub wal_target_size: ReadableSize,
     pub new_store_id_delta: u64,
+    /// Only same-name restores request TiFlash cleanup after target validation.
+    #[serde(skip)]
+    pub remove_tiflash_replicas: bool,
 
     /// The timeout for waiting the flush of mem-tables.
     pub timeout_wait_flush: ReadableDuration,
@@ -557,6 +560,7 @@ impl Default for RestoreConfig {
             dfs: Default::default(),
             wal_target_size: DEFAULT_WAL_TARGET_SIZE,
             new_store_id_delta: 0,
+            remove_tiflash_replicas: false,
             timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
             timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             restore_snapshot_concurrency: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,

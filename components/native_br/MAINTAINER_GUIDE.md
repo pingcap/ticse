@@ -625,7 +625,7 @@ The core loop is:
 ```
 Init -> LoadBackupMeta -> ExtractBackupShards
 -> ResolveLocks -> FlushShards -> TruncateTs
--> SplitRegions -> AlignRegions
+-> [RemoveTiFlashReplicas] -> SplitRegions -> AlignRegions
 -> RestoreSnapshotsToServers -> RetainSstFiles -> Finalize
 ```
 
@@ -652,18 +652,19 @@ republishes the source encryption meta under a new file ID allocated by the
 target PD before sending snapshots.
 The key material is unchanged; restore appends the previous current epoch to
 history and advances the current meta file ID. The restored file ID is newer
-than metadata previously allocated by the target PD,
-which preserves TiFlash's monotonic file-ID expectation when an empty target
-was initialized with CMEK before restore.
+than metadata previously allocated by the target PD.
 Restore selects the compatible maximum from every reconstructed source shard
 before target mutation. Compatibility requires ciphertext-identical coverage
 of every older data key. The master-key wrapper may differ after a CMEK switch;
 restore does not require access to an obsolete CMEK to compare source metadata.
 History is retained as metadata but is not used to validate ancestry.
 Shard sort order is never an encryption authority.
-Target lifecycle and encryption-mode compatibility remain control-plane
-responsibilities. After snapshots are retained, the existing restore flow
-synchronizes the target CMEK config from the republished metadata.
+The control plane supplies a fresh, unused target for cross-keyspace restore.
+Restore rejects targets with encryption enabled in PD because writers may
+still cache their previous keys. A new unencrypted target inherits the source
+encryption mode. Unpack rewrites the cluster ID, so unpacked backups also
+require an unencrypted target even when keyspace IDs match. Same-cluster
+in-place restores that skip unpack are exempt.
 
 ### BackupCluster: shared state and invariants
 
@@ -1364,11 +1365,10 @@ Use higher values for large keyspaces to avoid split storms.
 
 ### TiFlash replica removal
 
-In-place keyspace restore removes TiFlash replicas first:
-- TiFlash may lag or keep stale data.
-- The restore waits for TiFlash to acknowledge removal before proceeding.
-- If PD reports no TiFlash stores, restore skips TiFlash placement-rule HTTP
-  calls entirely.
+Same-name restores remove TiFlash placement rules after encryption checks
+and before splitting the target. Rejecting an encrypted target leaves its
+rules intact. Restore waits for TiFlash to acknowledge replica removal to
+avoid serving stale data.
 
 If this step times out, investigate TiFlash availability and
 placement rule configurations.

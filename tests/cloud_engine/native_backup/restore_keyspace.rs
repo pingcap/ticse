@@ -2132,18 +2132,83 @@ fn test_restore_packed_backup(
     runtime: Runtime,
     dfs: TestDfs,
 ) {
-    run_test_restore_packed_backup(target_keyspace, copy_to_elsewhere, false, runtime, dfs);
+    run_test_restore_packed_backup(
+        target_keyspace,
+        copy_to_elsewhere,
+        PackedRestoreCmek::Disabled,
+        runtime,
+        dfs,
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedRestoreCmek {
+    Disabled,
+    Source,
+    Target,
 }
 
 #[rstest]
-fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(2, false, true, runtime, dfs);
+#[case::inherit(2, PackedRestoreCmek::Source)]
+#[case::reject_encrypted_target_with_same_id(1, PackedRestoreCmek::Target)]
+fn test_restore_packed_backup_with_cmek(
+    #[case] target_keyspace: u32,
+    #[case] cmek: PackedRestoreCmek,
+    runtime: Runtime,
+    dfs: TestDfs,
+) {
+    run_test_restore_packed_backup(target_keyspace, false, cmek, runtime, dfs);
+}
+
+// Serve the target keyspace and one matching TiFlash rule. Record any DELETE.
+fn mock_tiflash_rule(runtime: &Runtime, id: u32) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use std::{
+        convert::Infallible,
+        future::ready,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use hyper::{
+        Body, Method, Request, Response, Server,
+        service::{make_service_fn, service_fn},
+    };
+    use serde_json::json;
+
+    let deleted = Arc::new(AtomicBool::new(false));
+    let removed = deleted.clone();
+    let service = service_fn(move |req: Request<Body>| {
+        let body = match (req.method(), req.uri().path()) {
+            (&Method::GET, "/pd/api/v2/keyspaces/ks1") => json!({"id": 1, "name": "ks1"}),
+            (&Method::GET, "/pd/api/v2/keyspaces/ks2") => json!({"id": 2, "name": "ks2"}),
+            (&Method::POST, "/pd/api/v1/config/region-label/rule") => json!("ok"),
+            (&Method::GET, "/pd/api/v1/config/placement-rule/tiflash") => {
+                let (start, end) = ApiV2::get_txn_keyspace_range(id);
+                json!({"rules": [{
+                    "id": "r1", "start_key": hex::encode(start), "end_key": hex::encode(end)
+                }]})
+            }
+            (&Method::DELETE, "/pd/api/v1/config/rule/tiflash/r1") => {
+                removed.store(true, Ordering::SeqCst);
+                json!("ok")
+            }
+            _ => panic!("unexpected PD request: {:?}", req.uri()),
+        };
+        ready(Ok::<_, Infallible>(Response::new(Body::from(
+            body.to_string(),
+        ))))
+    });
+    let server = Server::bind(&([127, 0, 0, 1], 0).into()).serve(make_service_fn(move |_| {
+        ready(Ok::<_, Infallible>(service.clone()))
+    }));
+    let endpoint = server.local_addr().to_string();
+    runtime.spawn(server);
+    (endpoint, deleted)
 }
 
 fn run_test_restore_packed_backup(
     target_keyspace: u32,
     copy_to_elsewhere: bool,
-    enable_cmek: bool,
+    cmek: PackedRestoreCmek,
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
@@ -2152,7 +2217,7 @@ fn run_test_restore_packed_backup(
     info!("Running case test_restore_packed_backup";
         "target_keyspace" => target_keyspace,
         "copied_to_elsewhere" => copy_to_elsewhere,
-        "enable_cmek" => enable_cmek,
+        "cmek" => ?cmek,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -2162,7 +2227,7 @@ fn run_test_restore_packed_backup(
     let mut s3fs = Arc::new(dfs.s3fs());
     let tmpfs =
         Arc::new(dfs.prefixed_s3fs(&format!("/packed-backup/flush_temp/{}", Uuid::new_v4())));
-    let security_conf = if enable_cmek {
+    let security_conf = if cmek != PackedRestoreCmek::Disabled {
         new_security_config()
     } else {
         SecurityConfig::default()
@@ -2194,7 +2259,7 @@ fn run_test_restore_packed_backup(
     if target_keyspace != KEYSPACE_ID {
         create_keyspace_meta(&cluster, target_keyspace, &runtime);
     }
-    if enable_cmek {
+    if cmek == PackedRestoreCmek::Source {
         enable_test_cmek(cluster.get_pd_client(), KEYSPACE_ID);
     }
     client.split_keyspace(KEYSPACE_ID);
@@ -2305,6 +2370,9 @@ fn run_test_restore_packed_backup(
     if target_keyspace != KEYSPACE_ID {
         create_keyspace_meta(&cluster, target_keyspace, &runtime);
     }
+    if cmek == PackedRestoreCmek::Target {
+        enable_test_cmek(cluster.get_pd_client(), target_keyspace);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
     s3fs = Arc::new(s3fs_mkii);
@@ -2339,29 +2407,47 @@ fn run_test_restore_packed_backup(
                 .any(|shard| !shard.get_snapshot().blob_id_map.is_empty())
         );
     }
-    let packed_path = unpacked_path;
-
-    restore_keyspace::restore_keyspace(
-        KEYSPACE_ID,
-        target_keyspace,
-        restore_keyspace::RestoreSource::PackedBackupName(packed_path),
-        None,
-        s3fs.clone(),
+    // Only an accepted same-name restore may delete the target's TiFlash rule.
+    let (endpoint, rule_deleted) = mock_tiflash_rule(&runtime, target_keyspace);
+    let result = restore_keyspace::restore_keyspace_with_cfg(
         RestoreConfig {
+            pd: pd_client::Config::new(vec![endpoint]),
             tolerate_err: 0,
             timeout_restore_snapshot: ReadableDuration::secs(20),
             ..Default::default()
         },
-        cluster.get_pd_client(),
+        &format!("ks{KEYSPACE_ID}"),
+        &format!("ks{target_keyspace}"),
+        restore_keyspace::RestoreSource::PackedBackupName(unpacked_path),
         None,
+        s3fs.clone(),
+        cluster.get_pd_client(),
         &runtime,
         None,
         None,
         Arc::new(DummyStepReporter::default()),
         None,
         None,
-    )
-    .unwrap();
+    );
+    assert_eq!(
+        rule_deleted.load(std::sync::atomic::Ordering::SeqCst),
+        target_keyspace == KEYSPACE_ID && result.is_ok(),
+        "unexpected TiFlash rule deletion for restore result {:?}",
+        result
+    );
+    if cmek == PackedRestoreCmek::Target {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, native_br::error::Error::Incompatible(msg) if msg.contains("has encryption enabled")),
+            "{:?}",
+            err
+        );
+        assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace);
+        cluster.stop();
+        dfs.oss.shutdown();
+        return;
+    }
+    result.unwrap();
 
     if target_keyspace != KEYSPACE_ID {
         ref_store.rewrite_keyspace_prefix(target_keyspace);
@@ -2397,7 +2483,7 @@ fn run_test_restore_packed_backup(
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
-    if enable_cmek {
+    if cmek == PackedRestoreCmek::Source {
         assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace);
     }
     cluster.stop();

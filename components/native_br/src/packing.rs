@@ -932,6 +932,15 @@ impl RestorePackEnv<'_> {
         {
             return Err(Error::RestoreWithDefaultKeyspace);
         }
+        // Unpack rewrites the cluster ID, so matching keyspace IDs can hide a
+        // cross-cluster restore. The shared restore path checks different IDs.
+        if packed.unpacked && packed.keyspace_id == self.target_keyspace {
+            let target = self.pd_client.load_keyspace_by_id(self.target_keyspace)?;
+            restore_keyspace::check_cross_keyspace_restore_target(
+                self.target_keyspace,
+                target.get_config(),
+            )?;
+        }
         info!("Restore Started.");
         let mut cluster = BackupCluster::of_packed(
             &packed,

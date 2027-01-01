@@ -604,7 +604,7 @@ pub fn spawn_create_keyspace(
                 fs.as_ref(),
                 initial_table_count,
                 schema_enable_ratio,
-                enable_cmek,
+                random_keyspace_encryption_config(&mut rng, enable_cmek),
                 false,
             ));
         }
@@ -618,13 +618,13 @@ async fn create_new_keyspace(
     fs: &dyn Dfs,
     initial_table_count: usize,
     schema_enable_ratio: f64,
-    enable_cmek: bool,
+    encryption: KeyspaceEncryptionConfig,
     locked: bool,
 ) -> (u32, Option<OwnedRwLockWriteGuard<()>>) {
     let delta = thread_rng().gen_range(1..=3);
 
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
-    must_split_region_for_keyspace(pd_client, new_keyspace, enable_cmek).await;
+    must_split_region_for_keyspace(pd_client, new_keyspace, encryption).await;
     // `create_single_keyspace` do not shuffle keyspaces. Then we will have a few
     // big keyspaces.
     let lock = keyspace_manager
@@ -692,14 +692,15 @@ pub fn gen_row_val(ctx: &mut EvalContext, i: usize, ver: u64) -> Vec<u8> {
 async fn must_split_region_for_keyspace(
     pd_client: &TestPdClient,
     keyspace_id: u32,
-    enable_cmek: bool,
+    encryption: KeyspaceEncryptionConfig,
 ) {
     let keys = [
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    let cfg = random_keyspace_encryption_config(&mut thread_rng(), enable_cmek);
-    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption)
+        .unwrap();
     let split_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())

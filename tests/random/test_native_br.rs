@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
 };
@@ -660,7 +661,6 @@ pub(crate) fn spawn_restore_keyspace(
     _enable_oss_chaos: bool,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    enable_cmek: bool,
     timeout: Duration,
     tikv_worker_endpoints: Vec<String>,
     security_manager: Arc<SecurityManager>,
@@ -721,7 +721,8 @@ pub(crate) fn spawn_restore_keyspace(
                     dfs.as_ref(),
                     0,
                     0.0,
-                    enable_cmek,
+                    // A fresh branch target inherits encryption from the source.
+                    KeyspaceEncryptionConfig::default(),
                     true,
                 ));
                 assert!(lock_guard.is_some());

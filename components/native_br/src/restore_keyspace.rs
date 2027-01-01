@@ -251,13 +251,13 @@ pub enum RestoreStep {
     Init,
     InstantBackup,
     CaptureOnlineSnapshot,
-    RemoveTiFlashReplicas,
     LoadBackupMeta,
     ReplayRaftLogBackup,
     ExtractBackupShards,
     ResolveLocks,
     FlushShards,
     TruncateTs,
+    RemoveTiFlashReplicas,
     SplitRegions,
     AlignRegions,
     RestoreSnapshotsToServers,
@@ -578,7 +578,7 @@ fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Res
 /// Resolves the source and target keyspace names before restoring from
 /// `source`.
 pub fn restore_keyspace_with_cfg(
-    config: RestoreConfig,
+    mut config: RestoreConfig,
     keyspace_name: &str,
     target_keyspace_name: &str,
     source: RestoreSource,
@@ -599,23 +599,15 @@ pub fn restore_keyspace_with_cfg(
         .id;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
-    let target_keyspace_id = if keyspace_name != target_keyspace_name {
+    let same_name = keyspace_name == target_keyspace_name;
+    config.remove_tiflash_replicas = same_name;
+    let target_keyspace_id = if !same_name {
         let target_id = runtime
             .block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?
             .id;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {
-        reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
-        if let Err(e) = runtime.block_on(remove_tiflash_replica_of_keyspace(
-            keyspace_id,
-            &pd_control,
-            pd_client.clone(),
-        )) {
-            error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
-            return Err(e);
-        }
-        step!("Removed keyspace {keyspace_name} tiflash replica");
         keyspace_id
     };
     restore_keyspace(
@@ -666,6 +658,28 @@ pub fn load_norm_backup_meta(
             Err(Error::DfsError(err))
         }
     }
+}
+
+/// A fresh target can inherit the source keys. Replacing an encrypted
+/// target would leave external writers using its previous keys.
+pub(crate) fn check_cross_keyspace_restore_target(
+    target_id: u32,
+    config: &std::collections::HashMap<String, String>,
+) -> Result<()> {
+    let Some(value) = config.get(KEYSPACE_CONFIG_ENCRYPTION_KEY) else {
+        return Ok(());
+    };
+    let encryption = KeyspaceEncryptionConfig::from_pd_config_value(value).map_err(|err| {
+        Error::Incompatible(format!(
+            "invalid encryption config for target keyspace {target_id}: {err}"
+        ))
+    })?;
+    if encryption.enabled {
+        return Err(Error::Incompatible(format!(
+            "cross-keyspace restore requires an unencrypted target, but keyspace {target_id} has encryption enabled"
+        )));
+    }
+    Ok(())
 }
 
 fn target_keyspace_encryption_config_patch(
@@ -1140,6 +1154,14 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     scheduling_guard: Option<RestoreScheduleGuard>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = cluster.tag.clone();
+    if !cluster.is_inplace_restore()
+        || cluster.source_cluster_id != cluster.pd_client.get_cluster_id()?
+    {
+        let target = cluster
+            .pd_client
+            .load_keyspace_by_id(cluster.target_keyspace_id)?;
+        check_cross_keyspace_restore_target(cluster.target_keyspace_id, target.get_config())?;
+    }
     check_restore_deadline(deadline, "schema preparation")?;
     cluster.prepare_schema_at_truncate_ts(runtime)?;
     cluster.prepare_derived_metadata_retention();
@@ -1154,6 +1176,19 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     );
 
     cluster.prepare_restore_encryption_meta(runtime)?;
+
+    if config.remove_tiflash_replicas {
+        let Some(pd_control) = cluster.pd_control.as_ref() else {
+            return Err(box_err!("TiFlash replica removal requires PD HTTP control"));
+        };
+        reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
+        runtime.block_on(remove_tiflash_replica_of_keyspace(
+            cluster.target_keyspace_id,
+            pd_control,
+            cluster.pd_client.clone(),
+        ))?;
+        step!("Removed TiFlash replicas for {keyspace_tag}");
+    }
 
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
@@ -7631,6 +7666,27 @@ mod tests {
 
         regenerate_encryption_meta(&source, 100).unwrap_err();
         regenerate_encryption_meta(&source, 99).unwrap_err();
+    }
+
+    #[test]
+    fn test_cross_keyspace_restore_requires_unencrypted_target() {
+        let mut config = std::collections::HashMap::new();
+        check_cross_keyspace_restore_target(2, &config).unwrap();
+        let key = KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned();
+        config.insert(key.clone(), r#"{"enabled":false}"#.into());
+        check_cross_keyspace_restore_target(2, &config).unwrap();
+
+        for value in [
+            r#"{"enabled":true}"#,
+            r#"{"enabled":true,"cmek_id":"k","vendor":"test"}"#,
+            "invalid",
+        ] {
+            config.insert(key.clone(), value.into());
+            assert!(matches!(
+                check_cross_keyspace_restore_target(2, &config),
+                Err(Error::Incompatible(_))
+            ));
+        }
     }
 
     #[test]
