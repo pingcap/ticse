@@ -1133,9 +1133,32 @@ Fallback behavior:
   the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
-  selects an eligible endpoint after its delay; changing the route does not
-  cancel a request already sent.
-- Non-permanent remote endpoints can be removed after repeated failures.
+  selects an eligible endpoint after its delay. Removing an endpoint stops
+  requests still connecting to it, which reselect or fall back without a delay.
+  A connected request keeps running because its worker may be computing or
+  draining. For the same reason, one timeout covers everything before the
+  request is sent, including name resolution, and none covers the response.
+  That timeout is a temporary failure, unlike a removal, so a dead address
+  backs off. TCP keepalive ends connected requests whose worker host vanished.
+- A worker is unreachable if connecting times out or finds no route. The next
+  attempt, after the backoff, uses another worker if there is one. Without a
+  local fallback, these retries are limited by time instead of by count, because
+  giving up drops the job until the next flush or periodic check. They still
+  back off, since a missing route can fail at once. The time starts once per
+  job, so other errors in between do not extend it.
+- Registrations can be removed after failures, configured endpoints cannot.
+  Workers register rarely, so an unreachable one must not be removed quickly.
+  `RemoteCompactors` removes it only after several such failures over minutes
+  without an established connection, on a clock that all jobs share. Attempts
+  that overlap a counted result are ignored, so parallel jobs count once and a
+  late failure cannot remove a worker that has registered again. Other errors
+  remove the registration after a few failures of one job.
+- Keeping an unreachable registration must not slow down every job. While its
+  clock runs and other endpoints are available, the worker gets only one job per
+  probe interval, which notices its recovery or removes it in the end. If all
+  workers have been unreachable for longer than the usual retries take, a job
+  falls back to local after its first failed attempt (if enabled). Configured
+  endpoints have no clock and always count as available.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` marks a result obsolete. The worker's finish guard

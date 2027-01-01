@@ -17,7 +17,7 @@ use std::{
     convert::TryFrom,
     error::Error as StdError,
     fmt, fs,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     result::Result as StdResult,
@@ -31,7 +31,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Bytes;
-use futures_util::{StreamExt, ready};
+use futures_util::{StreamExt, TryFutureExt, ready};
 use http::{Method, Request, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyStream, StreamBody};
@@ -58,7 +58,8 @@ use crate::{
     SecurityConfig, SecurityManager, match_peer_names, metrics::HYPER_RELOAD_CERT_COUNTER,
 };
 
-type Hyper1HttpsConnector = HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>;
+type Hyper1HttpConnector = hyper_util::client::legacy::connect::HttpConnector;
+type Hyper1HttpsConnector = HttpsConnector<Hyper1HttpConnector>;
 type Hyper1Body = StreamBody<futures_util::stream::BoxStream<'static, Result<Frame<Bytes>>>>;
 type Hyper1HttpsClient = Hyper1Client<Hyper1HttpsConnector, Hyper1Body>;
 type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>> + Send>>;
@@ -68,6 +69,8 @@ type ResponseFuture = Pin<Box<dyn Future<Output = Result<hyper::Response<Body>>>
 /// HTTPS client path.
 pub struct HttpClientOptions {
     pool_max_idle_per_host: Option<usize>,
+    connect_timeout: Option<Duration>,
+    tcp_keepalive: Option<Duration>,
 }
 
 impl HttpClientOptions {
@@ -77,12 +80,30 @@ impl HttpClientOptions {
         self
     }
 
+    /// Bounds the TCP connect, shared among the resolved addresses so that one
+    /// dead address cannot use it up. Name resolution and the TLS handshake
+    /// are not included, see [`HttpClient::request_unless_cancelled`].
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Enables TCP keepalive after `idle`. The probe interval and count stay at
+    /// the system defaults, because hyper 0.14 cannot set them for HTTP.
+    pub fn tcp_keepalive(mut self, idle: Duration) -> Self {
+        self.tcp_keepalive = Some(idle);
+        self
+    }
+
     fn build_http_client(&self) -> hyper::Client<HttpConnector> {
         let mut builder = hyper::Client::builder();
         if let Some(max_idle) = self.pool_max_idle_per_host {
             builder.pool_max_idle_per_host(max_idle);
         }
-        builder.build_http()
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(self.connect_timeout);
+        connector.set_keepalive(self.tcp_keepalive);
+        builder.build(connector)
     }
 
     fn build_hyper1_client(&self, connector: Hyper1HttpsConnector) -> Hyper1HttpsClient {
@@ -116,6 +137,32 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Other(#[from] Box<dyn StdError + Sync + Send>),
+}
+
+impl Error {
+    /// Whether the connect ended because the host gave no answer: it timed out,
+    /// by [`HttpClientOptions`] or by the system, or found no route. A refused
+    /// connection is an answer.
+    pub fn is_unreachable(&self) -> bool {
+        let is_connect = match self {
+            Error::Hyper(err) => err.is_connect(),
+            Error::HyperUtil(err) => err.is_connect(),
+            _ => false,
+        };
+        let mut source = self.source().filter(|_| is_connect);
+        while let Some(err) = source {
+            if let Some(err) = err.downcast_ref::<io::Error>() {
+                return matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                );
+            }
+            source = err.source();
+        }
+        false
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -186,11 +233,16 @@ impl SecurityManager {
                 .with_root_certificates(ca)
                 .with_client_cert_resolver(cert_resolver);
 
+            let mut http = Hyper1HttpConnector::new();
+            // The TLS connector enforces the scheme.
+            http.enforce_http(false);
+            http.set_connect_timeout(options.connect_timeout);
+            http.set_keepalive(options.tcp_keepalive);
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
                 .https_only()
                 .enable_http1()
-                .build();
+                .wrap_connector(http);
             let client = options.build_hyper1_client(connector);
             Ok(HttpClient::Https(client))
         }
@@ -715,6 +767,68 @@ impl HttpClient {
             }
         }
     }
+
+    /// Sends `req`, or returns the output of `cancelled` as the outer error if
+    /// it completes before the request gets a connection, which includes name
+    /// resolution and the TLS handshake. A connected request calls
+    /// `on_connected` and runs to completion, since the server may already be
+    /// working on it. `on_connected` also runs if the connected request fails
+    /// at once.
+    pub async fn request_unless_cancelled<C>(
+        &self,
+        mut req: hyper::Request<Body>,
+        cancelled: impl Future<Output = C>,
+        on_connected: impl FnOnce(),
+    ) -> StdResult<Result<hyper::Response<Body>>, C> {
+        match self {
+            HttpClient::Http(client) => {
+                let connection = hyper::client::connect::capture_connection(&mut req);
+                let response = client.request(req).map_err(Error::Hyper);
+                let is_connected = || connection.connection_metadata().is_some();
+                cancel_before_connected(response, cancelled, is_connected, on_connected).await
+            }
+            HttpClient::Https(client) => {
+                let mut req = match convert_request(req) {
+                    Ok(req) => req,
+                    Err(err) => return Ok(Err(err)),
+                };
+                let connection = hyper_util::client::legacy::connect::capture_connection(&mut req);
+                let response = async { convert_response(client.request(req).await?) };
+                let is_connected = || connection.connection_metadata().is_some();
+                cancel_before_connected(response, cancelled, is_connected, on_connected).await
+            }
+        }
+    }
+}
+
+/// Hyper records the connection in the same poll that starts sending the
+/// request, so checking right after each poll of `response` is exact. Polling
+/// `cancelled` first keeps a visible cancellation from sending the request.
+async fn cancel_before_connected<T, C>(
+    response: impl Future<Output = T>,
+    cancelled: impl Future<Output = C>,
+    is_connected: impl Fn() -> bool,
+    on_connected: impl FnOnce(),
+) -> StdResult<T, C> {
+    tokio::pin!(response);
+    // Needs no waker, since only a poll of `response` changes it.
+    let connected = poll_fn(|_| match is_connected() {
+        true => Poll::Ready(()),
+        false => Poll::Pending,
+    });
+    tokio::select! {
+        biased;
+        cancellation = cancelled => return Err(cancellation),
+        response = &mut response => {
+            // Both can happen in one poll.
+            if is_connected() {
+                on_connected();
+            }
+            return Ok(response);
+        }
+        _ = connected => on_connected(),
+    }
+    Ok(response.await)
 }
 
 pub struct RestfulClient {
@@ -1126,6 +1240,25 @@ mod tests {
         (cert, key)
     }
 
+    fn write_tls_config(
+        dir: &tempfile::TempDir,
+        ca: &(Certificate, KeyPair),
+        cert: &(Certificate, KeyPair),
+    ) -> SecurityConfig {
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&ca_path, ca.0.pem()).unwrap();
+        fs::write(&cert_path, cert.0.pem()).unwrap();
+        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
+        SecurityConfig {
+            ca_path: ca_path.to_str().unwrap().to_owned(),
+            cert_path: cert_path.to_str().unwrap().to_owned(),
+            key_path: key_path.to_str().unwrap().to_owned(),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn test_peer_identity_is_populated_on_first_read_and_write() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1133,18 +1266,7 @@ mod tests {
         let ca = test_certificate(None, Some("test CA"));
         let cert = test_certificate(Some(&ca), Some("allowed"));
         let dir = tempfile::tempdir().unwrap();
-        let ca_path = dir.path().join("ca.pem");
-        let cert_path = dir.path().join("cert.pem");
-        let key_path = dir.path().join("key.pem");
-        fs::write(&ca_path, ca.0.pem()).unwrap();
-        fs::write(&cert_path, cert.0.pem()).unwrap();
-        fs::write(&key_path, cert.1.serialize_pem()).unwrap();
-        let cfg = SecurityConfig {
-            ca_path: ca_path.to_str().unwrap().to_owned(),
-            cert_path: cert_path.to_str().unwrap().to_owned(),
-            key_path: key_path.to_str().unwrap().to_owned(),
-            ..Default::default()
-        };
+        let cfg = write_tls_config(&dir, &ca, &cert);
         let mgr = SecurityManager::new(&cfg).unwrap();
 
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
@@ -1403,5 +1525,228 @@ mod tests {
             "client-error status must be preserved on body failure, got {:?}",
             res
         );
+    }
+
+    fn https_test_manager(dir: &tempfile::TempDir) -> SecurityManager {
+        let ca = test_certificate(None, Some("test CA"));
+        let cert = test_certificate(Some(&ca), Some("allowed"));
+        SecurityManager::new(&write_tls_config(dir, &ca, &cert)).unwrap()
+    }
+
+    // Fills the accept queue so that the kernel leaves further connects pending.
+    async fn stalled_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = vec![];
+        while let Ok(stream) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            queued.push(stream.unwrap());
+        }
+        (listener, queued)
+    }
+
+    // Serves empty responses, each after `delay`.
+    fn spawn_slow_server(mgr: &SecurityManager, delay: Duration) -> SocketAddr {
+        use hyper::service::{make_service_fn, service_fn};
+
+        let incoming = AddrIncoming::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = incoming.local_addr();
+        let respond = move |_: Request<Body>| async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, hyper::Error>(hyper::Response::new(Body::empty()))
+        };
+        match mgr.acceptor(incoming).unwrap() {
+            Either::Left(http) => {
+                let service = make_service_fn(move |_: &AddrStream| async move {
+                    Ok::<_, hyper::Error>(service_fn(respond))
+                });
+                tokio::spawn(hyper::Server::builder(http).serve(service));
+            }
+            Either::Right(tls) => {
+                let service = make_service_fn(move |_: &TlsStream<AddrStream>| async move {
+                    Ok::<_, hyper::Error>(service_fn(respond))
+                });
+                tokio::spawn(hyper::Server::builder(tls).serve(service));
+            }
+        }
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_connected_callback_runs_when_request_ends_in_same_poll() {
+        for connects in [false, true] {
+            let connected = std::cell::Cell::new(false);
+            let called = std::cell::Cell::new(false);
+            let response = async { connected.set(connects) };
+            let cancelled = std::future::pending::<()>();
+            cancel_before_connected(response, cancelled, || connected.get(), || called.set(true))
+                .await
+                .unwrap();
+            assert_eq!(called.get(), connects);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_timeout_and_cancel_stop_only_unconnected_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
+            let client = mgr
+                .http_client_with_options(
+                    HttpClientOptions::default()
+                        .pool_max_idle_per_host(0)
+                        .connect_timeout(Duration::from_secs(1)),
+                )
+                .unwrap();
+            let connected = std::cell::Cell::new(false);
+            let get = |port, cancel_after| {
+                let uri = mgr.build_uri(format!("localhost:{port}/")).unwrap();
+                let request = Request::get(uri).body(Body::empty()).unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.request_unless_cancelled(
+                        request,
+                        tokio::time::sleep(cancel_after),
+                        || connected.set(true),
+                    ),
+                )
+            };
+
+            // A cancellation before or during the connect stops the request.
+            let (listener, queued) = stalled_listener().await;
+            let port = listener.local_addr().unwrap().port();
+            for cancel_after in [Duration::ZERO, Duration::from_millis(100)] {
+                get(port, cancel_after).await.unwrap().unwrap_err();
+            }
+
+            // Without a cancellation, the connect timeout ends the request.
+            let result = get(port, Duration::from_secs(5)).await.unwrap();
+            assert!(result.unwrap().unwrap_err().is_unreachable());
+            assert!(!connected.get());
+
+            // Linux has no route for a TCP connect to a multicast address.
+            let uri = mgr.build_uri("224.0.0.1:1").unwrap();
+            assert!(client.get(uri).await.unwrap_err().is_unreachable());
+
+            // A refused connection is an answer.
+            drop((listener, queued));
+            let result = get(port, Duration::from_secs(5)).await.unwrap();
+            assert!(!result.unwrap().unwrap_err().is_unreachable());
+
+            // TCP connects, but the peer never answers the TLS handshake.
+            if matches!(client, HttpClient::Https(_)) {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let result = get(port, Duration::from_millis(100)).await.unwrap();
+                result.unwrap_err();
+            }
+
+            // Neither ends a request while the server prepares its response.
+            let addr = spawn_slow_server(&mgr, Duration::from_secs(2));
+            let response = get(addr.port(), Duration::from_secs(1)).await.unwrap();
+            assert_eq!(response.unwrap().unwrap().status(), StatusCode::OK);
+            assert!(connected.get());
+        }
+    }
+
+    // A cancellation becomes visible together with hyper being ready to send, or
+    // together with the response.
+    #[tokio::test]
+    async fn test_ready_cancellation_wins_only_before_sending() {
+        use futures_util::poll;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SETTLE: Duration = Duration::from_millis(50);
+
+        for responded in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri = format!("http://{}/", listener.local_addr().unwrap());
+            let client = SecurityManager::default()
+                .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
+                .unwrap();
+            let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+            let request = Request::post(uri).body(Body::from("{}")).unwrap();
+            let mut send = Box::pin(client.request_unless_cancelled(request, cancelled, || {}));
+
+            // Connect, then let hyper's connection task get ready to send.
+            assert!(poll!(&mut send).is_pending());
+            let (mut peer, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(SETTLE).await;
+            assert!(poll!(&mut send).is_pending());
+            tokio::time::sleep(SETTLE).await;
+
+            let mut buf = [0; 512];
+            if responded {
+                assert!(poll!(&mut send).is_pending());
+                assert!(peer.read(&mut buf).await.unwrap() > 0);
+                peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tokio::time::sleep(SETTLE).await;
+            }
+
+            // A sent request no longer listens to the cancellation.
+            assert_eq!(cancel.send(()).is_err(), responded);
+            let result = tokio::time::timeout(Duration::from_secs(5), send)
+                .await
+                .unwrap();
+            if responded {
+                assert_eq!(result.unwrap().unwrap().status(), StatusCode::OK);
+            } else {
+                result.unwrap_err().unwrap();
+                assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
+            }
+        }
+    }
+
+    // Remaining time of the keepalive timer, `None` if keepalive is off.
+    #[cfg(target_os = "linux")]
+    fn keepalive_timer(client: SocketAddr, server: SocketAddr) -> Option<Duration> {
+        let sockets = fs::read_to_string("/proc/net/tcp").unwrap();
+        let (local, remote) = (
+            format!(":{:04X}", client.port()),
+            format!(":{:04X}", server.port()),
+        );
+        let socket: Vec<_> = sockets
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|socket| socket[1].ends_with(&local) && socket[2].ends_with(&remote))
+            .unwrap();
+        // Timer 2 is keepalive, and its expiry is in units of 1/100 s.
+        let expiry = socket[5].strip_prefix("02:")?;
+        Some(Duration::from_millis(
+            u64::from_str_radix(expiry, 16).unwrap() * 10,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_tcp_keepalive_is_enabled_on_connected_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let idle = Duration::from_secs(60);
+        let default = HttpClientOptions::default().pool_max_idle_per_host(0);
+        for mgr in [SecurityManager::default(), https_test_manager(&dir)] {
+            for (options, enabled) in [(default, false), (default.tcp_keepalive(idle), true)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let server = listener.local_addr().unwrap();
+                let client = mgr.http_client_with_options(options).unwrap();
+                let request = tokio::spawn(client.get(mgr.build_uri(server.to_string()).unwrap()));
+                let (_peer, client) = listener.accept().await.unwrap();
+                // The retransmission timer hides keepalive until all data is acknowledged.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+
+                let timer = keepalive_timer(client, server);
+                assert_eq!(timer.is_some(), enabled);
+                if let Some(timer) = timer {
+                    assert!(timer <= idle && timer > idle / 2, "{:?}", timer);
+                }
+                request.abort();
+            }
+        }
     }
 }
