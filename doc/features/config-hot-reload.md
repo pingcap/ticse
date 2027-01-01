@@ -38,8 +38,14 @@ settings masked by a command-line flag or an environment variable, with the
 source kind. Responses never contain config values. `applied_sha256` appears
 only on success.
 
-Known gap: lowering a nonzero `kvengine.ia.mem-cap` returns `reloaded`, but the
-IA read-memory admission limit only drops after a restart.
+Known gaps: these changes return `reloaded` but take full effect only after a
+restart.
+
+- Lowering a nonzero `kvengine.ia.mem-cap`: the IA read-memory admission limit
+  does not drop.
+- `raftstore.raft-max-inflight-msgs`: the new limit applies to a region's current
+  peers. In regions that were already loaded, peers added later still get the
+  limit that was configured when the region was loaded.
 
 ## Rollout protocol
 

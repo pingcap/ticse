@@ -1134,6 +1134,20 @@ pub mod tests {
     }
 
     #[test]
+    fn test_control_thread_pool_shrinks_by_one_thread() {
+        let mut pool = ControlThreadPool::new();
+        pool.adjust_with(4);
+        pool.adjust_with(3);
+
+        let (tx, rx) = mpsc::channel();
+        pool.spawn(async move {
+            let workers = tokio::runtime::Handle::current().metrics().num_workers();
+            tx.send(workers).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 3);
+    }
+
+    #[test]
     fn test_s3_config() {
         let (_tmp, endpoint) = new_endpoint();
         assert_eq!(

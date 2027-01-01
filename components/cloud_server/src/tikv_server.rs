@@ -29,9 +29,7 @@ use api_version::{KvFormat, dispatch_api_version};
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
-use file_system::{
-    BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
-};
+use file_system::{BytesFetcher, IoRateLimiter, MetricsManager as IoMetricsManager};
 use fs2::FileExt;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
@@ -335,13 +333,12 @@ impl TikvServer {
         let mut config = cfg_controller.get_current();
         report_advertise_addr_probe_failures(&config);
         let (flow_controller, store_limiter) = Self::init_flow_control(&config);
-        let io_rate_limiter = Arc::new(IoRateLimiter::new(
-            IoRateLimitMode::WriteOnly,
-            config.storage.io_rate_limit.strict,
-            true,
-        ));
-        io_rate_limiter
-            .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        let io_rate_limiter = Arc::new(
+            config
+                .storage
+                .io_rate_limit
+                .build(true /* enable_statistics */),
+        );
         let master_key = dfs
             .get_runtime()
             .block_on(config.security.new_master_key())

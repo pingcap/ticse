@@ -424,6 +424,11 @@ impl PriorityBasedIoRateLimiter {
             self.bytes_per_epoch[p - 1].store(remaining_budgets, Ordering::Relaxed);
         }
         let p = IoPriority::Low as usize;
+        let served_by_skipped_epochs = std::cmp::min(
+            (remaining_budgets as f32 * skipped_epochs) as usize,
+            locked.pending_bytes[p],
+        );
+        locked.pending_bytes[p] -= served_by_skipped_epochs;
         let to_serve_pending_bytes = std::cmp::min(locked.pending_bytes[p], remaining_budgets);
         locked.pending_bytes[p] -= to_serve_pending_bytes;
         self.bytes_through[p].store(to_serve_pending_bytes, Ordering::Relaxed);
@@ -497,6 +502,11 @@ impl IoRateLimiter {
         self.priority_map[io_type as usize].store(io_priority as u32, Ordering::Relaxed);
     }
 
+    /// Returns the priority used for requests of this I/O type.
+    pub fn io_priority(&self, io_type: IoType) -> IoPriority {
+        IoPriority::unsafe_from_u32(self.priority_map[io_type as usize].load(Ordering::Relaxed))
+    }
+
     pub fn set_low_priority_io_adjustor_if_needed(
         &self,
         adjustor: Option<Arc<dyn IoBudgetAdjustor>>,
@@ -512,12 +522,9 @@ impl IoRateLimiter {
     /// less than the requested bytes, but must be greater than zero.
     pub fn request(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
         if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
+            bytes = self
+                .throughput_limiter
+                .request(self.io_priority(io_type), bytes);
         }
         if let Some(stats) = &self.stats {
             stats.record(io_type, io_op, bytes);
@@ -533,12 +540,7 @@ impl IoRateLimiter {
         if self.mode.contains(io_op) {
             bytes = self
                 .throughput_limiter
-                .async_request(
-                    IoPriority::unsafe_from_u32(
-                        self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                    ),
-                    bytes,
-                )
+                .async_request(self.io_priority(io_type), bytes)
                 .await;
         }
         if let Some(stats) = &self.stats {
@@ -550,12 +552,9 @@ impl IoRateLimiter {
     #[cfg(test)]
     fn request_with_skewed_clock(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
         if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request_with_skewed_clock(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
+            bytes = self
+                .throughput_limiter
+                .request_with_skewed_clock(self.io_priority(io_type), bytes);
         }
         if let Some(stats) = &self.stats {
             stats.record(io_type, io_op, bytes);
@@ -679,6 +678,21 @@ mod tests {
             threads,
             stop: Some(stop),
         }
+    }
+
+    #[test]
+    fn test_low_priority_backlog_drains_while_idle() {
+        let limiter = PriorityBasedIoRateLimiter::new(true /* strict */);
+        limiter.set_bytes_per_sec(100_000); // 1000 bytes per 10 ms epoch.
+        let low = IoPriority::Low as usize;
+        let now = Instant::now_coarse();
+        let mut locked = limiter.protected.lock();
+        locked.pending_bytes[low] = 16_000;
+        locked.next_refill_time = now;
+        limiter.refill(&mut locked, now + Duration::from_millis(100));
+        // Ten skipped epochs and the new one serve 1000 bytes each. The range allows
+        // for `f32` rounding.
+        assert!((4_990..=5_010).contains(&locked.pending_bytes[low]));
     }
 
     #[test]

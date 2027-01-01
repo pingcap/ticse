@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use file_system::{IoPriority, IoType};
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
@@ -302,9 +303,23 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.3);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "64MiB");
 
+    // The engine's limiter starts with the default I/O priorities and follows an
+    // online update.
+    let kvengine = cluster.get_kvengine(node_id);
+    let io_priority = |io_type| kvengine.io_rate_limiter().io_priority(io_type);
+    assert_eq!(io_priority(IoType::Compaction), IoPriority::Low);
+    for io_type in [IoType::LevelZeroCompaction, IoType::Import, IoType::Export] {
+        assert_eq!(io_priority(io_type), IoPriority::Medium);
+    }
+    update_config(
+        status_addr.clone(),
+        "storage.io-rate-limit.compaction-priority",
+        "medium",
+    );
+    assert_eq!(io_priority(IoType::Compaction), IoPriority::Medium);
+
     // Apply a percentage through the real storage config manager and verify
     // that the running KVEngine cache shrinks, not only the persisted config.
-    let kvengine = cluster.get_kvengine(node_id);
     let initial_block_cache_capacity = kvengine.block_cache_capacity().unwrap();
     update_config(status_addr.clone(), "storage.block-cache.capacity", "10%");
     let minimum_capacity = 512 * kvengine.opts.table_builder_options.block_size as u64;

@@ -62,12 +62,10 @@ impl ControlThreadPool {
             .spawn(func);
     }
 
-    /// Lazily adjust the thread pool's size
-    ///
-    /// Resizing if the thread pool need to expend or there
-    /// are too many idle threads. Otherwise do nothing.
+    /// Resize the pool for new tasks. In-flight tasks finish on their original
+    /// runtime.
     pub fn adjust_with(&mut self, new_size: usize) {
-        if self.size >= new_size && self.size - new_size <= 10 {
+        if self.size == new_size {
             return;
         }
         // TODO: after tokio supports adjusting thread pool size(https://github.com/tokio-rs/tokio/issues/3329),
