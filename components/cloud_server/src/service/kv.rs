@@ -754,6 +754,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     where
         Fut: Future<Output = ()> + Send + 'static,
     {
+        // Once per stream: the layers below hold the task twice and move it.
+        let task = Box::pin(task);
         if let Some(keyspace_id) = keyspace_id {
             let cfg = &self.rpc_worker_runtime_config;
             let rpc_worker_guard = match task_type {

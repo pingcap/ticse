@@ -100,7 +100,8 @@ impl<E: Engine> Endpoint<E> {
             Self::record_response_bytes(&response);
             Ok(response)
         }
-        .in_resource_metering_tag(resource_tag);
+        .in_resource_metering_tag(resource_tag)
+        .boxed();
         // gRPC polls the returned future on the thread that wakes it, such as
         // a task's read-pool thread with that task's tag attached. Run the
         // batch as its own task, so that its tag never nests in another.

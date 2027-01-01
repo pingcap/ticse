@@ -1611,7 +1611,8 @@ impl<E: Engine> Endpoint<E> {
                 self.max_resp_size.load(Ordering::Relaxed),
                 worker_addr,
             )
-            .map(|parsed| self.handle_unary_request(parsed));
+            // Boxed because the task below holds it several times and moves it.
+            .map(|parsed| Box::pin(self.handle_unary_request(parsed)));
         async move {
             let _tracker_guard = tracker_guard;
             let res = match result_of_future {
@@ -1667,7 +1668,7 @@ impl<E: Engine> Endpoint<E> {
             let token = tracker_guard.token;
             match parsed {
                 Ok(parsed) => {
-                    let future = self.handle_unary_request(parsed);
+                    let future = Box::pin(self.handle_unary_request(parsed));
                     set_tls_tracker_token(previous_tracker);
                     batch_futs.push(future::Either::Left(async move {
                         let _registration = tracker_guard;
@@ -3411,6 +3412,31 @@ mod tests {
             Arc::new(SecurityManager::default()),
         );
         (copr, read_pool)
+    }
+
+    #[test]
+    fn test_a_unary_request_is_a_small_future() {
+        let (endpoint, _pool) = remote_analyze_test_btree_endpoint();
+        let request = remote_analyze_batch_test_request();
+        let future = endpoint.parse_and_handle_unary_request(request, None);
+        let bytes = std::mem::size_of_val(&*future);
+        assert!(bytes <= 3 << 10, "{} bytes for a unary request", bytes);
+        block_on(future);
+    }
+
+    #[test]
+    fn test_a_read_pool_submission_is_a_small_future() {
+        let (endpoint, _pool) = remote_analyze_test_btree_endpoint();
+        let mut request = remote_analyze_batch_test_request();
+        request.clear_tasks();
+        let _tracker_guard = RequestTrackerGuard::new(&request);
+        let parsed = endpoint
+            .parse_request_and_check_memory_locks(request, None, CopRequestMode::Unary, 0, None)
+            .unwrap();
+        let future = endpoint.handle_unary_request(parsed);
+        let bytes = std::mem::size_of_val(&future);
+        assert!(bytes <= 1 << 10, "{} bytes for a submission", bytes);
+        block_on(future).unwrap();
     }
 
     #[test]

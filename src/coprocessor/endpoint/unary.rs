@@ -494,6 +494,9 @@ impl ReadPoolSubmission {
             });
         let bytes =
             self.allocated_bytes + self.remote_dispatch_precharge_bytes + mem::size_of_val(&future);
+        // The layers on the way into the pool hold the future twice and move it
+        // several times, so they only get a pointer to it.
+        let future = Box::pin(future);
         let pool = self.pool;
         let memory_quota_guard = self.memory_quota_guard;
         let priority = self.priority;

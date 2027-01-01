@@ -1198,7 +1198,7 @@ impl ReadPoolHandle {
         F: Future<Output = ()> + Send + 'static,
     {
         self.spawn_with_options(
-            f,
+            Box::pin(f),
             priority,
             keyspace_id,
             task_id,
@@ -1207,6 +1207,9 @@ impl ReadPoolHandle {
     }
 
     /// Spawns a read-pool task with explicit scheduling options.
+    ///
+    /// The layers below hold `f` twice and move it several times, so a large
+    /// future should come in a box.
     pub fn spawn_with_options<F>(
         &self,
         f: F,
@@ -1411,6 +1414,8 @@ impl ReadPoolHandle {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        // See `spawn_with_options`.
+        let f = Box::pin(f);
         let (tx, rx) = oneshot::channel::<T>();
         let res = self.spawn_with_options(
             async move {
@@ -2152,6 +2157,35 @@ mod metrics {
 
 #[cfg(test)]
 mod keyspace_fairness_load_tests;
+
+/// How many bytes `f` allocates on this thread. Always 0 without jemalloc.
+#[cfg(test)]
+pub(crate) fn bytes_allocated_by(f: impl FnOnce()) -> u64 {
+    struct Registered;
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            tikv_alloc::remove_thread_memory_accessor();
+        }
+    }
+    let thread = std::thread::current();
+    let allocated = || {
+        let mut bytes = 0;
+        tikv_alloc::iterate_thread_allocation_stats(|name, allocated, _| {
+            if thread.name() == Some(name) {
+                bytes = allocated;
+            }
+        });
+        bytes
+    };
+    // SAFETY: the guard removes it before the thread ends.
+    unsafe { tikv_alloc::add_thread_memory_accessor() };
+    let _registered = Registered;
+    // Reading the statistics allocates, too.
+    let first = allocated();
+    let before = allocated();
+    f();
+    (allocated() - before).saturating_sub(before - first)
+}
 
 #[cfg(test)]
 mod tests {
@@ -3218,6 +3252,59 @@ mod tests {
         assert!(metrics.min_wake_wait_nanos <= metrics.max_wake_wait_nanos);
         assert!(metrics.max_wake_wait_nanos <= metrics.total_wake_wait_nanos);
         assert!(metrics.poll_wall_nanos <= metrics.total_wall_nanos);
+    }
+
+    #[test]
+    fn test_spawn_holds_the_future_once() {
+        fn bytes<const SIZE: usize>(handle: &ReadPoolHandle, with_handle: bool) -> u64 {
+            let payload = [1u8; SIZE];
+            let (tx, rx) = mpsc::channel();
+            let task = async move {
+                std::future::ready(()).await;
+                let _ = tx.send(payload.iter().map(|x| *x as usize).sum::<usize>());
+            };
+            // The pool takes these however many wait.
+            let (pri, keyspace) = (CommandPri::High, DEFAULT_KEYSPACE_ID);
+            let bytes = bytes_allocated_by(|| {
+                if with_handle {
+                    drop(handle.spawn_handle(task, pri, keyspace, 3));
+                } else {
+                    handle.spawn(task, pri, keyspace, 3).unwrap();
+                }
+            });
+            // A new pool can leave a task waiting until the next one arrives (fixed by
+            // tikv/yatp#100).
+            let sum = loop {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(sum) => break sum,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = handle.spawn(async {}, pri, keyspace, 3);
+                    }
+                    Err(e) => panic!("the task was dropped: {}", e),
+                }
+            };
+            assert_eq!(sum, SIZE);
+            bytes
+        }
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let mut config = keyspace_fairness_yatp_config();
+        for (fairness, with_handle) in [(false, false), (false, true), (true, false), (true, true)]
+        {
+            config.keyspace_fairness.enabled = fairness;
+            let pool = build_yatp_read_pool(&config, DummyReporter, engine.clone(), None);
+            let handle = pool.handle();
+            // The least of several: now and then one also creates a metric or grows a
+            // table.
+            let small = (0..8)
+                .map(|_| bytes::<1024>(&handle, with_handle))
+                .min()
+                .unwrap();
+            let large = (0..8)
+                .map(|_| bytes::<{ 16 << 10 }>(&handle, with_handle))
+                .min()
+                .unwrap();
+            assert!(large - small < 24 << 10, "{} and {} bytes", small, large);
+        }
     }
 
     #[test]

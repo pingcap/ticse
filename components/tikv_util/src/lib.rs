@@ -240,10 +240,9 @@ pub fn set_current_region_thread_local(region_id: u64) {
     CURRENT_REGION.with(|c| c.set(region_id))
 }
 
-pub async fn init_task_local<F: Future>(f: F) -> F::Output {
-    TASK_CURRENT_REGION
-        .scope(std::cell::Cell::<u64>::new(0), f)
-        .await
+// Not an `async fn`, which would hold `f` twice.
+pub fn init_task_local<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    TASK_CURRENT_REGION.scope(std::cell::Cell::<u64>::new(0), f)
 }
 
 pub fn init_task_local_sync<F, R>(f: F) -> R
