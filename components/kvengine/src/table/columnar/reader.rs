@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    cmp::{Ordering, min},
+    cmp::{Ordering, Reverse, min},
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     convert::TryFrom,
     mem,
@@ -203,11 +203,35 @@ impl ColumnarTableReader {
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarTableReader> {
+        Self::new_with_pack_filter(
+            columnar_file,
+            schema,
+            filter_op.as_ref(),
+            encryption_key,
+            false,
+        )
+    }
+
+    fn new_with_pack_filter(
+        columnar_file: &ColumnarFile,
+        schema: Schema,
+        filter_op: Option<&FilterOperator>,
+        encryption_key: Option<EncryptionKey>,
+        keep_last_pack: bool,
+    ) -> table::Result<ColumnarTableReader> {
         let table_meta = columnar_file.try_get_table(schema.table_id)?;
         debug_assert_eq!(table_meta.table_id, schema.table_id);
-        let packs_filter = filter_op
-            .as_ref()
-            .map(|op| Arc::new(op.rough_check(&table_meta)));
+        let packs_filter = filter_op.map(|op| {
+            let mut results = op.rough_check(&table_meta);
+            // The last handle may shadow older values in the next file. MVCC
+            // must see its newer versions even if none match the predicate.
+            if keep_last_pack {
+                if let Some(last @ FilterOpResult::None) = results.last_mut() {
+                    *last = FilterOpResult::Unknown;
+                }
+            }
+            Arc::new(results)
+        });
         let runtime_stats = packs_filter
             .as_ref()
             .map(|results| collect_rough_check_stats(results.as_ref()))
@@ -286,15 +310,8 @@ impl ColumnarTableReader {
     }
 
     async fn seek_handle(&mut self, handle: &[u8]) -> crate::table::Result<usize> {
-        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        while self.handle_reader.load_pack(pack_idx).await? {
-            if pack_idx >= self.handle_reader.num_packs() {
-                break;
-            }
-            // If the pack is skipped, try load next pack. Keep the row position align with
-            // other column readers.
-            pack_idx += 1;
-        }
+        let pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
+        self.handle_reader.seek_to_retained_pack(pack_idx).await?;
         let handle_buffer = &self.handle_reader.pack_buffer;
         let row_idx_in_pack = if handle.is_empty() {
             0
@@ -308,6 +325,16 @@ impl ColumnarTableReader {
                 handle_buffer.get_not_null_value(i) >= handle
             })
         };
+        // In a gap the search can end just past the current pack. Advance
+        // through pruned packs before positioning all columns by physical row.
+        if self.handle_reader.packs_filter.is_some()
+            && self.handle_reader.valid()
+            && row_idx_in_pack == handle_buffer.length()
+        {
+            let next = self.handle_reader.pack_idx() + 1;
+            self.handle_reader.seek_to_retained_pack(next).await?;
+            return Ok(self.handle_reader.pack_row_start);
+        }
         self.handle_reader.row_idx_in_pack = row_idx_in_pack;
         Ok(self.handle_reader.pack_row_start + row_idx_in_pack)
     }
@@ -684,6 +711,15 @@ impl ColumnarColumnReader {
             }
         }
         Ok(limit)
+    }
+
+    /// Position at the first retained pack at or after `pack_idx`, or EOF.
+    async fn seek_to_retained_pack(&mut self, mut pack_idx: usize) -> table::Result<()> {
+        while self.load_pack(pack_idx).await? {
+            pack_idx += 1;
+        }
+        self.row_idx_in_pack = 0;
+        Ok(())
     }
 
     async fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<bool /* is_skipped */> {
@@ -2065,7 +2101,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
 pub struct ColumnarCompactReader {
     src: Box<dyn ColumnarReader>,
     level: u32,
-    safe_ts: u64,
+    safe_ts: Option<u64>,
     filter: ColumnarFilter,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
@@ -2081,6 +2117,20 @@ impl ColumnarCompactReader {
         schema: &Schema,
         safe_ts: u64,
     ) -> ColumnarCompactReader {
+        Self::new_inner(src, level, schema, Some(safe_ts))
+    }
+
+    /// Rewrites a single file without MVCC pruning or tombstone removal.
+    pub fn new_without_gc(src: Box<dyn ColumnarReader>, schema: &Schema) -> ColumnarCompactReader {
+        Self::new_inner(src, 0, schema, None)
+    }
+
+    fn new_inner(
+        src: Box<dyn ColumnarReader>,
+        level: u32,
+        schema: &Schema,
+        safe_ts: Option<u64>,
+    ) -> ColumnarCompactReader {
         ColumnarCompactReader {
             src,
             level,
@@ -2093,6 +2143,13 @@ impl ColumnarCompactReader {
             reached_safe_ts_boundary: false,
         }
     }
+
+    fn reset_filter(&mut self) {
+        self.prev_int_handle = None;
+        self.prev_common_handle.clear();
+        self.reached_safe_ts_boundary = false;
+        self.filter.clear();
+    }
 }
 
 #[async_trait]
@@ -2104,7 +2161,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     ) -> crate::table::Result<()> {
         self.end_handle = end_handle.to_vec();
         self.src.seek(start_handle).await?;
-        self.filter.clear();
+        self.reset_filter();
         Ok(())
     }
 
@@ -2115,7 +2172,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     ) -> crate::table::Result<()> {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes()).await?;
-        self.filter.clear();
+        self.reset_filter();
         Ok(())
     }
 
@@ -2126,10 +2183,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     fn reset(&mut self) {
         self.end_handle.clear();
         self.end_int_handle = None;
-        self.prev_int_handle = None;
-        self.prev_common_handle.clear();
-        self.reached_safe_ts_boundary = false;
-        self.filter.clear();
+        self.reset_filter();
         self.src.reset().unwrap();
     }
 
@@ -2160,7 +2214,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.filter.finish_range(i);
                     break;
                 }
-                if version <= self.safe_ts {
+                if self.safe_ts.is_some_and(|safe_ts| version <= safe_ts) {
                     self.reached_safe_ts_boundary = true;
                     if self.level == 2 && block.versions.is_null(i) {
                         // For bottommost level compaction, a tombstone <= safe_ts can be dropped.
@@ -2190,7 +2244,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.filter.finish_range(i);
                     break;
                 }
-                if version <= self.safe_ts {
+                if self.safe_ts.is_some_and(|safe_ts| version <= safe_ts) {
                     self.reached_safe_ts_boundary = true;
                     if self.level == 2 && block.versions.is_null(i) {
                         // For bottommost level compaction, a tombstone <= safe_ts can be dropped.
@@ -2506,6 +2560,7 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.heap.append(&mut self.origin_heap);
         for reader in &mut self.heap {
             reader.seek(handle).await?;
         }
@@ -2838,6 +2893,7 @@ impl HybridMergeReader {
     }
 
     pub(crate) async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.heap.append(&mut self.origin_heap);
         for buffer in &mut self.heap {
             buffer.seek(handle, &self.full_schema).await?;
         }
@@ -4015,10 +4071,98 @@ impl ColumnarFilterReader for RowToColumnarReader {
     }
 }
 
+struct ConcatFile {
+    file: ColumnarFile,
+    // Physical references use the caller's table-filtered order.
+    file_index: u32,
+    // Only multi-table files need separate inclusive row keys.
+    table_bounds: Option<Box<(Vec<u8>, Vec<u8>)>>,
+    first_version: u64,
+}
+
+impl ConcatFile {
+    fn smallest(&self) -> InnerKey<'_> {
+        match &self.table_bounds {
+            Some(bounds) => InnerKey::from_inner_buf(&bounds.0),
+            None => self.file.get_smallest(),
+        }
+    }
+
+    fn biggest(&self) -> InnerKey<'_> {
+        match &self.table_bounds {
+            Some(bounds) => InnerKey::from_inner_buf(&bounds.1),
+            None => self.file.get_biggest(),
+        }
+    }
+
+    async fn read_pack(
+        &self,
+        column: Arc<ColumnMeta>,
+        pack_idx: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<ColumnBuffer> {
+        let mut reader = ColumnarColumnReader::new(
+            self.file.get_file(),
+            column,
+            false,
+            encryption_key,
+            self.file.get_encryption_ver(),
+            self.file.encryption_fid(),
+            None,
+        )?;
+        reader.load_pack(pack_idx).await?;
+        if reader.pack_buffer.length() == 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(reader.pack_buffer)
+    }
+
+    async fn resolve_table_bounds(
+        &mut self,
+        schema: &Schema,
+        encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<()> {
+        let meta = self.file.try_get_table(schema.table_id)?;
+        let index = &meta.handle_index.buf;
+        let packs = meta.handle_column.pack_offsets.num_packs();
+        let smallest = columnar_row_key(schema, index.get_not_null_value(0), None);
+        // The optional extra index entry is the successor of the last handle.
+        // Without it the final entry is only the start of the last pack.
+        let biggest = if index.length() == packs {
+            let handles = self
+                .read_pack(meta.handle_column.clone(), packs - 1, encryption_key)
+                .await?;
+            columnar_row_key(
+                schema,
+                handles.get_not_null_value(handles.length() - 1),
+                None,
+            )
+        } else if schema.is_common_handle() {
+            let last = index
+                .get_not_null_value(packs)
+                .strip_suffix(&[0])
+                .ok_or(table::Error::InvalidFileSize)?;
+            encode_common_handle_row_key(schema.table_id, last)
+        } else {
+            let last = index
+                .get_int_handle_value(packs)
+                .checked_sub(1)
+                .ok_or(table::Error::InvalidFileSize)?;
+            encode_row_key(schema.table_id, last)
+        };
+        if smallest == biggest {
+            self.first_version = meta.max_version.unwrap_or_default();
+        }
+        self.table_bounds = Some(Box::new((smallest, biggest)));
+        Ok(())
+    }
+}
+
 pub struct ColumnarConcatReader {
     schema: Schema,
     filter_op: Option<FilterOperator>,
-    files: Vec<ColumnarFile>,
+    files: Vec<ConcatFile>,
+    ordered: bool,
     reader: Option<ColumnarTableReader>,
     idx: usize,
     encryption_key: Option<EncryptionKey>,
@@ -4035,18 +4179,52 @@ impl ColumnarConcatReader {
         let mut reader_files = vec![];
         for file in files {
             if file.has_table(schema.table_id) {
-                reader_files.push(file.clone());
+                reader_files.push(ConcatFile {
+                    file: file.clone(),
+                    file_index: reader_files.len() as u32,
+                    table_bounds: None,
+                    first_version: if file.get_smallest() == file.get_biggest() {
+                        file.get_max_version()
+                    } else {
+                        0
+                    },
+                });
             }
         }
+        // Strictly separated file ranges already prove the target table order.
+        let ordered = reader_files
+            .windows(2)
+            .all(|pair| pair[0].biggest() < pair[1].smallest());
         ColumnarConcatReader {
             schema,
             filter_op,
             files: reader_files,
+            ordered,
             reader: None,
             idx: 0,
             encryption_key,
             runtime_stats: ColumnarRuntimeStats::default(),
         }
+    }
+
+    async fn order_files(&mut self) -> table::Result<()> {
+        for entry in &mut self.files {
+            if entry.file.table_count() > 1 && entry.table_bounds.is_none() {
+                entry
+                    .resolve_table_bounds(&self.schema, self.encryption_key.clone())
+                    .await?;
+            }
+        }
+        // At a shared start [h,h] precedes [h,k], whose maximum TS may
+        // belong to k. Only identical single-key ranges need a TS tie-break.
+        self.files.sort_by(|a, b| {
+            a.smallest()
+                .cmp(&b.smallest())
+                .then_with(|| a.biggest().cmp(&b.biggest()))
+                .then_with(|| b.first_version.cmp(&a.first_version))
+        });
+        self.ordered = true;
+        Ok(())
     }
 
     fn merge_reader_runtime_stats(&mut self, reader: &ColumnarTableReader) {
@@ -4058,6 +4236,71 @@ impl ColumnarConcatReader {
         if let Some(reader) = self.reader.take() {
             self.merge_reader_runtime_stats(&reader);
         }
+    }
+
+    // Missing maximum versions are represented by zero and sort last. Resolve them
+    // only when entering a run of identical single-key files.
+    async fn resolve_legacy_versions(&mut self) -> table::Result<()> {
+        let key = self.files[self.idx].smallest();
+        if self.files[self.idx].biggest() != key
+            || (self.idx > 0 && self.files[self.idx - 1].smallest() == key)
+        {
+            return Ok(());
+        }
+        let count = self.files[self.idx..]
+            .iter()
+            .take_while(|f| f.biggest() == key)
+            .count();
+        if count < 2 || self.files[self.idx + count - 1].first_version != 0 {
+            return Ok(());
+        }
+        let run = &mut self.files[self.idx..self.idx + count];
+        for entry in run.iter_mut().filter(|f| f.first_version == 0) {
+            let file = &entry.file;
+            let meta = file.try_get_table(self.schema.table_id)?;
+            entry.first_version = if let Some(version) = meta.max_version {
+                version
+            } else {
+                entry
+                    .read_pack(meta.version_column.clone(), 0, self.encryption_key.clone())
+                    .await?
+                    .get_version(0)
+            };
+        }
+        run.sort_by_key(|f| Reverse(f.first_version));
+        Ok(())
+    }
+
+    fn table_reader(&self, idx: usize) -> table::Result<ColumnarTableReader> {
+        let entry = &self.files[idx];
+        let keep_last_pack = self
+            .files
+            .get(idx + 1)
+            .is_some_and(|next| entry.biggest() == next.smallest());
+        ColumnarTableReader::new_with_pack_filter(
+            &entry.file,
+            self.schema.clone(),
+            self.filter_op.as_ref(),
+            self.encryption_key.clone(),
+            keep_last_pack,
+        )
+    }
+
+    async fn position(&mut self, idx: usize, handle: &[u8]) -> table::Result<()> {
+        if idx == self.idx {
+            if let Some(reader) = &mut self.reader {
+                return reader.seek(handle).await;
+            }
+        }
+        self.take_current_reader_runtime_stats();
+        self.idx = idx;
+        if idx < self.files.len() {
+            self.resolve_legacy_versions().await?;
+            let mut reader = self.table_reader(idx)?;
+            reader.seek(handle).await?;
+            self.reader = Some(reader);
+        }
+        Ok(())
     }
 
     #[allow(dead_code)] // Consumed by the hybrid merge reader.
@@ -4079,19 +4322,7 @@ impl ColumnarConcatReader {
                     .await?
             };
             if cnt == 0 {
-                self.take_current_reader_runtime_stats();
-                self.idx += 1;
-                if self.idx < self.files.len() {
-                    let file = &self.files[self.idx];
-                    let mut reader = ColumnarTableReader::new(
-                        file,
-                        self.schema.clone(),
-                        self.filter_op.clone(),
-                        self.encryption_key.clone(),
-                    )?;
-                    reader.seek(&[]).await?;
-                    self.reader = Some(reader);
-                }
+                self.position(self.idx + 1, &[]).await?;
                 continue;
             }
             debug_assert_eq!(cnt, physical_rows.len());
@@ -4099,7 +4330,7 @@ impl ColumnarConcatReader {
                 physical_rows
                     .into_iter()
                     .map(|physical_row_idx| L2PhysicalRowRef {
-                        file_index: self.idx as u32,
+                        file_index: self.files[self.idx].file_index,
                         physical_row_idx,
                     }),
             );
@@ -4119,35 +4350,20 @@ impl ColumnarReader for ColumnarConcatReader {
         if self.files.is_empty() {
             return Ok(());
         }
+        if !self.ordered {
+            self.order_files().await?;
+        }
         // Empty handles mean rewind, including for integer handles.
         let idx = if handle.is_empty() {
             0
         } else {
-            let row_key =
-                columnar_row_key(&self.schema, handle, Some(self.files[0].get_smallest()));
+            let row_key = columnar_row_key(&self.schema, handle, Some(self.files[0].smallest()));
             self.files
                 .iter()
-                .position(|file| file.get_biggest().deref() >= row_key.as_slice())
+                .position(|entry| entry.biggest().deref() >= row_key.as_slice())
                 .unwrap_or(self.files.len())
         };
-        if idx == self.idx {
-            if let Some(reader) = &mut self.reader {
-                return reader.seek(handle).await;
-            }
-        }
-        self.take_current_reader_runtime_stats();
-        self.idx = idx;
-        if let Some(file) = self.files.get(idx) {
-            let mut reader = ColumnarTableReader::new(
-                file,
-                self.schema.clone(),
-                self.filter_op.clone(),
-                self.encryption_key.clone(),
-            )?;
-            reader.seek(handle).await?;
-            self.reader = Some(reader);
-        }
-        Ok(())
+        self.position(idx, handle).await
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
@@ -4158,19 +4374,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 reader.read(block, limit - read_rows).await?
             };
             if cnt == 0 {
-                self.take_current_reader_runtime_stats();
-                self.idx += 1;
-                if self.idx < self.files.len() {
-                    let file = &self.files[self.idx];
-                    let mut reader = ColumnarTableReader::new(
-                        file,
-                        self.schema.clone(),
-                        self.filter_op.clone(),
-                        self.encryption_key.clone(),
-                    )?;
-                    reader.seek(&[]).await?;
-                    self.reader = Some(reader);
-                }
+                self.position(self.idx + 1, &[]).await?;
                 continue;
             }
             read_rows += cnt;
@@ -4181,13 +4385,8 @@ impl ColumnarReader for ColumnarConcatReader {
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         let mut seg_idents = vec![];
         let mut seg_count = 0;
-        for file in &self.files {
-            let reader = ColumnarTableReader::new(
-                file,
-                self.schema.clone(),
-                self.filter_op.clone(),
-                self.encryption_key.clone(),
-            )?;
+        for idx in 0..self.files.len() {
+            let reader = self.table_reader(idx)?;
             let (idents, count) = reader.get_remote_segments()?;
             seg_idents.extend(idents);
             seg_count += count;
@@ -6488,6 +6687,383 @@ pub mod tests {
         ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap()
     }
 
+    fn split_l2_block(schema: &Schema, rows: &[(i32, u64, Option<i64>)]) -> Block {
+        let mut block = Block::new(schema);
+        for &(handle, ts, value) in rows {
+            if schema.is_common_handle() {
+                block.handles.push_value(&i_to_common_handle(handle));
+            } else {
+                block.handles.push_value(&i64::from(handle).to_le_bytes());
+            }
+            block.versions.push_version(ts, value.is_none());
+            block.columns[0].push_value(&value.unwrap_or_default().to_le_bytes());
+            block.columns[1].push_value(&i_to_string_col(handle, ts));
+        }
+        block
+    }
+
+    fn split_l2_file(id: u64, schema: &Schema, rows: &[(i32, u64, Option<i64>)]) -> ColumnarFile {
+        let block = split_l2_block(schema, rows);
+        open_lookup_file(build_columnar_file_from_block(id, schema, &block, 1, 2))
+    }
+
+    #[rstest]
+    #[case::int(false)]
+    #[case::common(true)]
+    fn test_split_l2_order_and_physical_rows(#[case] common: bool) {
+        let schema = new_schema(1, common);
+        let rows = [
+            (1, 100, Some(1)),
+            (2, 500, Some(2)),
+            (2, 400, Some(3)),
+            (2, 300, Some(4)),
+            (2, 200, Some(5)),
+            (2, 100, Some(6)),
+            (3, 900, Some(7)),
+            (6, 100, Some(8)),
+        ];
+        let stream = split_l2_block(&schema, &rows);
+        let other = new_schema(2, common);
+        let files = [
+            split_l2_file(11, &schema, &rows[5..7]),
+            split_l2_file(12, &other, &rows[4..5]),
+            split_l2_file(13, &schema, &rows[4..5]),
+            split_l2_file(14, &schema, &rows[..2]),
+            split_l2_file(15, &schema, &rows[2..4]),
+            split_l2_file(16, &schema, &rows[7..]),
+        ];
+        let mut reader = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+        for (start, offset, batch) in [(0, 0, 1), (2, 1, 3), (4, 7, 8), (7, 8, 1), (0, 0, 16)] {
+            let key = if start == 0 {
+                vec![]
+            } else if common {
+                i_to_common_handle(start)
+            } else {
+                i64::from(start).to_le_bytes().to_vec()
+            };
+            block_on(reader.seek(&key)).unwrap();
+            let mut output = Block::new(&schema);
+            while block_on(reader.read(&mut output, batch)).unwrap() > 0 {}
+            let mut expected = Block::new(&schema);
+            expected.append(&stream, offset, stream.length());
+            assert!(output.eq(&expected), "start={}, batch={}", start, batch);
+        }
+
+        let projection = Schema::new(
+            schema
+                .to_schema_buf()
+                .retain_columns(|c| c.get_column_id() == 2),
+        );
+        let mut reader = ColumnarConcatReader::new(&files, projection.clone(), None, None);
+        block_on(reader.seek(stream.handles.get_not_null_value(1))).unwrap();
+        let mut output = Block::new(&projection);
+        let mut refs = vec![];
+        assert_eq!(
+            block_on(reader.read_with_physical_rows(&mut output, &mut refs, 7)).unwrap(),
+            7
+        );
+        assert_eq!(
+            refs.iter()
+                .map(|r| (r.file_index, r.physical_row_idx))
+                .collect::<Vec<_>>(),
+            [(2, 1), (3, 0), (3, 1), (1, 0), (0, 0), (0, 1), (4, 0)]
+        );
+        for i in 0..7 {
+            assert_eq!(
+                output.columns[0].get_value(i),
+                stream.columns[1].get_value(i + 1)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::int(false)]
+    #[case::common(true)]
+    fn test_split_l2_mvcc_matches_point_lookup(#[case] common: bool) {
+        let schema = new_schema(1, common);
+        let files = vec![
+            split_l2_file(1, &schema, &[(7, 100, Some(10))]),
+            split_l2_file(2, &schema, &[(7, 200, Some(100)), (7, 150, None)]),
+        ];
+        let key = if common {
+            i_to_common_handle(7)
+        } else {
+            7_i64.to_le_bytes().to_vec()
+        };
+        let mut point = ColumnarPointLookupReader::new(files.clone(), schema.clone(), None);
+        for (ts, expected) in [
+            (99, None),
+            (100, Some(100)),
+            (149, Some(100)),
+            (150, None),
+            (199, None),
+            (200, Some(200)),
+        ] {
+            let concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+            let merge = ColumnarMergeReader::new(schema.clone(), vec![Box::new(concat)]);
+            let mut scan = ColumnarMvccReader::new(Box::new(merge), &schema, ts);
+            let mut hit = Block::new(&schema);
+            block_on(point.read_selected(&[&key], ts, &mut hit)).unwrap();
+            // Point lookup retains tombstones for the outer MVCC reader.
+            assert_eq!(hit.length(), usize::from(ts >= 100));
+            if (150..200).contains(&ts) {
+                assert!(hit.versions.is_null(0));
+                assert_eq!(hit.versions.get_version(0), 150);
+            }
+            let visible = hit.length() == 1 && !hit.versions.is_null(0);
+            assert_eq!(visible.then(|| hit.versions.get_version(0)), expected);
+            for batch in [1, 4] {
+                block_on(scan.set_unbounded_handle_range()).unwrap();
+                let mut block = Block::new(&schema);
+                let count = block_on(scan.read_block(&mut block, batch)).unwrap();
+                assert_eq!(count, usize::from(visible), "ts={ts}, batch={batch}");
+                if visible {
+                    assert!(block.eq(&hit));
+                }
+                assert_eq!(block_on(scan.read_block(&mut block, batch)).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_l2_rough_filter_preserves_newer_version() {
+        let schema = new_schema(1, false);
+        let files = [
+            split_l2_file(1, &schema, &[(1, 200, Some(80)), (7, 200, Some(100))]),
+            split_l2_file(2, &schema, &[(7, 100, Some(10))]),
+            split_l2_file(3, &schema, &[(8, 200, Some(70))]),
+        ];
+        let filter = build_less_than_filter(&schema, 1, 50);
+        let concat = ColumnarConcatReader::new(&files, schema.clone(), Some(filter), None);
+        let mut scan = ColumnarMvccReader::new(Box::new(concat), &schema, 250);
+        block_on(scan.set_unbounded_handle_range()).unwrap();
+        let candidates = block_on(scan.read_all());
+        assert_eq!(candidates.length(), 1);
+        assert_eq!(candidates.versions.get_version(0), 200);
+        assert_eq!(candidates.columns[0].get_int_handle_value(0), 100);
+        // The exact predicate runs above MVCC and rejects this candidate.
+        assert!(
+            !(0..candidates.length()).any(|i| candidates.columns[0].get_int_handle_value(i) < 50)
+        );
+        assert_eq!(scan.runtime_stats().rough_check_skipped_packs, 2);
+    }
+
+    #[test]
+    fn test_split_l2_filtered_gap_seek() {
+        let schema = new_schema(1, false);
+        let rows = [(1, 200, Some(10)), (4, 200, Some(80)), (7, 200, Some(100))];
+        let files = [
+            split_l2_file(1, &schema, &rows),
+            split_l2_file(2, &schema, &[(7, 100, Some(90))]),
+        ];
+        let filter = build_less_than_filter(&schema, 1, 50);
+        let concat = ColumnarConcatReader::new(&files, schema.clone(), Some(filter), None);
+        let merge = ColumnarMergeReader::new(schema.clone(), vec![Box::new(concat)]);
+        let mut scan = ColumnarMvccReader::new(Box::new(merge), &schema, 250);
+        block_on(scan.set_int_handle_range(2, None)).unwrap();
+        let candidates = block_on(scan.read_all());
+        assert!(candidates.eq(&split_l2_block(&schema, &rows[2..])));
+        assert!(
+            !(0..candidates.length()).any(|i| candidates.columns[0].get_int_handle_value(i) < 50)
+        );
+
+        // Without a shared endpoint both remaining packs are skipped.
+        let filter = build_less_than_filter(&schema, 1, 50);
+        let mut reader = ColumnarConcatReader::new(&files[..1], schema.clone(), Some(filter), None);
+        block_on(reader.seek(&2_i64.to_le_bytes())).unwrap();
+        assert_eq!(
+            block_on(reader.read(&mut Block::new(&schema), 1)).unwrap(),
+            0
+        );
+    }
+
+    fn mixed_l2_file_bytes(schema: &Schema, block: &Block, other_id: i64) -> Vec<u8> {
+        let other = new_schema(other_id, schema.is_common_handle());
+        let other_block = build_clean_block(&other, 1, 2, 900);
+        let mut builder = ColumnarFileBuilder::new(1, Some(100.into()), None);
+        for (table, rows) in [(schema, block), (&other, &other_block)] {
+            let mut part = ColumnarTableBuilder::new(table.clone(), Default::default(), None, 1, 2);
+            assert_eq!(part.append_block(rows, 0), rows.length());
+            builder.add_table(part);
+        }
+        builder.build().0
+    }
+
+    #[rstest]
+    #[case::mixed_first(false, false, 3, false)]
+    #[case::mixed_last(false, true, 3, false)]
+    #[case::common(true, true, 3, false)]
+    #[case::earlier_table(true, false, 1, false)]
+    #[case::missing_table_ts(false, true, 3, true)]
+    fn test_split_l2_table_bounds(
+        #[case] common: bool,
+        #[case] reverse: bool,
+        #[case] other_id: i64,
+        #[case] legacy: bool,
+    ) {
+        let schema = new_schema(2, common);
+        let newer = [(5735, 200, Some(100))];
+        let older = [(5735, 100, Some(10))];
+        // A preceding table makes the older fragment sort too early by file
+        // start. A following table makes the newer one sort too late by end.
+        let (mixed_rows, single_rows) = if other_id == 1 {
+            (&older, &newer)
+        } else {
+            (&newer, &older)
+        };
+        let mut bytes =
+            mixed_l2_file_bytes(&schema, &split_l2_block(&schema, mixed_rows), other_id);
+        if legacy {
+            // Hide T2's max TS but leave the file maximum of 900 intact.
+            let prop = crate::table::columnar::builder::PROP_KEY_MAX_VERSION;
+            let pos = bytes
+                .windows(prop.len())
+                .position(|key| key == prop)
+                .unwrap();
+            bytes[pos] = b'_';
+        }
+        let mixed = open_lookup_file(Arc::new(InMemFile::new(1, bytes.into())));
+        assert_eq!(mixed.get_max_version(), 900);
+        assert_eq!(
+            mixed.get_table(schema.table_id).max_version.is_none(),
+            legacy
+        );
+        let single = split_l2_file(2, &schema, single_rows);
+        let files = if reverse {
+            [single, mixed]
+        } else {
+            [mixed, single]
+        };
+        let expected = split_l2_block(&schema, &newer);
+        let mut point = ColumnarPointLookupReader::new(files.to_vec(), schema.clone(), None);
+        let mut hit = Block::new(&schema);
+        block_on(point.read_selected(&[expected.handles.get_not_null_value(0)], 350, &mut hit))
+            .unwrap();
+        assert!(hit.eq(&expected));
+
+        let concat = |filter| ColumnarConcatReader::new(&files, schema.clone(), filter, None);
+        let mut scan = ColumnarMvccReader::new(Box::new(concat(None)), &schema, 350);
+        block_on(scan.set_unbounded_handle_range()).unwrap();
+        let visible = block_on(scan.read_all());
+        let mut compact = ColumnarCompactReader::new(Box::new(concat(None)), 2, &schema, 320);
+        block_on(compact.set_unbounded_handle_range()).unwrap();
+        let retained = block_on(compact.read_all());
+        let filter = build_less_than_filter(&schema, 1, 50);
+        let mut filtered = ColumnarMvccReader::new(Box::new(concat(Some(filter))), &schema, 350);
+        block_on(filtered.set_unbounded_handle_range()).unwrap();
+        let candidate = block_on(filtered.read_all());
+        let past = if common {
+            i_to_common_handle(5736)
+        } else {
+            5736_i64.to_le_bytes().to_vec()
+        };
+        let mut reader = concat(None);
+        block_on(reader.seek(&past)).unwrap();
+        assert_eq!(
+            block_on(reader.read(&mut Block::new(&schema), 1)).unwrap(),
+            0
+        );
+        let winners = [&hit, &visible, &retained, &candidate].map(|block| {
+            assert_eq!(block.length(), 1);
+            block.versions.get_version(0)
+        });
+        assert_eq!(winners, [200; 4], "point, scan, compact, filtered scan");
+    }
+
+    #[test]
+    fn test_split_l2_table_bounds_without_successor() {
+        let schema = new_schema(2, false);
+        let mut newer = build_clean_block(&schema, 0, 2, 200);
+        newer.handles.reset();
+        newer.handles.push_value(&(i64::MAX - 1).to_le_bytes());
+        newer.handles.push_value(&i64::MAX.to_le_bytes());
+        let mut older = build_clean_block(&schema, 0, 1, 100);
+        older.handles.reset();
+        older.handles.push_value(&i64::MAX.to_le_bytes());
+        let bytes = mixed_l2_file_bytes(&schema, &newer, 3);
+        let files = [
+            open_lookup_file(Arc::new(InMemFile::new(1, bytes.into()))),
+            open_lookup_file(build_columnar_file_from_block(2, &schema, &older, 1, 2)),
+        ];
+        let concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+        let mut scan = ColumnarMvccReader::new(Box::new(concat), &schema, 350);
+        block_on(scan.set_int_handle_range(i64::MAX, None)).unwrap();
+        let block = block_on(scan.read_all());
+        assert_eq!(block.length(), 1);
+        assert_eq!(block.versions.get_version(0), 200);
+    }
+
+    #[rstest]
+    #[case::current(false)]
+    #[case::legacy(true)]
+    fn test_split_l2_compact_after_prefix_removal(#[case] legacy: bool) {
+        let schema = new_schema(1, false);
+        // Apply keeps the older file, then appends the rewritten newer file.
+        let files = [100, 200].map(|ts| {
+            let block = build_clean_block(&schema, 5735, 5736, ts);
+            let file = build_columnar_file_from_block(ts, &schema, &block, 2, 2);
+            if !legacy || ts == 100 {
+                return open_lookup_file(file);
+            }
+            // Hide both the file and table max-version properties on the newer fragment.
+            let mut bytes = file.read_all().unwrap().to_vec();
+            let prop = crate::table::columnar::builder::PROP_KEY_MAX_VERSION;
+            while let Some(pos) = bytes.windows(prop.len()).position(|key| key == prop) {
+                bytes[pos] = b'_';
+            }
+            let file = open_lookup_file(Arc::new(InMemFile::new(ts, bytes.into())));
+            assert_eq!(file.get_max_version(), 0);
+            assert_eq!(file.get_table(schema.table_id).max_version, None);
+            file
+        });
+        for (ts, expected) in [(150, 100), (350, 200)] {
+            let concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+            let mut scan = ColumnarMvccReader::new(Box::new(concat), &schema, ts);
+            block_on(scan.set_unbounded_handle_range()).unwrap();
+            let block = block_on(scan.read_all());
+            assert_eq!(block.length(), 1);
+            assert_eq!(block.versions.get_version(0), expected);
+        }
+        for (safe_ts, expected) in [(99, vec![200, 100]), (200, vec![200])] {
+            let concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+            let mut compact = ColumnarCompactReader::new(Box::new(concat), 2, &schema, safe_ts);
+            for _ in 0..2 {
+                block_on(compact.set_int_handle_range(5735, None)).unwrap();
+                let block = block_on(compact.read_all());
+                assert_eq!(
+                    (0..block.length())
+                        .map(|i| block.versions.get_version(i))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::int(false)]
+    #[case::common(true)]
+    fn test_compact_reader_without_gc_preserves_tombstones_in_range(#[case] common: bool) {
+        let schema = new_schema(1, common);
+        let rows = [
+            (1, 200, Some(1)),
+            (7, 200, None),
+            (7, 100, Some(10)),
+            (9, 200, Some(9)),
+        ];
+        let file = split_l2_file(1, &schema, &rows);
+        let reader = ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
+        let mut compact = ColumnarCompactReader::new_without_gc(Box::new(reader), &schema);
+        if common {
+            block_on(compact.set_handle_range(&i_to_common_handle(7), &i_to_common_handle(9)))
+                .unwrap();
+        } else {
+            block_on(compact.set_int_handle_range(7, Some(9))).unwrap();
+        }
+        let kept = block_on(compact.read_all());
+        assert!(kept.eq(&split_l2_block(&schema, &rows[1..3])));
+    }
+
     #[test]
     fn test_concat_seek_reuses_first_matching_file() {
         let schema = new_schema(1, false);
@@ -7531,7 +8107,7 @@ pub mod tests {
         )
         .unwrap();
 
-        let make_reader = || {
+        let mut reader = {
             let sources = vec![
                 HybridSourceReader::L2 {
                     reader: ColumnarConcatReader::new(
@@ -7564,7 +8140,6 @@ pub mod tests {
             )
         };
 
-        let mut reader = make_reader();
         block_on(reader.set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)).unwrap();
         let mut batch = HybridBatch::new(
             Block::new(&early_schema),
@@ -7594,7 +8169,7 @@ pub mod tests {
             assert_eq!(late.get_value(i), Some(format!("v{i}").as_bytes()));
         }
 
-        let mut reader = make_reader();
+        // Re-seek the drained sources, including the file containing the lower bound.
         block_on(reader.set_handle_range(&i_to_common_handle(2), &i_to_common_handle(6))).unwrap();
         let mut bounded = HybridBatch::new(
             Block::new(&early_schema),
@@ -7608,7 +8183,6 @@ pub mod tests {
             );
         }
 
-        let mut reader = make_reader();
         let same_handle = i_to_common_handle(4);
         block_on(reader.set_handle_range(&same_handle, &same_handle)).unwrap();
         let mut empty = HybridBatch::new(

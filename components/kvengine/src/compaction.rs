@@ -4510,8 +4510,10 @@ impl Engine {
 
         let mut l2_tbl_ids = vec![];
         let l2_tbls = &data.col_levels.levels[2].files;
-        for tbl in l2_tbls {
-            if tbl.get_biggest() < smallest || tbl.get_smallest() > biggest {
+        let (selected_l2, smallest, biggest) =
+            select_overlapping_columnar_l2_files(l2_tbls, smallest, biggest);
+        for (tbl, selected) in l2_tbls.iter().zip(selected_l2) {
+            if !selected {
                 info!(
                     "{} skip columnar table {} for compaction, level {}, tbl smallest {:?}, tbl biggest {:?}, base smallest {:?}, base biggest {:?}",
                     tag,
@@ -4682,6 +4684,36 @@ impl Engine {
         self.get_shard(region_id)
             .map_or(0.into(), |shard| *shard.max_used_gc_safe_point.rl())
     }
+}
+
+/// Selects every L2 file whose inclusive bounds overlap `[smallest, biggest]`,
+/// expanding the range until no remaining L2 file shares an endpoint or key
+/// with the selected set so split handles are never partially rewritten.
+fn select_overlapping_columnar_l2_files<'a>(
+    l2_tbls: &'a [ColumnarFile],
+    mut smallest: InnerKey<'a>,
+    mut biggest: InnerKey<'a>,
+) -> (Vec<bool>, InnerKey<'a>, InnerKey<'a>) {
+    let mut selected = vec![false; l2_tbls.len()];
+    loop {
+        let mut expanded = false;
+        for (i, tbl) in l2_tbls.iter().enumerate() {
+            if selected[i] {
+                continue;
+            }
+            if tbl.get_biggest() < smallest || tbl.get_smallest() > biggest {
+                continue;
+            }
+            selected[i] = true;
+            smallest = smallest.min(tbl.get_smallest());
+            biggest = biggest.max(tbl.get_biggest());
+            expanded = true;
+        }
+        if !expanded {
+            break;
+        }
+    }
+    (selected, smallest, biggest)
 }
 
 /// L1Plus input window: upper-level candidate range + lower-level overlap
@@ -5963,8 +5995,10 @@ async fn compact_destroy_range_for_columnar(
                 None,
                 ctx.encryption_key.clone(),
             )?;
+            // Independent per-file rewrites cannot see older L2 fragments of a split
+            // handle.
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
+                ColumnarCompactReader::new_without_gc(Box::new(reader), schema);
             compact_reader.set_unbounded_handle_range().await?;
             compact_table_for_columnar(
                 ctx,
@@ -6518,8 +6552,10 @@ async fn compact_trim_over_bound_for_columnar(
                 None,
                 ctx.encryption_key.clone(),
             )?;
+            // Independent per-file rewrites cannot see older L2 fragments of a split
+            // handle.
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
+                ColumnarCompactReader::new_without_gc(Box::new(reader), schema);
             if !set_columnar_reader_handle_range(&mut compact_reader, req, table_id).await? {
                 continue;
             }
@@ -7936,12 +7972,10 @@ async fn columnar_major_compact_for_clear_tables(
                 None,
                 ctx.encryption_key.clone(),
             )?;
-            let mut compact_reader = ColumnarCompactReader::new(
-                Box::new(reader),
-                level as u32,
-                schema,
-                ctx.req.gc_safe_point,
-            );
+            // Independent per-file rewrites cannot see older L2 fragments of a split
+            // handle.
+            let mut compact_reader =
+                ColumnarCompactReader::new_without_gc(Box::new(reader), schema);
             compact_reader.set_unbounded_handle_range().await?;
             compact_table_for_columnar(
                 ctx,

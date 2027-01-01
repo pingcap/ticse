@@ -831,6 +831,539 @@ fn setup_l2_gc(
     (engine, shard, s, meta)
 }
 
+#[test]
+fn test_split_l2_rollover_and_major() {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let (engine, shard, schema, _) = setup_l2_gc(30, false, false);
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let mut block = Block::new(&schema);
+    let mut rng = StdRng::seed_from_u64(7529);
+    // The test engine rolls over at 1 KiB with nine rows per block.
+    // Put the two versions of the last handle on opposite sides of that cut.
+    let mut payload = [0; 256];
+    for handle in 1_i64..=7 {
+        for ts in [200, 100] {
+            if ts == 100 && handle > 2 && handle != 7 {
+                continue;
+            }
+            rng.fill(payload.as_mut_slice());
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(ts, false);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            block.columns[1].push_value(&payload);
+        }
+    }
+    assert_eq!(block.length(), 10);
+    let mut table = ColumnarTableBuilder::new(schema.clone(), Default::default(), None, id, 1);
+    assert_eq!(table.append_block(&block, 0), block.length());
+    let mut builder = ColumnarFileBuilder::new(id, Some(20.into()), None);
+    builder.add_table(table);
+    let bytes: Bytes = builder.build().0.into();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    block_on(engine.fs.create(id, bytes.clone(), opts)).unwrap();
+    let mut levels = ColumnarLevels::new();
+    let file = ColumnarFile::open(
+        Arc::new(InMemFile::new(id, bytes)),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    levels.add_file(1, file);
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+
+    let compact =
+        |sp, priority| {
+            engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(
+                super::gc_state(KEYSPACE_ID, true, sp),
+            )]);
+            *shard.compaction_priority.write().unwrap() = Some(priority);
+            let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+            cs.sequence = shard.get_meta_sequence() + 1;
+            let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+            engine.apply_change_set(&prepared).unwrap();
+            let data = shard.get_data();
+            let files = &data.col_levels.levels[2].files;
+            files
+                .iter()
+                .map(|file| file.row_counts().unwrap().0)
+                .collect::<Vec<_>>()
+        };
+    let major = || CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![],
+        table_ids_to_clear: vec![],
+        is_manual: true,
+        schema_version: 10,
+    };
+    // Rewriting at the same safe point must preserve both fragments.
+    for priority in [CompactionPriority::ColumnarL1 { score: 2.0 }, major()] {
+        assert_eq!(compact(99, priority), [9, 1]);
+        let data = shard.get_data();
+        let l2 = &data.col_levels.levels[2];
+        assert_eq!(l2.files[0].get_biggest(), l2.files[1].get_smallest());
+        assert!(!l2.has_strictly_non_overlapping_files_for_table(schema.table_id));
+        let snap = shard.new_snap_access();
+        for (ts, expected) in [
+            (99, None),
+            (100, Some(100)),
+            (199, Some(100)),
+            (200, Some(200)),
+        ] {
+            let mut scan = snap
+                .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+                .unwrap()
+                .unwrap();
+            block_on(scan.set_int_handle_range(7, None)).unwrap();
+            let output = block_on(scan.read_all());
+            assert_eq!(output.length(), usize::from(expected.is_some()));
+            if let Some(version) = expected {
+                assert_eq!(output.versions.get_version(0), version);
+            }
+        }
+    }
+    assert_eq!(compact(200, major()), [7]);
+}
+
+fn write_split_l2_file(
+    engine: &TestEngine,
+    lvl: u32,
+    snap: Option<SnapVersion>,
+    tables: &[(&Schema, &[(i64, u64, bool)])],
+) -> ColumnarFile {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let mut builder = ColumnarFileBuilder::new(id, snap, None);
+    for &(schema, rows) in tables {
+        let mut block = Block::new(schema);
+        for &(handle, ts, is_del) in rows {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(ts, is_del);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            block.columns[1].push_value(b"v");
+        }
+        let mut table =
+            ColumnarTableBuilder::new(schema.clone(), Default::default(), None, id, lvl);
+        assert_eq!(table.append_block(&block, 0), block.length());
+        builder.add_table(table);
+    }
+    let bytes: Bytes = builder.build().0.into();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    block_on(engine.fs.create(id, bytes.clone(), opts)).unwrap();
+    ColumnarFile::open(
+        Arc::new(InMemFile::new(id, bytes)),
+        None,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn read_visible_int_rows(shard: &crate::Shard, schema: &Schema, ts: u64) -> Vec<(i64, u64)> {
+    let snap = shard.new_snap_access();
+    let mut scan = snap
+        .new_columnar_mvcc_reader_without_pack_clean_read(
+            schema.table_id,
+            &schema.columns,
+            None,
+            ts,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    block_on(scan.set_unbounded_handle_range()).unwrap();
+    let out = block_on(scan.read_all());
+    let rows: Vec<(i64, u64)> = (0..out.length())
+        .map(|i| {
+            (
+                out.handles.get_int_handle_value(i),
+                out.versions.get_version(i),
+            )
+        })
+        .collect();
+
+    // Also verify the default pack-clean-read path exposes the exact same live
+    // handles.
+    let mut clean_scan = snap
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .unwrap()
+        .unwrap();
+    block_on(clean_scan.set_unbounded_handle_range()).unwrap();
+    let clean_out = block_on(clean_scan.read_all());
+    let clean_handles: Vec<i64> = (0..clean_out.length())
+        .map(|i| clean_out.columns[0].get_int_handle_value(i))
+        .collect();
+    assert_eq!(
+        clean_handles,
+        rows.iter().map(|&(h, _)| h).collect::<Vec<_>>()
+    );
+    rows
+}
+
+#[test]
+fn test_split_l2_l1_promotion_preserves_split_delete() {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let (engine, shard, schema, _) = setup_l2_gc(30, false, false);
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let mut block = Block::new(&schema);
+    let mut rng = StdRng::seed_from_u64(7529);
+    let mut payload = [0; 256];
+    // Roll over between 7@200 DELETE (row 9) and 7@100 PUT (row 10).
+    for handle in 1_i64..=7 {
+        for ts in [200, 100] {
+            if ts == 100 && handle > 2 && handle != 7 {
+                continue;
+            }
+            rng.fill(payload.as_mut_slice());
+            let is_del = handle == 7 && ts == 200;
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(ts, is_del);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            block.columns[1].push_value(&payload);
+        }
+    }
+    let mut table = ColumnarTableBuilder::new(schema.clone(), Default::default(), None, id, 1);
+    assert_eq!(table.append_block(&block, 0), block.length());
+    let mut builder = ColumnarFileBuilder::new(id, Some(20.into()), None);
+    builder.add_table(table);
+    let bytes: Bytes = builder.build().0.into();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    block_on(engine.fs.create(id, bytes.clone(), opts)).unwrap();
+    let mut levels = ColumnarLevels::new();
+    levels.add_file(
+        1,
+        ColumnarFile::open(
+            Arc::new(InMemFile::new(id, bytes)),
+            None,
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+
+    let compact =
+        |sp, priority| {
+            engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(
+                super::gc_state(KEYSPACE_ID, true, sp),
+            )]);
+            *shard.compaction_priority.write().unwrap() = Some(priority);
+            let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+            cs.sequence = shard.get_meta_sequence() + 1;
+            let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+            engine.apply_change_set(&prepared).unwrap();
+        };
+    let major = || CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![],
+        table_ids_to_clear: vec![],
+        is_manual: true,
+        schema_version: 10,
+    };
+
+    compact(99, CompactionPriority::ColumnarL1 { score: 2.0 });
+    let mut levels = shard.get_data().col_levels.clone();
+    assert_eq!(levels.levels[2].files.len(), 2);
+    assert_eq!(
+        levels.levels[2].files[0].get_biggest(),
+        levels.levels[2].files[1].get_smallest()
+    );
+
+    // Add a left-touching delete [0,1], a third fragment [7,8], and a disjoint
+    // [10,10].
+    let left_touch = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[(&schema, &[(0, 200, false), (1, 300, true)])],
+    );
+    let right_tail = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[(&schema, &[(7, 50, true), (8, 200, false)])],
+    );
+    let disjoint = write_split_l2_file(&engine, 2, None, &[(&schema, &[(10, 200, false)])]);
+    let disjoint_id = disjoint.id();
+    let l1_mid = write_split_l2_file(
+        &engine,
+        1,
+        Some(30.into()),
+        &[(&schema, &[(2, 210, false), (5, 210, false)])],
+    );
+    levels.add_file(2, left_touch);
+    levels.add_file(2, right_tail);
+    levels.add_file(2, disjoint);
+    levels.add_file(1, l1_mid);
+    levels.sort();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+
+    let expected = vec![
+        (0, 200),
+        (2, 210),
+        (3, 200),
+        (4, 200),
+        (5, 210),
+        (6, 200),
+        (8, 200),
+        (10, 200),
+    ];
+    assert_eq!(read_visible_int_rows(&shard, &schema, 350), expected);
+
+    // L1 [2,5] overlaps only [1,7], so selection must expand across both touching
+    // ends.
+    compact(300, CompactionPriority::ColumnarL1 { score: 2.0 });
+    assert!(
+        shard.get_data().col_levels.levels[2]
+            .files
+            .iter()
+            .any(|f| f.id() == disjoint_id)
+    );
+    assert_eq!(read_visible_int_rows(&shard, &schema, 350), expected);
+
+    compact(300, major());
+    assert_eq!(read_visible_int_rows(&shard, &schema, 350), expected);
+}
+
+#[test]
+fn test_split_l2_trim_over_bound_preserves_split_delete() {
+    let table_id = 30;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |o| {
+            o.set_build_columnar(true);
+            o.enable_watch_gc_states = true;
+            o.set_build_fts_index(false);
+        });
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let sid = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let sb: Bytes = build_schema_file(KEYSPACE_ID, 10, vec![schema.clone()], 0).into();
+    block_on(engine.fs.create(
+        sid,
+        sb.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+    ))
+    .unwrap();
+    let sf = SchemaFile::open(Arc::new(InMemFile::new(sid, sb))).unwrap();
+
+    let file_a = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[(&schema, &[(1, 200, false), (7, 200, true)])],
+    );
+    let file_b = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[(&schema, &[(7, 100, false), (10, 100, false)])],
+    );
+    let (file_a_id, file_b_id) = (file_a.id(), file_b.id());
+    let mut levels = ColumnarLevels::new();
+    levels.l2_snap_version = 20.into();
+    levels.add_file(2, file_a);
+    levels.add_file(2, file_b);
+    levels.sort();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_schema(10, 0, Some(sf));
+    data.set_columnar_levels(levels);
+    data.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(data.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    // Split at handle 7: the right child inherits both files, but only file_a is
+    // out of bound.
+    let split_key = [keyspace_prefix(KEYSPACE_ID), encode_row_key(table_id, 7)].concat();
+    let mut splitter = Splitter::new(vec![split_key], IdVer::new(4, 4), 5, apply_tx);
+    let handle = thread::spawn(move || splitter.run());
+    assert!(try_wait(|| engine.shards.len() == 6, 2), "split failed");
+    handle.join().unwrap();
+
+    let right = engine.get_shard(shard_id).unwrap();
+    right.initial_flushed.store(true, Ordering::SeqCst);
+    engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(super::gc_state(
+        KEYSPACE_ID,
+        true,
+        200,
+    ))]);
+    right.pending_ops.write().unwrap().trim_over_bound = true;
+    *right.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
+    let mut cs = block_on(engine.compact(right.clone())).unwrap().unwrap();
+    cs.sequence = right.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+
+    let l2_ids: Vec<u64> = right.get_data().col_levels.levels[2]
+        .files
+        .iter()
+        .map(|f| f.id())
+        .collect();
+    assert!(!l2_ids.contains(&file_a_id));
+    assert!(l2_ids.contains(&file_b_id));
+    assert_eq!(read_visible_int_rows(&right, &schema, 250), vec![(10, 100)]);
+    assert_eq!(
+        read_visible_int_rows(&right, &schema, 150),
+        vec![(7, 100), (10, 100)]
+    );
+
+    *right.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![],
+        table_ids_to_clear: vec![],
+        is_manual: true,
+        schema_version: 10,
+    });
+    let mut cs = block_on(engine.compact(right.clone())).unwrap().unwrap();
+    cs.sequence = right.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    assert_eq!(read_visible_int_rows(&right, &schema, 250), vec![(10, 100)]);
+}
+
+#[rstest::rstest]
+#[case::destroy_range(true)]
+#[case::clear_tables(false)]
+fn test_split_l2_per_file_table_drop_preserves_split_delete(#[case] use_destroy_range: bool) {
+    let (dropped_tid, kept_tid) = (29, 30);
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |o| {
+            o.set_build_columnar(true);
+            o.enable_watch_gc_states = true;
+            o.set_build_fts_index(false);
+        });
+    let split_keys = vec![
+        keyspace_prefix(KEYSPACE_ID),
+        [
+            keyspace_prefix(KEYSPACE_ID),
+            crate::table_id::encode_table_prefix_key(dropped_tid).to_vec(),
+        ]
+        .concat(),
+        [
+            keyspace_prefix(KEYSPACE_ID),
+            crate::table_id::encode_table_prefix_key(kept_tid + 1).to_vec(),
+        ]
+        .concat(),
+        keyspace_prefix(KEYSPACE_ID + 1),
+    ];
+    let mut splitter = Splitter::new(split_keys, IdVer::new(1, 1), 1, apply_tx);
+    let handle = thread::spawn(move || splitter.run());
+    assert!(try_wait(|| engine.shards.len() == 5, 2), "split failed");
+    handle.join().unwrap();
+
+    let shard = engine.get_shard(4).unwrap();
+    let dropped_schema = new_schema(dropped_tid, false);
+    let kept_schema = new_schema(kept_tid, false);
+    let write_schema = |ver, schemas: Vec<Schema>| {
+        let sid = engine.id_allocator.alloc_id(1).unwrap()[0];
+        let sb: Bytes = build_schema_file(KEYSPACE_ID, ver, schemas, 0).into();
+        block_on(engine.fs.create(
+            sid,
+            sb.clone(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+        SchemaFile::open(Arc::new(InMemFile::new(sid, sb))).unwrap()
+    };
+    let sf = write_schema(10, vec![dropped_schema.clone(), kept_schema.clone()]);
+
+    let file_a = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[
+            (&dropped_schema, &[(1, 200, false)]),
+            (&kept_schema, &[(1, 200, false), (7, 200, true)]),
+        ],
+    );
+    let file_b = write_split_l2_file(
+        &engine,
+        2,
+        None,
+        &[(&kept_schema, &[(7, 100, false), (10, 100, false)])],
+    );
+    let (file_a_id, file_b_id) = (file_a.id(), file_b.id());
+    let mut levels = ColumnarLevels::new();
+    levels.l2_snap_version = 20.into();
+    levels.add_file(2, file_a);
+    levels.add_file(2, file_b);
+    levels.sort();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_schema(10, 0, Some(sf));
+    data.set_columnar_levels(levels);
+    data.set_columnar_table_ids(vec![dropped_tid, kept_tid]);
+    shard.set_data(data.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(super::gc_state(
+        KEYSPACE_ID,
+        true,
+        200,
+    ))]);
+    let priority = if use_destroy_range {
+        let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
+        let prefix = [
+            api_version::ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID),
+            crate::table_id::encode_table_prefix_key(dropped_tid).to_vec(),
+        ]
+        .concat();
+        del_prefixes.merge_prefix_in_place(&prefix);
+        shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
+        CompactionPriority::DestroyRange
+    } else {
+        let sf_next = write_schema(11, vec![kept_schema.clone()]);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_schema(11, 0, Some(sf_next));
+        shard.set_data(data.build());
+        CompactionPriority::ColumnarMajor {
+            table_ids_to_add: vec![],
+            table_ids_to_clear: vec![dropped_tid],
+            is_manual: false,
+            schema_version: 11,
+        }
+    };
+    *shard.compaction_priority.write().unwrap() = Some(priority);
+    let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+    cs.sequence = shard.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+
+    let l2_ids: Vec<u64> = shard.get_data().col_levels.levels[2]
+        .files
+        .iter()
+        .map(|f| f.id())
+        .collect();
+    assert!(!l2_ids.contains(&file_a_id));
+    assert!(l2_ids.contains(&file_b_id));
+    assert_eq!(
+        read_visible_int_rows(&shard, &kept_schema, 250),
+        vec![(1, 200), (10, 100)]
+    );
+    assert_eq!(
+        read_visible_int_rows(&shard, &kept_schema, 150),
+        vec![(7, 100), (10, 100)]
+    );
+
+    let schema_ver = shard.get_data().schema_version;
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![],
+        table_ids_to_clear: vec![],
+        is_manual: true,
+        schema_version: schema_ver,
+    });
+    let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+    cs.sequence = shard.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    assert_eq!(
+        read_visible_int_rows(&shard, &kept_schema, 250),
+        vec![(1, 200), (10, 100)]
+    );
+}
+
 #[rstest::rstest]
 #[case(false, 8, false)] // 3/11, ineligible.
 #[case(false, 7, true)] // 30%, L0+L1 coexisting.
