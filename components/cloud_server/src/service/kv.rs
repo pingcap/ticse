@@ -561,6 +561,48 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         future::Either::Right(Box::pin(outputs))
     }
 
+    /// Suggests opening a new BatchCommands stream to pick up online changes
+    /// to `server.rpc-worker.tasks`. The hint leaves the current stream open
+    /// so the client can still receive responses to in-flight requests.
+    ///
+    /// For streams with a keyspace ID, we compare the current settings with
+    /// `initial_tasks`, the snapshot taken when the stream opened. The
+    /// `relevant_tasks` mask selects the settings that affect this path.
+    /// Local streams check `stream-recv`, `stream-send` and `heavy-codec`.
+    /// A proxy runs both forwarding tasks on gRPC, so it checks only
+    /// `heavy-codec` and preserves any hint from the target.
+    ///
+    /// The client may skip a hint while another stream is reconnecting, so
+    /// we set `graceful_reconnect` on every successful response while the
+    /// relevant settings differ. Reverting those settings stops local hints.
+    fn with_graceful_reconnect_hint(
+        &self,
+        initial_tasks: RpcWorkerTasks,
+        relevant_tasks: RpcWorkerTasks,
+        keyspace_id: Option<u32>,
+        stream: impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static,
+    ) -> impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static {
+        let config = self.rpc_worker_runtime_config.clone();
+        let store_id = self.store_id;
+        let mut reconnect_logged = false;
+        stream.map_ok(move |(mut response, flags)| {
+            if keyspace_id.is_none() {
+                return (response, flags);
+            }
+            let current_tasks = config.tasks();
+            if (initial_tasks ^ current_tasks).intersects(relevant_tasks) {
+                response.batch_resp.set_graceful_reconnect(true);
+                if !reconnect_logged {
+                    reconnect_logged = true;
+                    info!("set graceful reconnect hint on BatchCommands response";
+                        "store_id" => store_id, "keyspace_id" => keyspace_id,
+                        "initial_tasks" => ?initial_tasks, "current_tasks" => ?current_tasks);
+                }
+            }
+            (response, flags)
+        })
+    }
+
     /// Dispatches request and response codecs through the shared RPC pool.
     /// Local and forwarded responses use the same codec and preserve write
     /// flags.
@@ -582,10 +624,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             + 'static,
     {
         let keyspace_id = extract_keyspace_id_from_rpc(&ctx);
-        let heavy_codec = self
-            .rpc_worker_runtime_config
-            .tasks()
-            .contains(RpcWorkerTasks::HEAVY_CODEC);
+        // Use the same snapshot for both directions and for reconnect decisions.
+        let tasks = self.rpc_worker_runtime_config.tasks();
+        let heavy_codec = tasks.contains(RpcWorkerTasks::HEAVY_CODEC);
         let stream =
             self.codec_batch_commands_recv_stream(heavy_codec, keyspace_id, stream, request_codec);
         let service = self.clone();
@@ -596,6 +637,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             stream,
             sink,
             responses => {
+                // Both proxy tasks run on gRPC. Only codec placement can change here.
+                let responses = service.with_graceful_reconnect_hint(
+                    tasks,
+                    RpcWorkerTasks::HEAVY_CODEC,
+                    keyspace_id,
+                    responses,
+                );
                 service.codec_batch_commands_send_stream(heavy_codec, keyspace_id, responses, sink_codec)
             }
         );
@@ -658,6 +706,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         if let Err(err) = self.spawn_rpc_stream(
             &ctx,
             keyspace_id,
+            tasks,
             RpcTaskType::StreamRecv,
             CommandPri::Normal,
             recv_task,
@@ -686,6 +735,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             ))
         });
 
+        let response_retriever = self.with_graceful_reconnect_hint(
+            tasks,
+            RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND | RpcWorkerTasks::HEAVY_CODEC,
+            keyspace_id,
+            response_retriever,
+        );
         let responses = self.codec_batch_commands_send_stream(
             heavy_codec,
             keyspace_id,
@@ -727,6 +782,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         if let Err(err) = self.spawn_rpc_stream(
             &ctx,
             keyspace_id,
+            tasks,
             RpcTaskType::StreamSend,
             CommandPri::Normal,
             send_task,
@@ -747,6 +803,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &self,
         ctx: &RpcContext<'_>,
         keyspace_id: Option<u32>,
+        tasks: RpcWorkerTasks,
         task_type: RpcTaskType,
         priority: CommandPri,
         task: Fut,
@@ -755,14 +812,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         Fut: Future<Output = ()> + Send + 'static,
     {
         if let Some(keyspace_id) = keyspace_id {
-            let cfg = &self.rpc_worker_runtime_config;
             let rpc_worker_guard = match task_type {
                 RpcTaskType::StreamRecv => {
-                    cfg.stream_recv_enabled()
+                    tasks.contains(RpcWorkerTasks::STREAM_RECV)
                         .then(|| RpcGauge::new_with_recv_stream(RpcStreamPool::RpcWorker))
                 },
                 RpcTaskType::StreamSend => {
-                    cfg.stream_send_enabled()
+                    tasks.contains(RpcWorkerTasks::STREAM_SEND)
                         .then(|| RpcGauge::new_with_send_stream(RpcStreamPool::RpcWorker))
                 },
                 _ => return Err(RpcWorkerError::Internal(

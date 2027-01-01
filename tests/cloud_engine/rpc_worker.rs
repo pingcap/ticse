@@ -510,6 +510,115 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
     );
 }
 
+// Each call sends one request on the same stream and reads the batch-level
+// hint.
+fn reconnect_hint_probe(
+    kv_client: &TikvClient,
+    forwarded_host: Option<&str>,
+    keyspace_id: Option<u32>,
+) -> impl FnMut() -> bool {
+    let mut metadata = MetadataBuilder::with_capacity(2);
+    if let Some(host) = forwarded_host {
+        metadata.add_str("tikv-forwarded-host", host).unwrap();
+    }
+    if let Some(id) = keyspace_id {
+        metadata
+            .add_str("tikv-keyspace-id", &id.to_string())
+            .unwrap();
+    }
+    let options = CallOption::default()
+        .headers(metadata.build())
+        .timeout(Duration::from_secs(30));
+    let (mut sender, mut receiver) = kv_client.batch_commands_opt(options).unwrap();
+    let mut id = 0;
+    move || {
+        id += 1;
+        let request = batch_request(vec![(id, empty_command())]);
+        block_on(sender.send((request, WriteFlags::default()))).unwrap();
+        let batch = block_on(receiver.next()).unwrap().unwrap();
+        assert_eq!(batch.get_request_ids(), &[id]);
+        assert!(batch.get_responses()[0].has_empty());
+        batch.get_graceful_reconnect()
+    }
+}
+
+#[test]
+fn test_graceful_reconnect_hint_tracks_stream_settings() {
+    let _lock = lock_stream_metrics();
+    let node = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node], |_, config| {
+        config.readpool.unified.keyspace_fairness.enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::empty();
+    });
+    let client = cluster.new_client();
+    let kv_client = client.get_kv_client(cluster.get_store_id(node));
+    let set_tasks = |tasks| {
+        update_server_config(cluster.status_addr(node), "server.rpc-worker.tasks", tasks);
+    };
+    let mut original = reconnect_hint_probe(&kv_client, None, Some(KEYSPACE_ID));
+    assert!(!original());
+
+    for tasks in ["stream-recv", "stream-send", "heavy-codec"] {
+        set_tasks(tasks);
+        assert!(original(), "missing hint for {}", tasks);
+        assert!(original(), "hint was not repeated for {}", tasks);
+    }
+    set_tasks("");
+    assert!(!original());
+
+    set_tasks("all");
+    let mut replacement = reconnect_hint_probe(&kv_client, None, Some(KEYSPACE_ID));
+    assert!(!replacement());
+    assert!(original());
+    // The reserved bits in "all" do not affect the current stream.
+    set_tasks("stream-recv,stream-send,heavy-codec");
+    assert!(!replacement());
+    update_server_config(
+        cluster.status_addr(node),
+        "server.rpc-worker.heavy-codec-threshold",
+        "1KiB",
+    );
+    assert!(!replacement());
+    set_tasks("stream-recv,stream-send");
+    assert!(replacement());
+}
+
+#[test]
+fn test_forwarded_graceful_reconnect_hint() {
+    let _lock = lock_stream_metrics();
+    let proxy = alloc_node_id();
+    let target = alloc_node_id();
+    let cluster = ServerCluster::new(vec![proxy, target], |_, config| {
+        config.readpool.unified.keyspace_fairness.enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::empty();
+    });
+    let client = cluster.new_client();
+    let kv_client = client.get_kv_client(cluster.get_store_id(proxy));
+    let addr = &cluster.get_node_config(target).server.addr;
+    let set_tasks = |node, tasks| {
+        update_server_config(cluster.status_addr(node), "server.rpc-worker.tasks", tasks);
+    };
+    let mut forwarded = reconnect_hint_probe(&kv_client, Some(addr), Some(KEYSPACE_ID));
+    let mut without_keyspace = reconnect_hint_probe(&kv_client, Some(addr), None);
+    assert!(!forwarded());
+    assert!(!without_keyspace());
+
+    // The proxy runs both forwarding tasks on gRPC and preserves the target's hint.
+    set_tasks(proxy, "stream-recv,stream-send");
+    assert!(!forwarded());
+    set_tasks(target, "stream-recv");
+    assert!(forwarded());
+    assert!(!without_keyspace());
+    set_tasks(target, "");
+    assert!(!forwarded());
+
+    set_tasks(proxy, "heavy-codec");
+    assert!(forwarded());
+    assert!(!without_keyspace());
+    set_tasks(proxy, "");
+    assert!(!forwarded());
+}
+
 #[test]
 fn test_batch_commands_use_selected_executor() {
     let _lock = lock_stream_metrics();

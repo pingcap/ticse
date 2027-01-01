@@ -298,9 +298,11 @@
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
 ## (for example, "stream-recv,") are rejected, including alongside "all".
-## This option can be updated online. Stream placement changes apply to streams
-## created afterwards. Streams without the `tikv-keyspace-id` metadata header
-## keep both directions on the gRPC executor.
+## This option can be updated online. When a new stream would use different
+## stream or codec placement, responses ask compatible clients to reconnect
+## gracefully. Older clients keep their streams until the next reconnect.
+## Streams without `tikv-keyspace-id` stay on the gRPC executor and do not
+## request a reconnect.
 # tasks = ""
 
 ## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG and DB9
