@@ -57,6 +57,98 @@ fn exact_index_field(col_id: i64, enable_bm25: bool) -> FullTextIndexFieldDef {
 }
 
 #[test]
+fn test_word_automaton_budget_counts_exact_utf8_bytes_across_roots() -> Result<()> {
+    use serde_json::json;
+
+    let layout = crate::IndexLayout::from_field_names(["0"]);
+    let fields = [exact_index_field(101, true)];
+    let word =
+        |text: &str, options| word_info(text, vec![field_ref(101, "EXACT_VALUE_V1")], options);
+    let build = |info| Query::new_with_index_layout(info, &fields, &layout);
+
+    // 71 UTF-8 bytes plus one per automaton exactly fills the budget.
+    let text = format!("{}ab", "界".repeat(23));
+    let mut info = word(&text, json!({"distance":2,"last_as_prefix":true}));
+    build(info.clone())?;
+
+    // Even an empty prefix in a separate filter subtree needs its own DFA.
+    let empty = word("", json!({"last_as_prefix":true}));
+    let mut filter = logical_or(
+        empty.get_match_expr()[0].clone(),
+        exact_match_leaf("inherit", "abc", vec![field_ref(101, "EXACT_VALUE_V1")]),
+    );
+    filter.set_val(br#"{"version":1,"score_mode":"filter"}"#.to_vec());
+    info.mut_match_expr().push(filter);
+    let err = build(info).err().unwrap();
+    assert!(err.to_string().contains("73 exceeds limit 72"), "{err}");
+
+    let longer = format!("{text}c");
+    build(word(&longer, json!({})))?;
+    let err = build(word(&longer, json!({"distance":1}))).err().unwrap();
+    assert!(err.to_string().contains("73 exceeds limit 72"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn test_word_options_treat_exact_text_as_one_literal_token() -> Result<()> {
+    use serde_json::json;
+    let layout = crate::IndexLayout::from_field_names(["0", "1"]);
+    let index_fields = [
+        exact_index_field(101, true),
+        standard_index_field(202, true),
+    ];
+    let mut writer =
+        crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+    for (a, b) in [
+        ("Data Base", "other"),
+        ("Data", "Base"),
+        ("data base", "other"),
+        ("other", "base data"),
+    ] {
+        writer.add_document_fields([(Field::from_field_id(0), a), (Field::from_field_id(1), b)])?;
+    }
+    let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+    for (text, options, expected) in [
+        ("Data Base", json!({"operator":"AND"}), vec![0, 3]),
+        (
+            "Dtaa Base",
+            json!({"operator":"AND","distance":1,"transpositions":true}),
+            vec![0, 3],
+        ),
+        (
+            "Data B",
+            json!({"operator":"AND","last_as_prefix":true}),
+            vec![0, 3],
+        ),
+        (
+            "Dxta B",
+            json!({"operator":"AND","distance":1,"last_as_prefix":true}),
+            vec![0, 3],
+        ),
+        (
+            "Data Bxse",
+            json!({"operator":"AND","distance":1}),
+            vec![0, 3],
+        ),
+    ] {
+        let mut info = word_info(
+            text,
+            vec![
+                field_ref(101, "EXACT_VALUE_V1"),
+                field_ref(202, "STANDARD_V1"),
+            ],
+            options,
+        );
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        let mut hits = Vec::new();
+        reader.search(&query, &mut hits)?;
+        assert_eq!(doc_ids(&hits), expected, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_match_expr_resolves_same_column_different_index_fields() -> Result<()> {
     let layout = crate::IndexLayout::new(vec![
         crate::SingleFieldLayout::new_with_field_and_bm25(Field::from_field_id(0), "0", false),
@@ -414,9 +506,9 @@ fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()>
             Ok(_) => panic!("expected multiple native exact field rejection"),
             Err(err) => err,
         };
-    assert!(
-        err.to_string()
-            .contains("exact field for column 101 requires exactly one field")
+    assert_eq!(
+        err.to_string(),
+        "FtsMatchWord on non-text EXACT column 101 requires exactly one field"
     );
 
     let bytes_layout = crate::IndexLayout::new(vec![
@@ -427,6 +519,21 @@ fn test_native_exact_leaf_validation_happens_during_construction() -> Result<()>
             false,
         ),
     ]);
+    let mut fuzzy_bytes = word_info(
+        &base64::encode(b"abc"),
+        vec![field_ref(101, "EXACT_VALUE_V1")],
+        serde_json::json!({"distance": 1}),
+    );
+    fuzzy_bytes.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+    let err = match Query::new_with_index_layout(fuzzy_bytes, &one_index_field, &bytes_layout) {
+        Ok(_) => panic!("expected fuzzy matching on an exact bytes field to fail"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.to_string(),
+        "FtsMatchWord on non-text EXACT column 101 requires default match_options"
+    );
+
     let mut invalid_base64 = PlainFtsQueryInfo::default().as_query_info();
     invalid_base64.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
     invalid_base64.mut_match_expr().push(exact_match_leaf(

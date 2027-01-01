@@ -33,7 +33,8 @@ mod expr;
 mod tantivy_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,
-    FtsMatchPredicate, FtsMatchType, FtsScoreMode, parse_match_exprs,
+    FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator, FtsWordOptions,
+    parse_match_exprs,
 };
 
 /// Represent a Full Text Query. It is the parsed form of a query from the user.
@@ -702,6 +703,7 @@ mod tests {
     }
 
     mod exact_tests;
+    mod word_tests;
 
     #[test]
     fn test_match_expr_multi_field_brute_score_matches_index() -> Result<()> {
@@ -981,6 +983,21 @@ mod tests {
         Ok(())
     }
 
+    fn word_info(
+        text: &str,
+        fields: Vec<serde_json::Value>,
+        options: serde_json::Value,
+    ) -> tipb::FtsQueryInfo {
+        let mut info = PlainFtsQueryInfo::default().as_query_info();
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        let mut leaf = match_leaf(tipb::ScalarFuncSig::FtsMatchWord, "inherit", text, fields);
+        let mut metadata: serde_json::Value = serde_json::from_slice(leaf.get_val()).unwrap();
+        metadata["match_options"] = options;
+        leaf.set_val(serde_json::to_vec(&metadata).unwrap());
+        info.mut_match_expr().push(leaf);
+        info
+    }
+
     #[test]
     fn test_match_expr_ngram_terms_use_and() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
@@ -1012,6 +1029,17 @@ mod tests {
         let mut results = Vec::new();
         reader.search(&query, &mut results)?;
         assert_eq!(doc_ids(&results), vec![0]);
+
+        let mut info = word_info(
+            "database systems",
+            vec![field_ref(202, "NGRAM_V1")],
+            serde_json::json!({"operator":"OR"}),
+        );
+        info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+        let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+        results.clear();
+        reader.search(&query, &mut results)?;
+        assert_eq!(doc_ids(&results), vec![0, 1]);
         Ok(())
     }
 

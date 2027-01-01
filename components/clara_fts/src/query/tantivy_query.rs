@@ -15,10 +15,15 @@ use tantivy::{
 };
 
 use super::{
-    FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode,
-    QueryDocumentField,
+    FtsMatchExpr, FtsMatchExprKind, FtsMatchPredicate, FtsMatchType, FtsScoreMode, FtsWordOperator,
+    FtsWordOptions, QueryDocumentField,
 };
 use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
+
+// Tantivy retains one DFA per fuzzy or prefix WORD term. At edit distance 2,
+// mixed-script samples with levenshtein_automata 0.2.1 needed about 14 MiB of
+// transition tables at 72 bytes and over 17 MiB at 80.
+const MAX_WORD_AUTOMATON_INPUT_BYTES: usize = 72;
 
 #[derive(Clone)]
 struct ResolvedMatchField {
@@ -132,6 +137,8 @@ struct LoweringMetadata {
     document_fields: HashMap<Field, QueryDocumentField>,
     /// Terms whose document frequencies may be requested by BM25 scorers.
     bm25_terms: HashSet<Term>,
+    /// Total across all WORD leaves and resolved fields, including filters.
+    word_automaton_input_bytes: usize,
 }
 
 impl LoweringMetadata {
@@ -291,6 +298,20 @@ fn lower_field_match(
                 err,
             )
         })?;
+    let options = predicate.word_options;
+    if (options.distance > 0 || options.last_as_prefix)
+        && matches!(
+            analyzer_type,
+            FullTextAnalyzerType::FtsAnalyzerNgramV1
+                | FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1
+        )
+    {
+        bail!(
+            "FtsMatchWord distance and last_as_prefix are not supported for {} on column {}",
+            logical_index_field_name(&resolved.index_field)?,
+            resolved.index_field.get_col_id()
+        );
+    }
     if score_contributes && !resolved.field_layout.enable_bm25() {
         bail!(
             "FTS field {} for column {} is filter-only and cannot contribute score",
@@ -361,6 +382,35 @@ fn lower_term(
     LoweredQuery::Query(Box::new(TermQuery::new(term, record_option)))
 }
 
+fn lower_word_term(
+    term: Term,
+    options: FtsWordOptions,
+    is_last: bool,
+    record_option: IndexRecordOption,
+    score_contributes: bool,
+    metadata: &mut LoweringMetadata,
+) -> Result<LoweredQuery> {
+    let prefix = is_last && options.last_as_prefix;
+    if options.distance == 0 && !prefix {
+        return Ok(lower_term(term, record_option, score_contributes, metadata));
+    }
+
+    // Charge the analyzed UTF-8 bytes plus one per DFA, even for empty EXACT text.
+    super::expr::charge_budget(
+        &mut metadata.word_automaton_input_bytes,
+        term.serialized_value_bytes().len() + 1,
+        MAX_WORD_AUTOMATON_INPUT_BYTES,
+        "fuzzy/prefix WORD input size (UTF-8 bytes + 1 per term per field)",
+    )?;
+    // Automaton queries have constant scores and never request BM25 statistics.
+    let query = if prefix {
+        FuzzyTermQuery::new_prefix(term, options.distance, options.transpositions)
+    } else {
+        FuzzyTermQuery::new(term, options.distance, options.transpositions)
+    };
+    Ok(LoweredQuery::Query(Box::new(query)))
+}
+
 fn lower_exact_field_match(
     predicate: &FtsMatchPredicate,
     resolved: &ResolvedMatchField,
@@ -368,12 +418,6 @@ fn lower_exact_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    if predicate.fields.len() != 1 {
-        bail!(
-            "exact field for column {} requires exactly one field",
-            resolved.index_field.get_col_id()
-        );
-    }
     if predicate.match_type != FtsMatchType::Word {
         bail!("exact fields only support exact word matching");
     }
@@ -386,14 +430,29 @@ fn lower_exact_field_match(
             )
         })?;
         let term = Term::from_field_text(field, text);
-        return Ok(lower_term(
+        return lower_word_term(
             term,
+            predicate.word_options,
+            true,
             IndexRecordOption::Basic,
             score_contributes,
             metadata,
-        ));
+        );
     }
 
+    // TiDB pushes down each non-text EXACT equality as a single-field leaf.
+    if predicate.fields.len() != 1 {
+        bail!(
+            "FtsMatchWord on non-text EXACT column {} requires exactly one field",
+            resolved.index_field.get_col_id()
+        );
+    }
+    if predicate.word_options != FtsWordOptions::default() {
+        bail!(
+            "FtsMatchWord on non-text EXACT column {} requires default match_options",
+            resolved.index_field.get_col_id()
+        );
+    }
     let value = if field_type == crate::PhysicalFieldType::Bytes {
         let encoded = predicate.query.as_str().ok_or_else(|| {
             anyhow!(
@@ -498,7 +557,8 @@ fn lower_non_path_field_match(
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
-    let analyzed_terms = analyzed_query_terms(index_field, query_text)?;
+    let options = predicate.word_options;
+    let analyzed_terms = analyzed_query_terms(index_field, query_text, options.last_as_prefix)?;
     if analyzed_terms.is_empty() {
         return Ok(LoweredQuery::Empty);
     }
@@ -507,14 +567,27 @@ fn lower_non_path_field_match(
         FtsMatchType::Word => {
             let lowered_queries = analyzed_terms
                 .iter()
-                .map(|term_text| {
-                    let term = Term::from_field_text(field, term_text);
-                    lower_term(term, record_option, score_contributes, metadata)
+                .enumerate()
+                .map(|(i, term_text)| {
+                    lower_word_term(
+                        Term::from_field_text(field, term_text),
+                        options,
+                        i + 1 == analyzed_terms.len(),
+                        record_option,
+                        score_contributes,
+                        metadata,
+                    )
                 })
-                .collect::<Vec<_>>();
-            Ok(match analyzer_type {
-                FullTextAnalyzerType::FtsAnalyzerNgramV1 => lower_and(lowered_queries),
-                _ => lower_or(lowered_queries),
+                .collect::<Result<Vec<_>>>()?;
+            let require_all = match options.operator {
+                Some(FtsWordOperator::And) => true,
+                Some(FtsWordOperator::Or) => false,
+                None => analyzer_type == FullTextAnalyzerType::FtsAnalyzerNgramV1,
+            };
+            Ok(if require_all {
+                lower_and(lowered_queries)
+            } else {
+                lower_or(lowered_queries)
             })
         }
         FtsMatchType::Prefix => {
@@ -560,14 +633,19 @@ fn prefix_terms_query(
 fn analyzed_query_terms(
     index_field: &FullTextIndexFieldDef,
     query_text: &str,
+    last_as_prefix: bool,
 ) -> Result<Vec<String>> {
     let mut analyzer = query_text_analyzer(index_field)?;
     let mut token_stream = analyzer.token_stream(query_text);
     let mut terms = Vec::new();
     let mut seen = HashSet::new();
-    while token_stream.advance() {
+    let mut has_next_token = token_stream.advance();
+    while has_next_token {
         let term = token_stream.token().text.clone();
-        if seen.insert(term.clone()) {
+        has_next_token = token_stream.advance();
+        // A final prefix and an earlier full word are distinct predicates,
+        // even when their token text is identical.
+        if (last_as_prefix && !has_next_token) || seen.insert(term.clone()) {
             terms.push(term);
         }
     }

@@ -74,12 +74,38 @@ struct FtsExprMetadataV1 {
     query: Option<serde_json::Value>,
     #[serde(default)]
     fields: Option<Vec<FtsMatchFieldRef>>,
+    #[serde(default)]
+    match_options: Option<FtsWordOptions>,
+}
+
+/// How to combine tokens within one field. Fields are always disjoined.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FtsWordOperator {
+    /// Require every token.
+    And,
+    /// Require at least one token.
+    Or,
+}
+
+/// Analyzer-independent options for an FtsMatchWord leaf.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FtsWordOptions {
+    /// Use the field's default when omitted (AND for NGRAM, OR otherwise).
+    pub operator: Option<FtsWordOperator>,
+    /// Maximum edit distance per token.
+    pub distance: u8,
+    /// Count an adjacent character swap as one edit instead of two.
+    pub transpositions: bool,
+    /// Match the last token as a prefix of an indexed term.
+    pub last_as_prefix: bool,
 }
 
 /// The FTS matching operation represented by a match-expression leaf.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FtsMatchType {
-    /// Match one analyzer-specific query term exactly.
+    /// Match analyzed terms according to the word options.
     Word,
     /// Match one analyzer-specific query-term prefix.
     Prefix,
@@ -100,6 +126,8 @@ pub struct FtsMatchFieldRef {
 pub struct FtsMatchPredicate {
     /// The matching operation requested by TiDB.
     pub match_type: FtsMatchType,
+    /// Only word predicates may specify non-default options.
+    pub word_options: FtsWordOptions,
     /// Query payload supplied to the matching operation.
     ///
     /// Text fields interpret a string as literal UTF-8 analyzer input. Native
@@ -203,7 +231,13 @@ impl ParseBudget {
     }
 }
 
-fn charge_budget(total: &mut usize, amount: usize, limit: usize, name: &str) -> Result<()> {
+/// Enforces a cumulative limit while parsing or lowering a match expression.
+pub(super) fn charge_budget(
+    total: &mut usize,
+    amount: usize,
+    limit: usize,
+    name: &str,
+) -> Result<()> {
     let next = total
         .checked_add(amount)
         .ok_or_else(|| anyhow!("FTS match_expr {} overflow", name))?;
@@ -286,7 +320,7 @@ fn parse_match_expr(
 }
 
 fn validate_logical_node_metadata(expr: &tipb::Expr, metadata: &FtsExprMetadataV1) -> Result<()> {
-    if metadata.query.is_some() || metadata.fields.is_some() {
+    if metadata.query.is_some() || metadata.fields.is_some() || metadata.match_options.is_some() {
         bail!(
             "FTS match_expr node {:?} contains leaf-only metadata",
             expr.get_sig()
@@ -300,7 +334,22 @@ fn parse_match_predicate(
     function_name: &str,
     metadata: FtsExprMetadataV1,
 ) -> Result<FtsMatchPredicate> {
-    let FtsExprMetadataV1 { query, fields, .. } = metadata;
+    let FtsExprMetadataV1 {
+        query,
+        fields,
+        match_options,
+        ..
+    } = metadata;
+    if match_options.is_some() && match_type != FtsMatchType::Word {
+        bail!("match_options requires FtsMatchWord");
+    }
+    let word_options = match_options.unwrap_or_default();
+    if word_options.distance > 2 {
+        bail!("FtsMatchWord distance must be 0, 1 or 2");
+    }
+    if word_options.transpositions && word_options.distance == 0 {
+        bail!("FtsMatchWord transpositions = true requires distance 1 or 2");
+    }
     let query = query.ok_or_else(|| anyhow!("{} requires query metadata", function_name))?;
     let fields = fields.ok_or_else(|| anyhow!("{} requires fields metadata", function_name))?;
     if fields.is_empty() {
@@ -327,6 +376,7 @@ fn parse_match_predicate(
 
     Ok(FtsMatchPredicate {
         match_type,
+        word_options,
         query,
         fields,
     })
@@ -483,6 +533,7 @@ mod tests {
     fn predicate(match_type: FtsMatchType, query: &str, column_ids: Vec<i64>) -> FtsMatchExpr {
         node(FtsMatchExprKind::Match(FtsMatchPredicate {
             match_type,
+            word_options: FtsWordOptions::default(),
             query: serde_json::Value::String(query.to_owned()),
             fields: column_ids
                 .into_iter()
@@ -596,11 +647,13 @@ mod tests {
             node(FtsMatchExprKind::And(vec![
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
+                    word_options: FtsWordOptions::default(),
                     query: serde_json::Value::String("README.md".to_owned()),
                     fields: vec![field_ref(TITLE_COL_ID, "EXACT_VALUE_V1")],
                 })),
                 filter_node(FtsMatchExprKind::Match(FtsMatchPredicate {
                     match_type: FtsMatchType::Word,
+                    word_options: FtsWordOptions::default(),
                     query: serde_json::Value::String("/src".to_owned()),
                     fields: vec![field_ref(BODY_COL_ID, "PATH_HIERARCHY_V1")],
                 })),
@@ -623,6 +676,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("database systems".to_owned()),
                 fields: vec![field_ref(BODY_COL_ID, "NGRAM_V1")],
             }))
@@ -644,6 +698,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("/src".to_owned()),
                 fields: vec![
                     field_ref(BODY_COL_ID, "EXACT_VALUE_V1"),
@@ -668,6 +723,7 @@ mod tests {
             parse_match_exprs(&[expression]).unwrap(),
             node(FtsMatchExprKind::Match(FtsMatchPredicate {
                 match_type: FtsMatchType::Word,
+                word_options: FtsWordOptions::default(),
                 query: serde_json::Value::String("rust".to_owned()),
                 fields: vec![field_ref(TITLE_COL_ID, "STANDARD_V1")],
             }))
@@ -727,20 +783,22 @@ mod tests {
 
     #[test]
     fn rejects_invalid_field_metadata() {
-        let field_on_logical_node = with_metadata(
-            boolean(
+        for metadata in [
+            r#"{"version":1,"fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
+            r#"{"version":1,"query":"rust"}"#,
+            r#"{"version":1,"match_options":{"distance":1}}"#,
+        ] {
+            let logical = boolean(
                 tipb::ScalarFuncSig::LogicalAnd,
                 match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
                 match_expr(tipb::ScalarFuncSig::FtsMatchWord, "search", &[BODY_COL_ID]),
-            ),
-            r#"{"version":1,"fields":[{"col_id":101,"index_field":"EXACT_VALUE_V1"}]}"#,
-        );
-        assert!(
-            parse_match_exprs(&[field_on_logical_node])
-                .unwrap_err()
-                .to_string()
-                .contains("contains leaf-only metadata")
-        );
+            );
+            let err = parse_match_exprs(&[with_metadata(logical, metadata)]).unwrap_err();
+            assert!(
+                err.to_string().contains("contains leaf-only metadata"),
+                "{metadata}: {err}"
+            );
+        }
 
         let empty_fields = with_metadata(
             match_expr(tipb::ScalarFuncSig::FtsMatchWord, "rust", &[TITLE_COL_ID]),
@@ -817,6 +875,12 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown field `boost`"));
+
+        let err = parse_match_exprs(&[make_expression(
+            r#"{"version":1,"word_options":{"distance":1}}"#,
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `word_options`"));
 
         let err = parse_match_exprs(&[make_expression(
             r#"{"version":1,"score_mode":"constant","query":"rust","fields":[{"col_id":101,"index_field":"STANDARD_V1"}]}"#,
