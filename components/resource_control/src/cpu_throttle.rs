@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
@@ -1764,8 +1765,10 @@ pub struct CpuThrottleManager {
     burst_usage_tracker: Arc<BurstUsageTracker>,
     /// Keyspace quotas (keyspace_id -> quota in millicores)
     keyspace_quotas: Arc<DashMap<u32, u64>>,
-    /// Keyspaces configured via config keyspace_cpu_quotas
-    config_keyspaces: DashSet<u32>,
+    /// Static quotas in microseconds per interval. Serialize PD mutations with
+    /// disable so an in-flight fetch cannot reinstall or remove a bucket after
+    /// the configured quotas have been restored.
+    config_quotas: Mutex<HashMap<u32, u64>>,
     /// Keyspaces auto-created by uniform tenant cap mode.
     tenant_cap_keyspaces: DashSet<u32>,
     /// Last request time for auto-created tenant cap keyspaces.
@@ -1972,14 +1975,12 @@ impl CpuThrottleManager {
 
         // Initialize keyspace quotas (convert us to millicores for fair allocation)
         let keyspace_quotas = Arc::new(DashMap::new());
-        let config_keyspaces = DashSet::new();
         let tenant_cap_keyspaces = DashSet::new();
         let tenant_cap_keyspace_last_access = DashMap::new();
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             // quota_us per interval -> millicores
             let millicores = quota_us / refill_interval_ms;
             keyspace_quotas.insert(*keyspace_id, millicores);
-            config_keyspaces.insert(*keyspace_id);
         }
         let keyspace_inflight_states = Arc::new(DashMap::new());
         let low_priority_dag_enabled = AtomicBool::new(config.low_priority_dag_global_enabled);
@@ -2091,7 +2092,7 @@ impl CpuThrottleManager {
             cpu_usage_monitor: Arc::new(RwLock::new(CpuUsageMonitor::default())),
             burst_usage_tracker,
             keyspace_quotas,
-            config_keyspaces,
+            config_quotas: Mutex::new(keyspace_cpu_us),
             tenant_cap_keyspaces,
             tenant_cap_keyspace_last_access,
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
@@ -3519,9 +3520,31 @@ impl CpuThrottleManager {
             .store(enabled, Ordering::Release);
     }
 
+    /// Restore the configured quotas when PD relinquishes control of the
+    /// buckets.
     pub fn update_pd_service_limit_enabled(&self, enabled: bool) {
-        self.pd_service_limit_enabled
-            .store(enabled, Ordering::Release);
+        let config_quotas = self.config_quotas.lock().unwrap();
+        let was_enabled = self
+            .pd_service_limit_enabled
+            .swap(enabled, Ordering::AcqRel);
+        if enabled || !was_enabled || self.tenant_cap_enabled() {
+            return;
+        }
+
+        let pd_only: Vec<_> = self
+            .keyspace_quotas
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|id| !config_quotas.contains_key(id))
+            .collect();
+        for keyspace_id in pd_only {
+            self.remove_keyspace(keyspace_id);
+        }
+        for (&keyspace_id, &quota_us) in config_quotas.iter() {
+            if self.keyspace_base_refill_rate(keyspace_id) != Some(quota_us) {
+                self.update_keyspace_quota_inner(keyspace_id, quota_us);
+            }
+        }
     }
 
     fn service_limit_can_mutate_keyspace(&self) -> bool {
@@ -3811,50 +3834,30 @@ impl CpuThrottleManager {
 
     /// Update config-managed keyspace quotas (hot update)
     pub fn update_config_keyspace_quotas(&self, new_quotas: std::collections::HashMap<u32, u64>) {
-        let new_keyspaces: std::collections::HashSet<u32> = new_quotas.keys().copied().collect();
-        if self.tenant_cap_quota_us().is_some() {
+        let mut config_quotas = self.config_quotas.lock().unwrap();
+        if self.tenant_cap_enabled() {
             tikv_util::warn!(
                 "[CPU throttle] Ignore config keyspace quotas while tenant cap is enabled";
                 "keyspace_count" => new_quotas.len(),
             );
-            self.replace_config_keyspaces(&new_keyspaces);
-            return;
-        }
-
-        let mut to_remove = Vec::new();
-
-        for entry in self.config_keyspaces.iter() {
-            let keyspace_id = *entry.key();
-            if !new_keyspaces.contains(&keyspace_id) {
-                to_remove.push(keyspace_id);
+        } else {
+            for keyspace_id in config_quotas.keys() {
+                if !new_quotas.contains_key(keyspace_id) {
+                    self.remove_keyspace(*keyspace_id);
+                }
+            }
+            for (&keyspace_id, &quota_us) in &new_quotas {
+                self.update_keyspace_quota(keyspace_id, quota_us);
             }
         }
-
-        for keyspace_id in to_remove {
-            self.config_keyspaces.remove(&keyspace_id);
-            self.remove_keyspace(keyspace_id);
-        }
-
-        for (keyspace_id, quota_us) in new_quotas {
-            self.update_keyspace_quota(keyspace_id, quota_us);
-            self.config_keyspaces.insert(keyspace_id);
-        }
+        *config_quotas = new_quotas;
     }
 
-    fn replace_config_keyspaces(&self, new_keyspaces: &std::collections::HashSet<u32>) {
-        let mut to_remove = Vec::new();
-        for entry in self.config_keyspaces.iter() {
-            let keyspace_id = *entry.key();
-            if !new_keyspaces.contains(&keyspace_id) {
-                to_remove.push(keyspace_id);
-            }
-        }
-        for keyspace_id in to_remove {
-            self.config_keyspaces.remove(&keyspace_id);
-        }
-        for keyspace_id in new_keyspaces {
-            self.config_keyspaces.insert(*keyspace_id);
-        }
+    /// Current quota in microseconds per interval, before dynamic adjustment.
+    pub(crate) fn keyspace_base_refill_rate(&self, keyspace_id: u32) -> Option<u64> {
+        self.keyspace_buckets
+            .get(&keyspace_id)
+            .map(|bucket| bucket.base_refill_rate())
     }
 
     pub fn update_keyspace_quota_for_pd_service_limit(
@@ -3862,6 +3865,7 @@ impl CpuThrottleManager {
         keyspace_id: u32,
         quota_us: u64,
     ) -> bool {
+        let _guard = self.config_quotas.lock().unwrap();
         if !self.service_limit_can_mutate_keyspace() {
             tikv_util::warn!(
                 "[CPU throttle] Ignore PD service_limit quota update while disabled or tenant cap is enabled";
@@ -3875,6 +3879,7 @@ impl CpuThrottleManager {
     }
 
     pub fn remove_keyspace_for_pd_service_limit(&self, keyspace_id: u32) -> bool {
+        let _guard = self.config_quotas.lock().unwrap();
         if !self.service_limit_can_mutate_keyspace() {
             tikv_util::warn!(
                 "[CPU throttle] Ignore PD service_limit keyspace removal while disabled or tenant cap is enabled";
@@ -5484,7 +5489,7 @@ mod tests {
 
         assert_eq!(manager.keyspace_available(42), Some(quota_40));
         assert!(manager.tenant_cap_keyspaces.contains(&42));
-        assert!(!manager.config_keyspaces.contains(&42));
+        assert!(!manager.config_quotas.lock().unwrap().contains_key(&42));
     }
 
     #[test]
@@ -6551,13 +6556,13 @@ mod tests {
         manager.update_config_keyspace_quotas(new_quotas);
 
         assert!(manager.keyspace_buckets.get(&1).is_none());
-        assert!(!manager.config_keyspaces.contains(&1));
+        assert!(!manager.config_quotas.lock().unwrap().contains_key(&1));
 
         assert_eq!(manager.keyspace_buckets.get(&2).unwrap().capacity(), 30_000);
-        assert!(manager.config_keyspaces.contains(&2));
+        assert!(manager.config_quotas.lock().unwrap().contains_key(&2));
 
         assert_eq!(manager.keyspace_buckets.get(&3).unwrap().capacity(), 15_000);
-        assert!(manager.config_keyspaces.contains(&3));
+        assert!(manager.config_quotas.lock().unwrap().contains_key(&3));
 
         let refill_interval_ms = manager.refill_interval_ms();
         assert_eq!(

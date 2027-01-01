@@ -43,6 +43,7 @@ pub struct ReadLimiter {
 }
 
 pub struct ReadLimiterCore {
+    enabled: AtomicBool,
     pub(crate) dry_run: AtomicBool,
     startup_max_read_cpu_ratio: f64,
     pub(crate) cpu_throttle_manager: RwLock<Option<Arc<CpuThrottleManager>>>,
@@ -60,6 +61,7 @@ impl Deref for ReadLimiter {
 impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
         Self {
+            enabled: AtomicBool::from(config.enabled),
             dry_run: AtomicBool::from(config.dry_run),
             startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
             cpu_throttle_manager: RwLock::new(None),
@@ -73,6 +75,15 @@ impl ReadLimiter {
         Self {
             core: Arc::new(ReadLimiterCore::new(config)),
         }
+    }
+
+    pub(crate) fn update_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Relaxed);
+    }
+
+    /// Returns whether resource control is enabled for reads.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Relaxed)
     }
 
     pub(crate) fn update_dry_run(&self, dry_run: bool) {
@@ -148,6 +159,13 @@ impl ReadLimiter {
     pub fn reconfigure_service_limit_fetcher(&self, config: &CpuThrottleConfig) {
         if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
             fetcher.reconfigure(config);
+        }
+    }
+
+    /// Wakes the resident service_limit fetcher, if one is installed.
+    pub fn wake_service_limit_fetcher(&self) {
+        if let Some(ref fetcher) = *self.service_limit_fetcher.read().unwrap() {
+            fetcher.wake();
         }
     }
 

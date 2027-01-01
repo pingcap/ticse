@@ -398,6 +398,9 @@ struct FairGlobalCpuPermit {
 
 impl FairCpuPermit for FairGlobalCpuPermit {
     fn consume(&mut self, cpu_delta_us: u64) -> FairCpuBudgetAction {
+        if !self.read_limiter.is_enabled() {
+            return FairCpuBudgetAction::Continue;
+        }
         let has_debt = self.manager.consume_fair_global_cpu(cpu_delta_us);
         // Keep actual usage and debt observable in dry-run mode without
         // enforcing the simulated debt on the running task.
@@ -433,6 +436,9 @@ impl FairGlobalCpuAdmissionController {
 
 impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
     fn precheck(&self) -> FairQueueAdmissionResult {
+        if !self.read_limiter.is_enabled() {
+            return FairQueueAdmissionResult::Ready;
+        }
         // Refill and publish the bucket state even in dry-run mode, but never
         // block queue admission there.
         let Some(retry_at) = self.manager.fair_global_cpu_dispatch_retry_at() else {
@@ -454,7 +460,9 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
         _task_type: u8,
         deadline: Option<StdInstant>,
     ) -> FairAdmitOutcome {
-        if deadline.is_some_and(|deadline| StdInstant::now() >= deadline) {
+        if !self.read_limiter.is_enabled()
+            || deadline.is_some_and(|deadline| StdInstant::now() >= deadline)
+        {
             return FairAdmitOutcome::Bypassed;
         }
         FairAdmitOutcome::Admitted(Box::new(FairGlobalCpuPermit {
@@ -1715,8 +1723,9 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         });
 
     // TODO(#5480): this controller is captured when the read pool is built. If
-    // CPU throttle is enabled dynamically after boot, the fair global CPU gate
-    // requires a read-pool restart/rebuild before it becomes active.
+    // CPU throttle was disabled at startup, enabling it requires rebuilding
+    // the read pool to install the gate. An existing gate follows the shared
+    // read limiter's resource-control enabled flag.
     let fair_global_cpu_admission_controller = if config.keyspace_fairness.enabled {
         read_limiter.and_then(|limiter| {
             let manager = limiter.get_cpu_throttle_manager()?;
@@ -4339,6 +4348,85 @@ mod tests {
             controller.precheck(),
             FairQueueAdmissionResult::Pending { .. }
         ));
+    }
+
+    #[test]
+    fn test_disabling_resource_control_releases_reads_waiting_on_fair_cpu_debt() {
+        const REFILL_INTERVAL: Duration = Duration::from_millis(100);
+        let mut config = resource_control::Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        let (limiter, manager) =
+            fair_global_cpu_read_limiter_with_refill(100, REFILL_INTERVAL.as_millis() as u64);
+        let build_pool = |limiter| {
+            build_yatp_read_pool(
+                &keyspace_fairness_yatp_config(),
+                DummyReporter,
+                TestEngineBuilder::new().build().unwrap(),
+                Some(limiter),
+            )
+        };
+        let spawn_read = |pool: &ReadPool| {
+            let (tx, rx) = mpsc::channel();
+            pool.handle()
+                .spawn(
+                    async move { tx.send(()).unwrap() },
+                    CommandPri::Normal,
+                    1,
+                    1,
+                )
+                .unwrap();
+            rx
+        };
+        let pool = build_pool(limiter.clone());
+        let ReadPool::Yatp {
+            fair_global_cpu_admission_controller: Some(gate),
+            ..
+        } = &pool
+        else {
+            panic!("expected a fair global CPU gate")
+        };
+
+        // Refilling this debt takes more than 15 minutes, so a read waits.
+        let FairAdmitOutcome::Admitted(mut permit) = gate.admit(1, 1, None) else {
+            panic!("expected a CPU permit")
+        };
+        assert_eq!(
+            permit.consume(1_000_000),
+            FairCpuBudgetAction::YieldToScheduler
+        );
+        let waiting_read = spawn_read(&pool);
+        waiting_read.recv_timeout(REFILL_INTERVAL * 3).unwrap_err();
+
+        // Disabling releases the waiting read at the next refill boundary, and
+        // new reads run as they do in a pool started with the setting off.
+        let mut subscriber = resource_control::ReadSubscriber::new(limiter, config.clone());
+        config.enabled = false;
+        subscriber.update_config(&config);
+        waiting_read.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cold_pool = build_pool(ReadLimiter::new(config.clone()));
+        assert!(!cold_pool.handle().uses_fair_global_cpu_gate());
+        for pool in [&cold_pool, &pool] {
+            spawn_read(pool)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+
+        // A permit issued before the change no longer adds or enforces debt.
+        assert!(matches!(gate.admit(1, 1, None), FairAdmitOutcome::Bypassed));
+        let debt = manager.global_debt();
+        assert!(debt > 0);
+        assert_eq!(permit.consume(1_000_000), FairCpuBudgetAction::Continue);
+        assert!(manager.global_debt() <= debt);
+
+        // Enabling again enforces the debt that is left.
+        config.enabled = true;
+        subscriber.update_config(&config);
+        assert!(matches!(
+            gate.precheck(),
+            FairQueueAdmissionResult::Pending { .. }
+        ));
+        assert_eq!(permit.consume(1), FairCpuBudgetAction::YieldToScheduler);
     }
 
     #[test]
