@@ -3,6 +3,7 @@
 
 use std::{
     cmp::Ordering,
+    convert::TryFrom,
     fmt::{Display, Formatter},
 };
 
@@ -52,13 +53,16 @@ impl Enum {
             value: &self.value,
         }
     }
-    pub fn get_value_name(value: u64, elems: &[String]) -> &[u8] {
-        let name = if value == 0 {
-            ""
-        } else {
-            &elems[value as usize - 1]
-        };
-        name.as_bytes()
+    /// Resolves a MySQL ENUM index, including the special empty value at zero.
+    pub fn get_value_name(value: u64, elems: &[String]) -> Result<&[u8]> {
+        if value == 0 {
+            return Ok(b"");
+        }
+        usize::try_from(value - 1)
+            .ok()
+            .and_then(|index| elems.get(index))
+            .map(|name| name.as_bytes())
+            .ok_or_else(|| invalid_type!("ENUM value is outside its element mapping"))
     }
 }
 
@@ -222,7 +226,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         let vn = src_payload.read_var_i64()? as usize;
         let mut data = src_payload.read_bytes(vn)?;
         let value = data.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 
@@ -233,7 +237,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         field_type: &FieldType,
     ) -> Result<()> {
         let value = src_payload.read_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 
@@ -244,7 +248,7 @@ pub trait EnumDatumPayloadChunkEncoder: NumberEncoder + EnumEncoder {
         field_type: &FieldType,
     ) -> Result<()> {
         let value = src_payload.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         self.write_enum_to_chunk(value, name)
     }
 }
@@ -257,21 +261,21 @@ pub trait EnumDecoder: NumberDecoder {
         let vn = self.read_var_i64()? as usize;
         let mut data = self.read_bytes(vn)?;
         let value = data.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
     #[inline]
     fn read_enum_uint(&mut self, field_type: &FieldType) -> Result<Enum> {
         let value = self.read_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
     #[inline]
     fn read_enum_var_uint(&mut self, field_type: &FieldType) -> Result<Enum> {
         let value = self.read_var_u64()?;
-        let name = Enum::get_value_name(value, field_type.get_elems());
+        let name = Enum::get_value_name(value, field_type.get_elems())?;
         Ok(Enum::new(name.to_vec(), value))
     }
 
@@ -288,6 +292,54 @@ impl<T: BufferReader> EnumDecoder for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_enum_mapping_preserves_zero_and_checks_bounds() {
+        let elems = vec!["first".to_owned(), "second".to_owned()];
+        assert_eq!(Enum::get_value_name(0, &[]).unwrap(), b"");
+        assert_eq!(Enum::get_value_name(0, &elems).unwrap(), b"");
+        assert_eq!(Enum::get_value_name(1, &elems).unwrap(), b"first");
+        assert_eq!(Enum::get_value_name(2, &elems).unwrap(), b"second");
+        for value in [3, u64::MAX] {
+            assert!(matches!(
+                Enum::get_value_name(value, &elems).unwrap_err(),
+                crate::codec::Error::InvalidDataType(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_enum_codecs_propagate_mapping_errors() {
+        let mut field_type = FieldType::default();
+        field_type.set_elems(vec!["first".to_owned()].into());
+        let mut uint = vec![];
+        uint.write_u64(2).unwrap();
+        let mut var_uint = vec![];
+        var_uint.write_var_u64(2).unwrap();
+        let mut compact = vec![];
+        compact.write_var_i64(var_uint.len() as i64).unwrap();
+        compact.extend_from_slice(&var_uint);
+        uint.as_slice().read_enum_uint(&field_type).unwrap_err();
+        var_uint
+            .as_slice()
+            .read_enum_var_uint(&field_type)
+            .unwrap_err();
+        compact
+            .as_slice()
+            .read_enum_compact_bytes(&field_type)
+            .unwrap_err();
+        let mut output = vec![];
+        output
+            .write_enum_to_chunk_by_datum_payload_uint(&uint, &field_type)
+            .unwrap_err();
+        output
+            .write_enum_to_chunk_by_datum_payload_var_uint(&var_uint, &field_type)
+            .unwrap_err();
+        output
+            .write_enum_to_chunk_by_datum_payload_compact_bytes(&compact, &field_type)
+            .unwrap_err();
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn test_to_string() {

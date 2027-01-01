@@ -36,12 +36,12 @@ use test_cloud_server::{
 use test_coprocessor::DagChunkSpliter;
 use tidb_query_common::storage::{scanner::ScanRescheduleOptions, test_fixture::FixtureStorage};
 use tidb_query_datatype::{
-    FieldTypeAccessor, FieldTypeFlag,
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
         batch::LazyBatchColumnVec,
         data_type::ScalarValue,
-        table::{encode_common_handle_row_key, encode_row_key},
+        table::{decode_common_handle, encode_common_handle_row_key, encode_row_key},
     },
     expr::{EvalConfig, EvalContext},
 };
@@ -189,6 +189,77 @@ fn test_coprocessor() {
         key_range.set_start([prefix.as_slice(), &start].concat());
         key_range.set_end([prefix.as_slice(), &end].concat());
 
+        let build_executor = |columns: Vec<tipb::ColumnInfo>| {
+            let mut table_scan = tipb::TableScan::default();
+            table_scan.set_table_id(schema.table_id);
+            table_scan.set_primary_column_ids(schema.pk_col_ids.clone());
+            table_scan.set_columns(columns.into());
+            BatchTableScanExecutor::<_, ApiV2>::new(
+                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                Arc::new(EvalConfig::default()),
+                table_scan,
+                vec![key_range.clone()],
+                Some(snap.clone()),
+                true,
+                ScanRescheduleOptions::default(),
+            )
+        };
+        let assert_projection_error = |columns, expected: &str| {
+            let Err(error) = build_executor(columns) else {
+                panic!("expected projection error containing {}", expected);
+            };
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error: {}",
+                error
+            );
+        };
+
+        // The integer PK has a positive ID but occupies the handle buffer.
+        let mut handle = schema.handle_column.clone();
+        if !schema.is_common_handle() {
+            assert!(handle.get_column_id() > 0 && handle.get_pk_handle());
+            let mut unmarked = handle.clone();
+            unmarked.set_pk_handle(false);
+            assert_projection_error(vec![unmarked], "Missing pk_handle");
+        }
+
+        // Reject mismatched vectors at construction, but accept different SQL
+        // types that use the same integer or byte representation.
+        let (compatible, incompatible) = if schema.is_common_handle() {
+            (FieldTypeTp::Blob, FieldTypeTp::LongLong)
+        } else {
+            (FieldTypeTp::Long, FieldTypeTp::VarChar)
+        };
+        handle.set_tp(incompatible as i32);
+        assert_projection_error(vec![handle.clone()], "Columnar projection");
+        handle.set_tp(compatible as i32);
+        let mut version = new_version_column_info();
+        version.set_tp(FieldTypeTp::VarChar as i32);
+        assert_projection_error(vec![handle.clone(), version.clone()], "column -1024");
+        version.set_tp(FieldTypeTp::Long as i32);
+        let mut executor = build_executor(vec![handle, version]).unwrap();
+        let batch = dfs.get_runtime().block_on(executor.next_batch(1));
+        batch.is_drained.unwrap();
+        let columns = batch.physical_columns;
+        assert_eq!(columns.rows_len(), 1);
+        let expected_handle = if schema.is_common_handle() {
+            let key = build_row_key(keyspace_id, schema, &mut ctx.lock().unwrap(), 0);
+            let handle = decode_common_handle(&key[prefix.len()..]).unwrap();
+            ScalarValue::Bytes(Some(handle.to_vec()))
+        } else {
+            ScalarValue::Int(Some(0))
+        };
+        assert_eq!(
+            columns[0].decoded().get_scalar_ref(0).to_owned(),
+            expected_handle
+        );
+        let versions = &table_versions[&schema.table_id];
+        assert_eq!(
+            columns[1].decoded().get_scalar_ref(0).to_owned(),
+            ScalarValue::Int(Some(versions[0] as i64))
+        );
+
         for ids in [vec![-1024], vec![-1024, 3], vec![4, -1024, 3]] {
             let columns = ids
                 .iter()
@@ -202,21 +273,7 @@ fn test_coprocessor() {
                     }
                 })
                 .collect::<Vec<_>>();
-            let mut table_scan = tipb::TableScan::default();
-            table_scan.set_table_id(schema.table_id);
-            table_scan.set_primary_column_ids(schema.pk_col_ids.clone());
-            table_scan.set_columns(columns.clone().into());
-            let versions = &table_versions[&schema.table_id];
-            let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
-                FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
-                Arc::new(EvalConfig::default()),
-                table_scan,
-                vec![key_range.clone()],
-                Some(snap.clone()),
-                true,
-                ScanRescheduleOptions::default(),
-            )
-            .unwrap();
+            let mut executor = build_executor(columns.clone()).unwrap();
             let mut offset = 0;
             loop {
                 let batch = dfs.get_runtime().block_on(executor.next_batch(32));
