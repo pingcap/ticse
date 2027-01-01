@@ -24,8 +24,8 @@ use super::{
 /// Static information used to size the first chunk of rows for evaluation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpressionWorkloadHint {
-    /// Whether the expression contains a LIKE or REGEXP function.
-    pub has_heavy_function: bool,
+    /// Number of LIKE and REGEXP calls in the expression.
+    pub heavy_function_count: usize,
 }
 
 /// Identify functions that can be expensive even for a single row.
@@ -136,9 +136,9 @@ impl RpnExpressionBuilder {
             ctx,
             |node| {
                 if is_heavy_function(node.get_sig()) {
-                    workload_hint.set(ExpressionWorkloadHint {
-                        has_heavy_function: true,
-                    });
+                    let mut hint = workload_hint.get();
+                    hint.heavy_function_count += 1;
+                    workload_hint.set(hint);
                 }
                 super::super::map_expr_node_to_rpn_func(node)
             },
@@ -572,7 +572,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_workload_hint_detects_nested_like_and_regexp() {
+    fn test_workload_hint_counts_nested_like_and_regexp() {
         let int = FieldTypeTp::LongLong;
         let eq = || {
             ExprDefBuilder::scalar_func(ScalarFuncSig::EqInt, int)
@@ -584,12 +584,18 @@ mod tests {
                 .push_child(ExprDefBuilder::column_ref(1, FieldTypeTp::VarChar))
                 .push_child(ExprDefBuilder::constant_bytes(b"abc".to_vec()))
         };
-        let like = text_match(ScalarFuncSig::LikeSig).push_child(ExprDefBuilder::constant_int(92));
-        let regexp = text_match(ScalarFuncSig::RegexpLikeSig);
-        for (left, heavy) in [(like, true), (regexp, true), (eq(), false)] {
+        let like =
+            || text_match(ScalarFuncSig::LikeSig).push_child(ExprDefBuilder::constant_int(92));
+        let regexp = || text_match(ScalarFuncSig::RegexpLikeSig);
+        for (left, right, expected) in [
+            (eq(), eq(), 0),
+            (like(), eq(), 1),
+            (eq(), regexp(), 1),
+            (like(), regexp(), 2),
+        ] {
             let tree = ExprDefBuilder::scalar_func(ScalarFuncSig::LogicalOr, int)
                 .push_child(left)
-                .push_child(eq())
+                .push_child(right)
                 .build();
             let (_, hint) = RpnExpressionBuilder::build_with_workload_hint(
                 tree,
@@ -597,7 +603,7 @@ mod tests {
                 2,
             )
             .unwrap();
-            assert_eq!(hint.has_heavy_function, heavy);
+            assert_eq!(hint.heavy_function_count, expected);
         }
     }
 

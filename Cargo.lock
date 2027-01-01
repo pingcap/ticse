@@ -11583,6 +11583,7 @@ dependencies = [
  "clara_fts",
  "codec",
  "collections",
+ "cpu-time",
  "fail 0.5.0",
  "futures 0.3.32",
  "itertools 0.10.5",

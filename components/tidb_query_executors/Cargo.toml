@@ -13,6 +13,7 @@ bytes = { workspace = true }
 clara_fts = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
+cpu-time = { workspace = true }
 fail = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
