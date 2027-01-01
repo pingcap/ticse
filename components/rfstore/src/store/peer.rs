@@ -999,6 +999,10 @@ impl Peer {
         self.get_store().is_initialized()
     }
 
+    pub(crate) fn leader_lease(&self) -> &Lease {
+        &self.leader_lease
+    }
+
     #[inline]
     pub fn region(&self) -> &metapb::Region {
         self.get_store().region()

@@ -548,6 +548,11 @@ impl Lease {
         }
     }
 
+    /// The published lease, if there is any.
+    pub fn remote_lease(&self) -> Option<&RemoteLease> {
+        self.remote.as_ref()
+    }
+
     /// Return a new `RemoteLease` if there is none.
     pub fn maybe_new_remote_lease(&mut self, term: u64) -> Option<RemoteLease> {
         if let Some(ref remote) = self.remote {
