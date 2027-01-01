@@ -683,26 +683,6 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_memory() {
-        // /proc/meminfo can report host RAM even when a cgroup limits the runner.
-        let expected = SysQuota::memory_limit_in_bytes_current();
-        assert!(expected > 0);
-
-        let mut collector = vec![];
-        hardware_info(&mut collector);
-        let capacity = collector
-            .iter()
-            .find(|item| item.get_tp() == "memory")
-            .expect("missing memory information")
-            .get_pairs()
-            .iter()
-            .find(|pair| pair.get_key() == "capacity")
-            .expect("missing memory capacity");
-        assert_eq!(capacity.get_value(), expected.to_string());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn test_hardware_info() {
         let mut collector = vec![];
         hardware_info(&mut collector);
@@ -746,15 +726,14 @@ mod tests {
             let expected = expected.map(|value| value.to_string());
             assert_eq!(actual, expected.as_deref(), "unexpected CPU field {key}");
         }
+        // /proc/meminfo can report host RAM even when a cgroup limits the process.
+        let expected = SysQuota::memory_limit_in_bytes_current();
+        assert!(expected > 0);
         let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
-        assert_eq!(
-            mem_info
-                .get_pairs()
-                .iter()
-                .map(|x| x.get_key())
-                .collect::<Vec<&str>>(),
-            vec!["capacity",]
-        );
+        let pairs = mem_info.get_pairs();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].get_key(), "capacity");
+        assert_eq!(pairs[0].get_value(), expected.to_string());
         // disk
         let disk_info = collector.iter().find(|x| x.get_tp() == "disk").unwrap();
         assert_eq!(
