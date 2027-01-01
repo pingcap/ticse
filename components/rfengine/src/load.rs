@@ -253,9 +253,7 @@ pub fn check_wal_dirs_of_one_store(
         .copied()
         .collect();
     check_wal_versions(&dirs, epoch_rotate_len)?;
-    for (i, wal_dir) in dirs.iter().enumerate().skip(1) {
-        let mut shared = false;
-        let mut has_batch = false;
+    for (i, wal_dir) in dirs.iter().enumerate() {
         for other in &dirs[..i] {
             if wal_dir.canonicalize()? == other.canonicalize()? {
                 return Err(Error::Open(format!(
@@ -264,40 +262,62 @@ pub fn check_wal_dirs_of_one_store(
                     wal_dir.display(),
                 )));
             }
-            for idx in 0..epoch_rotate_len {
-                let mut wal = WalBatches::open(wal_dir, idx, epoch_rotate_len)?;
-                let mut other_wal = WalBatches::open(other, idx, epoch_rotate_len)?;
-                let same_epoch = wal.epoch_id == other_wal.epoch_id;
-                loop {
-                    let offset = wal.offset();
-                    let (batch, other_batch) = (wal.next()?, other_wal.next()?);
-                    has_batch |= batch.is_some() || other_batch.is_some();
-                    let (Some(batch), Some(other_batch)) = (batch, other_batch) else {
-                        break;
-                    };
-                    if !same_epoch {
-                        break;
+        }
+    }
+
+    let mut has_batch = vec![false; dirs.len()];
+    // Whether the directory has a batch in common with one before it.
+    let mut shared = vec![false; dirs.len()];
+    for idx in 0..epoch_rotate_len {
+        // All directories are read side by side, so each file is read once, and
+        // only as long as another directory has the same epoch and more batches.
+        let mut wals = dirs
+            .iter()
+            .map(|dir| WalBatches::open(dir, idx, epoch_rotate_len))
+            .collect::<Result<Vec<_>>>()?;
+        while wals.iter().any(|wal| wal.iter.is_some()) {
+            let offsets: Vec<u64> = wals.iter().map(|wal| wal.offset()).collect();
+            let batches = wals
+                .iter_mut()
+                .map(|wal| wal.next())
+                .collect::<Result<Vec<_>>>()?;
+            let epochs: Vec<Option<u32>> = wals
+                .iter()
+                .zip(&batches)
+                .map(|(wal, batch)| batch.as_ref().map(|_| wal.epoch_id))
+                .collect();
+            for (i, batch) in batches.iter().enumerate() {
+                let Some(batch) = batch else {
+                    continue;
+                };
+                has_batch[i] = true;
+                let Some(other) = epochs[..i].iter().position(|epoch| *epoch == epochs[i]) else {
+                    if !epochs[i + 1..].contains(&epochs[i]) {
+                        wals[i].iter = None;
                     }
-                    if !is_same_batch(&batch, &other_batch) {
-                        return Err(Error::Open(format!(
-                            "{} and {} have different raft logs in {}.wal, epoch {}, offset {}: \
-                             they do not belong to the same store",
-                            other.display(),
-                            wal_dir.display(),
-                            idx,
-                            wal.epoch_id,
-                            offset,
-                        )));
-                    }
-                    shared = true;
+                    continue;
+                };
+                if !is_same_batch(batch, batches[other].as_ref().unwrap()) {
+                    return Err(Error::Open(format!(
+                        "{} and {} have different raft logs in {}.wal, epoch {}, offset {}: \
+                         they do not belong to the same store",
+                        dirs[other].display(),
+                        dirs[i].display(),
+                        idx,
+                        wals[i].epoch_id,
+                        offsets[i],
+                    )));
                 }
+                shared[i] = true;
             }
         }
-        if has_batch && !shared {
+    }
+    for i in 1..dirs.len() {
+        if !shared[i] && has_batch[..=i].contains(&true) {
             return Err(Error::Open(format!(
                 "{} has no raft logs in common with the store in {}, \
                  so it cannot be confirmed that it belongs to this store",
-                wal_dir.display(),
+                dirs[i].display(),
                 dir.display(),
             )));
         }
@@ -841,6 +861,16 @@ mod tests {
         let third = &wal[offsets[2] as usize..offsets[3] as usize];
         file.write_all_at(third, offsets[1]).unwrap();
         assert_refused("they do not belong to the same store");
+
+        // The same, and the first directory ends before that batch.
+        let file = OpenOptions::new().write(true).open(&async_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offsets[1])
+            .unwrap();
+        assert_refused(&format!(
+            "{} and {} have different raft logs",
+            sync_path.display(),
+            secondary_path.display()
+        ));
     }
 
     // A file that cannot come from a newer version opens as before.
