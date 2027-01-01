@@ -894,9 +894,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 read_pool,
                 resource_tag,
             };
-            futures::future::Either::Right(TrackedFuture::new(async move {
-                request_task(execution).await
-            }))
+            // Boxed because callers wrap and move the returned future.
+            futures::future::Either::Right(TrackedFuture::new(Box::pin(request_task(execution))))
         }
     }
 
@@ -3327,6 +3326,43 @@ mod tests {
                 box mvcc::ErrorInner::KeyIsLocked { .. },
             ))))))
         ));
+    }
+
+    #[test]
+    fn test_a_get_is_a_small_future() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let get = storage.get(Context::default(), Key::from_raw(b"x"), 100.into());
+        let bytes = std::mem::size_of_val(&get);
+        assert!(bytes <= 1 << 10, "{} bytes for a get", bytes);
+        block_on(get).unwrap();
+    }
+
+    #[test]
+    fn test_a_prewrite_takes_little_memory_to_start() {
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let prewrite = |key: &[u8]| {
+            let (tx, rx) = channel();
+            let command = commands::Prewrite::with_defaults(
+                vec![Mutation::make_put(Key::from_raw(key), b"100".to_vec())],
+                key.to_vec(),
+                100.into(),
+            );
+            let bytes = crate::read_pool::bytes_allocated_by(|| {
+                storage
+                    .sched_txn_command(command, expect_ok_callback(tx, 1))
+                    .unwrap();
+            });
+            rx.recv().unwrap();
+            bytes
+        };
+        // The least of several: now and then one also creates a metric or grows a
+        // table.
+        let bytes = (b'a'..b'k').map(|key| prewrite(&[key])).min().unwrap();
+        assert!(bytes < 5 << 10, "{} bytes to start a prewrite", bytes);
     }
 
     #[test]

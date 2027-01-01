@@ -309,6 +309,9 @@ impl SchedPool {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        // Each layer below holds the future twice and moves it several times,
+        // so they only get a pointer to it.
+        let future = Box::pin(future);
         // Wrap future to track running tasks
         let tracked_future = async move {
             SCHED_POOL_RUNNING_TASKS_GAUGE.inc();
@@ -541,6 +544,44 @@ pub mod tests {
                 max_time_slice_us,
                 ..Default::default()
             },
+        }
+    }
+
+    #[test]
+    fn test_spawn_holds_the_future_once() {
+        fn bytes<const SIZE: usize>(pool: &SchedPool) -> u64 {
+            let (tx, rx) = mpsc::channel();
+            let payload = [1u8; SIZE];
+            let bytes = crate::read_pool::bytes_allocated_by(|| {
+                let sum = async move {
+                    std::future::ready(()).await;
+                    tx.send(payload.iter().map(|x| *x as usize).sum::<usize>())
+                        .unwrap();
+                };
+                pool.spawn(sum, CommandPri::Normal, 1, 1).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), SIZE);
+            bytes
+        }
+        let (tokio, _runtime) = SchedPool::new_tokio(
+            TestEngineBuilder::new().build().unwrap(),
+            1,
+            TestReporter::default(),
+            latest_feature_gate(),
+            "sched-once",
+        );
+        for (name, pool) in [("yatp", new_fair_pool("sched-once", 0)), ("tokio", tokio)] {
+            // The least of several: now and then one also creates a metric or grows a
+            // table.
+            let small = (0..8).map(|_| bytes::<1024>(&pool)).min().unwrap();
+            let large = (0..8).map(|_| bytes::<{ 16 << 10 }>(&pool)).min().unwrap();
+            assert!(
+                large - small < 24 << 10,
+                "{}: {} and {} bytes",
+                name,
+                small,
+                large
+            );
         }
     }
 

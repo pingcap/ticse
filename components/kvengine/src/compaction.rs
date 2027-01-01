@@ -9532,13 +9532,9 @@ impl CompactRunner {
             id_ver,
             outcome: CompactionOutcome::Aborted,
         };
-        self.thread_pool
-            .spawn(tikv_util::init_task_local(run_compaction_attempt(
-                self.engine.clone(),
-                shard,
-                destination,
-                finish,
-            )));
+        self.thread_pool.spawn(tikv_util::init_task_local(Box::pin(
+            run_compaction_attempt(self.engine.clone(), shard, destination, finish),
+        )));
     }
 
     fn compaction_finished(&mut self, id_ver: IdVer, task_id: u64, outcome: CompactionOutcome) {
