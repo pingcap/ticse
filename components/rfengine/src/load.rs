@@ -3,15 +3,19 @@
 
 use std::{
     collections::VecDeque,
+    fs::File,
+    io::{BufReader, ErrorKind, Read},
     path::Path,
     sync::{Arc, atomic::Ordering},
 };
 
+use bytes::Bytes;
 use tikv_util::{debug, info, warn};
 
 use crate::{
     manifest::{Manifest, PeerFile},
     service_worker::ServiceTask,
+    write_batch::PeerBatch,
     *,
 };
 
@@ -225,6 +229,174 @@ pub(crate) fn wal_exists(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> 
 
 pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32, epoch_rotate_len: usize) -> bool {
     wal_exists(dir, epoch_id, epoch_rotate_len) && !wal_exists(dir, epoch_id + 1, epoch_rotate_len)
+}
+
+/// Checks that the WAL directories hold the raft logs of one store, for tools
+/// that take the directories from an operator.
+///
+/// WAL files do not name their store. But the writers of a store write the same
+/// batches to every directory, so two directories of a store have the same
+/// batches in the epochs that both have. `RfEngine::open` does not check this:
+/// it takes the newest epochs and copies them over the files in the other
+/// directories.
+///
+/// Must be called before the engine is opened. It changes no file.
+pub fn check_wal_dirs_of_one_store(
+    dir: &Path,
+    wal_sync_dir: Option<&Path>,
+    wal_secondary_dir: Option<&Path>,
+    epoch_rotate_len: usize,
+) -> Result<()> {
+    let dirs: Vec<&Path> = [Some(dir), wal_sync_dir, wal_secondary_dir]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    check_wal_versions(&dirs, epoch_rotate_len)?;
+    for (i, wal_dir) in dirs.iter().enumerate() {
+        for other in &dirs[..i] {
+            if wal_dir.canonicalize()? == other.canonicalize()? {
+                return Err(Error::Open(format!(
+                    "{} and {} are the same directory",
+                    other.display(),
+                    wal_dir.display(),
+                )));
+            }
+        }
+    }
+
+    let mut has_batch = vec![false; dirs.len()];
+    // Whether the directory has a batch in common with one before it.
+    let mut shared = vec![false; dirs.len()];
+    for idx in 0..epoch_rotate_len {
+        // All directories are read side by side, so each file is read once, and
+        // only as long as another directory has the same epoch and more batches.
+        let mut wals = dirs
+            .iter()
+            .map(|dir| WalBatches::open(dir, idx, epoch_rotate_len))
+            .collect::<Result<Vec<_>>>()?;
+        while wals.iter().any(|wal| wal.iter.is_some()) {
+            let offsets: Vec<u64> = wals.iter().map(|wal| wal.offset()).collect();
+            let batches = wals
+                .iter_mut()
+                .map(|wal| wal.next())
+                .collect::<Result<Vec<_>>>()?;
+            let epochs: Vec<Option<u32>> = wals
+                .iter()
+                .zip(&batches)
+                .map(|(wal, batch)| batch.as_ref().map(|_| wal.epoch_id))
+                .collect();
+            for (i, batch) in batches.iter().enumerate() {
+                let Some(batch) = batch else {
+                    continue;
+                };
+                has_batch[i] = true;
+                let Some(other) = epochs[..i].iter().position(|epoch| *epoch == epochs[i]) else {
+                    if !epochs[i + 1..].contains(&epochs[i]) {
+                        wals[i].iter = None;
+                    }
+                    continue;
+                };
+                if !is_same_batch(batch, batches[other].as_ref().unwrap()) {
+                    return Err(Error::Open(format!(
+                        "{} and {} have different raft logs in {}.wal, epoch {}, offset {}: \
+                         they do not belong to the same store",
+                        dirs[other].display(),
+                        dirs[i].display(),
+                        idx,
+                        wals[i].epoch_id,
+                        offsets[i],
+                    )));
+                }
+                shared[i] = true;
+            }
+        }
+    }
+    for i in 1..dirs.len() {
+        if !shared[i] && has_batch[..=i].contains(&true) {
+            return Err(Error::Open(format!(
+                "{} has no raft logs in common with the store in {}, \
+                 so it cannot be confirmed that it belongs to this store",
+                dirs[i].display(),
+                dir.display(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The readable batches of a WAL file, up to the first that is not complete.
+struct WalBatches {
+    // 0 if the file has no epoch.
+    epoch_id: u32,
+    iter: Option<WalIterator<BufReader<File>>>,
+}
+
+impl WalBatches {
+    fn open(dir: &Path, idx: usize, epoch_rotate_len: usize) -> Result<Self> {
+        let none = Self {
+            epoch_id: 0,
+            iter: None,
+        };
+        let mut buf = vec![0u8; WalHeader::len()];
+        let mut file = match File::open(wal_file_path(dir, idx)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(none),
+            Err(e) => return Err(e.into()),
+        };
+        match file.read_exact(&mut buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(none),
+            Err(e) => return Err(e.into()),
+        }
+        let Ok(WalHeader { epoch_id, .. }) = WalHeader::decode(&buf) else {
+            return Ok(none);
+        };
+        if epoch_id as usize % epoch_rotate_len != idx {
+            return Ok(none);
+        }
+        let offset = WalHeader::len() as u64;
+        let iter = WalIterator::new_from_reader(BufReader::new(file), epoch_id, offset);
+        Ok(Self {
+            epoch_id,
+            iter: Some(iter),
+        })
+    }
+
+    fn offset(&self) -> u64 {
+        self.iter.as_ref().map_or(0, |iter| iter.offset)
+    }
+
+    fn next(&mut self) -> Result<Option<Bytes>> {
+        let Some(iter) = &mut self.iter else {
+            return Ok(None);
+        };
+        match iter.read_batch() {
+            Ok(batch) if !batch.is_empty() => Ok(Some(batch)),
+            // The end, or a batch that was not written completely.
+            Ok(_) | Err(Error::Eof) | Err(Error::Corruption { .. }) => {
+                self.iter = None;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+// The peers in a batch have no order: it changes when the async WAL is written
+// again from the sync WAL.
+fn is_same_batch(a: &Bytes, b: &Bytes) -> bool {
+    fn peer_batches(mut batch: &[u8]) -> Vec<&[u8]> {
+        let mut peers = vec![];
+        while !batch.is_empty() {
+            let (peer, rest) = batch.split_at(PeerBatch::decode(batch).encoded_len());
+            peers.push(peer);
+            batch = rest;
+        }
+        peers.sort_unstable();
+        peers
+    }
+    a == b || (a.len() == b.len() && peer_batches(a) == peer_batches(b))
 }
 
 /// Given a list of rlog files and an offload epoch, return an iterator over
@@ -487,6 +659,247 @@ mod tests {
             timeout.as_secs() as usize,
         );
         assert!(ok, "check async WAL failed");
+    }
+
+    fn read_wal_files(dir: &Path, epoch_rotate_len: usize) -> Vec<Vec<u8>> {
+        (0..epoch_rotate_len)
+            .map(|idx| fs::read(wal_file_path(dir, idx)).unwrap())
+            .collect()
+    }
+
+    fn set_wal_version(dir: &Path, epoch: u32, epoch_rotate_len: usize, version: u64) {
+        let filename = wal_file_name(dir, epoch, epoch_rotate_len);
+        let file = OpenOptions::new().write(true).open(filename).unwrap();
+        file.write_all_at(&version.to_le_bytes(), 8).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn assert_open_refused(dir: &Path, cfg: &Config, refused_file: &Path) {
+        match RfEngine::open(dir, cfg, None, None) {
+            Err(Error::Open(msg)) => {
+                assert!(msg.contains(refused_file.to_str().unwrap()), "{}", msg);
+                assert!(msg.contains("format version 3"), "{}", msg);
+            }
+            Err(e) => panic!("unexpected error {:?}", e),
+            Ok(_) => panic!("opened a WAL file of an unknown version"),
+        }
+    }
+
+    // A downgrade: the files were written by a newer version of the server.
+    #[test]
+    fn test_refuse_newer_wal_version() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut cfg = Config::new(128 * 1024);
+        // Keep all data in the WAL files.
+        cfg.disable_compaction = true;
+        let rotate_len = cfg.epoch_rotate_len;
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let mut idx = 0;
+        while engine.writer.lock().unwrap().get_epoch_id() < 3 {
+            idx += 1;
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(1, 2, 1, &make_log_data(idx, 128));
+            engine.write(wb).unwrap();
+        }
+        drop(engine);
+        let last_index = |engine: &RfEngine| engine.get_last_index(1);
+        let files = read_wal_files(dir_path, rotate_len);
+
+        // The first, a middle, and the newest epoch.
+        for epoch in 1..=3 {
+            set_wal_version(dir_path, epoch, rotate_len, 3);
+            let before = read_wal_files(dir_path, rotate_len);
+            assert_open_refused(dir_path, &cfg, &wal_file_name(dir_path, epoch, rotate_len));
+            assert!(before == read_wal_files(dir_path, rotate_len));
+            set_wal_version(dir_path, epoch, rotate_len, 2);
+        }
+
+        // Nothing is lost for a version that can read the files.
+        assert!(files == read_wal_files(dir_path, rotate_len));
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        assert_eq!(last_index(&engine), Some(idx));
+    }
+
+    #[test]
+    fn test_refuse_newer_wal_version_in_every_dir() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let sync_path = dir_path.join("wal-sync");
+        let secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(128 * 1024);
+        cfg.wal_sync_dir = sync_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary_path.to_str().unwrap().to_owned();
+        let rotate_len = cfg.epoch_rotate_len;
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        prepare_rfengine(&engine);
+        engine.stop_worker(true);
+        let epoch = engine.writer.lock().unwrap().get_epoch_id();
+        drop(engine);
+
+        for dir in [dir_path, &sync_path, &secondary_path] {
+            set_wal_version(dir, epoch, rotate_len, 3);
+            assert_open_refused(dir_path, &cfg, &wal_file_name(dir, epoch, rotate_len));
+            set_wal_version(dir, epoch, rotate_len, 2);
+        }
+        RfEngine::open(dir_path, &cfg, None, None).unwrap();
+    }
+
+    #[test]
+    fn test_wal_version_read_error_has_path() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        // A directory can be opened, but not read as a file.
+        let path = wal_file_path(tmp_dir.path(), 2);
+        fs::create_dir(&path).unwrap();
+        let err = check_wal_versions(&[tmp_dir.path()], 4).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{:?}", err);
+        let msg = err.to_string();
+        assert!(msg.contains(path.to_str().unwrap()), "{}", msg);
+        assert!(msg.contains("directory"), "{}", msg);
+    }
+
+    // The lock does not exclude the process that holds it, so another process
+    // opens the engine: this test again, with the directory in `DIR_ENV`.
+    #[test]
+    fn test_lock_before_reading_wal_files() {
+        const DIR_ENV: &str = "RFENGINE_TEST_LOCKED_DIR";
+        if let Some(dir) = std::env::var_os(DIR_ENV) {
+            let _ = RfEngine::open(Path::new(&dir), &Config::new(128 * 1024), None, None);
+            return;
+        }
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut lock = fslock::LockFile::open(&dir_path.join("LOCK")).unwrap();
+        lock.lock().unwrap();
+        // The process would fail with another error if it read this one.
+        fs::create_dir(wal_file_path(dir_path, 0)).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["load::tests::test_lock_before_reading_wal_files", "--exact"])
+            .arg("--nocapture")
+            .env(DIR_ENV, dir_path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let msg = String::from_utf8_lossy(&output.stderr);
+        assert!(msg.contains("rfengine lock failed"), "{}", msg);
+        // The files of the engine that holds the lock are not touched.
+        assert!(!wal_file_path(dir_path, 1).exists());
+    }
+
+    #[test]
+    fn test_wal_dirs_of_one_store() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let sync_path = dir_path.join("wal-sync");
+        let secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(128 * 1024);
+        cfg.wal_sync_dir = sync_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = secondary_path.to_str().unwrap().to_owned();
+        let rotate_len = cfg.epoch_rotate_len;
+        let check = || {
+            check_wal_dirs_of_one_store(
+                dir_path,
+                Some(&sync_path),
+                Some(&secondary_path),
+                rotate_len,
+            )
+        };
+        let assert_refused = |expected: &str| match check() {
+            Err(Error::Open(msg)) => assert!(msg.contains(expected), "{}", msg),
+            res => panic!("unexpected result {:?}", res),
+        };
+
+        // Nothing is written yet.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        check().unwrap();
+        for idx in 1..=3 {
+            let mut wb = WriteBatch::new();
+            for peer_id in 1..=20 {
+                wb.append_raft_log(peer_id, peer_id, 1, &make_log_data(idx, 128));
+            }
+            engine.write(wb).unwrap();
+        }
+        engine.stop_worker(true);
+        drop(engine);
+        check().unwrap();
+
+        // The async WAL lost its batches, and gets them again from the sync WAL.
+        let async_wal = wal_file_name(dir_path, 1, rotate_len);
+        let sync_wal = wal_file_name(&sync_path, 1, rotate_len);
+        let first_batch = WalHeader::len() as u64;
+        let file = OpenOptions::new().write(true).open(&async_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], first_batch)
+            .unwrap();
+        assert_refused("no raft logs in common");
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        engine.stop_worker(true);
+        drop(engine);
+        // The same batches, with the peers in another order.
+        assert!(fs::read(&async_wal).unwrap() != fs::read(&sync_wal).unwrap());
+        check().unwrap();
+
+        // A directory that is one batch behind.
+        let secondary_wal = wal_file_name(&secondary_path, 1, rotate_len);
+        let mut it = WalIterator::new(&secondary_path, 1, rotate_len).unwrap();
+        let mut offsets = vec![first_batch];
+        it.iterate_batch(|_, offset| offsets.push(offset)).unwrap();
+        assert_eq!(offsets.len(), 4);
+        let file = OpenOptions::new().write(true).open(&secondary_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offsets[2])
+            .unwrap();
+        check().unwrap();
+
+        // The first batch is the same, the second is not.
+        let wal = fs::read(&sync_wal).unwrap();
+        let third = &wal[offsets[2] as usize..offsets[3] as usize];
+        file.write_all_at(third, offsets[1]).unwrap();
+        assert_refused("they do not belong to the same store");
+
+        // The same, and the first directory ends before that batch.
+        let file = OpenOptions::new().write(true).open(&async_wal).unwrap();
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offsets[1])
+            .unwrap();
+        assert_refused(&format!(
+            "{} and {} have different raft logs",
+            sync_path.display(),
+            secondary_path.display()
+        ));
+    }
+
+    // A file that cannot come from a newer version opens as before.
+    #[test]
+    fn test_open_with_unwritten_or_older_wal_files() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir_path = tmp_dir.path();
+        let mut cfg = Config::new(128 * 1024);
+        cfg.disable_compaction = true;
+        let rotate_len = cfg.epoch_rotate_len;
+
+        // Epoch 1 is the only one that is written, the other files are empty.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(1, 2, 1, &make_log_data(1, 128));
+        engine.write(wb).unwrap();
+        drop(engine);
+
+        let unused = wal_file_name(dir_path, 2, rotate_len);
+        let mut old_header = [0u8; 8192];
+        let v1_file = wal_file_name(dir_path, 1, rotate_len);
+        old_header[..4096].copy_from_slice(&fs::read(v1_file).unwrap()[..4096]);
+        old_header[8..16].copy_from_slice(&1u64.to_le_bytes());
+        for content in [&[][..], &[0u8; 8192][..], &[7u8; 8192][..], &old_header[..]] {
+            fs::write(&unused, content).unwrap();
+            let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+            assert_eq!(engine.get_last_index(1), Some(1));
+        }
     }
 
     #[test]

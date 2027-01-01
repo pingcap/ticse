@@ -958,6 +958,13 @@ Operational guidance:
 
 - Place `wal_sync_dir` on fast local SSD.
 - Place `wal_secondary_dir` on a different disk if possible.
+- `cse-ctl unsafe-recover` opens a store without its configuration. It takes the
+  number of WAL files from the directories (`existing_wal_file_count`) and refuses
+  a layout that it would read only in part. It cannot see whether a store has a
+  sync or a secondary directory, so for each the operator must pass the path or
+  the skip flag. A directory whose batches differ from those of the store, or that
+  has no batch in common with it, is refused (`check_wal_dirs_of_one_store`):
+  opening the engine would copy WAL files between the directories.
 
 ### `cli_mode`, `disable_compaction`, and `max_batch_size`
 
@@ -1126,6 +1133,16 @@ Actions:
 If you modify WAL encoding, you must:
 
 - Bump WAL version and update `WalHeader::decode`.
+- Keep the magic number and the version in the first 16 bytes of the file. An
+  older server reads them in `check_wal_versions`, after it has taken the engine
+  lock, and refuses to open the engine if the version is newer than its own.
+  Servers without this check take such a file for an epoch that does not exist,
+  and overwrite it: do not write a new format while a downgrade to one of them is
+  still possible.
+- For a downgrade, compaction is not enough: a compacted WAL file keeps its
+  header until rotation uses the file again, and the check does not look at
+  epochs. First stop writing the new format, then wait until every WAL file in
+  every directory has been written again in the old one.
 - Update `WalIterator` logic to handle the new format.
 - Add forward/backward compatibility tests.
 

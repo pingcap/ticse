@@ -5,7 +5,7 @@ use std::{
     alloc::{self, Layout},
     cmp,
     fs::{File, OpenOptions},
-    io::Read,
+    io::{ErrorKind, Read},
     mem,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -238,6 +238,46 @@ impl WalHeader {
         let epoch_id = buf.get_u32_le();
         Ok(Self { version, epoch_id })
     }
+}
+
+/// Refuses to open WAL files of a format that this version cannot read.
+///
+/// Without this check, such a file looks like an epoch that does not exist:
+/// loading stops before it without an error, and the writer overwrites it.
+pub(crate) fn check_wal_versions(dirs: &[&Path], epoch_rotate_len: usize) -> Result<()> {
+    for dir in dirs {
+        for idx in 0..epoch_rotate_len {
+            let path = wal_file_path(dir, idx);
+            let mut buf = [0u8; 16]; // magic number + version
+            let read = File::open(&path).and_then(|mut file| file.read_exact(&mut buf));
+            match read {
+                Ok(()) => {}
+                // The file is not created or written yet.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {
+                    continue;
+                }
+                Err(e) => {
+                    let msg = format!("read raft log file {}: {}", path.display(), e);
+                    return Err(std::io::Error::new(e.kind(), msg).into());
+                }
+            }
+            let mut header = buf.as_slice();
+            if header.get_u64_le() != WAL_MAGIC_NUMBER {
+                continue;
+            }
+            let version = header.get_u64_le();
+            if version > Version::V2 as u64 {
+                return Err(Error::Open(format!(
+                    "raft log file {} has format version {}, but this version of the server can only read up to version {}. \
+                     Do not delete the file, it can contain committed data. Start the version that wrote it instead",
+                    path.display(),
+                    version,
+                    Version::V2 as u64,
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn check_wal_header(
