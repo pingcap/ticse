@@ -187,38 +187,14 @@ fn destroy_peer(router: &RaftRouter, region_id: u64) {
     receiver.recv_timeout(TIMEOUT).unwrap();
 }
 
-fn copy_directory(source: &Path, target: &Path) {
-    fs::create_dir_all(target).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = target.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_directory(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 struct CrashImages {
     before: Arc<TempDir>,
     after: Arc<TempDir>,
 }
 
-// All callers disable compaction and keep the fixture within one WAL epoch.
-// The sole IO worker refreshes the pair for each persist until the predicate
-// selects the first durable prefix exposing any part of the transition.
-fn capture_crash_images<T: Send + 'static>(
-    cluster: &Cluster<NodeCluster>,
-    io_pause: Arc<Pause>,
-    inspect: impl Fn(&rfengine::RfEngine) -> Option<T> + Send + Sync + 'static,
-) -> (CrashImages, FailpointGuard, mpsc::Receiver<T>) {
-    capture_crash_images_with(cluster, io_pause, copy_directory, inspect)
-}
-
-// The metadata test recovers with a cold SST cache. Only the two WAL copies
-// and rfengine metadata are authoritative. Local KV cache files can be renamed
-// while the IO worker is paused and will be fetched again through DFS.
+// Only the WAL copies and the rfengine manifest are authoritative. Local KV
+// files are a cache that recovery fetches again through DFS. Do not copy them:
+// the KV engine can rename them while the IO worker is paused.
 fn copy_raft_image(source: &Path, target: &Path) {
     for name in ["rfengine", "wal", "wal2"] {
         let dir = source.join(name);
@@ -247,10 +223,12 @@ fn open_raft_image(path: &Path, mut cfg: rfengine::RfEngineConfig) -> rfengine::
     rfengine::RfEngine::open(&path.join("rfengine"), &cfg, Some(path), None).unwrap()
 }
 
-fn capture_crash_images_with<T: Send + 'static>(
+// All callers disable compaction and keep the fixture within one WAL epoch.
+// The sole IO worker refreshes the pair for each persist until the predicate
+// selects the first durable prefix exposing any part of the transition.
+fn capture_crash_images<T: Send + 'static>(
     cluster: &Cluster<NodeCluster>,
     io_pause: Arc<Pause>,
-    copy_image: fn(&Path, &Path),
     inspect: impl Fn(&rfengine::RfEngine) -> Option<T> + Send + Sync + 'static,
 ) -> (CrashImages, FailpointGuard, mpsc::Receiver<T>) {
     let images = CrashImages {
@@ -269,7 +247,7 @@ fn capture_crash_images_with<T: Send + 'static>(
     let guard = FailpointGuard::new()
         .cfg_callback("rfstore_before_save_on_store_1", move || {
             if before_armed.load(Ordering::Acquire) {
-                copy_image(&before_source_dir, before.path());
+                copy_raft_image(&before_source_dir, before.path());
             }
         })
         .cfg_callback("rfstore_after_save_on_store_1", move || {
@@ -279,7 +257,7 @@ fn capture_crash_images_with<T: Send + 'static>(
             // Persist returned after at least one synchronous WAL copy became
             // durable. The other copy may still have a shorter tail. Opening
             // this image reads the WAL instead of the engine's ahead-of-IO state.
-            copy_image(&source_dir, after.path());
+            copy_raft_image(&source_dir, after.path());
             let prefix = open_raft_image(after.path(), image_cfg.clone());
             let result = inspect(&prefix);
             prefix.stop_worker(false);
@@ -1791,21 +1769,20 @@ fn pause_after_maintenance_setup(
     })
     .unwrap();
     tikv_util::defer!(fail::remove(&charge_hook));
-    let (_images, guard, captured) =
-        capture_crash_images_with(cluster, pause, copy_raft_image, move |disk| {
-            let manifest = load_raft_engine_meta(disk, offender_peer)?;
-            let charge = disk.get_raft_entry(offender_peer, charge_index)?;
-            (manifest.sequence == setup_seq
-                && disk.get_peer_stats(victim_peer).last_idx >= victim_index)
-                .then(|| {
-                    (
-                        manifest,
-                        truncated_prefix(disk, offender_peer),
-                        charge.context,
-                        charge.data.len(),
-                    )
-                })
-        });
+    let (_images, guard, captured) = capture_crash_images(cluster, pause, move |disk| {
+        let manifest = load_raft_engine_meta(disk, offender_peer)?;
+        let charge = disk.get_raft_entry(offender_peer, charge_index)?;
+        (manifest.sequence == setup_seq
+            && disk.get_peer_stats(victim_peer).last_idx >= victim_index)
+            .then(|| {
+                (
+                    manifest,
+                    truncated_prefix(disk, offender_peer),
+                    charge.context,
+                    charge.data.len(),
+                )
+            })
+    });
 
     // An idle keyspace can start at most one rejoin credit behind the maximum.
     // A larger fair write puts the offender above the victim before both queue.
@@ -1994,7 +1971,7 @@ fn check_maintenance_crash(
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_idx);
     let first = AtomicBool::new(true);
     let (images, capture_guard, captured) =
-        capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
+        capture_crash_images(&cluster, pauses.io.clone(), move |disk| {
             let off = disk.get_peer_stats(offender_peer).last_idx;
             let vic = disk.get_peer_stats(victim_peer).last_idx;
             if off < maintenance_idx && vic < victim_idx {
@@ -2270,18 +2247,14 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     );
     let append_pause = Arc::new(Pause::default());
     tikv_util::defer!(append_pause.release());
-    let (_images, append_guard, appended) = capture_crash_images_with(
-        &cluster,
-        append_pause.clone(),
-        copy_raft_image,
-        move |disk| {
+    let (_images, append_guard, appended) =
+        capture_crash_images(&cluster, append_pause.clone(), move |disk| {
             disk.get_raft_entry(follower_peer, maintenance_index)
                 .map(|entry| {
                     let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
                     (entry, manifest)
                 })
-        },
-    );
+        });
     publish.release();
     let (entry, old_manifest) = appended.recv_timeout(TIMEOUT).unwrap();
     append_pause.release();
@@ -2366,7 +2339,7 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     );
 
     let (_images, cut_guard, captured) =
-        capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
+        capture_crash_images(&cluster, pauses.io.clone(), move |disk| {
             let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
             let victim_end = disk.get_peer_stats(victim_peer).last_idx;
             (victim_end >= victim_index || manifest.sequence == maintenance_index).then(|| {
