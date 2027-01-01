@@ -86,7 +86,8 @@ pub(crate) struct Initializer {
 
     pub(crate) max_scan_batch_bytes: usize,
     pub(crate) max_scan_batch_size: usize,
-    pub(crate) incremental_scan_timeout: Duration,
+    /// The live local file GC timeout, from which the scan takes its deadline.
+    pub(crate) local_file_gc_timeout: Arc<AtomicCell<Duration>>,
 
     #[allow(dead_code)]
     pub(crate) ts_filter_ratio: f64,
@@ -280,6 +281,8 @@ impl Initializer {
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
+        // The lock scan may have used up the time, and the probe below reads files.
+        self.check_incremental_scan_deadline(deadline)?;
         // TODO: Before enabling CDC with IA, handle cold reads in both the
         // timestamp filter's SST probe and the incremental scan.
         let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
@@ -511,12 +514,13 @@ impl Initializer {
     }
 
     fn check_incremental_scan_deadline(&self, deadline: StdInstant) -> Result<()> {
-        if StdInstant::now() < deadline {
+        let now = StdInstant::now();
+        if now < deadline {
             return Ok(());
         }
 
         warn!("cdc incremental scan timed out";
-            "timeout" => ?self.incremental_scan_timeout,
+            "overdue" => ?now.duration_since(deadline),
             "downstream_id" => ?self.downstream_id,
             "request_id" => ?self.request_id,
             "region_id" => self.region_id,
@@ -525,8 +529,16 @@ impl Initializer {
         Err(Error::Sink(SendError::Congested))
     }
 
+    /// Returns the deadline checked before starting each stage or batch.
+    ///
+    /// A timeout change during the scan does not shorten the file lifetime
+    /// loaded here. Stopping at two thirds of it leaves one third as an
+    /// allowance for the batch in flight, which is not interrupted.
     fn new_incremental_scan_deadline(&self) -> StdInstant {
-        StdInstant::now() + self.incremental_scan_timeout
+        // Take the start time first, as `RaftBatchSystem::local_file_gc_timeout`
+        // requires.
+        let start = StdInstant::now();
+        start + self.local_file_gc_timeout.load() * 2 / 3
     }
 
     fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
@@ -694,13 +706,34 @@ mod tests {
             fetch_speed_limiter: Limiter::new(fetch_limit as _),
             max_scan_batch_bytes: 1024 * 1024,
             max_scan_batch_size: 1024,
-            incremental_scan_timeout: Duration::from_secs(30 * 60) * 2 / 3,
+            local_file_gc_timeout: Arc::new(AtomicCell::new(Duration::from_secs(30 * 60))),
 
             ts_filter_ratio: 1.0, // always enable it.
             filter_loop,
         };
 
         (receiver_worker, pool, initializer, rx, drain)
+    }
+
+    #[test]
+    fn test_incremental_scan_deadline_is_two_thirds_of_live_local_file_gc_timeout() {
+        let (mut worker, _pool, initializer, _rx, _drain) = mock_initializer(
+            usize::MAX,
+            usize::MAX,
+            1,
+            None,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+        );
+        for timeout in [30, 60, 15].map(Duration::from_secs) {
+            initializer.local_file_gc_timeout.store(timeout);
+            let before = StdInstant::now();
+            let deadline = initializer.new_incremental_scan_deadline();
+            let after = StdInstant::now();
+            assert!(before + timeout * 2 / 3 <= deadline);
+            assert!(deadline <= after + timeout * 2 / 3);
+        }
+        worker.stop();
     }
 
     #[test]

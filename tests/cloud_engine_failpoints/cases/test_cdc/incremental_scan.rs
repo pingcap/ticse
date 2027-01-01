@@ -1,16 +1,28 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use cdc::recv_timeout;
 use futures::{SinkExt, executor::block_on};
-use grpcio::{ChannelBuilder, EnvBuilder, WriteFlags};
-use kvproto::cdcpb::{ChangeDataClient, ChangeDataRequest, ChangeDataRequestRegister};
+use grpcio::{
+    ChannelBuilder, ClientDuplexReceiver, ClientDuplexSender, EnvBuilder, Environment, WriteFlags,
+};
+use hyper::Method;
+use kvengine::table::sstable::BlockCacheType;
+use kvproto::cdcpb::{
+    ChangeDataClient, ChangeDataEvent, ChangeDataRequest, ChangeDataRequestRegister, EventLogType,
+};
 use pd_client::PdClient;
+use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableDuration, future::block_on_timeout};
@@ -19,6 +31,8 @@ use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key, i_to_val};
 
 const ENTRY_COUNT: usize = 1_000;
 const ENTRIES_PER_FLUSH: usize = 100;
+/// Hit once per local file GC pass, after the pass took its timeout.
+const GC_PASS_FAILPOINT: &str = "before_gc_collect_retired_files";
 
 fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::with_capacity(1 + config.kvengine.extra_dirs.len());
@@ -40,21 +54,9 @@ fn list_sst_files(config: &TikvConfig) -> Vec<PathBuf> {
     files
 }
 
-#[test]
-fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
-        cfg.cdc.enable = true;
-        cfg.storage.check_backup_ts = false;
-        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
-        cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(200);
-        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
-    });
-
-    // Keep all flushed SSTs in L0 until the CDC scanner has captured its
-    // snapshot. This makes every path collected below an input of the
-    // compaction that is resumed later.
-    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+/// Writes enough L0 SSTs for a compaction and returns their region. The caller
+/// must hold compactions back, or the SSTs may be compacted right away.
+fn put_compactable_l0_ssts(cluster: &ServerCluster, node_id: u16) -> u64 {
     let mut client = cluster.new_client();
     let region_id = client.get_region_id(&i_to_key(0));
     for start in (0..ENTRY_COUNT).step_by(ENTRIES_PER_FLUSH) {
@@ -73,33 +75,26 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
         10,
         || "test setup did not create enough L0 SSTs for compaction".to_owned(),
     );
+    region_id
+}
 
-    let (scan_started, _scan_guard) = cfg_notify_once("cdc_incremental_scan_start");
-    let region = client.get_region_by_id(region_id);
-    let server_addr = cluster.get_node_config(node_id).server.addr.clone();
-    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
-    let channel = ChannelBuilder::new(env)
-        .keepalive_time(Duration::from_secs(1))
-        .keepalive_timeout(Duration::from_secs(1))
-        .connect(&server_addr);
-    let cdc = ChangeDataClient::new(channel);
-    let (mut req_tx, mut resp_rx) = cdc.event_feed().unwrap();
+#[test]
+fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(
+        vec![node_id],
+        configure_cdc_with_gc_timeout(ReadableDuration::millis(200)),
+    );
 
-    let mut req = ChangeDataRequest::default();
-    req.set_region_id(region_id);
-    req.set_request_id(1);
-    req.set_region_epoch(region.epoch);
-    req.set_checkpoint_ts(0);
-    req.mut_header()
-        .set_cluster_id(cluster.get_pd_client().get_cluster_id().unwrap());
-    req.set_register(ChangeDataRequestRegister::new());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+    // Keep all flushed SSTs in L0 until the CDC scanner has captured its
+    // snapshot. This makes every path collected below an input of the
+    // compaction that is resumed later.
+    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
 
     // The failpoint is after CloudDeltaScanner and its iterators are created,
     // but before Iterator::set_range reads the first data block.
-    let resume_scan = block_on_timeout(scan_started, Duration::from_secs(10))
-        .expect("CDC scanner did not reach cdc_incremental_scan_start")
-        .expect("CDC scanner failpoint callback was dropped");
+    let scan = HeldScan::start("cdc_incremental_scan_start", &cluster, node_id, region_id);
     let old_ssts = list_sst_files(cluster.get_node_config(node_id));
     assert!(!old_ssts.is_empty(), "test setup did not create local SSTs");
 
@@ -121,35 +116,230 @@ fn test_cdc_incremental_scan_times_out_before_reading_gc_files() {
     // The scan timeout is two thirds of the local GC lifetime. On resuming, the
     // scanner must check its deadline and send Congested before Iterator::set_range
     // is allowed to reopen the removed paths.
-    resume_scan.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "CDC incremental scan did not return a timeout error"
-        );
-        let Some(event) = recv_timeout(&mut resp_rx, Duration::from_secs(1)).unwrap() else {
-            continue;
-        };
-        let event = event.expect("CDC event feed failed");
-        for event in event.get_events() {
-            assert_eq!(event.get_region_id(), region_id);
-            assert_eq!(event.get_request_id(), 1);
-            if event.has_error() {
-                assert!(
-                    event.get_error().has_congested(),
-                    "CDC incremental scan returned an unexpected error: {:?}",
-                    event.get_error()
-                );
-                cluster.stop();
-                return;
-            }
-            if let Some(row) = event.get_entries().get_entries().first() {
-                panic!(
-                    "incremental scan emitted {:?} after timing out",
-                    row.get_type()
-                );
+    assert_eq!(scan.resume(), ScanOutcome::Congested);
+    cluster.stop();
+}
+
+/// How a CDC incremental scan ended.
+#[derive(Debug, PartialEq)]
+enum ScanOutcome {
+    Initialized,
+    Congested,
+}
+
+fn update_local_file_gc_timeout(status_addr: String, timeout: &str) {
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let change = HashMap::from([(
+        "raftstore.local-file-gc-timeout".to_owned(),
+        timeout.to_owned(),
+    )]);
+    rt.block_on(async move {
+        RestfulClient::new(
+            "local-file-gc-timeout-config",
+            vec![status_addr],
+            security_mgr,
+        )
+        .unwrap()
+        .request(
+            "config",
+            Method::POST,
+            Some(Bytes::from(serde_json::to_vec(&change).unwrap())),
+        )
+        .await
+        .unwrap();
+    });
+}
+
+/// Waits until at least `passes` local file GC passes have started after this
+/// call. Passes run one at a time, so only the first observed pass may have
+/// started before the call; it is not counted.
+fn wait_for_gc_passes(passes: usize) {
+    let started = Arc::new(AtomicUsize::new(0));
+    let counter = started.clone();
+    let _guard = FailpointGuard::new().cfg_callback(GC_PASS_FAILPOINT, move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    must_wait(
+        || started.load(Ordering::SeqCst) > passes,
+        10,
+        || format!("local file GC did not run {passes} passes"),
+    );
+}
+
+/// A CDC incremental scan held at a failpoint.
+struct HeldScan {
+    resume: tokio::sync::oneshot::Sender<()>,
+    // The gRPC environment and client must outlive the event feed stream.
+    _env: Arc<Environment>,
+    _cdc: ChangeDataClient,
+    _req_tx: ClientDuplexSender<ChangeDataRequest>,
+    resp_rx: ClientDuplexReceiver<ChangeDataEvent>,
+    _scan_guard: FailpointGuard,
+}
+
+impl HeldScan {
+    /// Registers a CDC downstream for `region_id` and waits until its
+    /// incremental scan has taken its snapshot and is held at `failpoint`.
+    fn start(
+        failpoint: &'static str,
+        cluster: &ServerCluster,
+        node_id: u16,
+        region_id: u64,
+    ) -> Self {
+        let (scan_started, scan_guard) = cfg_notify_once(failpoint);
+        let mut client = cluster.new_client();
+        let region = client.get_region_by_id(region_id);
+        let server_addr = cluster.get_node_config(node_id).server.addr.clone();
+        let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+        let channel = ChannelBuilder::new(env.clone()).connect(&server_addr);
+        let cdc = ChangeDataClient::new(channel);
+        let (mut req_tx, resp_rx) = cdc.event_feed().unwrap();
+
+        let mut req = ChangeDataRequest::default();
+        req.set_region_id(region_id);
+        req.set_request_id(1);
+        req.set_region_epoch(region.epoch);
+        req.set_checkpoint_ts(0);
+        req.mut_header()
+            .set_cluster_id(cluster.get_pd_client().get_cluster_id().unwrap());
+        req.set_register(ChangeDataRequestRegister::new());
+        block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
+
+        let resume = block_on_timeout(scan_started, Duration::from_secs(10))
+            .expect("CDC scanner did not reach the failpoint")
+            .expect("CDC scanner failpoint callback was dropped");
+        Self {
+            resume,
+            _env: env,
+            _cdc: cdc,
+            _req_tx: req_tx,
+            resp_rx,
+            _scan_guard: scan_guard,
+        }
+    }
+
+    /// Resumes the scan and returns how it ended. A scan that times out must
+    /// not have emitted any row.
+    fn resume(mut self) -> ScanOutcome {
+        self.resume.send(()).unwrap();
+        let mut emitted_rows = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "CDC incremental scan did not finish"
+            );
+            let Some(event) = recv_timeout(&mut self.resp_rx, Duration::from_secs(1)).unwrap()
+            else {
+                continue;
+            };
+            let event = event.expect("CDC event feed failed");
+            for event in event.get_events() {
+                if event.has_error() {
+                    assert!(
+                        event.get_error().has_congested(),
+                        "CDC incremental scan returned an unexpected error: {:?}",
+                        event.get_error()
+                    );
+                    assert!(
+                        !emitted_rows,
+                        "CDC incremental scan emitted rows before timing out"
+                    );
+                    return ScanOutcome::Congested;
+                }
+                let rows = event.get_entries().get_entries();
+                emitted_rows |= !rows.is_empty();
+                if rows
+                    .iter()
+                    .any(|row| row.get_type() == EventLogType::Initialized)
+                {
+                    return ScanOutcome::Initialized;
+                }
             }
         }
     }
+}
+
+fn configure_cdc_with_gc_timeout(gc_timeout: ReadableDuration) -> impl Fn(u16, &mut TikvConfig) {
+    move |_, cfg| {
+        cfg.cdc.enable = true;
+        cfg.storage.check_backup_ts = false;
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(100);
+        cfg.raft_store.local_file_gc_timeout = gc_timeout;
+        cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(100);
+    }
+}
+
+#[test]
+fn test_cdc_incremental_scan_follows_online_gc_timeout_and_keeps_its_files() {
+    // The startup timeout would stop the held scan below. It finishes only with
+    // the deadline from the online increase.
+    let startup_gc_timeout = ReadableDuration::millis(200);
+    let long_gc_timeout = ReadableDuration::secs(30);
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(
+        vec![node_id],
+        configure_cdc_with_gc_timeout(startup_gc_timeout),
+    );
+    let status_addr = cluster.status_addr(node_id);
+
+    // Keep flushed SSTs in L0 so the held scan's snapshot references them.
+    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
+
+    // Start a scan under the long timeout, then retire its SSTs and decrease
+    // the timeout.
+    update_local_file_gc_timeout(status_addr.clone(), &long_gc_timeout.to_string());
+    wait_for_gc_passes(2);
+    let scan = HeldScan::start("cdc_incremental_scan_start", &cluster, node_id, region_id);
+    let old_ssts = list_sst_files(cluster.get_node_config(node_id));
+    assert!(!old_ssts.is_empty(), "test setup did not create local SSTs");
+    fail::remove("kvengine_compact");
+    let kv = cluster.get_kvengine(node_id);
+    must_wait(
+        || kv.get_shard_stat(region_id).compaction_score < 1.0,
+        5,
+        || "the scan's SSTs were not compacted".to_owned(),
+    );
+    update_local_file_gc_timeout(status_addr, &startup_gc_timeout.to_string());
+
+    // The SSTs outlive the short timeout, so the scan can still read them.
+    std::thread::sleep(startup_gc_timeout.0 * 3);
+    wait_for_gc_passes(2);
+    assert!(old_ssts.iter().all(|path| path.exists()));
+    assert_eq!(scan.resume(), ScanOutcome::Initialized);
+    cluster.stop();
+}
+
+#[test]
+fn test_cdc_incremental_scan_times_out_after_slow_lock_scan() {
+    // Gives scans a 2s deadline.
+    let gc_timeout = ReadableDuration::secs(3);
+    let configure = configure_cdc_with_gc_timeout(gc_timeout);
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |id, cfg| {
+        configure(id, cfg);
+        // Every SST read goes to its file.
+        cfg.kvengine.block_cache_type = BlockCacheType::None;
+    });
+    let _compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
+    let region_id = put_compactable_l0_ssts(&cluster, node_id);
+
+    // Hold the scan after its lock scan until the deadline has passed.
+    let scan = HeldScan::start(
+        "before_schedule_resolver_ready",
+        &cluster,
+        node_id,
+        region_id,
+    );
+    std::thread::sleep(gc_timeout.0 * 2 / 3);
+
+    // Inject the error that a cold SST read would meet if GC had removed the
+    // file. The scan must stop before the timestamp filter probes the SSTs, as a
+    // failed SST read panics.
+    let read_guard = FailpointGuard::new().cfg("local_file_read_io_error", "return");
+    assert_eq!(scan.resume(), ScanOutcome::Congested);
+    drop(read_guard);
+    cluster.stop();
 }

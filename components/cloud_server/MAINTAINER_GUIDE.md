@@ -425,16 +425,16 @@ Key wiring steps.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
 - Start CDC after Node. Before requesting a snapshot, each incremental scan
-  records a deadline equal to two thirds of the startup value of
-  `raftstore.local-file-gc-timeout`. The scan checks it before its initial
-  snapshot access and before each delta-scan batch; an expired scan truncates
-  pending events and returns `Congested` instead of reading another batch.
-  Resolver lock scans are covered by the initial check and are expected to be
-  short.
-  Compaction refreshes the mtime of retired local files, so the deadline leaves
-  one third of the configured lifetime for an in-flight batch. CDC does not
-  track online changes to the GC timeout; rfstore preserves the same safety
-  bound by rejecting online decreases below the process startup value.
+  records a deadline equal to two thirds of the local file GC timeout that the
+  GC worker publishes at that time. The scan checks it before its initial
+  snapshot access, after the resolver lock scan, and before each delta-scan
+  batch; an expired check discards queued scan events and returns `Congested`.
+  It cannot interrupt a lock scan, probe or batch already in progress.
+  Compaction attempts to refresh retired SST and blob mtimes, but the refresh is
+  separate from publishing the replacement. The deadline leaves one third of the
+  lifetime as an allowance for the batch in flight, not as a guarantee. The
+  deadline stays valid when the timeout changes during a scan; see "GC and file
+  cleanup" in the rfstore guide.
 
 Why this structure.
 - LockManager and concurrency manager must be in place before storage.
