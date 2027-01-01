@@ -12,7 +12,7 @@ concurrency:
 jobs:
   dev:
     name: Run integrations tests
-    runs-on: [self-hosted, cse, ci, v2]
+    runs-on: [self-hosted, cse, ci]
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"
