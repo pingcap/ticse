@@ -194,6 +194,7 @@ impl Engine {
                 .build(),
             keyspace_shards: DashMap::new(),
             opts: opts.clone(),
+            columnar_sync_bytes: ColumnarSyncBytes::new(opts.enable_columnar_sync_metering),
             per_keyspace_configs,
             l0_flush_compression: config.l0_flush_compression(),
             flush_tx,
@@ -595,6 +596,7 @@ pub struct EngineCore {
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
     pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
+    pub columnar_sync_bytes: ColumnarSyncBytes,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     /// SST compression type for memtable flushes, independent of compaction.
     pub(crate) l0_flush_compression: u8,

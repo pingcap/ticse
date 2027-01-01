@@ -613,6 +613,7 @@ pub trait PdClient {
         stats: pdpb::StoreStats,
         store_report: Option<pdpb::StoreReport>,
         dr_autosync_status: Option<StoreDrAutoSyncStatus>,
+        columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse>;
 
     fn report_batch_split(&mut self, regions: Vec<metapb::Region>) -> PdFuture<()>;
@@ -1230,6 +1231,7 @@ impl PdClient for RpcClient {
         mut stats: pdpb::StoreStats,
         store_report: Option<pdpb::StoreReport>,
         dr_autosync_status: Option<StoreDrAutoSyncStatus>,
+        columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
         let timer = Instant::now_coarse();
 
@@ -1243,6 +1245,9 @@ impl PdClient for RpcClient {
         }
         if let Some(status) = dr_autosync_status {
             req.set_dr_autosync_status(status);
+        }
+        if let Some(columnar_sync) = columnar_sync {
+            req.set_columnar_sync(columnar_sync);
         }
 
         let mut raw_client = self.raw_client.clone();

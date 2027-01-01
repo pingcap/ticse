@@ -32,6 +32,8 @@ pub use config::{
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
 };
 pub mod columnar_cancel;
+mod columnar_sync;
+pub use columnar_sync::ColumnarSyncBytes;
 pub mod context;
 pub mod dfs;
 pub mod engine;

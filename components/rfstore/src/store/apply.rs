@@ -2224,7 +2224,13 @@ impl Applier {
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
-                ctx.engine.apply_change_set(&cs)
+                // Only the leader records the bytes its committed applies
+                // convert from row to columnar.
+                if self.is_leader() {
+                    ctx.engine.apply_change_set_with_metering(&cs)
+                } else {
+                    ctx.engine.apply_change_set(&cs)
+                }
             };
 
             match result {

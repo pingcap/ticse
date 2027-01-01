@@ -159,8 +159,10 @@ pub struct Options {
     /// Enable reclaimable-ratio columnar L2 GC. Atomic so online config can
     /// update it.
     enable_columnar_gc: AtomicBool,
-    /// Export row-to-columnar sync bytes by keyspace in addition to the total.
-    pub enable_columnar_sync_keyspace_metrics: bool,
+    /// Report row-to-columnar conversion bytes on the store heartbeat and
+    /// export the converted-byte metrics. Enable only when the number of
+    /// keyspaces is small enough.
+    pub enable_columnar_sync_metering: bool,
     /// Enable building fts index.
     build_fts_index: AtomicBool,
     /// Enable columnar table read.
@@ -234,7 +236,7 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             enable_columnar_gc: AtomicBool::new(false),
-            enable_columnar_sync_keyspace_metrics: false,
+            enable_columnar_sync_metering: false,
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,
             gc_lock_extra_cf: true,

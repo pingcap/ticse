@@ -494,7 +494,18 @@ pub(crate) fn estimate_tables_size_from_snapshot(
 }
 
 impl EngineCore {
+    /// Apply a change set without recording columnar sync bytes.
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
+        self.apply_change_set_inner(cs, false)
+    }
+
+    /// Apply a leader's committed change set and record the bytes it
+    /// converts from row to columnar when metering is enabled.
+    pub fn apply_change_set_with_metering(&self, cs: &ChangeSet) -> Result<()> {
+        self.apply_change_set_inner(cs, true)
+    }
+
+    fn apply_change_set_inner(&self, cs: &ChangeSet, meter_columnar_sync: bool) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
@@ -526,6 +537,10 @@ impl EngineCore {
             );
             return Ok(());
         }
+        // The shard may be destroyed while the change set is applied, so take
+        // the keyspace before dispatching.
+        let keyspace_id = shard.keyspace_id;
+        let mut converted_kv_bytes = None;
         defer! {
             // Untrack pending files after change set applied.
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
@@ -559,6 +574,10 @@ impl EngineCore {
             } else if cs.has_columnar_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.columnar_compaction.inc();
                 self.apply_columnar_compaction(&shard, cs);
+                if meter_columnar_sync {
+                    converted_kv_bytes =
+                        Some(cs.get_columnar_compaction().get_converted_kv_bytes());
+                }
             } else if cs.has_update_vector_index() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.update_vector_index.inc();
                 self.apply_update_vector_index(&shard, cs);
@@ -599,6 +618,9 @@ impl EngineCore {
             store_u64(&shard.meta_seq, cs.sequence);
         }
 
+        if let Some(bytes) = converted_kv_bytes {
+            self.columnar_sync_bytes.record(keyspace_id, bytes);
+        }
         Ok(())
     }
 

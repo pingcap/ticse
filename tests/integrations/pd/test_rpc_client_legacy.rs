@@ -137,6 +137,7 @@ fn test_rpc_client() {
         pdpb::StoreStats::default(),
         None, // store_report
         None,
+        None,
     ))
     .unwrap();
     block_on(client.ask_batch_split(metapb::Region::default(), 1, pdpb::SplitReason::Admin))
@@ -664,7 +665,7 @@ fn test_cluster_version() {
 
     let emit_heartbeat = || {
         let req = pdpb::StoreStats::default();
-        block_on(client.store_heartbeat(req, /* store_report= */ None, None)).unwrap();
+        block_on(client.store_heartbeat(req, /* store_report= */ None, None, None)).unwrap();
     };
 
     let set_cluster_version = |version: &str| {

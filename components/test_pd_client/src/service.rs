@@ -177,18 +177,25 @@ impl PdMocker for Service {
         let sync_status = req
             .has_dr_autosync_status()
             .then(|| req.get_dr_autosync_status().clone());
-        let resp = match block_on(self.inner.store_heartbeat(stats, report, sync_status)) {
-            Ok(mut resp) => {
-                resp.set_header(self.header());
-                resp
-            }
-            Err(e) => {
-                let mut resp = StoreHeartbeatResponse::default();
-                resp.set_header(self.header());
-                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
-                resp
-            }
-        };
+        let columnar_sync = req
+            .has_columnar_sync()
+            .then(|| req.get_columnar_sync().clone());
+        let resp =
+            match block_on(
+                self.inner
+                    .store_heartbeat(stats, report, sync_status, columnar_sync),
+            ) {
+                Ok(mut resp) => {
+                    resp.set_header(self.header());
+                    resp
+                }
+                Err(e) => {
+                    let mut resp = StoreHeartbeatResponse::default();
+                    resp.set_header(self.header());
+                    set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+                    resp
+                }
+            };
         Some(Ok(resp))
     }
 
