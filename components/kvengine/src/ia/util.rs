@@ -41,8 +41,8 @@ use crate::{
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
         manager::{
-            IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
-            validate_cache_capacity_shrink_step,
+            DiskBudgetConfig, IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
+            validate_cache_capacity_shrink_step, validate_max_disk_usage,
         },
         types::SegmentHandle,
     },
@@ -340,6 +340,10 @@ const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 // With three replicas and balanced leaders, leader replicas account for
 // roughly a third of each store's IA data.
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.33;
+// Default total-disk watermark for dynamic IA cache: above 80% auto-scale
+// expansion threshold so disk expansion still triggers, below 90% critical
+// alert.
+pub const IA_MAX_DISK_USAGE_DEF: f64 = 0.85;
 const IA_CACHE_CAPACITY_SHRINK_STEP_DEF: ReadableSize = ReadableSize::gb(4);
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
@@ -407,6 +411,7 @@ pub struct IaManagerOptionsBuilder {
     fd_cache_capacity: Option<usize>,
     table_meta_mtime_interval: Option<Duration>,
     dynamic_capacity: bool,
+    max_disk_usage: Option<f64>,
     cache_cap_to_total_data_size_ratio: Option<f64>,
     cache_capacity_shrink_step: Option<ReadableSize>,
     keyspace_isolation: bool,
@@ -456,6 +461,13 @@ impl IaManagerOptionsBuilder {
 
     pub fn dynamic_capacity(mut self, enable: bool) -> Self {
         self.dynamic_capacity = enable;
+        self
+    }
+
+    /// Set the total-disk usage watermark (in `(0.0, 1.0]`) bounding dynamic
+    /// disk-backed IA cache capacity.
+    pub fn max_disk_usage(mut self, max_disk_usage: f64) -> Self {
+        self.max_disk_usage = Some(max_disk_usage);
         self
     }
 
@@ -587,11 +599,16 @@ impl IaManagerOptionsBuilder {
                 (mem_cap.as_memory_size() as i64, disk_cap, paths)
             }
         };
+        let max_disk_usage = self.max_disk_usage.unwrap_or(IA_MAX_DISK_USAGE_DEF);
+        validate_max_disk_usage(max_disk_usage)?;
         let options = IaManagerOptions {
             bounded_memory_store: false,
             memory_limiter: None,
             mem_cap: mem_cap.into(),
-            disk_cap: disk_cap.into(),
+            disk_budget: std::sync::Mutex::new(DiskBudgetConfig {
+                disk_cap,
+                max_disk_usage,
+            }),
             main_store_paths,
             segment_size,
             freq_update_interval,
@@ -635,10 +652,16 @@ pub struct IaConfig {
     /// reserve temporary memory before entering the main queue.
     /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AbsoluteOrPercentSize,
-    /// Main-queue capacity for disk-backed IA. Percentages use the filesystem
-    /// total; ready dynamic managers subtract estimated non-IA usage from
-    /// that budget. Ignored by memory-backed IA.
+    /// Main-queue IA cache ceiling for disk-backed IA. Percentages use the
+    /// filesystem total; ready dynamic managers additionally bound the budget
+    /// by `max-disk-usage` minus estimated non-IA disk usage. Ignored by
+    /// memory-backed IA.
     pub disk_cap: AbsoluteOrPercentSize,
+    /// Total-disk usage watermark in `(0.0, 1.0]` for ready dynamic disk-backed
+    /// IA managers. Defaults to `0.85` (above 80% auto-scale disk expansion and
+    /// below 90% critical disk alerts). Ignored in fixed-capacity and
+    /// memory-backed modes.
+    pub max_disk_usage: f64,
     /// Main-queue capacity target for memory-backed IA. Percentages use the
     /// process/container memory limit, so the same setting follows worker
     /// resizing. The effective capacity can be smaller because the shared
@@ -702,6 +725,7 @@ impl Default for IaConfig {
         Self {
             mem_cap: AbsoluteOrPercentSize::Percent(15.0),
             disk_cap: AbsoluteOrPercentSize::Percent(90.0),
+            max_disk_usage: IA_MAX_DISK_USAGE_DEF,
             memory_main_queue_cap: AbsoluteOrPercentSize::Percent(100.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
@@ -751,6 +775,7 @@ impl IaConfig {
             .fd_cache_capacity(self.fd_cache_capacity)
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(self.dynamic_capacity)
+            .max_disk_usage(self.max_disk_usage)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
             .cache_capacity_shrink_step(self.cache_capacity_shrink_step)
             .keyspace_isolation(self.keyspace_isolation)
@@ -939,7 +964,7 @@ mod tests {
         let total = AbsoluteOrPercentSize::Percent(20.0).as_memory_size() as i64;
         assert_eq!(options.mem_cap.load(), total / MAIN_QUEUE_CAPACITY_FACTOR);
         assert_eq!(
-            options.disk_cap.load(),
+            options.disk_budget_config().disk_cap,
             ((total - options.mem_cap.load()) as u64).into()
         );
         assert!(options.main_store_paths.is_empty());
@@ -959,7 +984,7 @@ mod tests {
             AbsoluteOrPercentSize::Percent(10.0).as_memory_size() as i64
         );
         assert_eq!(
-            options.disk_cap.load(),
+            options.disk_budget_config().disk_cap,
             AbsoluteOrPercentSize::Percent(50.0)
         );
         assert_eq!(options.main_store_paths, vec![segment_path.clone()]);

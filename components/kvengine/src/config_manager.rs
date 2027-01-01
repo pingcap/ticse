@@ -75,6 +75,7 @@ struct IaSideEffects {
 struct CacheCapacityUpdate {
     mem_cap: Option<AbsoluteOrPercentSize>,
     disk_cap: Option<AbsoluteOrPercentSize>,
+    max_disk_usage: Option<f64>,
     cache_cap_to_total_data_size_ratio: Option<f64>,
     shrink_step: Option<ReadableSize>,
 }
@@ -102,6 +103,9 @@ impl KvEngineConfigManager {
         let mut ia_change = ia_change.clone();
         let mem_cap_changed = ia_change.remove("mem_cap").is_some();
         let disk_cap_changed = ia_change.remove("disk_cap").is_some();
+        let max_disk_usage = ia_change
+            .remove("max_disk_usage")
+            .map(|_| new_config.ia.max_disk_usage);
         let cache_cap_to_total_data_size_ratio = ia_change
             .remove("cache_cap_to_total_data_size_ratio")
             .map(|_| new_config.ia.cache_cap_to_total_data_size_ratio);
@@ -162,11 +166,13 @@ impl KvEngineConfigManager {
         }
         let cache_capacity = (mem_cap_changed
             || disk_cap_changed
+            || max_disk_usage.is_some()
             || cache_cap_to_total_data_size_ratio.is_some()
             || cache_capacity_shrink_step.is_some())
         .then_some(CacheCapacityUpdate {
             mem_cap: mem_cap_changed.then_some(new_config.ia.mem_cap),
             disk_cap: disk_cap_changed.then_some(new_config.ia.disk_cap),
+            max_disk_usage,
             cache_cap_to_total_data_size_ratio,
             shrink_step: cache_capacity_shrink_step,
         });
@@ -198,6 +204,7 @@ impl KvEngineConfigManager {
                 IaCtx::Enabled(ia_mgr, _) => ia_mgr.check_cache_capacity_config(
                     update.mem_cap,
                     update.disk_cap,
+                    update.max_disk_usage,
                     update.cache_cap_to_total_data_size_ratio,
                     update.shrink_step,
                 )?,
@@ -220,6 +227,7 @@ impl KvEngineConfigManager {
                     ia_mgr.update_cache_capacity_config(
                         update.mem_cap,
                         update.disk_cap,
+                        update.max_disk_usage,
                         update.cache_cap_to_total_data_size_ratio,
                         update.shrink_step,
                     )?;
@@ -1082,5 +1090,74 @@ mod tests {
         let mut zero_mem = cfg.clone();
         zero_mem.ia.mem_cap = 0_u64.into();
         assert!(manager.dry_run(&cfg.diff(&zero_mem)).is_empty());
+    }
+
+    #[test]
+    fn test_dispatch_and_dry_run_ia_max_disk_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 64_u64.into();
+        cfg.ia.disk_cap = AbsoluteOrPercentSize::Percent(70.0);
+        cfg.ia.dynamic_capacity = true;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                64_u64.into(),
+                vec![dir.path().to_path_buf()],
+                AbsoluteOrPercentSize::Percent(70.0),
+            ))
+            .segment_size(1)
+            .dynamic_capacity(true)
+            .cache_capacity_shrink_step(ReadableSize(10_000))
+            .build()
+            .unwrap();
+        let ia_mgr =
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        let sync = ia_mgr.clone();
+        ia_mgr.runtime_handle().block_on(async move {
+            sync.flush_tasks(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        });
+        let track = Arc::new(VersionTrack::new(cfg.clone()));
+        let mut manager = KvEngineConfigManager::new(
+            track.clone(),
+            IaCtx::Enabled(ia_mgr.clone(), Arc::new(Vec::new())),
+            Arc::new(Options::default()),
+        );
+        // Default max-disk-usage = 0.85: on a 10,000-byte disk with 86% non-cache
+        // (available = 1400), headroom is 0.
+        ia_mgr
+            .notify_total_data_size(100 * GIB, 10_000, 1_400)
+            .unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 0));
+
+        // Valid max-disk-usage passes dry_run, updates VersionTrack, AND takes
+        // effect in the live IaManager on the next disk report (headroom = 400).
+        let mut updated = cfg.clone();
+        updated.ia.max_disk_usage = 0.90;
+        let change = cfg.diff(&updated);
+        assert_eq!(manager.dry_run(&change), change);
+        manager.dispatch(change).unwrap();
+        assert_eq!(track.value().ia.max_disk_usage, 0.90);
+        ia_mgr
+            .notify_total_data_size(100 * GIB, 10_000, 1_400)
+            .unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 400));
+
+        // Invalid max-disk-usage is rejected by both dry_run and dispatch.
+        for invalid in [0.0, -0.1, 1.05, f64::NAN] {
+            let mut ia_change = ConfigChange::new();
+            ia_change.insert("max_disk_usage".to_owned(), ConfigValue::F64(invalid));
+            let bad = change_ia(ia_change);
+            assert!(manager.dry_run(&bad).is_empty());
+            assert!(manager.dispatch(bad).is_err());
+        }
+        assert_eq!(track.value().ia.max_disk_usage, 0.90);
     }
 }

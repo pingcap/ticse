@@ -1802,29 +1802,35 @@ Why:
   proportionally. When disabled, reports ignore data size and ratio and use the
   configured memory and disk capacities as the queue targets. Cloud worker does
   not run the reporting task and therefore keeps its fixed startup caps.
-- Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
+- Online memory cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates write individual atomic fields in
-  `IaManagerOptions`. A report may observe a mixture of old and new fields;
-  subsequent reports pick up the remaining updates. The periodic data-size
-  reporter is the sole runtime writer of live caps, memory admission, trim
-  requests, and the IA manifest.
+  `IaManagerOptions`, while `disk-cap` and `max-disk-usage` are published and
+  read together as one atomic pair. A report may observe a mixture of old and
+  new independent fields; subsequent reports pick up the remaining updates. The
+  periodic data-size reporter is the sole runtime writer of live caps, memory
+  admission, trim requests, and the IA manifest.
 - The options builder resolves `IaCapacity` into memory/disk limits and store
   paths without filesystem IO. Disk percentages remain unresolved in options;
   online validation does not depend on a disk sample. The existing rfstore
   storage-stats task passes physical total, available bytes, and IA data size
   into one reconciliation call. Failed sampling or invalid percentage-budget
   calculation leaves live capacities unchanged; no old sample is retained.
-- Percentage disk caps initially use `ratio * total`. Queue restoration runs
-  in the background. Only dynamic managers with a restored queue subtract
-  estimated non-IA usage, using
-  `max(0, ratio * total - max(0, total - available - cache))`. Cache size comes
-  from the main queue's shared byte counter. Before restoration, and whenever
-  dynamic capacity is disabled, reports keep using `ratio * total`. Absolute
-  caps remain IA-only byte limits and require no startup disk sample.
-  Asynchronous file IO and gradual shrink make the dynamic percentage limit a
-  best-effort watermark. Zero disk budget preserves the memory queue for remote
-  reads. Promotion skips writes for in-memory segments larger than the live
-  main-queue capacity; already-stored segments still enter the queue for trimming.
+- Disk caps (`disk-cap`) define the IA main-queue cache ceiling (percentage of
+  filesystem total or absolute bytes). Queue restoration runs in the
+  background. Only dynamic managers with a restored queue and a real filesystem
+  sample (`total > 0`) additionally enforce the total-disk usage watermark
+  `max-disk-usage` (default `0.85`, above the 80% auto-scale disk expansion
+  line and below 90% critical disk alerts), using
+  `min(disk-cap, max(0, total * max-disk-usage - max(0, total - available - cache)))`.
+  `disk-cap` and `max-disk-usage` are published and read atomically as one pair.
+  Cache size comes from the main queue's shared byte counter. Before
+  restoration, and whenever dynamic capacity is disabled (such as workers),
+  reports keep using raw `disk-cap`. Asynchronous file IO and gradual shrink
+  make the dynamic disk watermark best-effort. Zero disk budget preserves the
+  memory queue for remote reads; `kv_engine_ia_main_queue_disk_pressure_ratio`
+  and rate-limited warnings expose suppression (`>= 50%` or `0`). Promotion
+  skips writes for in-memory segments larger than the live main-queue capacity;
+  already-stored segments still enter the queue for trimming.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
@@ -1851,7 +1857,7 @@ Why:
   queue. Each round reads groups and ratios from one PD snapshot. A missing
   shard or changed shard version invalidates that round's isolation sample,
   since a partial count could transfer a share permanently.
-  The node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  The node target is the wanted total clamped by `min(disk-cap, max(0, total * max-disk-usage - non-cache))` (`max-disk-usage` defaults to `0.85`, above the 80% auto-scale disk expansion line and below 90% critical disk alerts). Each keyspace keeps
   `min(wanted, current cap)`; the rest of the node target goes to keyspaces
   below their wanted capacity in proportion to their shortfall, so a ratio
   raise, IA data growth or a new keyspace never shrinks another keyspace and

@@ -486,6 +486,9 @@ impl Config {
         if self.ia.ia_to_standard_transition_wait_timeout.0.is_zero() {
             return Err("kvengine.ia.ia-to-standard-transition-wait-timeout should be > 0".into());
         }
+        if let Err(err) = crate::ia::manager::validate_max_disk_usage(self.ia.max_disk_usage) {
+            return Err(err.to_string().into());
+        }
         if let Err(err) = validate_cache_capacity_ratio(self.ia.cache_cap_to_total_data_size_ratio)
         {
             return Err(err.to_string().into());
@@ -657,6 +660,39 @@ mod tests {
         cfg.ia.ia_to_standard_transition_wait_timeout = ReadableDuration::secs(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ia-to-standard-transition-wait-timeout"));
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_ia_max_disk_usage() {
+        for invalid in [-0.1, 0.0, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.ia.max_disk_usage = invalid;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("max-disk-usage"),
+                "unexpected error for {}: {}",
+                invalid,
+                err
+            );
+        }
+
+        for valid in [f64::MIN_POSITIVE, 0.5, 0.85, 0.9, 1.0] {
+            let mut cfg = Config::default();
+            cfg.ia.max_disk_usage = valid;
+            cfg.validate().unwrap();
+        }
+
+        // Legacy config without `max-disk-usage` defaults to 0.85; explicit
+        // field round-trips through JSON serialize + deserialize.
+        let legacy: Config = serde_json::from_str(r#"{"ia":{"disk-cap":"70%"}}"#).unwrap();
+        assert_eq!(legacy.ia.max_disk_usage, 0.85);
+        let mut explicit = Config::default();
+        explicit.ia.disk_cap = tikv_util::config::AbsoluteOrPercentSize::Percent(70.0);
+        explicit.ia.max_disk_usage = 0.9;
+        let json = serde_json::to_string(&explicit).unwrap();
+        let round_trip: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.ia.max_disk_usage, 0.9);
+        assert_eq!(round_trip.ia.disk_cap, explicit.ia.disk_cap);
     }
 
     #[test]

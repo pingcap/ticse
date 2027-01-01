@@ -436,6 +436,11 @@ lazy_static! {
         "Capacity of IA main queue",
     )
     .unwrap();
+    pub static ref ENGINE_IA_MAIN_QUEUE_DISK_PRESSURE_RATIO: Gauge = register_gauge!(
+        "kv_engine_ia_main_queue_disk_pressure_ratio",
+        "Fraction of expected IA main queue capacity suppressed by max-disk-usage (0 = no pressure, 1 = clamped to 0)",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_SMALL_QUEUE_CAPACITY: IntGauge = register_int_gauge!(
         "kv_engine_ia_small_queue_capacity",
         "Capacity of IA small queue",
