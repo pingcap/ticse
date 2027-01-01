@@ -5,7 +5,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashSet, VecDeque},
     num::NonZeroU64,
-    sync::{Arc, mpsc::Receiver},
+    sync::{Arc, Mutex, mpsc::Receiver},
     time::Duration,
 };
 
@@ -257,6 +257,54 @@ struct CpuTopFallbackSuppressionEntry {
     dispatched_at: Instant,
 }
 
+/// The latest unified read pool thread count, shared between the read pool
+/// config worker and [`AutoSplitController`].
+///
+/// Publishing overwrites the previous value and never fails, so the split
+/// controller always observes the latest size, unlike a bounded notification
+/// channel that drops sizes when it is full. The version counts every size
+/// change so the controller also notices intermediate sizes that end at the
+/// value it last observed.
+#[derive(Clone)]
+pub struct UnifiedReadPoolSize {
+    state: Arc<Mutex<UnifiedReadPoolSizeState>>,
+}
+
+#[derive(Clone, Copy)]
+struct UnifiedReadPoolSizeState {
+    thread_count: usize,
+    version: u64,
+}
+
+impl UnifiedReadPoolSize {
+    pub fn new(thread_count: usize) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(UnifiedReadPoolSizeState {
+                thread_count,
+                version: 0,
+            })),
+        }
+    }
+
+    /// Records the current thread count. Republishing the same count is not a
+    /// change and keeps the version.
+    pub fn publish(&self, thread_count: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.thread_count != thread_count {
+            state.thread_count = thread_count;
+            state.version += 1;
+        }
+    }
+
+    pub fn thread_count(&self) -> usize {
+        self.state.lock().unwrap().thread_count
+    }
+
+    fn load(&self) -> UnifiedReadPoolSizeState {
+        *self.state.lock().unwrap()
+    }
+}
+
 pub struct AutoSplitController {
     // Sample history belongs to a local peer, even if its Region ID is reused.
     pub recorders: HashMap<RegionPeerId, Recorder>,
@@ -267,7 +315,10 @@ pub struct AutoSplitController {
     // Thread-related info
     max_grpc_thread_count: usize,
     max_unified_read_pool_thread_count: usize,
-    unified_read_pool_scale_receiver: Option<Receiver<usize>>,
+    unified_read_pool_size: Option<UnifiedReadPoolSize>,
+    // The `unified_read_pool_size` version that
+    // `max_unified_read_pool_thread_count` reflects.
+    unified_read_pool_size_version: u64,
     grpc_thread_usage_vec: Vec<ThreadUsage>,
 }
 
@@ -314,7 +365,7 @@ impl AutoSplitController {
         config_manager: SplitConfigManager,
         max_grpc_thread_count: usize,
         max_unified_read_pool_thread_count: usize,
-        unified_read_pool_scale_receiver: Option<Receiver<usize>>,
+        unified_read_pool_size: Option<UnifiedReadPoolSize>,
     ) -> AutoSplitController {
         AutoSplitController {
             recorders: HashMap::default(),
@@ -323,7 +374,10 @@ impl AutoSplitController {
             cfg_tracker: config_manager.0.clone().tracker("split_hub".to_owned()),
             max_grpc_thread_count,
             max_unified_read_pool_thread_count,
-            unified_read_pool_scale_receiver,
+            unified_read_pool_size,
+            // Start before any publish so sizes published before this
+            // controller exists still take effect.
+            unified_read_pool_size_version: 0,
             grpc_thread_usage_vec: vec![],
         }
     }
@@ -791,21 +845,16 @@ impl AutoSplitController {
             cfg_change = SplitConfigChange::ResetStats;
         }
         // Adjust with the size change of the Unified Read Pool.
-        let mut pool_size_changed = false;
-        if let Some(receiver) = self.unified_read_pool_scale_receiver.as_ref() {
+        if let Some(pool_size) = self.unified_read_pool_size.as_ref() {
             // An intermediate size change invalidates the current CPU interval even
-            // if the final notification returns to the previous size.
-            for max_thread_count in receiver.try_iter() {
-                if self.max_unified_read_pool_thread_count == max_thread_count {
-                    continue;
-                }
-                self.max_unified_read_pool_thread_count = max_thread_count;
-                pool_size_changed = true;
+            // if the latest size returns to the previous size.
+            let latest = pool_size.load();
+            if latest.version != self.unified_read_pool_size_version {
+                self.unified_read_pool_size_version = latest.version;
+                self.max_unified_read_pool_thread_count = latest.thread_count;
+                self.reset_stats();
+                cfg_change = SplitConfigChange::ResetStats;
             }
-        }
-        if pool_size_changed {
-            self.reset_stats();
-            cfg_change = SplitConfigChange::ResetStats;
         }
         cfg_change
     }
@@ -1610,8 +1659,8 @@ mod tests {
     #[test]
     fn test_cpu_top_fallback_fifo_and_resets() {
         let mut cfg = SplitConfigManager::default();
-        let (sender, receiver) = mpsc::channel();
-        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, Some(receiver));
+        let pool_size = UnifiedReadPoolSize::new(1);
+        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, Some(pool_size.clone()));
         let peer = RegionPeerId::new(1, 1);
         let range = |end| build_key_range(b"a", &[end], false);
         for end in b'b'..=b'j' {
@@ -1624,7 +1673,7 @@ mod tests {
         assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert!(hub.cpu_top_fallback_suppressions.is_empty());
         hub.record_cpu_top_fallback(peer, &range(b'j'));
-        sender.send(2).unwrap();
+        pool_size.publish(2);
         assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert!(hub.cpu_top_fallback_suppressions.is_empty());
     }
@@ -2463,12 +2512,12 @@ mod tests {
             SplitConfigChange::Noop,
         );
 
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let pool_size = UnifiedReadPoolSize::new(1);
         let mut auto_split_controller =
-            AutoSplitController::new(split_cfg_manager, 0, 1, Some(receiver));
-        sender.send(2).unwrap();
-        sender.send(3).unwrap();
-        sender.send(4).unwrap();
+            AutoSplitController::new(split_cfg_manager, 0, 1, Some(pool_size.clone()));
+        pool_size.publish(2);
+        pool_size.publish(3);
+        pool_size.publish(4);
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::ResetStats,
@@ -2479,8 +2528,8 @@ mod tests {
             SplitConfigChange::Noop,
         );
 
-        sender.send(3).unwrap();
-        sender.send(4).unwrap();
+        pool_size.publish(3);
+        pool_size.publish(4);
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::ResetStats,
@@ -2489,6 +2538,36 @@ mod tests {
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
+        );
+    }
+
+    #[test]
+    fn test_split_controller_uses_latest_read_pool_size_after_many_resizes() {
+        // More resizes than the old bounded notification channel could hold
+        // between two ticks must still leave the latest size in effect.
+        let pool_size = UnifiedReadPoolSize::new(1);
+        let mut hub =
+            AutoSplitController::new(SplitConfigManager::default(), 0, 1, Some(pool_size.clone()));
+        for thread_count in 2..=32 {
+            pool_size.publish(thread_count);
+        }
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert_eq!(hub.max_unified_read_pool_thread_count, 32);
+
+        // Republishing the current size is not a change.
+        pool_size.publish(32);
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::Noop);
+
+        // The online result matches a controller started with the new size.
+        let fresh = AutoSplitController::new(
+            SplitConfigManager::default(),
+            0,
+            32,
+            Some(UnifiedReadPoolSize::new(32)),
+        );
+        assert_eq!(
+            hub.max_unified_read_pool_thread_count,
+            fresh.max_unified_read_pool_thread_count
         );
     }
 

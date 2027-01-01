@@ -10,7 +10,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::SyncSender,
     },
     task::{Context, Poll},
     time::{Duration, Instant as StdInstant},
@@ -26,6 +25,7 @@ use pd_client::keyspace::to_keyspace_name;
 use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
+use rfstore::store::UnifiedReadPoolSize;
 use thiserror::Error;
 use tikv_util::{
     sys::{SysQuota, cpu_time::ProcessStat},
@@ -1842,7 +1842,8 @@ impl ReadPoolCpuTimeTracker {
 }
 struct ReadPoolConfigRunner {
     interval: Duration,
-    sender: SyncSender<usize>,
+    // Shares the latest thread count with the load-based split controller.
+    pool_size: UnifiedReadPoolSize,
     handle: ReadPoolHandle,
     cpu_time_tracker: ReadPoolCpuTimeTracker,
     process_stats: ProcessStat,
@@ -1971,10 +1972,7 @@ impl ReadPoolConfigRunner {
     }
 
     fn notify_pool_size_change(&self, new_thread_count: usize) {
-        // it's unlikely to send failed.
-        if let Err(e) = self.sender.try_send(new_thread_count) {
-            warn!("notify read pool thread count change failed"; "err" => ?e);
-        }
+        self.pool_size.publish(new_thread_count);
     }
 }
 
@@ -2019,7 +2017,7 @@ pub struct ReadPoolConfigManager {
 impl ReadPoolConfigManager {
     pub fn new(
         handle: ReadPoolHandle,
-        sender: SyncSender<usize>,
+        pool_size: UnifiedReadPoolSize,
         worker: &Worker,
         thread_count: usize,
         auto_adjust: bool,
@@ -2030,7 +2028,7 @@ impl ReadPoolConfigManager {
         );
         let runner = ReadPoolConfigRunner {
             interval: READ_POOL_THREAD_CHECK_DURATION,
-            sender,
+            pool_size,
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new(&get_unified_read_pool_name()),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
@@ -2103,9 +2101,8 @@ impl ConfigManager for ReadPoolConfigManager {
     }
 
     fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-        // The config worker applies every change. Only its notice of a new
-        // pool size to the split controller can be dropped; the pool itself is
-        // still resized.
+        // The config worker applies every change, and the split controller
+        // always sees the latest pool size.
         change.clone()
     }
 }
@@ -4611,8 +4608,8 @@ mod tests {
         let handle = pool.handle();
         let observed_handle = handle.clone();
         let worker = Worker::new("test-read-pool-config-manager-keyspace-fairness");
-        let (pool_size_notifier, _pool_size_receiver) = mpsc::sync_channel(10);
-        let mut manager = ReadPoolConfigManager::new(handle, pool_size_notifier, &worker, 1, false);
+        let mut manager =
+            ReadPoolConfigManager::new(handle, UnifiedReadPoolSize::new(1), &worker, 1, false);
 
         let mut keyspace_fairness = ConfigChange::default();
         keyspace_fairness.insert("use_wall_time".to_owned(), ConfigValue::Bool(true));
@@ -5061,8 +5058,6 @@ mod tests {
 
     #[test]
     fn test_auto_adjust_disable_notifies_pool_size_change() {
-        use std::sync::mpsc::sync_channel;
-
         let config = UnifiedReadPoolConfig {
             min_thread_count: 2,
             max_thread_count: 8,
@@ -5074,7 +5069,7 @@ mod tests {
         let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
         let handle = pool.handle();
 
-        let (tx, rx) = sync_channel(10);
+        let pool_size = UnifiedReadPoolSize::new(config.max_thread_count);
 
         let core_thread_count = config.max_thread_count;
         let max_thread_count = config.max_thread_count;
@@ -5085,7 +5080,7 @@ mod tests {
 
         let mut runner = ReadPoolConfigRunner {
             interval: READ_POOL_THREAD_CHECK_DURATION,
-            sender: tx,
+            pool_size: pool_size.clone(),
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new("test"),
             process_stats,
@@ -5096,15 +5091,10 @@ mod tests {
         };
 
         runner.cur_thread_count = 5;
+        pool_size.publish(5);
         runner.run(Task::AutoAdjust(false));
 
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(size) => assert_eq!(size, core_thread_count),
-            Err(_) => {
-                panic!("No pool size change notification received when auto-adjust was disabled.")
-            }
-        }
-
+        assert_eq!(pool_size.thread_count(), core_thread_count);
         assert_eq!(runner.cur_thread_count, core_thread_count);
     }
 
@@ -5126,5 +5116,44 @@ mod tests {
             1,
         ))
         .unwrap();
+    }
+
+    #[test]
+    fn test_read_pool_config_manager_publishes_latest_pool_size_after_many_resizes() {
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            max_tasks_per_worker: 10,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        let worker = Worker::new("test-read-pool-config-manager-pool-size");
+        let pool_size = UnifiedReadPoolSize::new(config.max_thread_count);
+        let mut manager =
+            ReadPoolConfigManager::new(pool.handle(), pool_size.clone(), &worker, 1, false);
+
+        // Resize more times than the old bounded notification channel could
+        // hold without a consumer draining it.
+        let last_thread_count = 16;
+        for thread_count in 2..=last_thread_count {
+            let mut unified = ConfigChange::default();
+            unified.insert(
+                "max_thread_count".to_owned(),
+                ConfigValue::Usize(thread_count),
+            );
+            let mut change = ConfigChange::default();
+            change.insert("unified".to_owned(), ConfigValue::Module(unified));
+            manager.dispatch(change).unwrap();
+        }
+
+        // The published size matches what a fresh start with the last
+        // configured size reports.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool_size.thread_count() != last_thread_count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pool_size.thread_count(), last_thread_count);
+        worker.stop();
     }
 }

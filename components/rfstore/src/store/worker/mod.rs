@@ -28,7 +28,7 @@ pub use self::{
         ScheduleOutcome as SplitCheckScheduleOutcome, Scheduler as SplitCheckScheduler,
         Task as SplitCheckTask,
     },
-    split_controller::AutoSplitController,
+    split_controller::{AutoSplitController, UnifiedReadPoolSize},
     split_validator::SplitValidator,
     txn_file_lock_resolve::{
         ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
