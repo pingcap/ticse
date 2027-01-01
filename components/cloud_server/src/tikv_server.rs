@@ -250,10 +250,18 @@ impl TikvServer {
         Arc<dyn PdClient>,
         Arc<dyn Dfs>,
     ) {
-        // Sets the global logger ASAP.
+        // Grow the table before the async logger and gRPC workers share it.
+        #[cfg(target_os = "linux")]
+        let fd_table_result = pregrow_fd_table(MIN_OPEN_FDS);
+
         // It is okay to use the config w/o `validate()`,
         // because `initial_logger()` handles various conditions.
         initial_logger(config);
+        #[cfg(target_os = "linux")]
+        if let Err(e) = fd_table_result {
+            warn!("failed to preallocate the file descriptor table";
+                "min_open_fds" => MIN_OPEN_FDS, "err" => %e);
+        }
 
         // Print version information.
         let build_timestamp = option_env!("TIKV_BUILD_TIME");
@@ -2163,6 +2171,32 @@ fn pre_start() {
     }
 }
 
+// Opening SSTs in a burst can stall gRPC threads while Linux grows a shared
+// descriptor table and waits for an RCU grace period. Request the last slot
+// without overwriting inherited descriptors. Closing it keeps the capacity.
+#[cfg(target_os = "linux")]
+fn pregrow_fd_table(min_open_fds: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    use nix::{
+        errno::Errno,
+        fcntl::{F_DUPFD_CLOEXEC, F_GETFD, fcntl},
+    };
+
+    // Raise the soft limit first. init_config still enforces it for callers
+    // that skip prepare, including native BR.
+    tikv_util::config::check_max_open_fds(min_open_fds).map_err(std::io::Error::other)?;
+    let file = File::open("/dev/null")?;
+    let last_fd = (min_open_fds - 1) as i32;
+    match fcntl(file.as_raw_fd(), F_DUPFD_CLOEXEC(last_fd)) {
+        Ok(fd) => nix::unistd::close(fd).map_err(Into::into),
+        // An inherited FD can occupy the last allowed slot. In that case
+        // the table already has the requested capacity.
+        Err(Errno::EMFILE) if fcntl(last_fd, F_GETFD).is_ok() => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn check_system_config(config: &TikvConfig) {
     info!("beginning system configuration check");
     // Keep the previous default RocksDB + raftdb threshold during the engine
@@ -2263,6 +2297,43 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pregrow_fd_table_retains_capacity_without_leaking_fds() {
+        use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
+
+        // Both the limit and the open descriptors are shared by all test threads.
+        const CHILD: &str = "CSE_PREGROW_FD_TABLE_TEST";
+        if env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tikv_server::tests::test_pregrow_fd_table_retains_capacity_without_leaking_fds",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child failed: {}", status);
+            return;
+        }
+
+        let (_, hard) = getrlimit(RLIMIT_NOFILE).unwrap();
+        let target = MIN_OPEN_FDS.min(hard);
+        setrlimit(RLIMIT_NOFILE, target / 2, hard).unwrap();
+        let open_fds = || fs::read_dir("/proc/self/fd").unwrap().count();
+        let before = open_fds();
+        pregrow_fd_table(target).unwrap();
+        assert_eq!(getrlimit(RLIMIT_NOFILE).unwrap(), (target, hard));
+        assert_eq!(open_fds(), before);
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let capacity = status
+            .lines()
+            .find_map(|s| s.strip_prefix("FDSize:"))
+            .unwrap();
+        assert!(capacity.trim().parse::<u64>().unwrap() >= target);
+    }
 
     #[test]
     fn test_startup_config_json_redacts_dfs_credentials() {

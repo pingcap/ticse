@@ -220,12 +220,14 @@ The startup is split across `prepare`, `setup`, and `run`.
 `TikvServer::prepare` does early environment and connection setup.
 It runs before full config validation and before engines are opened.
 Key reasons for this ordering.
-- Logging must be configured before anything else can fail.
+- On Linux, grow the file descriptor table before the async logger and gRPC
+  threads share it. Otherwise, opening SSTs can stall gRPC during a resize.
 - PD connection is needed to derive cluster id and feature gate.
 - DFS selection determines engine options and encryption setup.
 
 Key steps.
-- Initialize logging (`setup::initial_logger`).
+- Initialize logging (`setup::initial_logger`) and report any table allocation
+  failure. `init_config` enforces the FD limit even when callers skip `prepare`.
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
 - Apply environment overrides before building `SecurityManager`, so TLS consumers
