@@ -16,131 +16,34 @@
 
 import argparse
 import json
+import math
 import subprocess
 import time
-from collections import namedtuple
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
-METRICS = ("global_permits_limit", "global_available_permits", "exhausted_keyspaces")
-REJECTIONS = "tikv_worker_coprocessor_capacity_rejections_total"
-Sample = namedtuple("Sample", "limit available exhausted rejections")
+POLL_SECONDS = 5
+COOLDOWN_SECONDS = 30
+SCALE_IN_SECONDS = 300
+JOB = '{job="coprocessor-worker"}'
+CPU_QUERY = (
+    f'rate(process_cpu_seconds_total{JOB}[30s]) / tikv_worker_cpu_cores_quota{JOB}'
+    f' and (up{JOB} == 1) and (time() - timestamp(up{JOB}) < 15)'
+)
 
 
-class Policy:
-    def __init__(self, minimum=1, maximum=5, high=.8, low=.4, fraction=.5,
-                 up_window=5, down_window=300, cooldown=30):
-        self.minimum, self.maximum = minimum, maximum
-        self.high, self.low, self.fraction = high, low, fraction
-        self.up_window, self.down_window, self.cooldown = up_window, down_window, cooldown
-        self.last_change = float("-inf")
-        self.since = {}
-        self.members = ()
-        self.rejections = None
-        self.first_scrape = {}
-        self.signals = {}
-
-    def observe(self, workers, samples, timestamps):
-        members = tuple(sorted(workers.items()))
-        if members != self.members:
-            self.since.clear()
-            self.members = members
-            self.rejections = None
-        return self.decide(time.monotonic(), len(workers), samples, timestamps)
-
-    def decide(self, now, count, samples, timestamps=None):
-        self.signals = {}
-        if len(samples) != count or not count:
-            self.since.clear()
-            self.rejections = None
-            return count
-        capacity = sum(row.limit for row in samples)
-        if any(row.limit <= 0 or not 0 <= row.available <= row.limit or row.exhausted < 0
-               or row.rejections < 0 for row in samples):
-            self.since.clear()
-            self.rejections = None
-            return count
-        usage = 1 - sum(row.available for row in samples) / capacity
-        fraction = sum(row.exhausted > 0 for row in samples) / count
-        # Fair-pool rejection can occur with spare semaphore capacity.
-        rejections = tuple(row.rejections for row in samples)
-        if rejections != self.rejections:
-            self.since.pop("idle", None)
-        self.rejections = rejections
-        conditions = dict(global_busy=usage >= self.high, keyspace_busy=fraction >= self.fraction,
-                          idle=usage < self.low and fraction == 0)
-        self.signals = dict(utilization=usage, exhausted_fraction=fraction)
-        # The latest first scrape and earliest current scrape bound the
-        # interval supported by observations from every replica.
-        first = max(timestamps) if timestamps else now
-        latest = min(timestamps) if timestamps else now
-        for name, active in conditions.items():
-            if active:
-                if name not in self.since:
-                    self.since[name] = now
-                    self.first_scrape[name] = first
-            else:
-                self.since.pop(name, None)
-        self.signals["duration"] = {
-            k: max(0, min(now - t, latest - self.first_scrape[k]))
-            for k, t in self.since.items()
-        }
-        if now - self.last_change < self.cooldown:
-            return count
-        if any(self.signals["duration"].get(k, 0) >= self.up_window
-               for k in ("global_busy", "keyspace_busy")):
-            return count + 1 if count < self.maximum else count
-        if self.signals["duration"].get("idle", 0) >= self.down_window:
-            return count - 1 if count > self.minimum else count
-        return count
-
-
-def read_metrics(url, workers):
-    query_time = time.time()
-
-    def fetch(expr):
-        with urlopen(url + "/api/v1/query?" + urlencode({"query": expr, "time": query_time}), timeout=4) as response:
-            return json.load(response)["data"]["result"]
-
-    expr = '{__name__=~"tikv_worker_limiter_(' + '|'.join(METRICS) + ')",job="coprocessor-worker",type="coprocessor"}'
-    expr += ' or ' + REJECTIONS + '{job="coprocessor-worker"}'
-
-    # All three gauges come from one scrape. Select one to avoid duplicate
-    # label sets when timestamp() removes the metric name.
-    stamp_query = 'timestamp(tikv_worker_limiter_global_permits_limit{job="coprocessor-worker",type="coprocessor"})'
-
-    def timestamps():
-        return {r["metric"]["instance"]: float(r["value"][1]) for r in fetch(stamp_query)}
-
-    times = timestamps()
-    rows = fetch(expr)
-    values = {}
-    for row in rows:
-        labels = row["metric"]
-        key = (labels["instance"], labels["__name__"])
-        if key in values:
-            return [], []
-        values[key] = int(row["value"][1])
-    replicas = sorted(workers)
-    expected = {(ip, "tikv_worker_limiter_" + metric) for ip in replicas for metric in METRICS}
-    # The worker omits zero counters. Require all capacity gauges as well.
-    for ip in replicas:
-        values.setdefault((ip, REJECTIONS), 0)
-        expected.add((ip, REJECTIONS))
-    if set(values) != expected:
-        return [], []
-    # A scrape can commit between instant queries even at a fixed evaluation time.
-    if times != timestamps():
-        return [], []
-    if set(times) != set(workers) or any(not 0 <= query_time - t < 15 for t in times.values()):
-        return [], []
-    samples = [
-        Sample(*(values[ip, "tikv_worker_limiter_" + m] for m in METRICS), values[ip, REJECTIONS])
-        for ip in replicas
-    ]
-    return samples, [times[ip] for ip in replicas]
+def average_cpu(url, workers):
+    query = urlencode({"query": CPU_QUERY})
+    with urlopen(f"{url}/api/v1/query?{query}", timeout=4) as response:
+        rows = json.load(response)["data"]["result"]
+    usage = {row["metric"]["instance"]: float(row["value"][1]) for row in rows}
+    if len(rows) != len(workers) or usage.keys() != workers.keys():
+        raise RuntimeError("waiting for CPU samples from all workers")
+    if any(not math.isfinite(value) or value < 0 for value in usage.values()):
+        raise RuntimeError("invalid worker CPU usage")
+    return round(math.fsum(usage.values()) / len(workers), 12)
 
 
 class Compose:
@@ -196,54 +99,66 @@ def parse_args(argv=None):
     parser.add_argument("--decision-log", type=Path)
     parser.add_argument("--prometheus", default="http://127.0.0.1:9090")
     parser.add_argument("--apply", action="store_true")
-    defaults = Policy()
-    options = ("minimum", "maximum", "high", "low", "fraction", "up_window", "down_window", "cooldown")
-    for key in options:
-        default = getattr(defaults, key)
-        parser.add_argument("--" + key.replace("_", "-"), type=type(default), default=default)
+    parser.add_argument("--minimum", type=int, default=1)
+    parser.add_argument("--maximum", type=int, default=5)
     args = parser.parse_args(argv)
-    policy = Policy(**{key: getattr(args, key) for key in options})
-    if not 0 < policy.fraction <= 1 or not 0 <= policy.low < policy.high <= 1:
-        parser.error("invalid utilization thresholds")
-    if min(policy.up_window, policy.down_window, policy.cooldown) <= 0:
-        parser.error("durations must be positive")
-    if not 1 <= policy.minimum <= policy.maximum:
+    if not 1 <= args.minimum <= args.maximum:
         parser.error("invalid replica range")
-    return args, policy
+    return args
 
 
 def main():
-    args, policy = parse_args()
+    args = parse_args()
     compose = Compose(args.project)
+    previous_workers = {}
+    idle_since = None
+    cooldown_until = 0
     while True:
         event = dict(time=time.time(), action="hold")
         try:
             workers = compose.workers()
-            samples, stamps = read_metrics(args.prometheus, workers)
-            desired = policy.observe(workers, samples, stamps)
-            event.update(workers=sorted(workers), samples=samples, timestamps=stamps,
-                         current=len(workers), desired=desired, **policy.signals)
-            print(f"workers={workers.keys()} samples={samples} desired={desired}", flush=True)
-            if not policy.signals:
-                event["reason"] = "missing or invalid capacity samples"
-            if args.apply and desired != len(workers):
+            count = len(workers)
+            cpu = average_cpu(args.prometheus, workers)
+            # Assume the same load is redistributed across equal-quota workers.
+            projected = round(cpu * count / (count - 1), 12) if count > 1 else None
+            now = time.monotonic()
+            if workers != previous_workers:
+                idle_since = None
+                previous_workers = workers
+            if count > args.minimum and projected < 0.60:
+                if idle_since is None:
+                    idle_since = now
+            else:
+                idle_since = None
+
+            desired = count
+            if now >= cooldown_until:
+                if cpu > 0.80 and count < args.maximum:
+                    desired += 1
+                elif idle_since is not None and now - idle_since >= SCALE_IN_SECONDS:
+                    desired -= 1
+
+            event.update(workers=sorted(workers), current=count, desired=desired,
+                         average_cpu=cpu, projected_cpu=projected)
+            if args.apply and desired != count:
                 event["action"] = "resize"
                 compose.resize(workers, desired)
-                policy.last_change = time.monotonic()
-                policy.since.clear()
+                cooldown_until = time.monotonic() + COOLDOWN_SECONDS
+                idle_since = None
                 event.update(completed=time.time(), replicas=len(compose.workers()))
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
-            policy.since.clear()
-            policy.rejections = None
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                KeyError, TypeError, IndexError) as error:
+            idle_since = None
             event["error"] = str(error)
-            print(f"holding replicas: {error}", flush=True)
+        line = json.dumps(event)
+        print(line, flush=True)
         if args.decision_log:
             try:
                 with args.decision_log.open("a") as log:
-                    print(json.dumps(event), file=log)
+                    print(line, file=log)
             except OSError as error:
                 print(f"decision log failed: {error}", flush=True)
-        time.sleep(5)
+        time.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":

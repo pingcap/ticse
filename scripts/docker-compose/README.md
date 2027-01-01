@@ -241,50 +241,23 @@ The compose file also clears inherited proxy variables and sets `NO_PROXY`/`no_p
 
 ## Coprocessor routing and scaling
 
-The default stack starts one coprocessor worker. Each TiKV sends remote DAGs
-through the internal `copr-router:19000` endpoint.
-HAProxy discovers replicas through Docker DNS and distributes requests across
-ready workers. TiKV waits until at least one worker passes the router's health
-check. The router has 32 replica slots by default. Set `COPR_ROUTER_SLOTS` before
-starting Compose to support a larger pool.
-Each replica has a private data volume and writes logs to its container filesystem.
+TiKV sends remote DAGs to `copr-router:19000`, where HAProxy routes requests to
+ready workers. The stack starts with one worker. To run a fixed pool of three,
+use `docker compose up -d --scale copr-worker=3 --wait`.
 
-Run from `scripts/docker-compose` with the local image built above.
+For automatic scaling, run one controller per project from `scripts/docker-compose`
+after starting the stack. Omit `--apply` for a dry run.
 
 ```bash
-export COMPOSE_PROJECT_NAME=copr7564
-export PROMETHEUS_PORT=17564 GRAFANA_PORT=17565
-docker compose up -d --wait
-docker compose up -d --scale copr-worker=3 --wait
-docker compose logs -f copr-router
+python3 scaling/controller.py "$COMPOSE_PROJECT_NAME" \
+  --prometheus "http://127.0.0.1:${PROMETHEUS_PORT:-9090}" --apply
 ```
 
-The proxy checks readiness every second and sends one attempt per request.
-Inspect the worker IP, HTTP status and busy header in the logs. Prometheus
-discovers replica addresses through Docker DNS. Keep replica count fixed for
-latency comparisons. For scaling experiments start the controller on the host.
+The controller checks average worker CPU every five seconds using a 30-second
+window. By default, it keeps 1–5 workers and waits 30 seconds between changes.
 
-```bash
-python3 scaling/controller.py "$COMPOSE_PROJECT_NAME" --prometheus "http://127.0.0.1:$PROMETHEUS_PORT" --apply
-```
+- **Scale out** by one when average CPU exceeds 80%.
+- **Scale in** by one when projected CPU **after removal** stays below 60% for
+  five minutes. For `N` equal-sized workers, the projection is `average CPU × N / (N - 1)`.
 
-Omit --apply for dry runs. Every five seconds the policy measures utilization
-as one minus total available permits divided by total capacity. It scales up
-after five seconds across distinct scrapes at 80% utilization or 50% of workers with an exhausted keyspace.
-It scales down after five minutes below 40% with no exhausted keyspaces
-and stable capacity rejection counters. The controller changes the replica
-count by one and waits 30 seconds between changes. Start with one worker and use
-`--decision-log decisions.jsonl` to record samples and scaling decisions.
-Use --help for overrides. Stop the controller before running docker compose down.
-
-HAProxy probes worker `/readyz` and returns an unmarked 503 when no worker can
-serve a request or the upstream fails before responding. Worker responses retain
-their status and busy header.
-
-Before scaling in, the controller checks that another worker is ready, then
-stops the selected worker with a 60-second grace period and removes it. The
-worker lets admitted requests finish and fails readiness while shutting down.
-Requests routed to it before HAProxy observes the change can receive a
-retryable 503. Docker forcibly stops the container if the grace period expires.
-Run one controller per Compose project. If a stopped worker remains after a
-failed removal, remove that container before scaling resumes.
+Stop the controller before running `docker compose down`.
