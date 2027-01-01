@@ -203,7 +203,7 @@ pub enum ReloadOutcome {
     InvalidRequest,
     /// The file cannot be parsed, has unknown fields, or fails validation.
     InvalidConfig,
-    /// These changed fields cannot be applied at runtime. Nothing was applied.
+    /// Reload cannot fully apply these changed fields. Nothing was applied.
     RestartRequired { fields: Vec<String> },
     /// See `ReloadError::RuntimeStateUncertain`. Only a restart recovers.
     RuntimeStateUncertain,

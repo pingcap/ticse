@@ -3911,18 +3911,24 @@ pub enum Module {
 }
 
 impl Module {
-    /// Whether the manager only queues a change to this top-level `field` for
-    /// a worker, so a successful dispatch does not prove it was applied.
-    fn queues_change(&self, field: &str) -> bool {
+    /// Whether a change to this top-level `field` may not have taken full
+    /// effect after a successful dispatch, so a reload must not report it as
+    /// applied. Either the manager only queues the change for a worker, or
+    /// some consumers read the value only at startup.
+    fn reload_requires_restart(&self, field: &str) -> bool {
         match self {
             Module::Readpool | Module::Cdc | Module::ResourceMetering | Module::ResourceControl => {
                 true
             }
             Module::PessimisticTxn => field == "wait_for_lock_timeout",
-            // The IO worker applies these when it handles its next task.
-            Module::Raftstore => {
-                field == "raft_worker_max_batch_size" || field == "io_worker_min_write_duration"
-            }
+            Module::Raftstore => matches!(
+                field,
+                // The IO worker applies these when it handles its next task.
+                "raft_worker_max_batch_size" | "io_worker_min_write_duration"
+                // Heartbeats follow a change, but delay detection, store
+                // statistics and write throttling keep the startup interval.
+                | "pd_store_heartbeat_tick_interval"
+            ),
             _ => false,
         }
     }
@@ -4223,12 +4229,12 @@ impl UpdateGuard<'_> {
         let mut accepted = controller
             .dry_run(candidate)
             .map_err(|_| ReloadError::Invalid)?;
-        // A reload reports changes as applied, which a queued change is not
-        // yet, so queued changes are left to require a restart.
+        // A reload reports changes as applied, so changes that dispatch does
+        // not fully apply are left to require a restart.
         accepted.retain(|name, change| {
             let module = Module::from(name.as_str());
             if let ConfigValue::Module(change) = change {
-                change.retain(|field, _| !module.queues_change(field));
+                change.retain(|field, _| !module.reload_requires_restart(field));
                 !change.is_empty()
             } else {
                 true
@@ -5331,6 +5337,11 @@ mod tests {
                 if interval < minimum && !disabled {
                     assert_eq!(result, Err(ReloadError::Invalid));
                     assert_eq!(controller.get_current(), current);
+                } else if heartbeat {
+                    // Valid, but some consumers read it only at startup.
+                    let fields = names(&["raftstore.pd-store-heartbeat-tick-interval"]);
+                    assert_eq!(result, Err(ReloadError::RestartRequired(fields)));
+                    assert_eq!(controller.get_current(), current);
                 } else {
                     result.unwrap();
                     assert_eq!(controller.get_current(), candidate);
@@ -5388,6 +5399,14 @@ mod tests {
                 "raftstore change that its manager only queues for the IO worker",
                 |cfg| cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(73),
                 restart(&["raftstore.io-worker-min-write-duration"]),
+            ),
+            case(
+                "accepted change mixed with one that some consumers read only at startup",
+                |cfg| {
+                    cfg.split.qps_threshold += 1;
+                    cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(73);
+                },
+                restart(&["raftstore.pd-store-heartbeat-tick-interval"]),
             ),
             case(
                 "resource metering change that its manager only queues",

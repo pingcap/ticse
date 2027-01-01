@@ -27,7 +27,7 @@ route uses the status server's certificate policy, like `POST /config`.
 | 200 | `unchanged` | The file already matches the running config. | Done when `applied_sha256` matches. |
 | 400 | `invalid_request` | Malformed request or digest. | Fix the request. |
 | 400 | `invalid_config` | Parse error, unknown field, or failed validation. Exception: a misspelled field in the flattened `raftstore` table is ignored, as at a cold start. | Fix the file. Nothing was applied. |
-| 409 | `restart_required` | `fields` changed but cannot change at runtime. | Restart the Pod. Nothing was applied. |
+| 409 | `restart_required` | `fields` changed but reload cannot fully apply them. | Restart the Pod. Nothing was applied. |
 | 409 | `runtime_state_uncertain` | An update failed during dispatch, recorded a change without a manager, or left the controller unable to confirm runtime state. | Restart the Pod. |
 | 412 | `config_content_mismatch` | The mounted file is not the expected content yet. | Retry later. |
 | 500 | `config_read_failed` | The file cannot be read. | Check the mount. |
@@ -79,6 +79,15 @@ that queued field through reload returns `restart_required`. A POST that
 changes a module without a registered manager still records the change. Every
 subsequent reload of a valid file with the expected digest then returns
 `runtime_state_uncertain` until restart, even if the file matches the snapshot.
+
+Changing `raftstore.pd-store-heartbeat-tick-interval` through reload returns
+`restart_required`, because some of its consumers read it only at startup. POST
+still changes it at runtime: heartbeats follow the new interval, but heartbeat
+delay detection, store statistics collection, and the store write throttling
+rate keep the startup interval until a restart. After such a POST, reload
+returns `unchanged` if the whole resolved file matches the live config, although
+these consumers still use the startup interval. A file with a different interval
+returns `restart_required`.
 
 A persisting POST rewrites the file and can change its digest. Republish the
 desired bytes before reloading them. Avoid POST on a read-only ConfigMap mount
