@@ -94,16 +94,15 @@ impl FtsBruteForceCondReader<()> {
     ) -> Result<Schema> {
         let mut columns = Vec::new();
         for column_id in super::document_column_ids(query) {
-            let source_column = source_schema
-                .find_column_by_id(column_id)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::Other(format!(
-                        "cannot find FTS source column {} for conditional fallback",
-                        column_id
-                    ))
-                })?;
-            columns.push(source_column);
+            let source_column = source_schema.find_column_by_id(column_id).ok_or_else(|| {
+                Error::Other(format!(
+                    "cannot find FTS source column {} for conditional fallback",
+                    column_id
+                ))
+            })?;
+            if !source_column.get_pk_handle() {
+                columns.push(source_column.clone());
+            }
         }
         // The conditional path always needs an internal score column, including
         // for FtsQueryTypeNoScore. A non-NULL score marks a row already evaluated
@@ -124,7 +123,7 @@ impl FtsBruteForceCondReader<()> {
         columns.push(score_col);
         Ok(Schema::new(SchemaBuf::new(
             query_schema.table_id,
-            query_schema.handle_column.clone(),
+            source_schema.handle_column.clone(),
             query_schema.version_column.clone(),
             columns,
             query_schema.pk_col_ids.clone(),

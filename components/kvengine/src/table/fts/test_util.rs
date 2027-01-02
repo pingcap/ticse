@@ -238,6 +238,10 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
         } else {
             crate::table::columnar::new_common_handle_column_info()
         };
+        self.schema_with_handle(handle_column)
+    }
+
+    fn schema_with_handle(self, handle_column: ColumnInfo) -> Schema {
         let version_column = crate::table::columnar::new_version_column_info();
 
         Schema::new(SchemaBuf::new(
@@ -252,6 +256,21 @@ impl<Pk: PkType> SchemaBuilder<Pk> {
             Default::default(),
             None, // partitions
         ))
+    }
+}
+
+impl SchemaBuilder<IntPk> {
+    /// Builds a schema with an integer clustered primary key in the handle
+    /// slot.
+    pub fn schema_with_int_pk(self, column_id: i64, tp: FieldTypeTp, unsigned: bool) -> Schema {
+        let mut handle = ColumnInfo::new();
+        handle.set_column_id(column_id);
+        handle.set_pk_handle(true);
+        handle.set_tp(tp as i32);
+        let mut flags = FieldTypeFlag::NOT_NULL | FieldTypeFlag::PRIMARY_KEY;
+        flags.set(FieldTypeFlag::UNSIGNED, unsigned);
+        handle.set_flag(flags.bits() as i32);
+        self.schema_with_handle(handle)
     }
 }
 

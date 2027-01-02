@@ -23,7 +23,7 @@ use clara_fts::{TantivyIndexWriter, TrackedDirectory};
 use cloud_encryption::EncryptionKey;
 use tantivy::directory::RamDirectory;
 
-use super::super::util::build_fts_value_fn;
+use super::super::util::{FtsColumn, build_fts_value_fn};
 use crate::table::{
     SnapVersion,
     columnar::{
@@ -144,7 +144,7 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
     for table_id in ordered_table_ids {
         // Try to figure out what columns are really needed, and ignore other columns.
         // This creates an optimized schema that only includes the handle, versions, and
-        // text columns that are referenced by fulltext indexes.
+        // source columns that are referenced by fulltext indexes.
 
         let index_def = fts_indexes_by_table.get(&table_id).unwrap().as_slice();
         let schema: Schema = {
@@ -173,8 +173,8 @@ pub async fn columnar_to_fts_l0(opts: ColumnarToFtsL0Opts<'_>) -> Result<Vec<Fts
         // to avoid lookups.
 
         col_id_to_pos.clear();
-        for (idx, col) in schema.columns.iter().enumerate() {
-            col_id_to_pos.insert(col.get_column_id(), idx);
+        for (pos, col) in FtsColumn::iter(&schema) {
+            col_id_to_pos.insert(col.get_column_id(), pos);
         }
         ordered_indexes.clear();
         for idx in index_def {
@@ -366,7 +366,7 @@ async fn build_fts_dirs_for_table(
                 .iter()
                 .zip(index.tracked_layout.index_layout.fields())
                 .map(|(&col_pos, field_layout)| {
-                    build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
+                    build_fts_value_fn(col_pos.info(&schema), field_layout.field_type())
                 })
                 .collect::<Vec<_>>()
         })
@@ -410,7 +410,7 @@ async fn build_fts_dirs_for_table(
                 document_fields.clear();
                 document_fields.reserve(index.resolved_col_positions.len());
                 for (field_i, &col_pos) in index.resolved_col_positions.iter().enumerate() {
-                    let Some(value_ref) = block.columns[col_pos].get_value(row_idx) else {
+                    let Some(value_ref) = col_pos.buffer(&block).get_value(row_idx) else {
                         continue;
                     };
                     let field_layout = &index.tracked_layout.index_layout.fields()[field_i];
@@ -469,5 +469,5 @@ struct FullTextIndexDefWithPos {
     pub tracked_layout: crate::table::fts::TrackedIndexLayout,
     /// The resolved positions of indexed columns in schema order matching the
     /// tracked Tantivy field order.
-    pub resolved_col_positions: Vec<usize>,
+    pub resolved_col_positions: Vec<FtsColumn>,
 }

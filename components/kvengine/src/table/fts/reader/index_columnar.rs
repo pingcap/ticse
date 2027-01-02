@@ -43,12 +43,11 @@ use crate::table::{
 /// [`super::FtsBruteForceCondReader::build_inner_schema`]: the merge/MVCC input
 /// schema shared with unindexed fallback readers. It contains:
 /// - `handle_column` / `version_column`
-/// - one physical column per query source column (from `document_column_ids`),
-///   with original table nullability; TableScan project-only columns are
-///   excluded
+/// - one column per non-handle query source, with original table nullability.
+///   TableScan project-only columns are excluded.
 /// - a trailing nullable internal score column (`VIRTUAL_SCORE_COLUMN_ID`)
 ///
-/// Indexed hits fill source columns with ignored placeholders (`push_null`:
+/// Indexed hits fill non-handle sources with ignored placeholders (`push_null`:
 /// zero/empty data, plus a null bit only when the column is nullable) and the
 /// score column with a non-NULL index score. Unindexed fallback rows use real
 /// source values and a NULL score.
@@ -525,7 +524,7 @@ mod tests {
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
         let tracked_layout =
-            tracked_index_layout_from_tracked_meta(&tracked_meta, &delta_schema.columns).unwrap();
+            tracked_index_layout_from_tracked_meta(&tracked_meta, &delta_schema).unwrap();
         let query = make_exact_match_expr_query(
             42,
             TEXT_COL_ID,

@@ -2384,6 +2384,15 @@ fn test_fts_reader_rejects_disabled_columnar_reads() {
     assert!(error.to_string().contains("columnar reads are disabled"));
 }
 
+fn standard_index_field(column_id: i64) -> FullTextIndexFieldDef {
+    let mut field = FullTextIndexFieldDef::new();
+    field.set_col_id(column_id);
+    let option = field.mut_index_field_option();
+    option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
+    option.set_enable_bm25(true);
+    field
+}
+
 fn exact_index_field(column_id: i64) -> FullTextIndexFieldDef {
     let mut index_field = FullTextIndexFieldDef::new();
     index_field.set_col_id(column_id);
@@ -2391,6 +2400,34 @@ fn exact_index_field(column_id: i64) -> FullTextIndexFieldDef {
     option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerExactValueV1);
     option.set_enable_bm25(false);
     index_field
+}
+
+fn match_word_expr(
+    query: impl Into<serde_json::Value>,
+    column_id: i64,
+    index_field: &str,
+    score_mode: &str,
+) -> tipb::Expr {
+    let mut expr = tipb::Expr::new();
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
+    expr.set_val(
+        serde_json::to_vec(&serde_json::json!({
+            "version": FTS_MATCH_EXPR_METADATA_VERSION,
+            "score_mode": score_mode,
+            "query": query.into(),
+            "fields": [{
+                "col_id": column_id,
+                "index_field": index_field,
+            }],
+        }))
+        .unwrap(),
+    );
+    expr
+}
+
+fn match_word(column_id: i64, query_text: &str) -> tipb::Expr {
+    match_word_expr(query_text, column_id, "STANDARD_V1", "inherit")
 }
 
 fn match_expr_query_info(
@@ -2407,26 +2444,166 @@ fn match_expr_query_info(
     }
     .as_query_info();
     info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
-    let mut expr = tipb::Expr::new();
-    expr.set_tp(tipb::ExprType::ScalarFunc);
-    expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
-    expr.set_val(
-        serde_json::to_vec(&serde_json::json!({
-            "version": FTS_MATCH_EXPR_METADATA_VERSION,
-            "score_mode": "filter",
-            "query": query.into(),
-            "fields": [{
-                "col_id": column_id,
-                "index_field": index_field,
-            }],
-        }))
-        .unwrap(),
-    );
-    info.mut_match_expr().push(expr);
+    info.mut_match_expr()
+        .push(match_word_expr(query, column_id, index_field, "filter"));
     // TiDB match-expression requests carry source fields in expression
     // metadata and intentionally leave the legacy `columns` field empty.
     info.clear_columns();
     info
+}
+
+#[rstest]
+#[case::unindexed(0, false)]
+#[case::mixed(1, false)]
+#[case::mixed_delta_cache(1, true)]
+#[case::indexed(2, false)]
+fn test_fts_reader_exact_int_handle(
+    #[case] indexed_files: usize,
+    #[case] delta_cache_enabled: bool,
+) {
+    ::test_util::init_log_for_test();
+    let table_id = 162;
+    let index_id = 1;
+    let pk_id = 1;
+    let title_id = 2;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let mut index_def = FullTextIndexDef::new();
+    index_def.set_index_id(index_id);
+    index_def
+        .set_index_fields(vec![standard_index_field(title_id), exact_index_field(pk_id)].into());
+    let table_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(title_id, FieldTypeTp::String)
+        .fts_index(index_def.clone())
+        .schema_with_int_pk(pk_id, FieldTypeTp::Long, false);
+    let schema_file = put_schema_file(&engine, id(), &[&table_schema]);
+    let mut fts_levels = FtsLevels::default();
+    fts_levels.track_index_meta(
+        table_id,
+        index_id,
+        tracked_index_meta_from_index_def(
+            table_id,
+            &index_def,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ),
+    );
+
+    // Split the titles across two L0s so mixed reads hit both paths.
+    let files = [
+        new_columnar(id(), 100)
+            .table::<IntPk>(&table_schema, |row| {
+                row(1, 50, false, |datum| datum("alpha x x"));
+                row(2, 50, false, |datum| datum("alpha x x"));
+                row(3, 50, false, |datum| datum("delta x x"));
+            })
+            .finish_as_file(),
+        new_columnar(id(), 200)
+            .table::<IntPk>(&table_schema, |row| {
+                row(4, 50, false, |datum| datum("alpha alpha x"));
+                row(5, 50, false, |datum| datum("alpha alpha alpha"));
+                row(6, 50, false, |datum| datum("alpha x x"));
+            })
+            .finish_as_file(),
+    ];
+    if indexed_files > 0 {
+        fts_levels.sync_tracked_index_layouts(Some(&schema_file));
+        let pair = (table_id, index_id);
+        let layout = fts_levels.tracked_index_layout(table_id, index_id).unwrap();
+        let outputs = block_on(columnar_to_fts_l0(ColumnarToFtsL0Opts {
+            columnar_files: &files[..indexed_files],
+            schema_file: schema_file.clone(),
+            index_pairs: &[pair],
+            index_layouts: &std::collections::HashMap::from([(pair, layout.clone())]),
+            encryption_key: None,
+            snap_version: files[indexed_files - 1].get_snap_version().unwrap(),
+            l0_file_max_size: 0,
+        }))
+        .unwrap();
+        assert_eq!(outputs.len(), 1);
+        fts_levels.mut_l0(|l0| l0.push(PackedFile::from_buffer(&outputs[0].data).unwrap()));
+    }
+
+    let mut columnar_levels = ColumnarLevels::new();
+    for file in &files {
+        columnar_levels.add_file(0, file.clone());
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(columnar_levels);
+    builder.set_fts_levels(fts_levels);
+    shard.set_data(builder.build());
+
+    let delta_cache = if delta_cache_enabled {
+        FtsDeltaCache::new(ReadableSize::mb(64).0)
+    } else {
+        FtsDeltaCache::disabled()
+    };
+    let prepared_cache = FtsPreparedDocCache::new(FtsPreparedDocCacheConfig {
+        cache_cap: AbsoluteOrPercentSize::Abs(ReadableSize::mb(8)),
+        ..Default::default()
+    })
+    .unwrap();
+    let snap = SnapAccess::new_with_fts_caches(&shard, delta_cache.clone(), prepared_cache);
+    let runtime = engine.fs.get_runtime().handle().clone();
+    let output_schema = SchemaBuilder::<IntPk>::new(table_id)
+        .fts_score_column(false)
+        .schema_with_int_pk(pk_id, FieldTypeTp::Long, false);
+    let read = |info: &tipb::FtsQueryInfo| {
+        let mut reader = snap
+            .new_fts_reader(
+                &runtime,
+                table_id,
+                info,
+                output_schema.clone(),
+                70,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut output = block_on(async {
+            reader.set_unbounded_handle_range().await.unwrap();
+            reader.read_all().await
+        });
+        output.sort();
+        let scores = output.get_column(crate::table::fts::VIRTUAL_SCORE_COLUMN_ID);
+        (0..output.length())
+            .map(|i| {
+                let id = output.get_handle_buf().get_int_handle_value(i);
+                let score = f64::from_le_bytes(scores.get_value(i).unwrap().try_into().unwrap());
+                (id, score)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The original query does not reference the EXACT field in its predicate.
+    let mut info = tipb::FtsQueryInfo::new();
+    info.set_index_id(index_id);
+    info.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+    info.mut_match_expr().push(match_word(title_id, "alpha"));
+    let hits = read(&info);
+    let ids: Vec<_> = hits.iter().map(|&(id, _)| id).collect();
+    assert_eq!(ids, [1, 2, 4, 5, 6]);
+    assert!(hits.iter().all(|&(_, score)| score > 0.0));
+
+    // Filter one hit from each file by handle without changing its text score.
+    for (id, score) in [hits[1], hits[3]] {
+        let mut filtered = info.clone();
+        filtered
+            .mut_match_expr()
+            .push(match_word_expr(id, pk_id, "EXACT_VALUE_V1", "filter"));
+        assert_eq!(read(&filtered), [(id, score)]);
+    }
+    if delta_cache_enabled {
+        assert!(
+            delta_cache
+                .get(FtsDeltaKind::ColumnarL0, files[1].id(), table_id, index_id)
+                .is_some()
+        );
+    }
 }
 
 #[test]
@@ -3929,34 +4106,6 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback(
 ) {
     ::test_util::init_log_for_test();
 
-    fn standard_index_field(column_id: i64) -> FullTextIndexFieldDef {
-        let mut field = FullTextIndexFieldDef::new();
-        field.set_col_id(column_id);
-        let option = field.mut_index_field_option();
-        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerStandardV1);
-        option.set_enable_bm25(true);
-        field
-    }
-
-    fn match_word(column_id: i64, query_text: &str) -> tipb::Expr {
-        let mut expr = tipb::Expr::new();
-        expr.set_tp(tipb::ExprType::ScalarFunc);
-        expr.set_sig(tipb::ScalarFuncSig::FtsMatchWord);
-        expr.set_val(
-            serde_json::to_vec(&serde_json::json!({
-                "version": FTS_MATCH_EXPR_METADATA_VERSION,
-                "score_mode": "inherit",
-                "query": query_text,
-                "fields": [{
-                    "col_id": column_id,
-                    "index_field": "STANDARD_V1",
-                }],
-            }))
-            .unwrap(),
-        );
-        expr
-    }
-
     let table_id = 161;
     let index_id = 3;
     let payload_column_id = 1;
@@ -4006,7 +4155,7 @@ fn test_fts_reader_multi_column_match_expr_conditional_fallback(
         FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
     );
     let tracked_layout =
-        tracked_index_layout_from_tracked_meta(&tracked_meta, &table_schema.columns).unwrap();
+        tracked_index_layout_from_tracked_meta(&tracked_meta, &table_schema).unwrap();
     let index_layouts = std::collections::HashMap::from([((table_id, index_id), tracked_layout)]);
     let packed_outputs = block_on(columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: std::slice::from_ref(&indexed_columnar),
