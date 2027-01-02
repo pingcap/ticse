@@ -388,6 +388,25 @@ to the latest physical files on subsequent migrations. Restore range alignment
 must retain and merge these mappings with the selected blob files, rejecting
 conflicting references.
 
+### Durable SST roots for DFS GC
+
+`gc::RetainedRootCollector` treats every packed and Raft-log manifest as retained.
+Raft-log roots include all Region SST dependencies and initial snapshot layouts,
+including parents. Reuse the Store's export decoder so live and published
+references agree. Resolve segment-backed snapshots from both sources together,
+reading each segment metadata object once per round. Missing segments and
+mismatched snapshot identities fail the entire collection.
+
+Packed roots retain their exact content bucket and object key; unpacked roots
+use the target cluster's rewritten IDs, including parent snapshots. Only
+unchanged nonempty ETags permit parsed-manifest cache reuse. Listing or metadata
+errors abort the collection, and a failed collection must block the namespace's
+deletion round. Lightweight manifests are not roots: their complete file
+inventory requires WAL reconstruction, which this collector does not perform.
+DFS GC runs alongside them, and an SST that only an old restore point needs is
+put back from the recycle path before that restore. Backup expiration remains
+the backup owner's responsibility.
+
 ## Online packed backup
 
 `pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default

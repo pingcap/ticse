@@ -8419,6 +8419,225 @@ def CloudWorkerNativeBR() -> RowPanel:
     return layout.row_panel
 
 
+def CloudWorkerDfsGc() -> RowPanel:
+    layout = Layout(title="Cloud Worker - DFS GC")
+    worker_instance_selector = r'instance=~"${worker_instance:regex}"'
+    selectors = [worker_instance_selector]
+    layout.row(
+        [
+            graph_panel(
+                title="DFS GC Rounds",
+                description="DFS GC rounds by result. A failed round is labeled by "
+                "its first failed step, such as store_roots or listing",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_dfs_gc_round_total",
+                            label_selectors=selectors,
+                            by_labels=["result"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{result}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC Round Duration",
+                description="P99 duration of each DFS GC round phase",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_worker_dfs_gc_round_duration_seconds",
+                            label_selectors=selectors,
+                            by_labels=["phase"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{phase}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC Staleness",
+                description="Time since the last fully successful round, and since "
+                "the oldest candidate SST first lost all references",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            "time()",
+                            "-",
+                            expr_max(
+                                "tikv_worker_dfs_gc_last_success_timestamp_seconds",
+                                label_selectors=selectors,
+                                skip_default_instance=True,
+                            ),
+                        ),
+                        legend_format="since-last-success-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
+                            "tikv_worker_dfs_gc_oldest_candidate_age_seconds",
+                            label_selectors=selectors,
+                            skip_default_instance=True,
+                        ),
+                        legend_format="oldest-candidate-{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS GC SST Bytes by Reference State",
+                description="Canonical SST bytes in the last completed round: "
+                "store_ref is used by a Store, backup_only_ref only by retained "
+                "backups; too_young, candidate and eligible are unreferenced. "
+                "recycled is what the recycle path still holds",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                stack=True,
+                fill=1,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_bytes",
+                            label_selectors=selectors,
+                            by_labels=["state"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{state}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC SST Objects by Reference State",
+                description="Canonical SST objects in the last completed round, "
+                "plus recycled for the recycle path",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                stack=True,
+                fill=1,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_objects",
+                            label_selectors=selectors,
+                            by_labels=["state"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{state}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC Unreferenced Bytes by Age",
+                description="Bytes of candidate SSTs by time since they first lost "
+                "all references. In audit-only mode this is the reclaimable backlog",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                stack=True,
+                fill=1,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_unreferenced_bytes",
+                            label_selectors=selectors,
+                            by_labels=["age"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{age}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="DFS GC Reclaimed",
+                description="SST bytes and objects removed from their original "
+                "keys: moved to the recycle path, or deleted in delete mode",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SHORT),
+                series_overrides=[series_override("objects", yaxis=2)],
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_dfs_gc_deleted_bytes_total",
+                            label_selectors=selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="bytes",
+                    ),
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_dfs_gc_deleted_objects_total",
+                            label_selectors=selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="objects",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC Reclaim Failures",
+                description="SSTs that DFS GC failed to move or delete, by the "
+                "failed step: copy or delete. A failed delete stops the round",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum_increase(
+                            "tikv_worker_dfs_gc_delete_failures_total",
+                            label_selectors=selectors,
+                            by_labels=["reason"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{reason}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS GC Roots",
+                description="Root inventory of the last completed round, and the "
+                "mode DFS GC runs in: dryrun, move or delete",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_roots",
+                            label_selectors=selectors,
+                            by_labels=["source"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{source}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_stores",
+                            label_selectors=selectors,
+                            by_labels=[],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="stores",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_dfs_gc_enabled",
+                            label_selectors=selectors,
+                            by_labels=["instance", "mode"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="enabled-{{instance}}-{{mode}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def CloudWorkerSchemaManager() -> RowPanel:
     layout = Layout(title="Cloud Worker - Schema Manager")
     layout.row(
@@ -11468,6 +11687,7 @@ dashboard = Dashboard(
         # InMemoryEngine(),
         CloudWorkerService(),
         CloudWorkerNativeBR(),
+        CloudWorkerDfsGc(),
         CloudWorkerSchemaManager(),
         LocalFileGC(),
         # Scheduler and Read Pools

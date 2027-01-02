@@ -1920,6 +1920,7 @@ impl StatusServer {
     async fn dump_kvengine_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
+        raft: &rfengine::RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
@@ -1955,6 +1956,35 @@ impl StatusServer {
         } else if path.starts_with("/kvengine/files_with_type") {
             let files_with_type = Self::dump_kvengine_files_with_type(req, engine);
             res = serde_json::to_string(&files_with_type);
+        } else if path == "/kvengine/files" && req.uri().query() == Some("dfs_gc_roots=2") {
+            let engine = engine.clone();
+            let raft = raft.clone();
+            let roots = tokio::task::spawn_blocking(move || {
+                rfstore::store::collect_dfs_gc_file_ids(&raft, &engine)
+            })
+            .await;
+            let roots = match roots {
+                Ok(Ok(roots)) => roots,
+                Ok(Err(err)) => {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
+                Err(err) => {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
+            };
+            let mut response = json_response(StatusCode::OK, &roots);
+            if response.status().is_success() {
+                response
+                    .headers_mut()
+                    .insert("x-cse-dfs-gc-roots", HeaderValue::from_static("2"));
+            }
+            return Ok(response);
         } else if path.starts_with("/kvengine/files") {
             // NOTE: Must be the last for /kvengine/files... paths.
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
@@ -4844,7 +4874,7 @@ impl StatusServer {
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats(req, &ctx.kvengine, &ctx.rfengine).await
                                 }
                             }
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {

@@ -8,7 +8,6 @@ use std::{
 };
 
 use api_version::ApiV2;
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionState;
 use collections::HashSet;
@@ -1339,21 +1338,29 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
     buf.freeze()
 }
 
-/// Decodes the Region identity without loading the snapshot's file metadata.
-pub fn decode_snap_region(data: &[u8]) -> Result<metapb::Region> {
-    let size = LittleEndian::read_u32(data) as usize;
-    let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[4..4 + size])?;
-    Ok(region)
+/// Snapshot frames can come from backup objects as well as live peers.
+fn take_snapshot_frame<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let Some((len, rest)) = data.split_first_chunk::<4>() else {
+        return Err(box_err!("missing snapshot frame length"));
+    };
+    let Some((frame, remaining)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+        return Err(box_err!("truncated snapshot frame"));
+    };
+    *data = remaining;
+    Ok(frame)
 }
 
-pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let region = decode_snap_region(data)?;
-    let mut offset = 4 + LittleEndian::read_u32(data) as usize;
-    let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
-    offset += 4;
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
+/// Decodes the Region identity without loading the snapshot's file metadata.
+pub fn decode_snap_region(mut data: &[u8]) -> Result<metapb::Region> {
+    Ok(protobuf::parse_from_bytes(take_snapshot_frame(&mut data)?)?)
+}
+
+pub fn decode_snap_data(mut data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let region = protobuf::parse_from_bytes(take_snapshot_frame(&mut data)?)?;
+    let change_set = protobuf::parse_from_bytes(take_snapshot_frame(&mut data)?)?;
+    if !data.is_empty() {
+        return Err(box_err!("unexpected trailing snapshot data"));
+    }
     Ok((region, change_set))
 }
 

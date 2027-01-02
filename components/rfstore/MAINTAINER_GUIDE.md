@@ -1327,6 +1327,22 @@ GC worker behavior.
   also expires them before fallible scans. Full GC must collect live references
   before draining retirements to cover concurrent shard removal.
 
+DFS GC roots.
+- [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
+  `/kvengine/files?dfs_gc_roots=2` for DFS GC. It includes current, pending-apply, and
+  persisted-metadata files, plus the blacklist. Each Store reports the snapshot
+  location and SST dependencies of the current Region epoch's published export
+  and any committed publications awaiting preprocessing. Manifest expiration
+  does not retire these Store references. The worker resolves snapshot locations
+  across Stores, so the Store scan requires no archive reads.
+- The Store scans committed file references from the earlier of recovery and
+  export replay progress through commit. If Raft GC passed the export boundary,
+  the next export needs a fresh snapshot. Keep scanning the recovery suffix.
+  Missing metadata for a live peer or missing log entries fail the scan.
+  A peer created mid-scan may be missing. A peer destroyed before its metadata
+  is read is skipped. Any later round that reports a file clears its
+  unreferenced history.
+
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
 - GC configuration may be adjusted in test builds.

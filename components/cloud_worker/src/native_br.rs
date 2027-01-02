@@ -818,7 +818,7 @@ pub(crate) struct BrContext {
     packed_backup: PackedBackupContext,
     // Packs share read guards; GC holds the exclusive write guard. Blocking
     // work owns each guard until it drains, even if its async caller stops.
-    online_pack_gc_lock: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) online_pack_gc_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl BrContext {

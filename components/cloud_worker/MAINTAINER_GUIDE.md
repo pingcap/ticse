@@ -1514,6 +1514,37 @@ Why a dedicated thread:
 - It should not block the worker runtime.
 
 --------------------------------------------------------------------------
+## DFS GC
+
+[`dfs_gc::spawn`](src/dfs_gc/mod.rs) starts one `dfs-gc` thread with its own
+small runtime when `[dfs-gc] enabled` is set. Only the namespace's single
+long-running TiBR worker enables it; every other deployment keeps the default
+`false`. It reuses the worker's PD client, security manager, and DFS. A setup
+failure logs an error and disables only DFS GC. A panic still exits the whole
+process through the global panic hook, so its parsing paths must return errors
+instead.
+
+Set `dfsgc.interval` to zero when enabling this collector. It takes the same
+exclusive lock as scheduled GC, so local online packs finish publishing before
+a round begins. Each Store must return the v2 file and snapshot inventories.
+Pass the deduplicated snapshot locations to native BR along with the namespace
+so active exports are protected even before the first manifest appears.
+
+Candidate history is kept only in memory, so nothing but the deployment makes
+GC single-instance, and a restart times every object again. This is safe
+because each process observes a full grace period on its own and a move is
+idempotent. `dfs-gc.mode` is `dryrun` by default. In `move` mode GC copies an
+eligible SST to the recycle path and then deletes the original;
+[`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and backs
+`cse-ctl dfs-gc-restore`. In `delete` mode GC deletes the SST without a copy.
+If a previously eligible SST regains a reference, halt `move` and `delete`
+before advancing history or reclaiming any SST. Keep observing in `dryrun`.
+A referenced SST found only in the recycle path halts every mode. Preserve
+the halt reason across rounds until the worker restarts.
+
+Lightweight backups are not roots, so GC also runs while they are taken. See
+[DFS GC](../../doc/features/dfsgc_worker.md).
+
 ## Replication Worker (CDC)
 
 The worker optionally starts a replication worker.

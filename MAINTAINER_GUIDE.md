@@ -967,6 +967,23 @@ Design rationale:
 Design rationale:
 - IA GC is only needed when IA tiering is active and remote cop is enabled.
 
+### DFS GC
+
+DFS GC lives in `cloud_worker::dfs_gc` and runs on a dedicated thread of the
+TiBR worker when `[dfs-gc] enabled` is set. The versioned Store inventory covers
+live files, active Raft-log exports and the committed logs still needed for
+recovery or export. TiBR combines these with retained packed and Raft-log
+manifests and resolves shared snapshot locations before reclaiming SSTs.
+Candidate history lives only in memory and advances only
+after a complete scan. In `move` mode an SST that stayed unreferenced for the configured
+grace period is moved to the `gc_deleted/` recycle path, where a bucket lifecycle rule
+deletes it; until then `cse-ctl dfs-gc-restore` can put it back. `dryrun` only records
+candidates and `delete` deletes them without a copy.
+Temporary worker tasks are covered by that operational grace assumption, not a
+new discovery or reference-reporting protocol. See
+[DFS GC worker](doc/features/dfsgc_worker.md) for configuration, migration limits,
+and the immutable-object contract.
+
 ## 13. Native backup and restore (native_br)
 
 native_br orchestrates backup and restore with a strong focus on correctness.
