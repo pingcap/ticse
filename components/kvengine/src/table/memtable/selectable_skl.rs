@@ -20,7 +20,7 @@ use super::{
     skl::{self as arena_skl, Hint, WriteBatch},
 };
 use crate::{
-    SnapAccess,
+    ShardData,
     table::{InnerKey, table::Value},
 };
 
@@ -154,10 +154,10 @@ impl SkipList {
         }
     }
 
-    pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+    pub fn put_batch(&self, batch: &mut WriteBatch, older: Option<&ShardData>, cf: usize) {
         match &self.inner {
-            SkipListInner::Arena(list) => list.put_batch(batch, snap, cf),
-            SkipListInner::Crossbeam(list) => list.put_batch(batch, snap, cf),
+            SkipListInner::Arena(list) => list.put_batch(batch, older, cf),
+            SkipListInner::Crossbeam(list) => list.put_batch(batch, older, cf),
         }
     }
 

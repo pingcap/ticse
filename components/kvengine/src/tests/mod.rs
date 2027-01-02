@@ -1032,6 +1032,59 @@ fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
     assert_eq!(engine.get_gc_safe_point(8).into_inner(), 0);
 }
 
+/// The writable memtable keeps the tombstone of a key that an older table has,
+/// and forgets a key that only it has.
+#[test]
+fn test_write_keeps_tombstones_of_older_values() {
+    ::test_util::init_log_for_test();
+    for crossbeam in [false, true] {
+        let (engine, tx) =
+            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
+                options.enable_crossbeam_memtable = crossbeam;
+            });
+        let shard = engine.get_shard(1).unwrap();
+        let put = |key: &[u8]| {
+            let mut wb = WriteBatch::new(1);
+            wb.put(LOCK_CF, key, b"value", 0, &[], 0);
+            write_data(wb, &tx);
+        };
+        let tombstone = |key: &[u8]| {
+            let mut wb = WriteBatch::new(1);
+            wb.put(LOCK_CF, key, &[], BIT_DELETE, &[], 0);
+            write_data(wb, &tx);
+            let snap = shard.new_snap_access();
+            assert!(snap.get(LOCK_CF, key, u64::MAX).unwrap().value_len() == 0);
+            let table = shard.get_writable_mem_table();
+            let (key, mut owned) = (InnerKey::from_inner_buf(key), vec![]);
+            let value = table.get_cf(LOCK_CF).get(key, u64::MAX, &mut owned);
+            value.unwrap().is_deleted()
+        };
+        let num_mem_tables = engine.get_shard_stat(1).mem_table_count;
+        put(b"flushed");
+        switch_mem_table(&tx);
+        let flushed = || engine.get_shard_stat(1).mem_table_count == num_mem_tables;
+        assert!(try_wait(flushed, 10));
+        assert!(!shard.get_data().l0_tbls.is_empty());
+
+        put(b"new");
+        assert!(tombstone(b"flushed"), "crossbeam {}", crossbeam);
+        assert!(!tombstone(b"new"), "crossbeam {}", crossbeam);
+        assert!(!tombstone(b"unknown"), "crossbeam {}", crossbeam);
+
+        // The same with the older memtable in memory.
+        put(b"sealed");
+        let data = shard.get_data();
+        let mut builder = ShardDataBuilder::new(data.clone());
+        data.mem_tbls[0].seal();
+        let mut mem_tbls = vec![data.mem_tbls[0].new_empty_like()];
+        mem_tbls.extend(data.mem_tbls.iter().cloned());
+        builder.set_mem_tbls(mem_tbls);
+        shard.set_data(builder.build());
+        assert!(tombstone(b"sealed"), "crossbeam {}", crossbeam);
+        assert!(!tombstone(b"new"), "crossbeam {}", crossbeam);
+    }
+}
+
 // This test case construct a LSM tree and trigger a particular compaction to
 // verify deleted entry will not reappear after the compaction.
 // In the LSM true, L3 contains data, L2 contains tombstone, L1 contains data.

@@ -587,10 +587,10 @@ impl super::Engine {
             store_stats.txn_file_locks += data.lock_txn_files.len();
 
             let (has_del_prefixes, ready_to_destroy_range) = {
-                let pending_ops = shard.pending_ops.read().unwrap();
+                let del_prefixes = shard.get_del_prefixes();
                 (
-                    !pending_ops.del_prefixes.is_empty(),
-                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                    !del_prefixes.is_empty(),
+                    super::Shard::ready_to_destroy_range(&del_prefixes, &data)
                         .expect("check destroy-range readiness"),
                 )
             };
@@ -733,7 +733,7 @@ impl super::Engine {
                 if pending_ops.storage_class_transition_pending {
                     continue;
                 }
-                let applied_tier = pending_ops.storage_class_spec.default_tier;
+                let applied_tier = shard.snap_meta().storage_class_spec.default_tier;
                 if normalized_storage_class_tier(applied_tier) == target {
                     resp.ready += 1;
                 }
@@ -1314,6 +1314,7 @@ impl super::Shard {
         let mut blob_table_size = 0;
         let mut ia_stats = StorageClassStats::default();
         let pending_ops = self.pending_ops.read().unwrap().clone();
+        let snap_meta = self.snap_meta();
         let shard_bound = self.data_bound();
         for v in data.blob_tbl_map.files.values() {
             let size = if shard_bound.contains_bound(v.data_bound()) {
@@ -1432,7 +1433,7 @@ impl super::Shard {
                 in_use_blob_size += level_stats.in_use_blob_size;
                 if cf == WRITE_CF {
                     let level_ia_stats = self.calc_storage_class_stats_for_level(
-                        &pending_ops.storage_class_spec,
+                        &snap_meta.storage_class_spec,
                         l,
                         shard_bound,
                         &level_stats,
@@ -1494,7 +1495,7 @@ impl super::Shard {
                 }
             }
         }
-        let sc_spec = pending_ops.storage_class_spec;
+        let sc_spec = snap_meta.storage_class_spec.clone();
         ia_stats.num_shards = sc_spec.is_specified() as usize;
         ShardStats {
             id: self.id,
@@ -1536,8 +1537,8 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
-            has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
-            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            has_del_prefixes: !snap_meta.del_prefixes.is_empty(),
+            ready_to_destroy_range: Self::ready_to_destroy_range(&snap_meta.del_prefixes, &data)
                 .expect("check destroy-range readiness"),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction

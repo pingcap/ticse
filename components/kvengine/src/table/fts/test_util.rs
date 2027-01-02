@@ -316,7 +316,7 @@ impl TestWriteBatchBuilder {
         self
     }
 
-    pub fn apply_to_cf(mut self, cf_tbl: &CfTable, snap: Option<&crate::SnapAccess>) {
+    pub fn apply_to_cf(mut self, cf_tbl: &CfTable, older: Option<&crate::ShardData>) {
         // For the same key, versions must be inserted from old to new so that
         // SkipList can keep the full version chain.
         self.entries.sort_by(|a, b| match a.key.cmp(&b.key) {
@@ -334,7 +334,7 @@ impl TestWriteBatchBuilder {
                 &e.value,
             );
         }
-        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, snap, WRITE_CF);
+        cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, older, WRITE_CF);
     }
 
     pub fn finish_as_cf(self) -> CfTable {
@@ -429,7 +429,7 @@ impl<Pk: PkType> TestWriteTableDataAppender<Pk> {
 
     pub fn delete(&mut self, pk: Pk::T<'_>, version: u64) {
         // NOTE: For deletes that should shadow data in older tables, apply the
-        // resulting write batch with a `SnapAccess` (via `apply_to_cf`) so the
+        // resulting write batch with the older tables (via `apply_to_cf`) so the
         // memtable keeps the tombstone. `finish_as_cf()` uses `None` and may
         // drop such deletes.
         let key = encode_pk_row_key::<Pk>(&self.schema, pk);
