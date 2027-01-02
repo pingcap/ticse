@@ -718,20 +718,16 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
         },
     };
     let raw_client = grpcio::Client::new(channel);
-    // Both inline and offloaded decoding must cancel the RPC after a protobuf
-    // error.
-    for size in [4, 4096] {
+    // A large body is decoded inline when the stream has no keyspace ID.
+    for (keyspace_id, size) in [(Some("42"), 4), (Some("42"), 4096), (None, 4096)] {
         let before = heavy_codec_samples(SERVER_CODEC_TYPES);
-        let mut metadata = MetadataBuilder::with_capacity(1);
-        metadata.add_str("tikv-keyspace-id", "42").unwrap();
-        let (mut sender, mut receiver) = raw_client
-            .duplex_streaming(
-                &method,
-                CallOption::default()
-                    .headers(metadata.build())
-                    .timeout(Duration::from_secs(5)),
-            )
-            .unwrap();
+        let mut opt = CallOption::default().timeout(Duration::from_secs(5));
+        if let Some(keyspace_id) = keyspace_id {
+            let mut metadata = MetadataBuilder::with_capacity(1);
+            metadata.add_str("tikv-keyspace-id", keyspace_id).unwrap();
+            opt = opt.headers(metadata.build());
+        }
+        let (mut sender, mut receiver) = raw_client.duplex_streaming(&method, opt).unwrap();
         let send_result =
             block_on(sender.send((GrpcSlice::from(vec![0xff; size]), WriteFlags::default())));
         // The server may reject the bytes before the send completion is
@@ -746,11 +742,13 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
             .expect_err("invalid protobuf must terminate the stream with an error");
         assert!(
             matches!(&error, grpcio::Error::RpcFailure(status) if status.code() == grpcio::RpcStatusCode::CANCELLED),
-            "invalid protobuf must cancel the RPC, got {:?}",
+            "invalid protobuf must cancel the RPC (keyspace_id={:?}, size={}), got {:?}",
+            keyspace_id,
+            size,
             error
         );
         let after = heavy_codec_samples(SERVER_CODEC_TYPES);
-        if size >= 1024 {
+        if keyspace_id.is_some() && size >= 1024 {
             assert!(
                 after[0] > before[0],
                 "invalid body was not decoded on a worker"

@@ -480,29 +480,36 @@ impl<I, O> Drop for CodecGuard<I, O> {
     }
 }
 
-/// Holds the sender for worker results on one stream.
+type StreamCodecReceiver<O> = mpsc::UnboundedReceiver<Result<(O, usize), RpcWorkerError>>;
+
+/// Lazily opens the worker result channel for one stream.
 struct StreamCodecContext<O> {
     // The producer takes its sender at EOF; admitted workers retain their clones.
-    collector: mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>,
+    collector: Option<mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>>>,
+    receiver_tx: Option<oneshot::Sender<StreamCodecReceiver<O>>>,
 }
 
 impl<O> StreamCodecContext<O> {
-    /// Creates the channel used by workers to send results to the stream.
-    fn new() -> (
-        Self,
-        mpsc::UnboundedReceiver<Result<(O, usize), RpcWorkerError>>,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (StreamCodecContext { collector: tx }, rx)
+    fn new() -> (Self, oneshot::Receiver<StreamCodecReceiver<O>>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                collector: None,
+                receiver_tx: Some(tx),
+            },
+            rx,
+        )
     }
-}
 
-impl<O> Clone for StreamCodecContext<O> {
-    fn clone(&self) -> Self {
-        // Clone the sender without requiring O: Clone.
-        Self {
-            collector: self.collector.clone(),
-        }
+    fn clone_collector(&mut self) -> mpsc::UnboundedSender<Result<(O, usize), RpcWorkerError>> {
+        let receiver_tx = &mut self.receiver_tx;
+        self.collector
+            .get_or_insert_with(|| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let _ = receiver_tx.take().unwrap().send(rx);
+                tx
+            })
+            .clone()
     }
 }
 
@@ -567,17 +574,17 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// Runs a codec over stream inputs and returns outputs with processed
     /// bytes.
     ///
-    /// The owned strategy estimates each input for low-priority worker
-    /// execution. Without a keyspace, every input runs inline, and eligible
-    /// inputs count toward skipped offloads. Only inline codec bytes count
-    /// toward cooperative checkpoints on the stream's polling task.
+    /// Each input is checked for offload eligibility. Only streams with a
+    /// keyspace can offload to a worker. Only inline codec bytes count toward
+    /// cooperative checkpoints on the stream's polling task.
     ///
     /// Offloads acquire a backlog slot shared by all offloads in the keyspace
     /// before submission. When all slots are held, input polling pauses while
     /// completed results can still be received. A slot covers queued work and
     /// the wait for a shared execution permit, ending before codec execution.
     /// Online limit decreases do not cancel existing work. Results use an
-    /// unbounded channel and can be delivered out of input order.
+    /// unbounded channel and can be delivered out of input order. The first
+    /// eligible offload opens the channel.
     /// If submission is rejected, the polling task waits for execution capacity
     /// and returns the codec result directly. The pool handle is released
     /// before this wait.
@@ -613,11 +620,11 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             return Either::Left(stream::once(future::ready(Err(err))));
         }
 
-        let (stream_ctx, mut rx) = StreamCodecContext::new();
+        let (stream_ctx, receiver) = StreamCodecContext::new();
         let mut stream_ctx = Some(stream_ctx);
         // Keep the context alive for the stream's input lifetime so single-call
         // offloads can reuse its limiters even if the stream only runs inline.
-        let mut keyspace_ctx = Some(keyspace_id.map(|id| self.registry.get(id)));
+        let mut keyspace_ctx = keyspace_id.map(|id| self.registry.get(id));
         let mut processed_bytes = 0usize;
         let handle = self.clone();
         let inline = stream
@@ -666,10 +673,23 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                     result
                 }
             });
+        // If input reaches EOF without an offload, dropping the context closes
+        // the handoff and ends this branch without opening a result channel.
+        let results = stream::once(receiver)
+            .filter_map(|receiver| {
+                future::ready(
+                    receiver
+                        .ok()
+                        .map(|mut receiver| stream::poll_fn(move |cx| receiver.poll_recv(cx))),
+                )
+            })
+            .flatten()
+            .map(Some);
         // Filter submission placeholders only after select, giving worker
         // results a polling opportunity between consecutive submissions.
-        let results = stream::poll_fn(move |cx| rx.poll_recv(cx)).map(Some);
-        Either::Right(stream::select(inline, results).filter_map(future::ready))
+        Either::Right(Box::pin(
+            stream::select(inline, results).filter_map(future::ready),
+        ))
     }
 
     /// Dispatches one input inline or to a low-priority RPC worker.
@@ -779,7 +799,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             codec_type,
             input,
             keyspace_ctx.heavy_codec_limiter.clone(),
-            stream_ctx.map(|ctx| Either::Right(ctx.collector.clone())),
+            stream_ctx.map(|ctx| Either::Right(ctx.clone_collector())),
             get_keyspace_metrics(
                 keyspace_id,
                 self.metrics.as_ref(),
@@ -2134,7 +2154,9 @@ mod tests {
         let handle = rpc.codec_handle();
         let records = Arc::new(Records::default());
         let codec = TestCodec::new();
-        let (mut context, mut rx) = StreamCodecContext::new();
+        let (mut context, mut receiver) = StreamCodecContext::new();
+        assert!(context.collector.is_none());
+        assert!(receiver.try_recv().unwrap().is_none());
         let inline = handle.dispatch_codec_impl(
             Some(42),
             RpcTaskType::ServerDecode,
@@ -2146,10 +2168,8 @@ mod tests {
         );
         assert!(handle.registry.is_empty());
         assert!(inline.now_or_never().unwrap().unwrap().is_some());
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(context.collector.is_none());
+        assert!(receiver.try_recv().unwrap().is_none());
         let (held, _) = handle
             .registry
             .heavy_codec_limiter
@@ -2165,6 +2185,7 @@ mod tests {
             Work::new(1, true, 8, &records),
             &codec,
         );
+        let mut rx = receiver.try_recv().unwrap().unwrap();
         let keyspace_ctx = handle.registry.get(42);
         let ctx = Arc::downgrade(&keyspace_ctx);
         assert!(
@@ -2184,6 +2205,7 @@ mod tests {
             Work::new(2, true, 8, &records),
             &codec,
         );
+        assert!(context.receiver_tx.is_none());
         assert!(Arc::ptr_eq(
             &ctx.upgrade().unwrap(),
             &handle.registry.get(42)
@@ -2255,7 +2277,7 @@ mod tests {
             let records = Arc::new(Records::default());
             let codec = FallbackCodec;
             let ctx = handle.registry.get(42);
-            let (mut context, mut rx) = StreamCodecContext::new();
+            let (mut context, mut receiver) = StreamCodecContext::new();
             let (held, _) = handle
                 .registry
                 .heavy_codec_limiter
@@ -2275,6 +2297,8 @@ mod tests {
                 },
                 &codec,
             ));
+            let mut rx = receiver.try_recv().unwrap();
+            assert_eq!(rx.is_some(), collector);
             drop(rpc);
             let skipped_before = skipped.get();
 
@@ -2288,10 +2312,12 @@ mod tests {
             assert_eq!(handle.registry.heavy_codec_limiter.waiting(), 1);
             assert!(records.executions.lock().is_empty());
             assert!(control.0.lock().submissions.is_empty());
-            assert!(matches!(
-                rx.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ));
+            if let Some(rx) = rx.as_mut() {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ));
+            }
 
             drop(held);
             let (output, bytes) = result.as_mut().now_or_never().unwrap().unwrap().unwrap();
@@ -2311,15 +2337,17 @@ mod tests {
             assert_eq!(handle.registry.heavy_codec_limiter.in_use(), 0);
             assert_eq!(handle.registry.heavy_codec_limiter.waiting(), 0);
             drop(context);
-            assert!(matches!(
-                rx.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-            ));
+            if let Some(rx) = rx.as_mut() {
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                ));
+            }
         }
     }
 
     #[test]
-    fn test_stream_validates_before_polling_and_counts_skipped_offloads() {
+    fn test_stream_validates_before_polling_and_uses_shared_inline_dispatch() {
         for kind in [RpcTaskType::StreamRecv, RpcTaskType::StreamSend] {
             let (control, rpc) = pool(1, 1);
             let records = Arc::new(Records::default());
@@ -2342,8 +2370,6 @@ mod tests {
             assert_eq!(consumed.load(Ordering::Relaxed), 0);
             assert!(control.0.lock().submissions.is_empty());
         }
-        let skipped = RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
-            .with_label_values(&["server_decode", "no_keyspace"]);
         for keyspace in [None, Some(0), Some(42)] {
             let (control, rpc) = pool(1, 1);
             let handle = rpc.codec_handle();
@@ -2364,7 +2390,6 @@ mod tests {
             let output = handle.codec_stream(keyspace, RpcTaskType::ServerDecode, source, codec);
             assert_eq!(consumed.load(Ordering::Relaxed), 0);
             assert_eq!(estimates.load(Ordering::Relaxed), 0);
-            let skipped_before = skipped.get();
             let result = drive(&control, output.collect::<Vec<_>>());
             assert_eq!(
                 result
@@ -2389,10 +2414,6 @@ mod tests {
                 ]
             );
             assert_eq!(estimates.load(Ordering::Relaxed), 2);
-            assert_eq!(
-                skipped.get() - skipped_before,
-                u64::from(keyspace.is_none())
-            );
             assert!(control.0.lock().submissions.is_empty());
             assert!(handle.registry.is_empty());
             let empty = handle.codec_stream(
@@ -2801,6 +2822,47 @@ mod tests {
         drop(tx);
         assert!(matches!(
             checkpoint_poll(output.as_mut(), &wake),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn test_first_offloaded_codec_result_wakes_idle_stream() {
+        let (control, rpc) = pool(1, 1);
+        let records = Arc::new(Records::default());
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut output = Box::pin(rpc.codec_handle().codec_stream(
+            Some(42),
+            RpcTaskType::ServerDecode,
+            rx,
+            TestCodec::new(),
+        ));
+        let wakes = Arc::new(WakeCount::default());
+        let waker = waker_ref(&wakes);
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(output.as_mut().poll_next(&mut cx).is_pending());
+        tx.unbounded_send(Work::new(1, true, 8, &records)).unwrap();
+        assert!(output.as_mut().poll_next(&mut cx).is_pending());
+        let wakes_before_completion = wakes.0.load(Ordering::Relaxed);
+
+        // Keep the input open and idle so only the worker result can wake the stream.
+        assert!(control.poll_one(RpcTaskType::ServerDecode));
+        assert!(wakes.0.load(Ordering::Relaxed) > wakes_before_completion);
+        assert!(matches!(
+            output.as_mut().poll_next(&mut cx),
+            Poll::Ready(Some(Ok((
+                Output {
+                    id: 1,
+                    worker: true
+                },
+                8
+            ))))
+        ));
+        assert!(output.as_mut().poll_next(&mut cx).is_pending());
+        drop(tx);
+        assert!(matches!(
+            output.as_mut().poll_next(&mut cx),
             Poll::Ready(None)
         ));
     }
