@@ -590,6 +590,16 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Build columnar tables and full-text indexes. Changes require a restart.
+## Full-text indexing requires columnar builds. With tracked full-text indexes,
+## explicitly set both options to true on every potential TiKV leader before
+## any upgrade or rollback. Keep both enabled while CSE tracks the indexes.
+## Older versions can default to false.
+## Only opt out if there are no tracked full-text indexes. Disable full-text
+## indexing alone or set both options to false to disable columnar builds.
+# build-columnar = true
+# build-fts-index = true
+
 ## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
 ## when the number of keyspaces is small enough. Requires restart.
 # enable-columnar-sync-keyspace-metrics = false

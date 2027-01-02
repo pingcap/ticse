@@ -124,6 +124,17 @@ build-columnar = true
 build-fts-index = true
 ```
 
+CSE enables both builds by default, but older versions default to `false`.
+If CSE tracks any full-text indexes, explicitly set both options to `true` on
+every TiKV store that can become a leader. Apply these settings before any
+upgrade or rollback and keep them enabled for as long as CSE tracks the
+indexes. If a leader stops indexing, compaction can cause full-text queries
+to miss rows even after indexing resumes.
+
+Only deployments without tracked full-text indexes can opt out. Set
+`build-fts-index = false` to disable indexing alone. To disable columnar builds,
+set both options to `false` because full-text indexing requires columnar tables.
+
 ### `pd.toml`
 
 ```toml
@@ -259,6 +270,8 @@ s3-region = "local"
 remote-compactor-addr = "http://127.0.0.1:19000/compact"
 
 [kvengine]
+build-columnar = true
+build-fts-index = true
 remote-worker-addr = "http://127.0.0.1:19000/coprocessor"
 remote-coprocessor-addr = ""
 ```
@@ -386,9 +399,8 @@ Keep the installed binary with its adjacent shared libraries.
 
 ### Prepare the config files
 
-Reuse `pd.toml` and `tikv-with-worker.toml` from section 6. In
-`tikv-with-worker.toml`, add `build-columnar = true` under `[kvengine]` to enable
-Columnar file generation on CSE. Create `tidb-columnar.toml`:
+Reuse `pd.toml` and `tikv-with-worker.toml` from section 6 with
+`build-columnar = true`. Create `tidb-columnar.toml`:
 
 ```toml
 keyspace-name = "keyspace1"
