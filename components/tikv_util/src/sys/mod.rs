@@ -277,6 +277,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_sysinfo_memory_limit_in_bytes() {
+        // Check sysinfo's byte conversion before a cgroup limit can mask errors.
+        let meminfo = fs::read_to_string("/proc/meminfo").unwrap();
+        let mut fields = meminfo
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .expect("missing MemTotal in /proc/meminfo")
+            .split_whitespace();
+        let total_kib: u64 = fields.next().unwrap().parse().unwrap();
+        assert!(total_kib > 0);
+        assert_eq!(fields.next(), Some("kB"));
+        assert_eq!(SysQuota::sysinfo_memory_limit_in_bytes(), total_kib * 1024);
+    }
+
+    #[test]
     fn test_path_in_diff_mount_point() {
         let (empty_path1, path2) = ("", "/");
         let result = path_in_diff_mount_point(empty_path1, path2);

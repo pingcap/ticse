@@ -683,50 +683,6 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn test_memory() {
-        let mut mem_total_kb: u64 = 0;
-        {
-            use std::io::BufRead;
-
-            let f = std::fs::File::open("/proc/meminfo").unwrap();
-            let reader = std::io::BufReader::new(f);
-            for line in reader.lines() {
-                let l = line.unwrap();
-                let mut parts = l.split_whitespace();
-                if parts.next().unwrap() != "MemTotal:" {
-                    continue;
-                }
-                mem_total_kb = parts.next().unwrap().parse().unwrap();
-                let unit = parts.next().unwrap();
-                assert_eq!(unit, "kB");
-            }
-        }
-        assert!(mem_total_kb > 0);
-
-        let mut collector = vec![];
-        hardware_info(&mut collector);
-
-        let mut memory_checked = false;
-
-        'outer: for item in &collector {
-            if item.get_tp() != "memory" {
-                continue;
-            }
-            for pair in item.get_pairs() {
-                if pair.get_key() != "capacity" {
-                    continue;
-                }
-                assert_eq!(pair.get_value(), (mem_total_kb * 1024).to_string());
-                memory_checked = true;
-                break 'outer;
-            }
-        }
-
-        assert!(memory_checked);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn test_hardware_info() {
         let mut collector = vec![];
         hardware_info(&mut collector);
@@ -768,15 +724,33 @@ mod tests {
                 ]
             );
         }
-        let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
-        assert_eq!(
-            mem_info
-                .get_pairs()
+<<<<<<< HEAD
+=======
+        // Cache fields are reported only when the system exposes them.
+        for (key, expected) in [
+            ("l1-cache-size", cache_size(1)),
+            ("l1-cache-line-size", cache_line_size(1)),
+            ("l2-cache-size", cache_size(2)),
+            ("l2-cache-line-size", cache_line_size(2)),
+            ("l3-cache-size", cache_size(3)),
+            ("l3-cache-line-size", cache_line_size(3)),
+        ] {
+            let actual = cpu_pairs
                 .iter()
-                .map(|x| x.get_key())
-                .collect::<Vec<&str>>(),
-            vec!["capacity",]
-        );
+                .find(|pair| pair.get_key() == key)
+                .map(|pair| pair.get_value());
+            let expected = expected.map(|value| value.to_string());
+            assert_eq!(actual, expected.as_deref(), "unexpected CPU field {key}");
+        }
+        // /proc/meminfo can report host RAM even when a cgroup limits the process.
+        let expected = SysQuota::memory_limit_in_bytes_current();
+        assert!(expected > 0);
+>>>>>>> 26d6fcc588 (cloud_server: respect cgroup memory limits in test_memory (#7737))
+        let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
+        let pairs = mem_info.get_pairs();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].get_key(), "capacity");
+        assert_eq!(pairs[0].get_value(), expected.to_string());
         // disk
         let disk_info = collector.iter().find(|x| x.get_tp() == "disk").unwrap();
         assert_eq!(
