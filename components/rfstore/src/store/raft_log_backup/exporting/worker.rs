@@ -48,7 +48,8 @@ use super::{
         format::{SegmentMeta, SegmentWriter},
         keyspace_region_range,
     },
-    FileDependencyKey, FlushResults, into_region_meta, is_export_enabled, new_initial_snapshot,
+    FileDependencyKey, FlushResults, into_region_meta, is_export_enabled,
+    state::build_initial_snapshot,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
@@ -119,13 +120,21 @@ struct EncodedSegment {
 struct LogTail {
     entries: Vec<Entry>,
     has_ingest: bool,
-    last_use_indexes: BTreeMap<FileDependencyKey, u64>,
+    payload_bytes: u64,
+    files: BTreeMap<FileDependencyKey, TailFile>,
+}
+
+struct TailFile {
+    last_index: u64,
+    size: u32,
 }
 
 impl LogTail {
     fn from_entries(entries: Vec<Entry>) -> Result<Self> {
         let mut tail = Self::default();
         for entry in &entries {
+            // Archived writes still contribute payload bytes after a flush.
+            tail.payload_bytes += entry.data.len() as u64;
             tail.record_entry(entry)?;
         }
         tail.entries = entries;
@@ -168,17 +177,28 @@ impl LogTail {
                 return Ok(());
             }
         }
-        for (file_type, id) in custom.referenced_files()? {
-            self.record(file_type, id, entry.index);
+        // TODO: Skip dependencies of flushes at or below the initial snapshot's
+        // ShardMeta.seq. The tail starts after data_sequence, so it can include
+        // flushes whose SSTs the snapshot already references. Replay skips them.
+        for (file_type, id, size) in custom.referenced_files()? {
+            // Use the first size hint regardless of export batch boundaries.
+            self.files
+                .entry((file_type as u32, id))
+                .and_modify(|file| file.last_index = file.last_index.max(entry.index))
+                .or_insert(TailFile {
+                    last_index: entry.index,
+                    size,
+                });
         }
         Ok(())
     }
 
-    fn record(&mut self, file_type: FileType, file_id: u64, index: u64) {
-        self.last_use_indexes
-            .entry((file_type as u32, file_id))
-            .and_modify(|last_use| *last_use = (*last_use).max(index))
-            .or_insert(index);
+    fn snapshot_bytes(&self, snapshot: kvenginepb::Snapshot) -> u64 {
+        // A republished flush can reference an SST already in the snapshot.
+        rlog::snapshot_files(snapshot)
+            .filter(|&(kind, id, _)| !self.files.contains_key(&(kind as u32, id)))
+            .map(|(_, _, size)| u64::from(size))
+            .sum()
     }
 
     /// Advance coverage and merge dependencies before handing the entries to
@@ -191,21 +211,28 @@ impl LogTail {
         }
         state.exported_index = end;
         state.nop_after_index = end;
-        if self.last_use_indexes.is_empty() {
+        state.estimated_size += self.payload_bytes;
+        if self.files.is_empty() {
             return self.entries;
         }
-        // New references always follow the previous archive boundary.
+        // A repeated reference advances the last-use index, but the previous
+        // estimate already includes the file.
         for dep in &state.dependency_objects {
-            self.last_use_indexes
+            self.files
                 .entry((dep.file_type, dep.file_id))
-                .or_insert(dep.index);
+                .and_modify(|file| file.size = 0)
+                .or_insert(TailFile {
+                    last_index: dep.index,
+                    size: 0,
+                });
         }
         state.dependency_objects.clear();
-        for ((file_type, file_id), index) in self.last_use_indexes {
+        for ((file_type, file_id), file) in self.files {
+            state.estimated_size += u64::from(file.size);
             state.dependency_objects.push(FileDependency {
                 file_type,
                 file_id,
-                index,
+                index: file.last_index,
                 ..Default::default()
             });
         }
@@ -380,7 +407,7 @@ impl RegionExportDelta {
                 .fetch_tail(ctx.meta.data_sequence, size_limit)?
                 .ok_or_else(|| ctx.tail_too_large(size_limit))?,
         };
-        let snapshot = new_initial_snapshot(&ctx.region, &ctx.meta);
+        let (snapshot, files) = build_initial_snapshot(&ctx.region, &ctx.meta);
         NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
             .with_label_values(&[reason])
             .inc();
@@ -389,6 +416,7 @@ impl RegionExportDelta {
             epoch_version: ctx.meta.ver,
             exported_index: snapshot.index,
             nop_after_index: snapshot.index,
+            estimated_size: tail.snapshot_bytes(files),
             ..Default::default()
         };
         let entries = tail.apply_to(&mut state, ctx.preprocessed_index);
@@ -442,8 +470,9 @@ impl Publication {
         self.updates.push(delta.into_proposal(store_id));
     }
 
-    /// Propose progress only after upload and return coverage after Raft apply.
-    async fn apply_updates(mut self, router: &RaftRouter) -> FlushResults {
+    /// An ordinary capture can use its uploaded archive after a CAS miss.
+    /// Forced refresh must also install the new snapshot for future exports.
+    async fn apply_updates(mut self, router: &RaftRouter, require_install: bool) -> FlushResults {
         let mut pending = Vec::with_capacity(self.updates.len());
         for (request, meta) in self.updates {
             let (callback, applied) = oneshot::channel();
@@ -459,7 +488,13 @@ impl Publication {
                 // A lost quorum can leave a proposal pending indefinitely.
                 let result = match tokio::time::timeout(Duration::from_secs(30), applied).await {
                     Ok(Ok(response)) if response.get_header().has_error() => {
-                        Err(format!("{:?}", response.get_header().get_error()))
+                        let error = response.get_header().get_error();
+                        // A generic stale command can also mean the leader changed.
+                        if !require_install && *error == crate::Error::ExportCasMiss.into() {
+                            Ok(meta)
+                        } else {
+                            Err(format!("{error:?}"))
+                        }
                     }
                     Ok(Ok(_)) => Ok(meta),
                     Ok(Err(_)) => Err("raft log publication proposal was dropped".to_owned()),
@@ -649,17 +684,29 @@ impl Runner {
             return RegionExportDelta::new_snap(ctx, reason, None, size_limit);
         };
         // A restored peer can carry coverage ahead of local preprocessing.
-        let can_refresh_snapshot = previous.exported_index <= ctx.preprocessed_index
-            && previous.get_initial_snapshot().index < ctx.meta.data_sequence;
-        if can_refresh_snapshot {
-            if previous.replay_index() < ctx.truncated_index {
-                return RegionExportDelta::new_snap(ctx, "log_gc", None, size_limit);
-            }
+        // Wait for it to catch up before replacing that coverage.
+        if previous.exported_index > ctx.preprocessed_index {
             if force_generate_initial_snapshot {
-                return RegionExportDelta::new_snap(ctx, "forced_refresh", None, size_limit);
+                return Err(crate::Error::ExportNotReady {
+                    region_id: requested.id(),
+                    peer_id,
+                    message: "preprocessing is behind the published backup index".to_owned(),
+                });
             }
+            return Ok(RegionExportDelta::append_tail(ctx, LogTail::default()));
         }
-        if previous.exported_index >= ctx.preprocessed_index {
+        if previous.replay_index() < ctx.truncated_index
+            && previous.get_initial_snapshot().index < ctx.meta.data_sequence
+        {
+            return RegionExportDelta::new_snap(ctx, "log_gc", None, size_limit);
+        }
+        // Even an idle Region can point to an old publication. Republish at
+        // the same data sequence so GC can retire its old snapshot and replay
+        // segments once the last manifest using them expires.
+        if force_generate_initial_snapshot {
+            return RegionExportDelta::new_snap(ctx, "forced_refresh", None, size_limit);
+        }
+        if previous.exported_index == ctx.preprocessed_index {
             return Ok(RegionExportDelta::append_tail(ctx, LogTail::default()));
         }
 
@@ -775,7 +822,9 @@ impl Runner {
             );
             return results;
         }
-        publication.apply_updates(&self.router).await
+        publication
+            .apply_updates(&self.router, force_generate_initial_snapshot)
+            .await
     }
 
     /// Publishes the data objects before the metadata that refers to them.
@@ -844,6 +893,36 @@ mod tests {
     };
 
     #[test]
+    fn test_only_forced_refresh_requires_export_cas_success() {
+        use crate::store::{PeerMsg, cmd_resp};
+
+        let region = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&region)]);
+        let target = exporter.seed(&region, 30, 30, None, &[]);
+        for (force, error, accepted) in [
+            (false, crate::Error::ExportCasMiss, true),
+            (true, crate::Error::ExportCasMiss, false),
+            (false, crate::Error::StaleCommand, false),
+        ] {
+            let (completion, completed) = oneshot::channel();
+            exporter.scheduler.submit(Task {
+                regions: vec![target],
+                force_generate_initial_snapshot: force,
+                completion,
+            });
+            let (_, msg) = exporter.peers.recv_timeout(Duration::from_secs(3)).unwrap();
+            let PeerMsg::RaftCommand(command) = *msg else {
+                panic!("expected export proposal");
+            };
+            command
+                .callback
+                .invoke_with_response(cmd_resp::new_error(error));
+            let results = exporter.dfs.get_runtime().block_on(completed).unwrap();
+            assert_eq!(results[&region.id].is_ok(), accepted);
+        }
+    }
+
+    #[test]
     fn test_snapshot_only_publication_uses_distinct_ordinals() {
         let a = region_in_keyspace(307, 503, 17);
         let b = region_in_keyspace(301, 501, 17);
@@ -852,8 +931,8 @@ mod tests {
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
         let a = exporter.seed(&a, 30, 30, None, &[]);
-        let b = exporter.seed(&b, 30, 30, None, &[]);
-        let (updates, _) = exporter.flush(vec![a, b, a], 2, false);
+        let b = exporter.seed(&b, 30, 30, Some((30, 30)), &[]);
+        let (updates, _) = exporter.flush(vec![a, b, a], 2, true);
         let segment = dfs
             .get_runtime()
             .block_on(SegmentMeta::read(dfs.as_ref(), SEGMENT_META_ID))
@@ -1209,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_noop_suffix_reuses_coverage_without_uploading() {
+    fn test_idle_region_republishes_snapshot_and_noop_suffix_only_when_forced() {
         let dir = tempfile::tempdir().unwrap();
         let region = region_in_keyspace(301, 501, 17);
         let exporter = exporter_with_dfs(
@@ -1217,28 +1296,21 @@ mod tests {
             Config::default(),
             Arc::new(LocalFs::new(dir.path())),
         );
-        let target = exporter.seed(&region, 100, 101, Some((100, 101)), &[entry(101, 1, b"")]);
-        exporter.dfs.get_runtime().block_on(async {
-            for force_generate_initial_snapshot in [false, true] {
-                let (completion, completed) = oneshot::channel();
-                exporter.scheduler.submit(Task {
-                    regions: vec![target],
-                    force_generate_initial_snapshot,
-                    completion,
-                });
-                // No test peer acknowledges proposals. Both captures must
-                // return the already committed coverage directly.
-                let results = tokio::time::timeout(Duration::from_secs(3), completed)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let state = results[&region.id].as_ref().unwrap().get_state();
-                assert_eq!(state.get_initial_snapshot().index, 100);
-                assert_eq!(state.exported_index, 101);
-                assert_eq!(state.replay_index(), 100);
-            }
-        });
+        let suffix = [entry(101, 1, b"")];
+        let target = exporter.seed(&region, 100, 101, Some((100, 101)), &suffix);
+        let (_, reused) = exporter.flush(vec![target], 0, false);
+        let previous = reused[&region.id].get_state();
+        assert_eq!(previous.exported_index, 101);
+        assert_eq!(previous.replay_index(), 100);
         assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        let (updates, refreshed) = exporter.flush(vec![target], 1, true);
+        let snapshot = refreshed[&region.id].get_state().get_initial_snapshot();
+        assert_eq!(snapshot.index, 100);
+        assert!(snapshot.segment_meta_id > previous.get_initial_snapshot().segment_meta_id);
+        assert_eq!(updates[0].2.get_state().get_initial_snapshot(), snapshot);
+        let archive = read_archive(exporter.dfs.as_ref(), snapshot.segment_meta_id);
+        assert_eq!(archive[&(17, region.id)], suffix);
     }
 
     #[test]
@@ -1301,9 +1373,16 @@ mod tests {
             .change_set(&initial_flush)
             .into_entries();
 
+        let mut state = RaftLogBackupRegionState::default();
+        LogTail::from_entries(entries)
+            .unwrap()
+            .apply_to(&mut state, 11);
+        let [dep] = state.get_dependency_objects() else {
+            panic!("expected the initial flush's transaction chunk");
+        };
         assert_eq!(
-            LogTail::from_entries(entries).unwrap().last_use_indexes,
-            BTreeMap::from([((FileType::TxnChunk as u32, 853), 11)]),
+            (dep.file_type, dep.file_id, dep.index),
+            (FileType::TxnChunk as u32, 853, 11)
         );
     }
 

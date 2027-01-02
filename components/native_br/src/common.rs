@@ -15,6 +15,7 @@
 use std::{
     borrow::Cow,
     cell::Cell,
+    collections::HashSet,
     fmt::{self, Formatter},
     fs,
     fs::OpenOptions,
@@ -36,7 +37,10 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::{Request, StatusCode};
 use hyper::Body;
-use kvengine::dfs::{self, Dfs, FileType};
+use kvengine::{
+    TXN_FILE_REF,
+    dfs::{self, Dfs, FileType},
+};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -1192,6 +1196,30 @@ pub fn collect_store_wal_rlog_files(
     Ok(store_wal_rlog_files)
 }
 
+/// A backup object and the metadata accompanying its listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DfsObject<T> {
+    /// Object name relative to the backup directory.
+    pub name: String,
+    /// Last modification time reported by the object store.
+    #[serde(rename = "last_modify_time")]
+    pub last_modified: String,
+    /// Object-specific fields share the top level with the listing metadata.
+    #[serde(flatten)]
+    pub value: T,
+}
+
+impl<T> DfsObject<T> {
+    /// Transforms the value while preserving the listing metadata.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> DfsObject<U> {
+        DfsObject {
+            name: self.name,
+            last_modified: self.last_modified,
+            value: f(self.value),
+        }
+    }
+}
+
 /// Return full path of incremental backups in S3.
 ///
 /// Note: The `start_date + start_time` are inclusive.
@@ -1290,10 +1318,10 @@ pub struct StorePeer {
 pub struct RegionMetaGetter {
     pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
     pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
-    /// Region metadata captured together with an online leader snapshot.
+    /// Region metadata captured together with a direct restore snapshot.
     ///
-    /// Online snapshot restore has no local rfengine reconstruction, so lock
-    /// resolution uses this immutable metadata instead.
+    /// Online snapshot and raft-log backup restore have no local rfengine
+    /// reconstruction, so lock resolution uses this immutable metadata instead.
     pub static_regions:
         Arc<HashMap<u64 /* shard_id */, (metapb::Region, metapb::Peer /* leader */)>>,
 }
@@ -1373,6 +1401,88 @@ pub struct TableFile {
     pub(crate) shard_id: u64,
     /// Estimated file size in bytes. Used for rate limiting pre-consume.
     pub(crate) size: u64,
+}
+
+/// Collects physical file references from one snapshot without building a
+/// ShardMeta. Returns false if malformed properties prevent a complete
+/// inventory. Keep file types aligned with BackupCluster::get_shard_files.
+pub(crate) fn collect_snapshot_file_refs(
+    snapshot: &kvenginepb::Snapshot,
+    required: &mut HashSet<(FileType, u64)>,
+) -> bool {
+    required.extend(
+        snapshot
+            .get_l0_creates()
+            .iter()
+            .map(|file| (FileType::Sst, file.id))
+            .chain(
+                snapshot
+                    .get_table_creates()
+                    .iter()
+                    .map(|file| (FileType::Sst, file.id)),
+            ),
+    );
+    required.extend(
+        snapshot
+            .get_blob_creates()
+            .iter()
+            .map(|file| (FileType::Blob, file.id)),
+    );
+    required.extend(
+        snapshot
+            .get_columnar_creates()
+            .iter()
+            .map(|file| (FileType::Columnar, file.id)),
+    );
+    required.extend(snapshot.get_vector_indexes().iter().flat_map(|index| {
+        index
+            .get_files()
+            .iter()
+            .map(|file| (FileType::VectorIndex, file.id))
+    }));
+    required.extend(
+        snapshot
+            .get_fts_l0_files()
+            .iter()
+            .chain(snapshot.get_fts_l1_files())
+            .map(|file| (FileType::FtsPackedFile, file.id)),
+    );
+    required.extend(
+        snapshot
+            .get_fts_l2_files()
+            .iter()
+            .map(|file| (FileType::FtsDedicatedFile, file.id)),
+    );
+    let schema_id = snapshot.get_schema_meta().get_file_id();
+    if schema_id > 0 {
+        required.insert((FileType::Schema, schema_id));
+    }
+
+    let properties = snapshot.get_properties();
+    if properties.get_keys().len() != properties.get_values().len() {
+        return false;
+    }
+    // Properties::apply_pb keeps the last value of a repeated key. Borrow that
+    // value directly instead of copying all shard properties into a map.
+    if let Some(index) = properties
+        .get_keys()
+        .iter()
+        .rposition(|key| key == TXN_FILE_REF)
+    {
+        let mut txn_refs = kvenginepb::TxnFileRefs::new();
+        if txn_refs
+            .merge_from_bytes(&properties.get_values()[index])
+            .is_err()
+        {
+            return false;
+        }
+        required.extend(txn_refs.get_txn_file_refs().iter().flat_map(|txn| {
+            txn.get_chunk_ids()
+                .iter()
+                .map(|&id| (FileType::TxnChunk, id))
+        }));
+    }
+    true
 }
 
 /// Returns whether a file can be rebuilt from retained row and schema data.

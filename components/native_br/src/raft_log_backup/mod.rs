@@ -17,21 +17,23 @@
 
 use rfstore::store::raft_log_backup::keyspace_region_range;
 
+mod client;
 mod manifest;
+mod references;
 mod replay;
 mod restore;
 mod source;
 #[cfg(test)]
 mod testing;
 
+pub use client::{PreparedBackupBatch, RaftLogBackupClient, RaftLogBackupClientConfig};
 pub(crate) use manifest::ResolvedBackupMeta;
-pub use manifest::load_backup_meta;
+pub use manifest::find_backup_for_pitr;
+pub use references::collect_backup_references;
 pub(crate) use replay::Replay;
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
-pub use source::BackupStorageExt;
-
-pub(crate) const BACKUP_DIR: &str = "raft_log_backup";
+pub use source::{BackupMetaRef, BackupStorageExt, EnumerateBackupMetasOptions};
 
 /// Extracts the errors produced by archive decoders. The full rfstore error
 /// includes peer messages that are not Sync, while these sources are safe to

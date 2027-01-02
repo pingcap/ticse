@@ -584,8 +584,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   serialized envelopes must not introduce a competing identity check.
   Segment cluster/store IDs are debug provenance reserved for future use;
   readers must not validate them.
-- Publication owns initial-snapshot selection and generation. Backup-triggered
-  publications may request a refresh when the data sequence advances.
+- Publication owns initial-snapshot selection and generation. A forced refresh
+  gives idle Regions a new segment meta ID even at the same data sequence.
   Every new snapshot republishes its complete tail from the
   local Raft log. Each read uses `raft-log-export-region-size-limit` as a
   soft byte limit, including the entry that crosses it. A partial read is
@@ -594,8 +594,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   The snapshot's segment meta ID is a lower bound for replay: subsequent
   exports allocate their meta IDs after capturing the snapshot reference.
   Snapshot restore and Peer destruction proceed independently of export.
-  GC reaching the exported index preserves the next replay entry, so ordinary
-  flushes retain the initial snapshot while Region identity stays stable.
+  An initial snapshot covers all preceding Raft history. The effective replay
+  boundary includes the snapshot index even when the logical export boundary
+  stays the same. GC beyond effective coverage triggers a fresh initial snapshot.
   Snapshot telemetry counts actual export constructions with one exclusive cause;
   required initial snapshots take precedence over requested refresh. Version
   changes invalidate the previous initial snapshot; metadata recovery and
@@ -611,22 +612,25 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. The worker waits for the progress commands to
   apply before accepting the next flush or estimating the backlog again.
-- Every proposed export state is complete and independently recoverable from
-  already published objects. Once the objects are published, the worker submits
+- At proposal time, every export state must be recoverable from already
+  published objects. For DFS GC, the persisted state is a
+  [weak reference](../native_br/MAINTAINER_GUIDE.md#raft-log-backup-and-restore)
+  whose objects can expire. Once the objects are published, the worker submits
   the progress command through the normal Raft proposal path even if the backup
   policy changed. All replicas process committed commands independently of local
   backup policy.
 - A progress command immediately after known coverage certifies its own index
   as a replay no-op. `exported_index` remains the capture boundary and
   `nop_after_index` records the archive boundary. Equal indexes indicate an
-  empty no-op suffix. Idle captures reuse this coverage. Raft log GC retains
-  the no-op suffix so the next active publication can archive it with later
+  empty no-op suffix. Ordinary idle captures reuse this coverage. Raft log GC
+  retains the no-op suffix so the next publication can archive it with later
   entries and keep the replay range contiguous.
 - Only a successful publication CAS advances the backup revision. Keep ingest
   independent of backup progress so mixed-version replicas agree before export
   is enabled. Enable publication only after all replicas understand the command.
-  CAS checks the captured epoch and revision. Misses count per Peer. Repeated
-  misses on one Peer can stall its log GC.
+  CAS checks the captured epoch and revision. A missed CAS leaves the uploaded
+  archive usable for an ordinary capture. Forced refresh also needs the new
+  snapshot installed for future exports, so a miss leaves the range for retry.
 - An incremental export crossing any ingest rebuilds the snapshot from the same
   metadata view, even at an unchanged data sequence. This covers accepted ingests
   (including subsequent compaction) without reproducing admission decisions.
@@ -646,10 +650,12 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Dependencies comprise both incremental entry references and the initial
   snapshot's files, retaining their original cluster identity. External services
   own object retention and GC; export never archives or collects those objects.
-  Flush SSTs remain dependencies so replay can reuse their physical output.
-  Flush properties can repeat transaction-file references, so their chunk
-  dependencies advance to the flush's Raft index.
-  Compaction outputs stay outside this set because replay retains their inputs.
+  Replay reuses flush SSTs and retains compaction inputs. Repeated chunk
+  references advance their last-use index.
+  Estimate bytes from archived file metadata and uncompressed Raft payloads
+  so source GC cannot shrink the reported size. Count a file once per Region
+  since snapshot refresh, including when the tail repeats a snapshot SST.
+  A flush preserves the archived writes, so this estimate includes both.
   When a custom log or a ChangeSet gains a file reference, update
   `CustomRaftLog::referenced_files` and check whether the exporter's replay
   filter should retain it.

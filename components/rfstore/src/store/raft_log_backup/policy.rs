@@ -12,17 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Raft-log backup eligibility and intervals derived from keyspace config.
+//! Raft-log backup scheduling and retention derived from keyspace config.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, num::NonZeroU64, sync::Arc, time::Duration};
 
 use pd_client::keyspace_config::KeyspaceConfigProvider;
-use tikv_util::config::ReadableDuration;
+use serde::Deserialize;
+use tikv_util::{config::ReadableDuration, warn};
 use tokio::sync::watch;
 
 /// A positive duration enables export and schedules automatic backup.
 /// Missing, invalid, or zero disables both.
 pub const RAFT_LOG_BACKUP_INTERVAL: &str = "raft_log_backup_interval";
+
+/// JSON retention policy for this keyspace, e.g. `{"expire":"20m"}`.
+pub const RAFT_LOG_BACKUP_RETENTION_POLICY: &str = "raft_log_backup_retention_policy";
+
+// A future tiering rule may change which backups can expire. Older workers
+// must skip deletion when they cannot interpret the whole policy.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetentionPolicy {
+    expire: ReadableDuration,
+}
+
+impl RetentionPolicy {
+    fn parse(raw: &str) -> serde_json::Result<Self> {
+        // Serde also accepts positional arrays for structs. Expiry requires
+        // an object with an explicit `expire` field.
+        if !raw.trim_start().starts_with('{') {
+            return Err(serde::de::Error::custom(
+                "expected a JSON object with an expire field",
+            ));
+        }
+        serde_json::from_str(raw)
+    }
+}
+
+/// A positive count sets how many scheduled backups elapse between initial
+/// snapshot refresh requests. Missing, invalid, or zero disables the requests.
+pub const RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL: &str =
+    "raft_log_backup_initial_snapshot_interval";
 
 /// A view of Raft-log backup configuration after the provider's initial sync.
 #[derive(Clone)]
@@ -57,7 +87,36 @@ impl BackupPolicy {
         self.config
             .get(keyspace_id, RAFT_LOG_BACKUP_INTERVAL)
             .as_deref()
-            .and_then(parse_backup_interval)
+            .and_then(parse_positive_duration)
+    }
+
+    /// Returns the manifest lifetime only when the policy explicitly
+    /// enables expiry with a positive duration.
+    pub fn manifest_expiration(&self, keyspace_id: u32) -> Option<Duration> {
+        let raw = self
+            .config
+            .get(keyspace_id, RAFT_LOG_BACKUP_RETENTION_POLICY)?;
+        let policy = match RetentionPolicy::parse(&raw) {
+            Ok(policy) => policy,
+            Err(err) => {
+                warn!("invalid raft_log_backup_retention_policy, manifest deletion disabled";
+                    "keyspace_id" => keyspace_id, "err" => %err);
+                return None;
+            }
+        };
+        let ReadableDuration(expire) = policy.expire;
+        (!expire.is_zero()).then_some(expire)
+    }
+
+    /// Returns the synced initial snapshot refresh interval in backup counts.
+    pub fn initial_snapshot_interval(&self, keyspace_id: u32) -> Option<NonZeroU64> {
+        if !self.config.is_synced() {
+            return None;
+        }
+        self.config
+            .get(keyspace_id, RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL)?
+            .parse()
+            .ok()
     }
 
     /// Returns the keyspaces currently enabled for Raft-log backup.
@@ -69,13 +128,13 @@ impl BackupPolicy {
             .get_map()
             .into_iter()
             .filter_map(|(keyspace_id, config)| {
-                parse_backup_interval(config.get(RAFT_LOG_BACKUP_INTERVAL)?).map(|_| keyspace_id)
+                parse_positive_duration(config.get(RAFT_LOG_BACKUP_INTERVAL)?).map(|_| keyspace_id)
             })
             .collect()
     }
 }
 
-fn parse_backup_interval(value: &str) -> Option<Duration> {
+fn parse_positive_duration(value: &str) -> Option<Duration> {
     let interval = value.parse::<ReadableDuration>().ok()?.0;
     (!interval.is_zero()).then_some(interval)
 }
@@ -163,30 +222,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unrelated_config_changes_preserve_scheduling_view() {
+    async fn test_retention_changes_preserve_scheduling_view() {
         let (changes, stream) = futures::channel::mpsc::unbounded();
-        changes
-            .unbounded_send(Ok(vec![meta(1, Some("5m"))]))
-            .unwrap();
         let source = Arc::new(Source(Mutex::new(Some(stream.boxed()))));
         let config = Arc::new(KeyspaceConfigProvider::default());
         let policy = BackupPolicy::new(config.clone());
         let mut changes_applied = policy.subscribe();
         let mut watch = tokio::task::JoinSet::new();
         watch.spawn(config.run(source));
-        changes_applied.changed().await.unwrap();
-        let mut unrelated = meta(1, Some("5m"));
-        unrelated
-            .config
-            .insert("other".to_owned(), "value".to_owned());
-        changes
-            .unbounded_send(Ok(vec![unrelated, meta(2, None)]))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), changes_applied.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(policy.enabled_keyspaces(), HashSet::from([1]));
-        assert_eq!(policy.backup_interval(1), Some(Duration::from_secs(300)));
+        // A rolling upgrade may introduce a new tiering rule. An older
+        // worker must stop expiry even if the previous policy had a valid TTL.
+        let retention = RAFT_LOG_BACKUP_RETENTION_POLICY;
+        for (key, raw, expected) in [
+            (
+                retention,
+                r#"{"expire":"20m"}"#,
+                Some(Duration::from_secs(1200)),
+            ),
+            (retention, r#"{"expire":"20m","tiers":[]}"#, None),
+            (retention, r#"["20m"]"#, None),
+            (retention, r#"{"expire":"0s"}"#, None),
+            (retention, r#"{"expire":"invalid"}"#, None),
+            (
+                retention,
+                r#"{"expire":"1h"}"#,
+                Some(Duration::from_secs(3600)),
+            ),
+            ("other", "value", None),
+        ] {
+            let mut keyspace = meta(1, Some("5m"));
+            keyspace.config.insert(key.to_owned(), raw.to_owned());
+            changes
+                .unbounded_send(Ok(vec![keyspace, meta(2, None)]))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), changes_applied.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(policy.manifest_expiration(1), expected, "{raw}");
+            assert_eq!(policy.enabled_keyspaces(), HashSet::from([1]));
+            assert_eq!(policy.backup_interval(1), Some(Duration::from_secs(300)));
+        }
     }
 }

@@ -219,11 +219,11 @@ packed-export hooks.
 
 ### Backup request ownership invariant
 
-The current deployment routes cluster backup requests to one designated cloud
-worker. Its `BackupWorker` / `BackupRunner` owns periodic and instant backups.
-Temporary DFS-worker enablement still uses the ordinary instant-backup path and
-therefore enters the same `BackupRunner` queue; there is no separate on-demand
-backup entry point.
+The current deployment routes lightweight cluster backup requests to one
+designated cloud worker. Its `BackupWorker` / `BackupRunner` owns periodic and
+instant backups. Temporary DFS-worker enablement still uses the ordinary
+instant-backup path and therefore enters the same `BackupRunner` queue; there
+is no separate on-demand backup entry point.
 
 The worker protects second-based backup names within that owner. If backup
 routing is changed to allow multiple owners, equivalent cluster-wide
@@ -339,13 +339,15 @@ enablement uses this same queue.
 If you see repeated "backup_ts conflict" logs, the batching logic is working
 as intended and intentionally requeues those requests.
 
+Raft-group manifest names isolate keyspaces to prevent concurrent backups from
+colliding at the same timestamp.
+
 ### Backup worker batching and delay
 
 The worker coordinates instant and periodic requests:
 - **batch_interval** controls when a batch is collected.
 - **backup_delay** defers instant and periodic batch execution to allow WAL
   flush to complete.
-- **periodic_backup_interval** injects periodic requests into the queue.
 
 Why introduce a delay at all?
 - The backup RPC captures a boundary, but the latest WAL chunks
@@ -376,11 +378,17 @@ legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
-Offline file IDs come from a local TSO. New KVEngine files are written to the
+Lightweight pack file IDs come from a local TSO. New KVEngine files are written to the
 `new_tables` overlay, leaving source backup objects unchanged. For normal
 backups, packing disables online WAL fallback and aborts before publishing the
 manifest when DFS does not cover the backup offset. Archive-backed packing
 relies on the archive index's completeness invariant.
+
+Raft-log packing selects an exact keyspace ID and backup TSO. It reuses
+`BackupCluster::of_raft_log_backup` and the online pack lock resolution and
+flush path, allocating file IDs through live PD in the cluster DFS namespace.
+`packed_backup/online/raft_log/` protects canonical files through scheduled
+GC without adding historical timestamps to the live snapshot catalog.
 
 Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
 `blob_id_map` preserves the IDs embedded in SST references and composes directly
@@ -702,6 +710,26 @@ The [Raft-log backup developer guide](../../doc/features/raft_log_backup.md)
 covers Region snapshots, committed-log publication, and the shared restore
 pipeline. Architectural requirements for the replay/restore boundary:
 
+- Callers coordinate Raft-log backup directly through `native_br`, independently
+  of cloud-worker HTTP tasks. [The client](src/raft_log_backup/client.rs) owns
+  authentication, storage and request policy. Manifests record `safe_ts` from
+  the effective PD GC state after Region capture, so they promise only history
+  retained throughout capture. The
+  [cloud-worker controller](../cloud_worker/src/raft_log_backup/mod.rs)
+  manages continuity and manifest retention for scheduled backups. Keep
+  [archive operations](src/raft_log_backup/source.rs) independent of retention
+  policy so startup can discover existing backups without expiring them.
+  Standalone callers manage their own continuity.
+  Workload policy mutation is gated by `testexport` to keep test controls out
+  of the production client API.
+- With timestamp checks enabled, Raft-log backup shares the online snapshot
+  barrier. Every active Store, including followers that may become leaders,
+  must fence commits through the inclusive cutoff before capture. Preparation
+  applies across keyspaces at that cutoff. Each keyspace rechecks membership
+  after its own final capture using the original barrier deadline. Skipped or
+  failed preparation marks every Region in the batch with
+  `has_missing_commit_record`. Failed validation marks only the affected
+  keyspace. Complete Region coverage remains mandatory.
 - Use the `raft_log_backup` namespace consistently across Rust APIs, HTTP
   routes, configuration, metrics, failpoints, and manifest paths. Keep producers
   and consumers aligned when changing these external names.
@@ -719,6 +747,26 @@ pipeline. Architectural requirements for the replay/restore boundary:
 
 Raft-log replay uses the same engine as native BR lock resolution and flush
 ([implementation](src/raft_log_backup/restore.rs)):
+- PiTR lookup finds the earliest manifest whose retained range covers the cutoff.
+  Restore validates the cutoff against the explicitly named manifest and replays
+  its captured Region prefixes before applying the MVCC cutoff.
+- Raft-log backup is an explicit backup type. Ordinary backup requests do
+  not request Raft-group export or return export positions.
+- Store capture uses ordinary leader snapshot reads after the optional timestamp
+  barrier, then freezes each Region's current backupable prefix for publication.
+  Later commits and membership-only epoch changes must not delay completion;
+  Region logs need not become idle. Adding another completion condition requires
+  explicit approval from a non-agent developer.
+- [Range requests](src/raft_log_backup/client.rs) discover Store-local leaders
+  independently of PD's leader view; worker and Store protocols upgrade together.
+  The client owns complete coverage and Region-ID uniqueness; manifests trust
+  that result. Region preparation failures leave coverage missing and share
+  the retry budget with transport failures. Request validation failures still
+  fail fast.
+- Forced refresh republishes every initial snapshot and its replay tail from
+  durable metadata and local logs without forcing a data flush. Even an idle
+  Region needs a fresh segment meta ID to let GC advance as older manifests expire.
+  Export eligibility comes from PD keyspace policy; backup requests preserve it.
 - A backup has one `RegionMeta` per Region ID. [ResolvedBackupMeta](src/raft_log_backup/manifest.rs)
   resolves each selected snapshot and verifies log coverage from its index
   (exclusive) through the same Region's `state.replay_index()` (inclusive).
@@ -744,6 +792,28 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   would change restore semantics.
 - Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
   concurrent jobs cannot fill the node's system temporary directory.
+- For DFS GC, treat Raft export progress as a **weak reference**. It can outlive
+  the last backup after export stops. Making it a GC root would let idle Regions
+  pin archive files indefinitely. Files that Store recovery still needs to
+  replay committed entries must remain protected independently of export.
+- A retained manifest in S3 holds **strong references** to the initial snapshots,
+  their parent chains and the files needed for replay.
+  [GC reference collection](src/raft_log_backup/references.rs) follows the same
+  per-Region bounds as restore. Sharing a segment metadata object across
+  keyspaces does not pin unrelated data segments it lists.
+- Reusing export progress is like `Weak::upgrade()`. The snapshot and all its
+  dependencies must survive through manifest publication. If reuse fails,
+  rebuild the initial snapshot and replay tail. The
+  [scheduler](../cloud_worker/src/raft_log_backup/mod.rs) approximates this
+  upgrade. It forces a refresh when the inventory is empty or unknown, or the
+  gap since the latest retained backup reaches the configured limit. Otherwise
+  it assumes publication completes within DFS GC's minimum object age and
+  grace period. Checking object existence alone cannot prevent reclamation
+  between the check and publication.
+- Manifest construction validates only that selected Region states form one
+  exact, gap-free keyspace tree. It must not read segments or add per-Region
+  content preflight checks unless a concrete end-to-end failure can violate the
+  export-state contract. Segment content and integrity validation belong to restore.
 - Replay validates source metadata through shared preprocessing while preserving
   flush inputs and properties for restoration. Accepted ingest changes come from
   the initial snapshot. Replay loads the resulting snapshot before passing
@@ -772,11 +842,11 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - Exported-log state stays in the replay adapter. Online snapshots retain their
   captured Region metadata and memtables; `is_online_snapshot` gates source-voter
   placement, required scheduling guards, and target epoch fences.
-- The Raft-log backup timestamp is the MVCC cutoff. Replay ends at
-  `nop_after_index`, which equals `exported_index` for Regions with an empty
-  no-op suffix. An initial snapshot at or beyond this boundary can be restored
-  directly. Lock resolution, flush, region alignment, snapshot delivery, and
-  retained-file handling are shared with native BR.
+- The Raft-log backup timestamp is the default MVCC cutoff. Replay ends
+  at `nop_after_index`, which equals `exported_index` for
+  Regions with an empty no-op suffix. An initial snapshot at or beyond this
+  boundary can be restored directly. Lock resolution, flush, region alignment,
+  snapshot delivery, and retained-file handling are shared with native BR.
 
 ### Shard selection and leader choice
 

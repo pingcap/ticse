@@ -195,7 +195,8 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- Only native BR configuration is reloaded by the background worker.
+- Native BR configuration is reloaded by the background worker. Raft-group
+  backup intervals come from PD's `WatchKeyspaces` stream.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
@@ -1061,6 +1062,55 @@ errors fail the request; missing objects and payload integrity are outside its s
 The GC thread reads its protection window at startup (default one day). See
 [schedule semantics](../../doc/features/packed-backup-schedule.md).
 
+[Raft-log backup scheduling](src/raft_log_backup/mod.rs) reads the shared
+[backup policy view](../rfstore/src/store/raft_log_backup/policy.rs). The
+startup-only `native-br.raft-log-backup-enabled` setting starts the designated
+worker's scheduler and keyspace config provider. Scheduling waits for the first
+PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
+`pd.watch-keyspace-config` on each store.
+The startup-only `native-br.raft-log-backup-batch-interval` (default `30s`)
+trades scheduling precision for larger batches. Backups due on the same tick
+share the initial PD GC state read, minimum TSO and Store barrier preparation.
+Each keyspace captures, validates and publishes independently so a slow capture
+does not hold up other manifests.
+An initial read-only manifest scan lets a keyspace reuse recent snapshots
+before joining a batch. When both operations are due, capture and publication
+precede manifest GC so retention work cannot consume the shared barrier
+deadline. Unpublished objects rely on DFS GC's minimum age and grace period.
+Disable stops admission and preserves GC protection until outstanding work
+finishes. A quick re-enable reuses that state to avoid overlapping a deletion.
+Set the PD keyspace config `raft_log_backup_retention_policy` to a JSON object
+such as `{"expire":"20m"}`. Expiry uses the backup TSO and can remove the last
+manifest. An absent policy or zero expiry disables deletion silently. Reading
+an invalid policy disables deletion and logs a warning with the keyspace ID.
+This includes unknown fields so older workers cannot partially apply future
+tiering rules. The startup-only `native-br.raft-log-backup-manifest-gc-interval`
+(default `1h`) controls scan cadence, subject to the batch tick.
+Store progress may outlive unpublished segments. Refresh snapshots when no
+manifest remains or the gap since the latest retained backup TSO reaches
+`native-br.raft-log-backup-max-incremental-interval` (startup only, default
+`24h`, zero always refreshes). Leave room for capture and publication within
+the DFS GC grace period. This precaution assumes bounded publication delays.
+Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
+`"10"` to request a refresh on every tenth successful scheduled backup. A
+missing, zero, or invalid value disables periodic refresh requests. The task
+keeps its count across config changes and starts at zero when recreated. The
+refresh republishes even idle Regions so their old segment metadata can expire.
+A source TSO group can trail the default group. Each keyspace retries if
+the minimum TSO fails to advance past its own retention target. Only successful
+publication advances protection to the backup timestamp. If PD GC has
+already overtaken that target, renewal must follow the effective safe point.
+Renewal runs independently of capture and GC. Unique checkpoint IDs isolate
+cleanup after disable from later renewals. On worker handoff the TTL preserves
+protection and covers interrupted cleanup or delayed PD updates.
+
+**Known issue — Raft-log manifest expiry during restore or packing.**
+Selecting a restore point does not pin its manifest. Manifest GC can delete
+it before the restore or pack task [loads it from S3](../native_br/src/raft_log_backup/manifest.rs),
+causing the task to fail. We currently rely on the control plane to keep the
+selected backup within retention until the task finishes. Coordination inside
+TiBR is deferred.
+
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
@@ -1178,25 +1228,32 @@ The key correctness points are in the restore state machine.
   keyspace. It is selected only by the explicit
   `restore_mode=online_snapshot` query parameter and rejects backup/PiTR
   parameters.
+- **RaftLogBackup**: restore a managed export's manifest through the v1x
+  task API. The source keyspace is selected by ID because these
+  manifests retain Region identities rather than PD keyspace-name metadata.
+  Restore requires `backup_name` and accepts an optional `point_in_time`.
+  `GET /api/v1/x/backup` with `query=for-pitr-from-raft-log`, `source_keyspace_id`,
+  and `point_in_time` returns the manifest name to pass to restore.
+  `details.keyspaces[0].size` estimates the selected manifest's file and Raft
+  payload bytes. Restore disk usage can differ because replay reuses flushed
+  data. Older manifests without size estimates return zero.
+  To pack that exact manifest, send `PUT /api/v1/x/task/pack_backup/<id>`
+  with `type=raft_log`, `keyspace=details.keyspaces[0].keyspace_id` and
+  `ts=details.backup_ts` from the query result. Use the full decimal TSO,
+  including its logical bits. The lookup time is a restore cutoff only.
+  Raft-log packing uses the worker's PD and DFS and rejects storage overrides.
 
-A PiTR request can select:
-- An existing incremental backup after the target time.
-- An instant backup if no later backup exists.
+Direct Raft-log restore uses the named manifest for replay. Deployments using
+Raft-log backup normally disable lightweight backup, so a lightweight instant
+backup before restore would usually be a no-op. Keep this path
+independent of the lightweight backup worker. OnlineSnapshot also skips instant
+backup and enters the restore pipeline with captured leader snapshots.
 
-When instant backup is taken:
-- PiTR needs a consistent boundary for WAL replay, so restore normally takes an
-  instant backup to protect data written after the selected backup.
-- Restore skips this backup only when every non-tombstone TiKV store reports
-  that its DFS worker is disabled. PiTR is already unavailable in this state,
-  so the extra backup provides no recovery guarantee.
-- Mixed or unknown DFS-worker state does not qualify for skipping; restore
-  keeps the conservative instant-backup behavior.
-- A PiTR request with no later incremental backup still needs an instant backup
-  as its restore source and fails if all DFS workers are disabled.
-
-OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
-reconstruction, then enters the shared native BR pipeline with captured leader
-snapshots.
+Lightweight PiTR selects an incremental backup after the target time or takes
+an instant backup if none exists. The latter requires active DFS workers.
+For restores that protect newer writes with an instant backup, including
+packed restore, skip that step only when every non-tombstone TiKV store reports
+its DFS worker disabled. Mixed or unknown states keep the protection.
 
 ### Restore task state machine
 
@@ -1254,8 +1311,8 @@ Why persistence is needed:
 Main steps (simplified):
 1. Resolve source and target keyspace names through the PD HTTP control
    endpoint.
-2. Query each TiKV's DFS-worker status and run instant backup unless every
-   worker is disabled.
+2. For paths that use lightweight backup, check DFS-worker status before
+   taking the protective instant backup.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
    - `BrContext` injects the startup-resolved master key into the restore
@@ -1263,6 +1320,11 @@ Main steps (simplified):
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
+
+The v1x packed and direct Raft-log restore tasks have no persisted task
+metadata for TTL cleanup. Their blocking jobs own temporary directories on
+the worker data volume so cleanup follows the restore even if the async
+caller stops waiting. The ordinary restore path retains its task metadata.
 
 Progress reporting:
 - Each restore step maps to a progress percentage.
@@ -1284,11 +1346,10 @@ Rationale:
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
-- PD metadata watch cache for periodic native BR backup, which is disabled by
-  default and falls back to etcd scans when the cache is not proven current.
+- Native BR's optional PD metadata watcher supplies backup snapshots and falls
+  back to etcd scans.
 
-Both are configured via `native_br` config.
-They are optional and disabled by default.
+Object caching and throughput limiting are optional `native_br` settings.
 
 ### TTL cleanup
 
@@ -1785,7 +1846,9 @@ Common symptoms and causes:
 --------------------------------------------------------------------------
 ## Testing and Validation
 
-The worker is covered by multiple test suites.
+Backup renewal timing tests use scripted RPC outcomes under a paused clock.
+The probe records TTLs without duplicating PD's GC model; worker configuration
+and backup/restore behavior are exercised through the cluster harness.
 Use targeted tests during iteration:
 
 - Remote coprocessor:

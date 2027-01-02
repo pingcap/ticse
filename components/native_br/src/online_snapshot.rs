@@ -326,17 +326,21 @@ async fn prepare_store(
     store: &Store,
     branch_ts: u64,
     timeout: Duration,
+    marker_ttl: Option<Duration>,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     // Store wait parameters are integral seconds in 1..=600. Keep the original
     // client budget, including subsecond deadlines, independent of that range.
     let wait_timeout_secs = timeout.as_secs().clamp(1, 600);
-    let uri = box_try!(security_manager.build_uri(format!(
-        "{}/kvengine/online-snapshot/prepare?branch_ts={}&wait_timeout_secs={}",
+    let mut path = format!(
+        "{}/kvengine/online-snapshot/prepare?branch_ts={branch_ts}&wait_timeout_secs={wait_timeout_secs}",
         store.get_status_address(),
-        branch_ts,
-        wait_timeout_secs,
-    )));
+    );
+    if let Some(ttl) = marker_ttl {
+        use std::fmt::Write;
+        write!(path, "&backup_ts_ttl_secs={}", ttl.as_secs()).unwrap();
+    }
+    let uri = security_manager.build_uri(path)?;
     tokio::time::timeout_at(deadline, async {
         loop {
             let request = Request::post(uri.clone()).body(Body::empty()).unwrap();
@@ -364,23 +368,25 @@ async fn prepare_store(
     })?
 }
 
-/// Protects online packed captures with a cluster-wide commit barrier.
-/// Followers must be prepared too: they can become leaders after another Region
-/// was captured. Membership is checked after the last capture, before accepting
-/// any result. Late preparation of a newly joined Store cannot repair an
-/// earlier capture.
-struct OnlineSnapshotBarrier {
+/// Protects online packs and Raft-log captures with a cluster-wide commit
+/// barrier. Followers must be prepared too: they can become leaders after
+/// another Region was captured. Membership is checked after the last capture,
+/// before accepting any result. Late preparation of a newly joined Store cannot
+/// repair an earlier capture.
+pub(crate) struct OnlineSnapshotBarrier {
     store_ids: HashSet<u64>,
     prepared_store_ids: HashSet<u64>,
 }
 
 impl OnlineSnapshotBarrier {
-    async fn prepare(
+    /// Drains old markers on every active Store before any Region is captured.
+    pub(crate) async fn prepare(
         pd_client: &dyn PdClient,
         security_manager: &SecurityManager,
         client: &HttpClient,
         branch_ts: u64,
         timeout: Duration,
+        marker_ttl: Option<Duration>,
         deadline: RestoreDeadline,
     ) -> Result<Self> {
         let stores = deadline
@@ -404,6 +410,7 @@ impl OnlineSnapshotBarrier {
                         &store,
                         branch_ts,
                         deadline.cap_timeout(timeout, "online snapshot Store barrier")?,
+                        marker_ttl,
                     ),
                 )
                 .await?;
@@ -421,7 +428,12 @@ impl OnlineSnapshotBarrier {
         })
     }
 
-    async fn validate(&self, pd_client: &dyn PdClient, deadline: RestoreDeadline) -> Result<()> {
+    /// Checks that Store membership stayed covered throughout capture.
+    pub(crate) async fn validate(
+        &self,
+        pd_client: &dyn PdClient,
+        deadline: RestoreDeadline,
+    ) -> Result<()> {
         // Include tombstones so a Store that joined and left during capture is
         // still detected. Store IDs are never reused within a cluster.
         let stores = deadline
@@ -773,6 +785,7 @@ async fn capture_region(
                         &store,
                         branch_ts,
                         deadline.cap_timeout(timeout, "source Store prepare")?,
+                        None,
                     ),
                 )
                 .await?;
@@ -1037,6 +1050,7 @@ async fn prepare_current_leader_stores(
                         &store,
                         branch_ts,
                         deadline.cap_timeout(timeout, "source Store prepare")?,
+                        None,
                     ),
                 )
                 .await?;
@@ -1926,6 +1940,7 @@ mod tests {
             &client,
             100,
             Duration::from_secs(5),
+            None,
             deadline,
         )
         .await
@@ -2063,7 +2078,7 @@ mod tests {
             Duration::from_secs(1),
             Duration::from_millis(500),
         ] {
-            prepare_store(&security, &client, &store, 100, timeout)
+            prepare_store(&security, &client, &store, 100, timeout, None)
                 .await
                 .unwrap();
         }
@@ -2079,7 +2094,7 @@ mod tests {
         let (store, waits, server) = start_prepare_store_server(Duration::from_millis(125));
         let error = tokio::time::timeout(
             Duration::from_millis(750),
-            prepare_store(&security, &client, &store, 100, timeout),
+            prepare_store(&security, &client, &store, 100, timeout, None),
         )
         .await
         .expect("the client budget must not be rounded up to one second")
@@ -2099,9 +2114,16 @@ mod tests {
         );
         let security = SecurityManager::new(&Default::default()).unwrap();
         let client = security.http_client(hyper::Client::builder()).unwrap();
-        prepare_store(&security, &client, &store, 100, Duration::from_secs(2))
-            .await
-            .unwrap();
+        prepare_store(
+            &security,
+            &client,
+            &store,
+            100,
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(*waits.lock().unwrap(), [2, 2, 2]);
         server.abort();
     }
@@ -2114,9 +2136,16 @@ mod tests {
         );
         let security = SecurityManager::new(&Default::default()).unwrap();
         let client = security.http_client(hyper::Client::builder()).unwrap();
-        let error = prepare_store(&security, &client, &store, 100, Duration::from_secs(2))
-            .await
-            .unwrap_err();
+        let error = prepare_store(
+            &security,
+            &client,
+            &store,
+            100,
+            Duration::from_secs(2),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("412"));
         assert_eq!(*waits.lock().unwrap(), [2]);
         server.abort();
@@ -2142,7 +2171,7 @@ mod tests {
         store.set_status_address(address.to_string());
         let timeout = Duration::from_millis(500);
         let started = std::time::Instant::now();
-        let error = prepare_store(&security, &client, &store, 100, timeout)
+        let error = prepare_store(&security, &client, &store, 100, timeout, None)
             .await
             .unwrap_err();
         let elapsed = started.elapsed();

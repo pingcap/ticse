@@ -1292,12 +1292,12 @@ Storage engine operations.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.
-- Both backup endpoints share the optional ConcurrencyManager timestamp barrier.
-  Its timeout and marker-expiry contract preserves lightweight backup behavior:
-  capture continues with a missing-commit warning in the returned metadata.
-- [Raft-log backup](../rfstore/src/store/raft_log_backup/mod.rs) is independent
-  of ordinary lightweight backup. Normal commit progress after the captured
-  target must not delay completion.
+- Lightweight backup handles its optional timestamp barrier in the backup RPC.
+  A failed drain permits capture with a missing-commit warning.
+- The [Raft-log backup client](../native_br/src/raft_log_backup/client.rs)
+  uses online snapshot prepare across Stores before requesting leader captures.
+  Only the client can judge barrier coverage across leader transfers. Normal
+  commit progress after the captured target must not delay completion.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).

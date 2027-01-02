@@ -140,6 +140,10 @@ pub enum Error {
     #[error("stale command")]
     StaleCommand,
 
+    /// The archive was uploaded but the committed export CAS lost its race.
+    #[error("raft log backup state CAS miss")]
+    ExportCasMiss,
+
     #[error("Coprocessor {0}")]
     Coprocessor(#[from] CopError),
 
@@ -252,7 +256,7 @@ impl From<Error> for errorpb::Error {
                 e.set_current_regions(new_regions.into());
                 errorpb.set_epoch_not_match(e);
             }
-            Error::StaleCommand => {
+            Error::StaleCommand | Error::ExportCasMiss => {
                 errorpb.set_stale_command(errorpb::StaleCommand::default());
             }
             Error::ReadIndexNotReady { reason, region_id } => {
@@ -355,7 +359,7 @@ impl ErrorCodeExt for Error {
             Error::StoreNotMatch { .. } => error_code::raftstore::STORE_NOT_MATCH,
             Error::RegionNotFound(..) => error_code::raftstore::REGION_NOT_FOUND,
             Error::NotLeader(..) => error_code::raftstore::NOT_LEADER,
-            Error::StaleCommand => error_code::raftstore::STALE_COMMAND,
+            Error::StaleCommand | Error::ExportCasMiss => error_code::raftstore::STALE_COMMAND,
             Error::RegionNotInitialized(_) => error_code::raftstore::REGION_NOT_INITIALIZED,
             Error::KeyNotInRegion(..) => error_code::raftstore::KEY_NOT_IN_REGION,
             Error::ProposalInMergingMode(..) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,

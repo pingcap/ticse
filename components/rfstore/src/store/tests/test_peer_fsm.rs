@@ -4552,8 +4552,7 @@ fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
             ..Default::default()
         };
         let (result, wb, _) = preprocess_entry(fsm, &ctx, preprocess_scene("online", &ctx), &entry);
-        assert!(matches!(result, PreprocessResult::Ok));
-        wb
+        (result, wb)
     };
 
     // During a rolling upgrade, an ingest before the first publication must
@@ -4573,7 +4572,9 @@ fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
     meta.apply_change_set(&ingest);
 
     // The first publication takes responsibility for the adjacent progress entry.
-    assert!(!apply(&mut fsm, 0, candidate(base), base + 1).is_empty());
+    let (result, wb) = apply(&mut fsm, 0, candidate(base), base + 1);
+    assert!(matches!(result, PreprocessResult::Ok));
+    assert!(!wb.is_empty());
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
     let mut recovered = kvengine::ShardMeta::new(meta.engine_id, &meta.to_change_set());
     let before_ingest = recovered.raft_log_backup_revision;
@@ -4602,7 +4603,9 @@ fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
 
     // The pre-ingest capture can install, but the intervening ingest prevents
     // it from certifying the progress entry as an adjacent no-op.
-    assert!(!apply(&mut fsm, before_ingest, candidate(base + 2), base + 4).is_empty());
+    let (result, wb) = apply(&mut fsm, before_ingest, candidate(base + 2), base + 4);
+    assert!(matches!(result, PreprocessResult::Ok));
+    assert!(!wb.is_empty());
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
     let installed = meta.raft_log_backup_region_state.as_ref().unwrap();
     assert_eq!(installed.exported_index, base + 2);
@@ -4611,8 +4614,18 @@ fn test_raft_log_backup_racing_ingest_keeps_gc_below_ingest() {
     assert_eq!(revision, base + 4);
 
     // Only a publication based on the installed revision can advance coverage.
-    assert!(apply(&mut fsm, before_ingest, candidate(base + 3), base + 5).is_empty());
-    assert!(!apply(&mut fsm, revision, candidate(base + 5), base + 6).is_empty());
+    let (result, wb) = apply(&mut fsm, before_ingest, candidate(base + 3), base + 5);
+    assert!(matches!(
+        result,
+        PreprocessResult::Rejected {
+            report_err: Some(Error::ExportCasMiss),
+            ..
+        }
+    ));
+    assert!(wb.is_empty());
+    let (result, wb) = apply(&mut fsm, revision, candidate(base + 5), base + 6);
+    assert!(matches!(result, PreprocessResult::Ok));
+    assert!(!wb.is_empty());
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
     let installed = meta.raft_log_backup_region_state.as_ref().unwrap();
     assert_eq!(

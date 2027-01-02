@@ -46,6 +46,7 @@ impl Replay {
     pub(crate) fn run(
         backup: ResolvedBackupMeta,
         engine: Engine,
+        truncate_ts: u64,
         concurrency: usize,
         runtime: &Runtime,
     ) -> Result<Vec<BackupShard>> {
@@ -66,7 +67,7 @@ impl Replay {
         let replay = Arc::new(Self {
             engine,
             raft,
-            truncate_ts: backup.backup_ts,
+            truncate_ts,
             concurrency,
             tail_reads: Semaphore::new(concurrency),
         });
@@ -275,7 +276,8 @@ mod tests {
         // Validation of the second Region fails while the first can still be loading.
         meta.regions[1].epoch_version += 1;
         let rt = Runtime::new().unwrap();
-        meta.backup_ts = 30;
+        let truncate_ts = 30;
+        meta.backup_ts = truncate_ts;
         let resolved = rt
             .block_on(ResolvedBackupMeta::resolve(
                 engine.get_dfs().as_ref(),
@@ -283,7 +285,14 @@ mod tests {
                 concurrency,
             ))
             .unwrap();
-        let err = Replay::run(resolved, engine.engine.clone(), concurrency, &rt).unwrap_err();
+        let err = Replay::run(
+            resolved,
+            engine.engine.clone(),
+            truncate_ts,
+            concurrency,
+            &rt,
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             Error::RaftLogBackup(RaftLogBackupError::InvalidArchive(_))

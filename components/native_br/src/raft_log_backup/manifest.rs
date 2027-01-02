@@ -17,10 +17,8 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ops::RangeInclusive,
-    path::Path,
 };
 
-use engine_traits::GetObjectOptions;
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::Dfs;
 use rfenginepb::{
@@ -28,30 +26,36 @@ use rfenginepb::{
     RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
 };
 use rfstore::store::raft_log_backup::format::SegmentMeta;
+use tikv_util::{info, warn};
 
 use super::{
-    BACKUP_DIR, BackupStorageExt, archive_read_error, keyspace_region_range,
-    source::{BlockRef, ContinuousLogBlocks, RegionSource},
+    BackupMetaRef, EnumerateBackupMetasOptions, archive_read_error, keyspace_region_range,
+    source::{BackupStorageExt, BlockRef, ContinuousLogBlocks, RegionSource},
 };
-use crate::error::{Error, RaftLogBackupError::InvalidArchive, Result};
+use crate::{
+    common::DfsObject,
+    error::{Error, RaftLogBackupError::InvalidArchive, Result},
+};
 
 /// Restore inputs with one resolved snapshot and verified log coverage per
 /// Region.
 pub(crate) struct ResolvedBackupMeta {
     pub cluster_id: u64,
+    pub safe_ts: u64,
     pub backup_ts: u64,
     pub(super) sources: Vec<RegionSource>,
 }
 
 impl ResolvedBackupMeta {
+    /// Returns whether the manifest retains the requested MVCC timestamp.
+    pub fn can_restore_to(&self, truncate_ts: u64) -> bool {
+        (self.safe_ts..=self.backup_ts).contains(&truncate_ts)
+    }
+
     /// Loads only the selected keyspace's snapshots and block descriptors.
-    pub async fn load(
-        dfs: &dyn Dfs,
-        backup_name: &str,
-        keyspace_id: u32,
-        concurrency: usize,
-    ) -> Result<Self> {
-        let mut meta = Self::read(dfs, backup_name).await?;
+    pub async fn load(dfs: &dyn Dfs, backup: &BackupMetaRef, concurrency: usize) -> Result<Self> {
+        let keyspace_id = backup.keyspace_id;
+        let mut meta = dfs.read_backup_meta(backup).await?;
         let (start, end) = keyspace_region_range(keyspace_id);
         let mut regions = meta.regions.into_vec();
         regions.retain(|region| {
@@ -68,34 +72,14 @@ impl ResolvedBackupMeta {
         Self::resolve(dfs, meta, concurrency).await
     }
 
-    async fn read(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBackupMeta> {
-        let key = Path::new(&dfs.get_prefix())
-            .join(BACKUP_DIR)
-            .join(backup_name.trim_matches('/'))
-            .display()
-            .to_string();
-        let data = dfs
-            .get_object(key.clone(), key, GetObjectOptions::default())
-            .await?;
-        let meta: RaftLogBackupMeta = protobuf::parse_from_bytes(&data)
-            .map_err(|err| archive_read_error("manifest".to_owned(), Box::new(err)))?;
-        if meta.version != RaftLogBackupMeta::VERSION {
-            return Err(InvalidArchive(format!(
-                "unsupported raft log backup manifest version {}",
-                meta.version
-            ))
-            .into());
-        }
-        Ok(meta)
-    }
-
     /// Resolves each referenced segment once, without downloading log payloads.
     pub async fn resolve(
         dfs: &dyn Dfs,
         meta: RaftLogBackupMeta,
         concurrency: usize,
     ) -> Result<Self> {
-        let mut plan = ResolutionPlan::new(meta.regions.into_vec())?;
+        let mut plan =
+            ResolutionPlan::new(meta.regions.into_vec(), meta.segment_meta_id_upper_bound)?;
         let ids = plan
             .segment_ids(dfs, meta.segment_meta_id_upper_bound)
             .await?;
@@ -111,16 +95,42 @@ impl ResolvedBackupMeta {
         }
         Ok(Self {
             cluster_id: meta.cluster_id,
+            safe_ts: meta.safe_ts,
             backup_ts: meta.backup_ts,
             sources: plan.finish()?,
         })
     }
 }
 
-/// Reads the raw manifest for callers that only need its published metadata.
-pub fn load_backup_meta(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBackupMeta> {
-    dfs.get_runtime()
-        .block_on(ResolvedBackupMeta::read(dfs, backup_name))
+/// Returns the earliest manifest covering the requested timestamp.
+pub async fn find_backup_for_pitr(
+    dfs: &dyn Dfs,
+    keyspace_id: u32,
+    timestamp: u64,
+) -> Result<Option<DfsObject<RaftLogBackupMeta>>> {
+    let manifests = dfs.enumerate_backup_metas(EnumerateBackupMetasOptions::Keyspace {
+        keyspace_id,
+        min_ts: timestamp,
+    });
+    futures::pin_mut!(manifests);
+    while let Some(manifest) = manifests.try_next().await? {
+        let meta = match dfs.read_backup_meta(&manifest.value).await {
+            // Retention can delete a manifest between listing and reading it.
+            Err(Error::DfsError(kvengine::dfs::Error::NoSuchKey(_))) => {
+                warn!("raft-log backup manifest disappeared during point-in-time selection";
+                    "keyspace_id" => keyspace_id, "backup_ts" => manifest.value.backup_ts);
+                continue;
+            }
+            result => result?,
+        };
+        if (meta.safe_ts..=meta.backup_ts).contains(&timestamp) {
+            info!("selected raft-log backup manifest for point-in-time restore";
+                "keyspace_id" => keyspace_id, "backup_ts" => manifest.value.backup_ts,
+                "truncate_ts" => timestamp, "safe_ts" => meta.safe_ts);
+            return Ok(Some(manifest.map(|_| meta)));
+        }
+    }
+    Ok(None)
 }
 
 /// Only Regions whose snapshot has been read can collect log blocks.
@@ -135,14 +145,55 @@ struct LoadedRegion {
     blocks: Vec<BlockRef>,
 }
 
+/// The snapshot and replay target are independently bounded by the export.
+pub(super) fn validate_state(region: &RegionMeta, upper_bound: u64) -> Result<()> {
+    let id = region.region_id;
+    let state = region.get_state();
+    let snapshot = state.get_initial_snapshot();
+    if snapshot.segment_meta_id == 0 {
+        return Err(
+            InvalidArchive(format!("Region {id} has no initial snapshot reference")).into(),
+        );
+    }
+    // Snapshot-only restores bypass the bounded metadata listing.
+    if snapshot.segment_meta_id >= upper_bound {
+        return Err(InvalidArchive(format!(
+            "snapshot segment {} is outside manifest upper bound {upper_bound}",
+            snapshot.segment_meta_id
+        ))
+        .into());
+    }
+    let exported = state.exported_index;
+    if snapshot.index > exported {
+        return Err(InvalidArchive(format!(
+            "Region {id} snapshot index {} exceeds exported index {exported}",
+            snapshot.index
+        ))
+        .into());
+    }
+    let target = state.replay_index();
+    if target > exported {
+        return Err(InvalidArchive(format!(
+            "Region {id} replay target {target} exceeds exported index {exported}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn replay_range(state: &RaftLogBackupRegionState) -> Option<RangeInclusive<u64>> {
+    let index = state.get_initial_snapshot().index;
+    let target = state.replay_index();
+    (index < target).then(|| index + 1..=target)
+}
+
 impl ResolutionPlan {
-    fn new(regions: Vec<RegionMeta>) -> Result<Self> {
+    fn new(regions: Vec<RegionMeta>, upper_bound: u64) -> Result<Self> {
         let mut pending_snapshots = BTreeMap::<u64, Vec<RegionMeta>>::new();
         let loaded = HashMap::with_capacity(regions.len());
         for region in regions {
-            let state = region.get_state();
-            Self::validate_state(region.region_id, state)?;
-            let id = state.get_initial_snapshot().segment_meta_id;
+            validate_state(&region, upper_bound)?;
+            let id = region.get_state().get_initial_snapshot().segment_meta_id;
             pending_snapshots.entry(id).or_default().push(region);
         }
         Ok(Self {
@@ -151,52 +202,13 @@ impl ResolutionPlan {
         })
     }
 
-    /// The snapshot and replay target are independently bounded by the export.
-    fn validate_state(id: u64, state: &RaftLogBackupRegionState) -> Result<()> {
-        let snapshot = state.get_initial_snapshot();
-        if snapshot.segment_meta_id == 0 {
-            return Err(
-                InvalidArchive(format!("Region {id} has no initial snapshot reference")).into(),
-            );
-        }
-        let exported = state.exported_index;
-        if snapshot.index > exported {
-            return Err(InvalidArchive(format!(
-                "Region {id} snapshot index {} exceeds exported index {exported}",
-                snapshot.index
-            ))
-            .into());
-        }
-        let target = state.replay_index();
-        if target > exported {
-            return Err(InvalidArchive(format!(
-                "Region {id} replay target {target} exceeds exported index {exported}"
-            ))
-            .into());
-        }
-        Ok(())
-    }
-
-    fn replay_range(state: &RaftLogBackupRegionState) -> Option<RangeInclusive<u64>> {
-        let index = state.get_initial_snapshot().index;
-        let target = state.replay_index();
-        (index < target).then(|| index + 1..=target)
-    }
-
     async fn segment_ids(&self, dfs: &dyn Dfs, upper_bound: u64) -> Result<Vec<u64>> {
-        // Check the bound even for snapshot-only restores, which bypass listing.
-        if let Some((&last, _)) = self.pending_snapshots.range(upper_bound..).next() {
-            return Err(InvalidArchive(format!(
-                "snapshot segment {last} is outside manifest upper bound {upper_bound}"
-            ))
-            .into());
-        }
         // Snapshot-only Regions need just their referenced segments. Each
         // replay tail starts in the segment carrying its initial snapshot.
         let first_tail = self.pending_snapshots.iter().find(|(_, regions)| {
             regions
                 .iter()
-                .any(|region| Self::replay_range(region.get_state()).is_some())
+                .any(|region| replay_range(region.get_state()).is_some())
         });
         let Some((&first, _)) = first_tail else {
             return Ok(self.pending_snapshots.keys().copied().collect());
@@ -246,7 +258,7 @@ impl ResolutionPlan {
                 let Some(region) = self.loaded.get_mut(&descriptor.region_id) else {
                     continue;
                 };
-                let Some(range) = Self::replay_range(region.meta.get_state()) else {
+                let Some(range) = replay_range(region.meta.get_state()) else {
                     continue;
                 };
                 let start = (*range.start()).max(descriptor.first_index);
@@ -279,7 +291,7 @@ impl ResolutionPlan {
             blocks,
         } in self.loaded.into_values()
         {
-            let logs = if let Some(range) = Self::replay_range(meta.get_state()) {
+            let logs = if let Some(range) = replay_range(meta.get_state()) {
                 let logs = ContinuousLogBlocks::of(
                     blocks,
                     [BlockEntryType::Preprocess, BlockEntryType::Ordinary].into(),

@@ -44,6 +44,9 @@ message RaftLogBackupRegionState {
     //      v
     //     Repeat without new user writes
     uint64 nop_after_index = 5;
+    // Estimated bytes of snapshot files, dependencies and Raft entry payloads
+    // since the last initial snapshot, before archive compression.
+    uint64 estimated_size = 6;
 }
 
 // Conditional installation of an independently recoverable publication.
@@ -164,7 +167,6 @@ message RegionMeta {
     bytes start_key = 3;
     bytes end_key = 4;
     RaftLogBackupRegionState state = 5;
-    // The Store's transaction-marker drain failed before this capture.
-    // Kept with the selected Region coverage across range retries.
+    // The client could not verify the commit barrier across all Stores.
     bool has_missing_commit_record = 6;
 }

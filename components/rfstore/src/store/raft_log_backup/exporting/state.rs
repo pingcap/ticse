@@ -23,7 +23,7 @@ use tikv_util::warn;
 use crate::store::{
     Peer,
     metrics::NATIVE_BR_RAFT_LOG_EXPORT_CAS_MISS_COUNTER,
-    peer::{PreprocessContext, PreprocessRef},
+    peer::{PreprocessContext, PreprocessRef, PreprocessResult, RejectedReason},
     peer_storage::{encode_snap_data, write_engine_meta, write_engine_meta_diff},
     raft_log_backup,
 };
@@ -32,13 +32,22 @@ use crate::store::{
 /// The archive carries publication state separately from the initial snapshot
 /// metadata.
 pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
+    build_initial_snapshot(region, meta).0
+}
+
+/// Returns the encoded snapshot and its file metadata so export can estimate
+/// the size without rebuilding or decoding the snapshot.
+pub(super) fn build_initial_snapshot(
+    region: &Region,
+    meta: &ShardMeta,
+) -> (InitialSnapshot, kvenginepb::Snapshot) {
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;
     let mut cs = meta.to_change_set();
     cs.mut_snapshot().clear_raft_log_backup_region_state();
     cs.mut_snapshot().clear_raft_log_backup_revision();
     snapshot.set_snapshot_data(encode_snap_data(region, &cs));
-    snapshot
+    (snapshot, cs.take_snapshot())
 }
 
 /// Checks keyspace policy for a complete preprocessed shard range without
@@ -86,7 +95,7 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         mut update: RaftLogBackupStateUpdate,
         entry_index: u64,
-    ) {
+    ) -> PreprocessResult {
         let meta = self.shard_meta.as_mut().unwrap();
         let mut state = update
             .state
@@ -120,7 +129,10 @@ impl PreprocessRef<'_> {
                 "prev_snapshot_index" => prev.map(|s| s.get_initial_snapshot().index),
                 "incoming_snapshot_index" => state.get_initial_snapshot().index,
             );
-            return;
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::PreprocessError,
+                report_err: Some(crate::Error::ExportCasMiss),
+            };
         }
         // A write can enter Raft between capture and proposal. Only the adjacent
         // progress entry extends the certified no-op suffix.
@@ -140,6 +152,7 @@ impl PreprocessRef<'_> {
         } else {
             write_engine_meta(&mut ctx.writes, self.peer.id, meta);
         }
+        PreprocessResult::Ok
     }
 }
 
