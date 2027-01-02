@@ -992,13 +992,16 @@ Key behaviors.
   The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
   protobuf handler uses inline passthrough strategies because its marshallers
   perform serialization. Both preserve gRPC errors and response write flags.
-  A stream created with `heavy-codec` disabled runs every message inline.
-  A stream created with it enabled checks the current task setting and size
-  threshold per message. Offload also requires a keyspace ID.
-  Requests use raw body length; responses reuse the batch's payload estimate.
-  The codec returns actual processed bytes for scheduling: raw input length for
-  decoding and serialized output length for encoding. Only inline work counts
-  toward the accumulated 256 KiB checkpoint in each direction.
+  With `heavy-codec` disabled at stream creation, the raw handler uses
+  `CodecMethod::codec_async` inline. In cooperative tasks, messages estimated
+  at 256 KiB or larger can yield inside selected protobuf fields. Smaller
+  messages use the synchronous codec. Each stream direction accumulates
+  small messages and remaining bytes after the last in-message checkpoint
+  toward its own 256 KiB scheduling window.
+  With `heavy-codec` enabled at stream creation, synchronous codecs run
+  inline or on workers according to the current task setting, keyspace ID
+  and size threshold. Only inline bytes count toward stream checkpoints.
+  Requests use raw body length and responses reuse the batch's payload estimate.
 
   Heavy codec offloads for a keyspace share a semaphore across streams and directions
   controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
@@ -1085,8 +1088,9 @@ Design rationale.
 Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
 
-With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
-DB9 dispatch decode large worker responses in the same keyspace-fair codec
+HTTP DAG and DB9 dispatch check `heavy-codec` for each response. When disabled,
+large responses decode cooperatively on the request task within its deadline.
+When enabled, large responses decode in the same keyspace-fair codec
 pool, with the same per-keyspace backlog and execution capacity, as
 BatchCommands. Eligibility uses the received body length, the wait shares the
 request deadline, and the codec metrics label it `client_decode`. An offloaded

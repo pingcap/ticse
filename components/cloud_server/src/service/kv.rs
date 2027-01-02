@@ -36,7 +36,10 @@ use kvproto::{
 };
 use log_wrappers::hex_encode;
 use prometheus::IntGauge;
-use protobuf::Message;
+use protobuf::{
+    Message,
+    async_codec::{AsyncCodedInputStream, AsyncMessage},
+};
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
@@ -47,10 +50,11 @@ use tikv::{
     forward_duplex, forward_unary,
     rpc_worker::{
         CodecMethod, RpcTaskType, RpcWorkerError, RpcWorkerPoolHandle, codec_check_reschedule,
+        use_async_codec,
     },
     server::{
         KEYSPACE_ID_METADATA_KEY, Proxy,
-        config::{RpcWorkerRuntimeConfig, RpcWorkerTasks, TxnProtocolAdmissionConfig},
+        config::{RpcWorkerRuntimeConfig, TxnProtocolAdmissionConfig},
         load_statistics::ThreadLoadPool,
         metrics::*,
     },
@@ -582,10 +586,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             + 'static,
     {
         let keyspace_id = extract_keyspace_id_from_rpc(&ctx);
-        let heavy_codec = self
-            .rpc_worker_runtime_config
-            .tasks()
-            .contains(RpcWorkerTasks::HEAVY_CODEC);
+        let heavy_codec = self.rpc_worker_runtime_config.heavy_codec_enabled();
         let stream =
             self.codec_batch_commands_recv_stream(heavy_codec, keyspace_id, stream, request_codec);
         let service = self.clone();
@@ -800,16 +801,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     }
 }
 
-/// Runs the codec inline and checks for rescheduling after each 256 KiB of
-/// actual codec work. Callers box the worker stream so its larger state does
-/// not contribute to the inline stream size.
-fn inline_batch_commands_codec_stream<I, O, C: CodecMethod<I, O>>(
+/// Carry small messages and the tail after the last in-message checkpoint
+/// across stream items without charging the same bytes twice.
+fn inline_batch_commands_codec_stream<I: Send, O, C: CodecMethod<I, O>>(
     stream: impl Stream<Item = I>,
     _codec: C,
 ) -> impl Stream<Item = O> {
     let mut processed_bytes = 0;
-    stream.then(move |input| {
-        let (output, size) = C::codec(input);
+    stream.then(C::codec_async).then(move |(output, size)| {
         let checkpoint = codec_check_reschedule(&mut processed_bytes, size);
         async move {
             checkpoint.await;
@@ -875,6 +874,24 @@ impl CodecMethod<GrpcResult<MessageReader>, GrpcResult<BatchCommandsRequest>>
         (item.and_then(grpcio::pb_de), size)
     }
 
+    async fn codec_async(
+        item: GrpcResult<MessageReader>,
+    ) -> (GrpcResult<BatchCommandsRequest>, usize) {
+        let reader = match item {
+            Ok(reader) if use_async_codec(reader.len()) => reader,
+            other => return Self::codec(other),
+        };
+        let mut pending = 0;
+        let mut request = BatchCommandsRequest::default();
+        let result = {
+            let mut input = AsyncCodedInputStream::new(reader, |bytes| {
+                codec_check_reschedule(&mut pending, bytes)
+            });
+            request.merge_from_async(&mut input).await
+        };
+        (result.map(|()| request).map_err(Into::into), pending)
+    }
+
     fn estimate_offload(&self, item: &GrpcResult<MessageReader>) -> bool {
         self.0
             .should_offload_codec(item.as_ref().map_or(0, |m| m.len()))
@@ -900,6 +917,23 @@ impl
         });
         let processed_bytes = result.as_ref().map_or(0, |(bytes, _)| bytes.len());
         (result, processed_bytes)
+    }
+
+    async fn codec_async(
+        item: GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
+    ) -> (GrpcResult<(GrpcSlice, WriteFlags)>, usize) {
+        let (response, flags) = match item {
+            Ok((response, flags)) if use_async_codec(response.estimated_bytes) => (response, flags),
+            other => return Self::codec(other),
+        };
+        let mut pending = 0;
+        let result = response
+            .batch_resp
+            .write_to_bytes_async(|bytes| codec_check_reschedule(&mut pending, bytes))
+            .await
+            .map(|bytes| (GrpcSlice::from(bytes), flags))
+            .map_err(Into::into);
+        (result, pending)
     }
 
     fn estimate_offload(&self, item: &GrpcResult<(MeasuredBatchResponse, WriteFlags)>) -> bool {

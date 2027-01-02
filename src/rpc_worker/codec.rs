@@ -308,7 +308,8 @@ impl KeyspaceContextRegistry {
     }
 }
 
-/// Separates caller-side offload estimation from synchronous codec execution.
+/// Provides synchronous offload and cooperative inline execution for one RPC
+/// message.
 ///
 /// Only estimation uses the strategy instance. Workers invoke the associated
 /// codec function without moving or cloning that instance.
@@ -316,6 +317,17 @@ pub trait CodecMethod<I, O> {
     /// Consumes one input and returns its output and actual processed bytes.
     /// Stream dispatch uses the byte count to checkpoint inline execution.
     fn codec(item: I) -> (O, usize);
+
+    /// Run inline when heavy-codec is disabled. Return only bytes that still
+    /// need to count toward the stream checkpoint. A synchronous codec has
+    /// no internal checkpoints, so it reports the entire message.
+    fn codec_async(item: I) -> impl Future<Output = (O, usize)> + Send
+    where
+        I: Send,
+    {
+        async move { Self::codec(item) }
+    }
+
     /// Returns whether this input should run on a worker. Implementations can
     /// combine size estimates with the current offload settings.
     fn estimate_offload(&self, item: &I) -> bool;
@@ -919,6 +931,13 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             None
         })
     }
+}
+
+/// Small messages finish synchronously and contribute to the same byte window.
+/// Outside a cooperative task there is no scheduler to yield to.
+#[inline]
+pub fn use_async_codec(size: usize) -> bool {
+    size >= CODEC_CHECKPOINT_BYTES && tikv_util::cooperative_safe_points_active()
 }
 
 /// Adds actual inline codec bytes to the current checkpoint window.

@@ -322,10 +322,16 @@ impl RpcWorkerRuntimeConfig {
         RpcWorkerTasks::from_bits_truncate(self.tasks.load(Ordering::Relaxed))
     }
 
+    /// Whether to use synchronous codec dispatch with size-based offloading.
+    #[inline]
+    pub fn heavy_codec_enabled(&self) -> bool {
+        self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
+    }
+
     #[inline]
     pub fn should_offload_codec(&self, size: usize) -> bool {
         size > 0
-            && self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
+            && self.heavy_codec_enabled()
             && size as u64 >= self.heavy_codec_threshold.load(Ordering::Relaxed)
     }
 

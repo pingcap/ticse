@@ -37,7 +37,7 @@ use kvproto::{
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
-use protobuf::{Message, ProtobufResult};
+use protobuf::{Message, ProtobufResult, async_codec::AsyncMessage};
 use raftstore::store::FlowStatistics;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use resource_metering::{FutureExt, ResourceTagFactory};
@@ -65,7 +65,10 @@ use crate::{
         interceptors::{CatchCopPanic, catch_cop_panic},
         metrics::*,
     },
-    rpc_worker::{CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType},
+    rpc_worker::{
+        CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType, codec_check_reschedule,
+        use_async_codec,
+    },
     server::{
         config::RpcWorkerRuntimeConfig, metrics::RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC,
     },
@@ -1320,15 +1323,15 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    /// Decodes the worker's response body, through the RPC codec dispatcher
-    /// when the endpoint shares one.
+    /// Keep the request's CPU accounting when decoding cooperatively. Only
+    /// heavy-codec dispatch needs the worker's admission and memory quota.
     async fn decode_response(
         &mut self,
         RemoteResponse { body, read_flow }: RemoteResponse,
     ) -> Result<ProtobufResult<Response>> {
         self.read_flow = read_flow;
         match &self.remote_ctx.rpc_codec {
-            Some(rpc_codec) => {
+            Some(rpc_codec) if rpc_codec.config.heavy_codec_enabled() => {
                 rpc_codec
                     .decode(
                         self.snap.get_keyspace_id(),
@@ -1338,7 +1341,16 @@ impl RemoteDagDispatcher {
                     )
                     .await
             }
-            None => Ok(decode_remote_response(&body)),
+            _ if use_async_codec(body.len()) => {
+                let mut response = Response::default();
+                let mut processed_bytes = 0;
+                let decode = response.merge_from_bytes_async(&body, |bytes| {
+                    codec_check_reschedule(&mut processed_bytes, bytes)
+                });
+                let result = timeout_at(self.deadline, decode).await?;
+                Ok(result.map(|()| response))
+            }
+            _ => Ok(decode_remote_response(&body)),
         }
     }
 
