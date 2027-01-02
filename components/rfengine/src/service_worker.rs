@@ -250,6 +250,7 @@ impl ServiceWorker {
                 healthy.clone(),
                 dfs_worker_rx,
                 compact_worker_tx,
+                compacted_epoch.clone(),
                 service_worker_epoch.clone(),
                 statistic.clone(),
             );

@@ -80,7 +80,7 @@ pub struct Config {
     /// Default: false
     pub lightweight_backup: bool,
 
-    /// Target file size for wal chunk files.
+    /// Maximum uncompressed WAL data per chunk.
     ///
     /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
@@ -137,7 +137,9 @@ pub struct Config {
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
 
-    /// Memory limit of DFS worker.
+    /// Memory budget for guarded WAL uploads. Normal chunks are encoded before
+    /// acquiring a reservation; retries and rebuilds reserve before reading.
+    /// Must cover two chunks at four times their raw size plus overhead.
     ///
     /// Default: "10%"
     pub dfs_worker_memory_limit: AbsoluteOrPercentSize,
@@ -294,6 +296,7 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
+        self.validate_wal_chunk_memory()?;
         if self.rlog_cache_capacity.0 > 0 && self.rlog_cache_size_threshold.0 == 0 {
             return Err(
                 "rfengine rlog_cache_size_threshold must be non-zero when rlog_cache_capacity is non-zero"
@@ -377,6 +380,31 @@ impl Config {
         Ok(())
     }
 
+    /// Ensures both concurrent WAL rebuilds fit without shrinking chunk sizes.
+    pub(crate) fn validate_wal_chunk_memory(&self) -> Result<(), String> {
+        use crate::dfs_worker::{
+            MAX_CONCURRENT_WAL_REBUILDS, WAL_CHUNK_MEMORY_FACTOR, WAL_CHUNK_MEMORY_OVERHEAD,
+        };
+
+        let chunk_size = self.wal_chunk_target_file_size.0;
+        if chunk_size == 0 {
+            return Err("rfengine wal_chunk_target_file_size must be non-zero".to_owned());
+        }
+        let required = chunk_size
+            .checked_mul(WAL_CHUNK_MEMORY_FACTOR as u64)
+            .and_then(|size| size.checked_add(WAL_CHUNK_MEMORY_OVERHEAD as u64))
+            .and_then(|size| size.checked_mul(MAX_CONCURRENT_WAL_REBUILDS as u64))
+            .ok_or_else(|| "rfengine WAL chunk memory requirement overflow".to_owned())?;
+        let available = self.dfs_worker_memory_limit.as_memory_size();
+        if available < required {
+            return Err(format!(
+                "rfengine dfs_worker_memory_limit {} bytes must be at least {} bytes for {} concurrent WAL chunks of {} bytes",
+                available, required, MAX_CONCURRENT_WAL_REBUILDS, chunk_size,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn disable_rlog_offloading(&mut self) {
         self.rlog_soft_memory_limit = ReadableSize::mb(0);
     }
@@ -449,6 +477,25 @@ mod tests {
             default_rlog_soft_memory_limit(8 * ReadableSize::gb(1).0),
             ReadableSize::gb(2)
         );
+    }
+
+    #[test]
+    fn test_wal_chunk_memory_budget_covers_concurrent_rebuilds() {
+        let mut cfg = Config::default();
+        cfg.dfs_worker_memory_limit = ReadableSize::mb(800).into();
+        cfg.validate_wal_chunk_memory().unwrap();
+
+        // Two 64 MiB chunks reserve four times their size plus per-chunk overhead.
+        let required = ReadableSize::mb(512).0 + 256;
+        cfg.dfs_worker_memory_limit = ReadableSize(required).into();
+        cfg.validate_wal_chunk_memory().unwrap();
+        cfg.dfs_worker_memory_limit = ReadableSize(required - 1).into();
+        assert!(cfg.validate_wal_chunk_memory().is_err());
+
+        cfg.wal_chunk_target_file_size = ReadableSize(0);
+        assert!(cfg.validate_wal_chunk_memory().is_err());
+        cfg.wal_chunk_target_file_size = ReadableSize(u64::MAX);
+        assert!(cfg.validate_wal_chunk_memory().is_err());
     }
 
     #[test]

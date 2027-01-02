@@ -1,6 +1,9 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -113,17 +116,15 @@ pub fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/{:016x}/snapshots/r", store_id)
 }
 
-pub fn parse_delayed_to_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
-    key.and_then(|key| {
-        let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
-        if let Some(captures) = re.captures(key) {
-            if let Some(epoch_hex) = captures.get(1) {
-                let epoch = epoch_hex.as_str();
-                return Some(u32::from_str_radix(epoch, 16).unwrap());
-            }
+pub fn parse_delayed_to_epoch_from_snapshot_key(key: &str) -> Option<u32> {
+    let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
+    if let Some(captures) = re.captures(key) {
+        if let Some(epoch_hex) = captures.get(1) {
+            let epoch = epoch_hex.as_str();
+            return Some(u32::from_str_radix(epoch, 16).unwrap());
         }
-        None
-    })
+    }
+    None
 }
 
 pub fn parse_wal_chunk_key(
@@ -203,11 +204,11 @@ impl std::convert::TryFrom<String> for WalChunkMeta {
 /// Try to get integral WAL chunks with maximum length, and ignore some
 /// overlapping separated chunks.
 ///
-/// The algorithm is simple and greedy, and may not be optimal. It just picks
-/// the largest one from chunks with same start offset.
+/// The common path is greedy and picks the largest chunk at each start offset.
 ///
 /// It's based on how abnormal chunks are generated, which would be lost, or
-/// re-written with larger size.
+/// re-written with larger size. If the greedy chain cannot reach a last chunk,
+/// prefer an alternative complete chain that covers at least as much data.
 ///
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/2033 for details.
 pub fn get_integral_wal_chunks(
@@ -246,7 +247,7 @@ pub fn get_integral_wal_chunks(
             has_last_chunk = chunk.last;
         } else if chunk.start_off == last_start_off {
             debug_assert!(
-                chunk.end_off > last_end_off,
+                chunk.end_off >= last_end_off,
                 "disorder chunks: {:?}",
                 chunks
             );
@@ -268,6 +269,46 @@ pub fn get_integral_wal_chunks(
             "integral_chunks" => ?integral_chunks,
             "all_chunks" => ?chunks,
         );
+    }
+    if !has_last_chunk && integral_chunks.len() < chunks.len() {
+        // Older partial uploads can have different boundaries from rebuilt
+        // chunks. Find a complete chain only if the greedy one has no last.
+        let mut next_chunk: HashMap<u64, (usize, u64)> = HashMap::new();
+        for (index, chunk) in chunks.iter().enumerate().rev() {
+            if chunk.epoch != epoch_id {
+                continue;
+            }
+            let final_off = if chunk.last {
+                Some(chunk.end_off)
+            } else if chunk.end_off > chunk.start_off {
+                next_chunk.get(&chunk.end_off).map(|(_, end)| *end)
+            } else {
+                None
+            };
+            if let Some(final_off) = final_off {
+                let selected = next_chunk
+                    .entry(chunk.start_off)
+                    .or_insert((index, final_off));
+                if final_off > selected.1
+                    || (final_off == selected.1 && chunk.end_off > chunks[selected.0].end_off)
+                {
+                    *selected = (index, final_off);
+                }
+            }
+        }
+        let mut complete_chunks = Vec::new();
+        let mut offset = 0;
+        while let Some(&(index, _)) = next_chunk.get(&offset) {
+            let chunk = &chunks[index];
+            complete_chunks.push(chunk.clone());
+            offset = chunk.end_off;
+            if chunk.last {
+                if offset >= last_end_off {
+                    return (complete_chunks, offset, true);
+                }
+                break;
+            }
+        }
     }
     (integral_chunks, last_end_off, has_last_chunk)
 }
@@ -633,11 +674,10 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(
-                parse_delayed_to_epoch_from_snapshot_key(Some(case.0.as_str())),
+                parse_delayed_to_epoch_from_snapshot_key(case.0.as_str()),
                 case.1
             );
         }
-        assert_eq!(parse_delayed_to_epoch_from_snapshot_key(None), None);
     }
 
     #[test]
@@ -689,6 +729,7 @@ mod tests {
             (vec![(1, 100, true)], vec![], 0, false),
             (vec![(0, 100, false)], vec![0], 100, false),
             (vec![(0, 100, true)], vec![0], 100, true),
+            (vec![(0, 100, false), (0, 100, true)], vec![1], 100, true),
             (
                 vec![(0, 100, false), (100, 200, true)],
                 vec![0, 1],
@@ -698,6 +739,12 @@ mod tests {
             (vec![(0, 100, false), (0, 200, true)], vec![1], 200, true),
             (vec![(0, 100, false), (50, 200, true)], vec![0], 100, false),
             (vec![(0, 100, false), (101, 200, true)], vec![0], 100, false),
+            (
+                vec![(0, 4, false), (0, 7, false), (4, 8, false), (8, 12, true)],
+                vec![0, 2, 3],
+                12,
+                true,
+            ),
             (
                 vec![(0, 100, false), (100, 200, false), (200, 300, true)],
                 vec![0, 1, 2],

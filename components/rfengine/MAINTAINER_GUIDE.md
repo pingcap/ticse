@@ -682,21 +682,34 @@ WAL chunk
 ### WAL chunk assembly invariants
 
 - Chunks must form a contiguous sequence from offset 0.
-- If multiple chunks share the same start offset, the largest end wins.
+- If multiple chunks share the same start offset, the largest end wins; at the
+  same end offset, `.last` wins over the ordinary chunk.
 - A missing chunk in the middle stops the sequence.
+- If the greedy chain has no `.last`, a complete chain covering at least the
+  same offset may be selected. Bounded rebuilds can have different boundaries
+  from older partial chunks.
 
-The helper `get_integral_wal_chunks` implements this greedy selection.
+The helper `get_integral_wal_chunks` implements this selection.
 
 ### DFS worker state machine
 
 The DFS worker is modeled as a small state machine:
 
 - `Idle`: no snapshot being processed.
+- `RetryAfter`: a requested snapshot failed during preparation, closed-WAL
+  rebuild, or upload and will be requested again after a delay. If WAL syncing
+  was skipped, the compactor manifest must cover that range before retrying.
 - `Preparing(token)`: waiting for the matching compaction-worker snapshot request.
 - `WaitingWal`: snapshot prepared, waiting for WAL uploads to finish.
 - `Persisting`: snapshot upload in progress.
 
 This sequencing prevents snapshots from referencing missing WAL chunks.
+`background_uploads` stays in epoch and offset order because snapshot gating
+uses its front as the earliest pending upload. Retried chunks are tracked
+separately from this queue.
+Upload results are grouped by epoch and retain only failed chunk metadata,
+deduplicated by object key. An empty failure list still records a tracked epoch
+so init-time recovery can distinguish it from a missing WAL epoch.
 
 ### DFS worker initialization
 
@@ -704,24 +717,55 @@ On startup the worker:
 
 1) Waits for the store id to be assigned.
 2) Finds the latest snapshot in object storage.
-3) Rebuilds chunk state for recent epochs by listing WAL chunks.
+3) Rebuilds chunk state for recent epochs by listing WAL chunks. Only epochs
+   with an integral chain ending in a `last` chunk are recorded as uploaded;
+   an incomplete epoch must remain eligible for rebuild after init failure.
 4) If chunks are too far behind and overwriting is imminent, it fails.
 
 If initialization fails:
 
 - The health flag remains unhealthy.
-- A snapshot is requested to attempt recovery.
+- A snapshot is requested to attempt recovery. Once prepared, the DFS worker
+  queues background rebuilds for missing closed WAL epochs after its manifest
+  epoch, including gaps between already tracked epochs. The open epoch still
+  follows the normal Sync path. Rebuilt WALs are split into bounded chunks;
+  each background upload reserves memory before reading and encoding its chunk,
+  and only a small number enter the blocking upload pool at once.
+- The prepared snapshot waits through transient chunk upload failures and is
+  persisted after retries fill the required WAL range. A failed chunk already
+  covered by the snapshot manifest does not delay persistence. A later normal
+  snapshot request replaces one waiting on a failed chunk it cannot cover.
+- Snapshot preparation, upload, and closed-WAL rebuild failures retry the
+  snapshot request after a delay. A preparation failure does not stop WAL
+  syncing.
 
 ### Chunking and memory limits
 
-- WAL data is buffered until it exceeds `wal_chunk_target_file_size`.
-- Each chunk upload acquires memory from `MemoryLimiter`.
+- `wal_chunk_target_file_size` bounds raw WAL data per chunk, including large
+  batches and the first Sync after runtime enable. Chunk boundaries need not
+  coincide with WAL batch boundaries; restore concatenates chunks before replay.
+- Uploads reserve `4 * raw_chunk_size + 128` bytes to account for retained
+  encoded capacity and transient read/encoding buffers. Normal uploads encode
+  from the reusable foreground buffer, then reserve memory in the background
+  upload task. Encoded output remains outside the reservation until that task
+  acquires it, so queued normal uploads can exceed the configured budget.
+  Retries and rebuilds reserve before reading and encoding from disk.
+  The budget covers guarded uploads, not total worker RSS or the foreground
+  WAL buffer.
 - If memory is exhausted, `MemoryLimitExceed` is returned and health degrades.
+- Failed chunk uploads retry one at a time from the local WAL while their epoch
+  remains available; a successful retry can restore health without another WAL
+  rotation. Retries use the same raw-size reservation as other uploads. While
+  a snapshot is waiting or persisting, chunks covered by its manifest are skipped. An in-flight retry
+  finishes before another starts. Overwritten chunks wait for a snapshot
+  requested by the normal flow whose manifest covers their epoch.
 
 Rationale:
 
 - Chunking keeps object sizes reasonable for S3 and retry behavior.
-- Memory limiter prevents runaway upload concurrency and OOM risk.
+- Memory reservations limit concurrent guarded uploads. Normal chunks encoded
+  before their background reservation still need separate queue control if a
+  strict process memory bound is required.
 
 ### Handling rotation in DFS worker
 
@@ -731,11 +775,9 @@ When a sync writer rotates:
 - It resets state to start the next epoch.
 - If the epoch is a snapshot boundary, it requests a new snapshot.
 
-`skip_sync_before_epoch`:
-
-- When uploads fail, the worker marks itself unhealthy.
-- It skips syncing epochs before the next snapshot boundary.
-- This avoids overwriting already uploaded objects with partial data.
+`skip_sync_before_epoch` applies to sync and snapshot recovery failures. A
+failed chunk upload marks the worker unhealthy but does not skip subsequent WAL
+syncing, so retrying that chunk can restore a continuous WAL chain.
 
 ### Snapshot creation and persistence
 
@@ -754,7 +796,9 @@ The DFS worker then:
 - Verifies all WAL chunks up to `delayed_to_epoch` are uploaded.
 - Uploads snapshot meta first.
 - Uploads the inline rlog object or completes the multipart rlog object last.
-- Marks healthy only after a successful snapshot when all WAL uploads succeeded.
+- A successful snapshot covers failed chunks through its manifest epoch. WAL
+  chunks after that epoch through `delayed_to_epoch` must upload successfully.
+- Marks healthy once no uncovered WAL upload has failed.
 
 Rationale:
 
@@ -862,7 +906,15 @@ Rationale:
 
 - Upload failures or missing chunks mark the worker unhealthy.
 - Unhealthy state blocks lightweight backups.
-- A successful snapshot (with all WAL uploads) restores health.
+- Failed WAL chunks retry one at a time in the background so retries do not
+  block the DFS worker's task loop.
+- Catch-up can upload a chunk key already recorded during initialization; a
+  successful retry removes its failure record while retaining the epoch marker.
+- A successful retry can restore health when the WAL chain is complete; a
+  successful snapshot can also cover failed chunks through its manifest epoch.
+- Snapshot preparation, upload, and init-time WAL rebuild failures retry after
+  an interval. A newer snapshot is required if its manifest cannot cover an
+  overwritten WAL epoch.
 
 ### Snapshot lag
 
@@ -972,7 +1024,8 @@ durability and retention implications.
 
 ### `wal_chunk_target_file_size`
 
-- Controls the size of WAL chunks uploaded to object storage.
+- Bounds raw WAL bytes per newly uploaded chunk. Encoded headers and LZ4
+  framing can make the object slightly larger.
 - Larger chunks reduce the number of objects but increase retry cost.
 - Smaller chunks improve incremental recovery but increase object count.
 
@@ -986,6 +1039,13 @@ durability and retention implications.
   worker only completes the prepared multipart upload after writing snapshot
   meta.
 - Snapshot meta objects and WAL chunk objects are not affected by this knob.
+
+### `force_rotate_interval`
+
+- While lightweight backup is enabled, a write after this interval forces WAL
+  rotation and requests a snapshot on the rotation.
+- This interval is not a standalone timer. Without writes, it does not create
+  new epochs or snapshots by itself.
 
 ### `snapshot_rlog_multipart_upload_concurrency`
 
@@ -1040,8 +1100,13 @@ durability and retention implications.
 
 ### `dfs_worker_memory_limit`
 
-- Limits in-flight WAL chunk upload memory.
-- If too low, uploads fail with `MemoryLimitExceed` and worker goes unhealthy.
+- Configuration must cover two concurrent rebuilds:
+  `2 * (4 * wal_chunk_target_file_size + 128)` bytes. Rebuild chunks retain the
+  configured size rather than shrinking when the memory budget is small.
+- With 64 MiB chunks, this requires 512 MiB plus 256 bytes; the default 10%
+  budget on an 8 GiB node is sufficient.
+- Temporary exhaustion makes ordinary uploads and retries fail with
+  `MemoryLimitExceed`; rebuilds wait for reservations to be released.
 - If too high, memory pressure may impact raft or other components.
 
 ## Observability and key metrics
@@ -1105,7 +1170,8 @@ Actions:
 
 - Check S3 availability and error logs.
 - Verify WAL chunk uploads are not failing due to memory limit.
-- Wait for the next snapshot boundary to recover health.
+- Check repeated snapshot retry errors; overwritten WAL requires a snapshot
+  whose manifest covers that epoch.
 
 ### WAL corruption on startup
 
