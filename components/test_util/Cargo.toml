@@ -19,6 +19,7 @@ fail = { workspace = true }
 grpcio = { workspace = true }
 kvproto = { workspace = true }
 log = { workspace = true }
+openssl = { workspace = true }
 rand = { workspace = true }
 rand_isaac = { workspace = true }
 security = { workspace = true }
