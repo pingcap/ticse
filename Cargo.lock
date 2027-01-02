@@ -13617,7 +13617,7 @@ dependencies = [
 [[package]]
 name = "yatp"
 version = "0.0.1"
-source = "git+https://github.com/tikv/yatp.git?branch=master#64ccad68f86f06c2cbb5a95fb3258c2c092ecea0"
+source = "git+https://github.com/tikv/yatp.git?branch=master#ef41b500ef00e06fd62ea91a53be9464d4036948"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-skiplist",
