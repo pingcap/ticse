@@ -3456,6 +3456,18 @@ impl StatusServer {
             ));
         }
 
+        if matches!(request.mode, EncryptionMetaGenMode::EnableCmek { .. })
+            && shard.get_property(ENCRYPTION_KEY).is_some()
+        {
+            return Ok(make_response(
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot enable CMEK on legacy-encrypted region {}",
+                    request.region_id
+                ),
+            ));
+        }
+
         let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
 
         let existing_meta = match parse_existing_meta(existing_meta_bytes) {

@@ -1148,3 +1148,103 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
     drop(cluster);
     oss.graceful_shutdown();
 }
+
+#[test]
+fn test_encryption_apis_reject_legacy_encrypted_region() {
+    test_util::init_log_for_test();
+    let keyspace_id = 1u32;
+    let nodes = alloc_node_id_vec(1);
+    let cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
+        conf.dfs.s3_endpoint = "memory".to_owned();
+        conf.security = new_security_config();
+    })
+    .build();
+    let pd_client = cluster.get_pd_client();
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Create an actually legacy-encrypted Region through the normal split path.
+    cluster
+        .new_client()
+        .split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+    let region_id = get_region_id_for_keyspace(pd_client.as_ref(), keyspace_id);
+    let engine = cluster.get_kvengine(nodes[0]);
+    assert!(try_wait(
+        || engine
+            .get_shard(region_id)
+            .is_some_and(|s| s.get_property(kvengine::ENCRYPTION_KEY).is_some()),
+        30
+    ));
+    let legacy_key = engine
+        .get_shard(region_id)
+        .unwrap()
+        .get_property(kvengine::ENCRYPTION_KEY)
+        .unwrap();
+
+    // Direct HTTP callers must be rejected before any CMEK metadata is generated.
+    let runtime = Runtime::new().unwrap();
+    runtime.block_on(async {
+        let body = serde_json::json!({
+            "keyspace_id": keyspace_id,
+            "region_id": region_id,
+            "mode": "enable_cmek",
+            "cmek_id": "random",
+            "vendor": "test"
+        });
+        let request = Request::post(format!(
+            "http://{}/encryption/gen-meta",
+            cluster.status_addr(nodes[0])
+        ))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+        let response = Client::new().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("legacy-encrypted region")
+        );
+    });
+    // Sync must reject the target Region before fetching the metadata file,
+    // including requests that bypass gen-meta and use an existing file ID.
+    let region = get_region_for_keyspace(pd_client.as_ref(), keyspace_id);
+    runtime.block_on(async {
+        let body = serde_json::json!({
+            "keyspace_id": keyspace_id,
+            "region_id": region_id,
+            "current_file_id": 0,
+            "next_file_id": 1,
+            "expected_region_version": region.get_region_epoch().get_version(),
+            "expected_region_conf_ver": region.get_region_epoch().get_conf_ver()
+        });
+        let request = Request::post(format!(
+            "http://{}/encryption/sync-latest",
+            cluster.status_addr(nodes[0])
+        ))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+        let response = Client::new().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("legacy-encrypted region")
+        );
+    });
+    let shard = engine.get_shard(region_id).unwrap();
+    assert_eq!(
+        shard.get_property(kvengine::ENCRYPTION_KEY).unwrap(),
+        legacy_key
+    );
+    assert!(shard.get_property(kvengine::ENCRYPTION_META_KEY).is_none());
+}
