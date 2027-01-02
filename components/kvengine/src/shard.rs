@@ -3822,6 +3822,17 @@ impl Shard {
         self.snap_meta().encryption_state.clone()
     }
 
+    /// Changes the key together with the property that it comes from, so that
+    /// no snapshot has a new one and an old one.
+    pub(crate) fn set_encryption(&self, state: EncryptionState, property: &[u8]) {
+        self.properties.set(ENCRYPTION_META_KEY, property);
+        let property = Bytes::copy_from_slice(property);
+        self.change_snap_meta(|meta| {
+            meta.encryption_state = state;
+            meta.encryption_meta = Some(property);
+        });
+    }
+
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
         self.change_snap_meta(|meta| meta.encryption_state = key_state);
     }

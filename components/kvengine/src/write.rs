@@ -352,12 +352,11 @@ impl Engine {
                             v.chunk(),
                             Some(shard.range.keyspace_id),
                         );
-                        shard.set_encryption_state(key_state.clone());
+                        shard.set_encryption(key_state.clone(), v.chunk());
                         let _ = self
                             .encryption_key_manager
                             .register_current_encryption_state_for_shard(shard.id, &key_state);
                     }
-                    shard.set_property(k.as_str(), v.chunk());
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
