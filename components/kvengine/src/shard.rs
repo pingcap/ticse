@@ -82,6 +82,29 @@ impl From<&[u8]> for MajorCompactionType {
     }
 }
 
+/// What a snapshot takes from its shard besides the tables and the sequences.
+///
+/// These values change rarely. A change replaces them together, so a new
+/// snapshot reads them once and holds one reference.
+#[derive(Clone)]
+pub(crate) struct SnapMeta {
+    pub(crate) del_prefixes: Arc<DeletePrefixes>,
+    pub(crate) storage_class_spec: StorageClassSpec,
+    pub(crate) encryption_state: EncryptionState,
+    /// The property `ENCRYPTION_META_KEY`.
+    pub(crate) encryption_meta: Option<Bytes>,
+}
+
+impl SnapMeta {
+    /// The key if it is ready, see [`Shard::ready_snap_meta`].
+    pub(crate) fn encryption_key(&self) -> Option<&EncryptionKey> {
+        match &self.encryption_state {
+            EncryptionState::Ready(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingColumnarGc {
     pub(crate) task_id: u64,
@@ -92,11 +115,9 @@ pub(crate) struct PendingColumnarGc {
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
-    pub(crate) del_prefixes: Arc<DeletePrefixes>,
     pub(crate) truncate_ts: Option<u64>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
-    pub(crate) storage_class_spec: StorageClassSpec,
     // Whether the schema worker has a pending or transiting entry for this shard.
     pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
@@ -104,13 +125,11 @@ pub(crate) struct ShardPendingOperations {
 }
 
 impl ShardPendingOperations {
-    fn new(keyspace_id: u32) -> Self {
+    fn new() -> Self {
         Self {
-            del_prefixes: Arc::new(DeletePrefixes::new_with_keyspace_id(keyspace_id)),
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
-            storage_class_spec: StorageClassSpec::default(),
             storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
             columnar_gc: None,
@@ -159,6 +178,7 @@ pub struct Shard {
 
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
+    snap_meta: RwLock<Arc<SnapMeta>>,
     compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
 
@@ -203,8 +223,6 @@ pub struct Shard {
     pub(crate) write_sequence: AtomicU64,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
-
-    pub(crate) encryption_state: RwLock<EncryptionState>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -417,7 +435,13 @@ impl Shard {
             ver,
             range: range.clone(),
             parent_id: 0,
-            pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
+            pending_ops: RwLock::new(ShardPendingOperations::new()),
+            snap_meta: RwLock::new(Arc::new(SnapMeta {
+                del_prefixes: Arc::new(DeletePrefixes::new_with_keyspace_id(range.keyspace_id)),
+                storage_class_spec: StorageClassSpec::default(),
+                encryption_state,
+                encryption_meta: get_shard_property(ENCRYPTION_META_KEY, props).map(Bytes::from),
+            })),
             data: RwLock::new(ShardData::new_empty(
                 range,
                 inner_key_off,
@@ -446,7 +470,6 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_state: RwLock::new(encryption_state),
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
@@ -459,7 +482,7 @@ impl Shard {
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
                 let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.keyspace_id);
                 del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
-                pending_ops.del_prefixes = Arc::new(del_prefixes);
+                shard.change_snap_meta(|meta| meta.del_prefixes = Arc::new(del_prefixes));
             }
             if let Some(val) = get_shard_property(TRIM_OVER_BOUND, props) {
                 if !val.is_empty() {
@@ -472,7 +495,8 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
-                pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(&val));
+                let spec = StorageClassSpec::unmarshal(Some(&val));
+                shard.change_snap_meta(|meta| meta.storage_class_spec = spec);
             }
         }
         shard
@@ -1142,23 +1166,23 @@ impl Shard {
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
         info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
-        let mut pending_ops = self.pending_ops.write().unwrap();
-        let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
-        del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
-        pending_ops.del_prefixes = Arc::new(del_prefixes);
+        self.change_snap_meta(|meta| {
+            let mut del_prefixes = meta.del_prefixes.merge_prefix(val);
+            del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
+            meta.del_prefixes = Arc::new(del_prefixes);
+        });
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
         info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
-        let mut pending_ops = self.pending_ops.write().unwrap();
-        if val.is_empty() {
-            pending_ops.del_prefixes =
-                Arc::new(DeletePrefixes::new_with_keyspace_id(self.keyspace_id));
-            return;
-        }
-        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.keyspace_id);
-        del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
-        pending_ops.del_prefixes = Arc::new(del_prefixes);
+        let del_prefixes = if val.is_empty() {
+            DeletePrefixes::new_with_keyspace_id(self.keyspace_id)
+        } else {
+            let mut del_prefixes = DeletePrefixes::unmarshal(val, self.keyspace_id);
+            del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
+            del_prefixes
+        };
+        self.change_snap_meta(|meta| meta.del_prefixes = Arc::new(del_prefixes));
     }
 
     pub(crate) fn set_trim_over_bound(&self, val: &[u8]) -> bool {
@@ -1589,8 +1613,12 @@ impl Shard {
                 pending_ops.manual_major_compaction = MajorCompactionType::from(val);
             }
             STORAGE_CLASS_KEY => {
-                let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(val));
+                let spec = StorageClassSpec::unmarshal(Some(val));
+                self.change_snap_meta(|meta| meta.storage_class_spec = spec);
+            }
+            ENCRYPTION_META_KEY => {
+                let val = Bytes::copy_from_slice(val);
+                self.change_snap_meta(|meta| meta.encryption_meta = Some(val));
             }
             _ => {}
         }
@@ -1604,8 +1632,12 @@ impl Shard {
 
     pub fn del_property(&self, key: &str) {
         self.properties.remove(key);
-        if key == STORAGE_CLASS_KEY {
-            self.pending_ops.write().unwrap().storage_class_spec = StorageClassSpec::default();
+        match key {
+            STORAGE_CLASS_KEY => {
+                self.change_snap_meta(|meta| meta.storage_class_spec = Default::default());
+            }
+            ENCRYPTION_META_KEY => self.change_snap_meta(|meta| meta.encryption_meta = None),
+            _ => {}
         }
     }
 
@@ -1896,7 +1928,7 @@ impl Shard {
                 return;
             }
         }
-        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+        if Self::ready_to_destroy_range(&self.get_del_prefixes(), &data)
             .expect("check destroy-range readiness")
         {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
@@ -3583,7 +3615,7 @@ impl Shard {
     }
 
     pub fn get_del_prefixes(&self) -> Arc<DeletePrefixes> {
-        self.pending_ops.read().unwrap().del_prefixes.clone()
+        self.snap_meta().del_prefixes.clone()
     }
 
     pub fn get_truncate_ts(&self) -> Option<u64> {
@@ -3591,7 +3623,7 @@ impl Shard {
     }
 
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
-        self.pending_ops.read().unwrap().storage_class_spec.clone()
+        self.snap_meta().storage_class_spec.clone()
     }
 
     /// Mirrors the schema worker's pending or transiting entry for this shard.
@@ -3606,7 +3638,7 @@ impl Shard {
 
     #[cfg(feature = "testexport")]
     pub fn storage_class_spec_equals(&self, spec: &StorageClassSpec) -> bool {
-        &self.pending_ops.read().unwrap().storage_class_spec == spec
+        &self.snap_meta().storage_class_spec == spec
     }
 
     /// Publish the runner's local task ID and the schema used for its rewrite.
@@ -3741,24 +3773,45 @@ impl Shard {
     }
 
     pub fn try_get_encryption_key(&self) -> Result<Option<EncryptionKey>> {
-        let key_state = self.encryption_state.read().unwrap().clone();
-        let encryption_key = key_state.resolve_ready_key().map_err(|_| {
+        Ok(self.ready_snap_meta()?.encryption_key().cloned())
+    }
+
+    pub(crate) fn snap_meta(&self) -> Arc<SnapMeta> {
+        self.snap_meta.read().unwrap().clone()
+    }
+
+    /// Later snapshots see the change, existing ones keep what they have.
+    pub(crate) fn change_snap_meta(&self, change: impl FnOnce(&mut SnapMeta)) {
+        change(Arc::make_mut(&mut self.snap_meta.write().unwrap()));
+    }
+
+    /// Returns [`SnapMeta`] with the encryption key ready, if the shard has
+    /// one. A key that the KMS had not given yet is asked for, and kept.
+    pub(crate) fn ready_snap_meta(&self) -> Result<Arc<SnapMeta>> {
+        let mut meta = self.snap_meta();
+        if let EncryptionState::Ready(_) | EncryptionState::Disabled = &meta.encryption_state {
+            return Ok(meta);
+        }
+        let key = meta.encryption_state.resolve_ready_key().map_err(|_| {
             Error::EncryptionKeyUnavailable(format!(
                 "[CMEK] KMS key is unavailable for keyspace {}, shard {}; reject read before accessing encrypted data",
                 self.range.keyspace_id,
                 self.tag()
             ))
         })?;
-        if matches!(key_state, EncryptionState::Pending { .. }) {
-            let Some(encryption_key) = &encryption_key else {
-                return Ok(None);
-            };
-            let mut guard = self.encryption_state.write().unwrap();
-            if is_same_pending_encryption_state(&guard, &key_state) {
-                *guard = EncryptionState::Ready(encryption_key.clone());
-            }
+        let Some(key) = key else {
+            return Ok(meta);
+        };
+        let ready = EncryptionState::Ready(key);
+        let mut current = self.snap_meta.write().unwrap();
+        if is_same_pending_encryption_state(&current.encryption_state, &meta.encryption_state) {
+            Arc::make_mut(&mut current).encryption_state = ready;
+            return Ok(current.clone());
         }
-        Ok(encryption_key)
+        // The state changed in the meantime: this key is for the state read above.
+        drop(current);
+        Arc::make_mut(&mut meta).encryption_state = ready;
+        Ok(meta)
     }
 
     /// Returns the shard's ready key or unresolved key state.
@@ -3766,15 +3819,15 @@ impl Shard {
     /// This is for replay paths that may need to parse encrypted raft entries
     /// but should not require KMS until decryption is actually needed.
     pub fn get_encryption_state(&self) -> EncryptionState {
-        self.encryption_state.read().unwrap().clone()
+        self.snap_meta().encryption_state.clone()
     }
 
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
-        *self.encryption_state.write().unwrap() = key_state;
+        self.change_snap_meta(|meta| meta.encryption_state = key_state);
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.encryption_state.read().unwrap().is_encrypted()
+        self.snap_meta().encryption_state.is_encrypted()
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than
@@ -4222,8 +4275,9 @@ impl ShardDataBuilder {
     }
 }
 
+/// What a version of the shard consists of.
 #[derive(Clone)]
-pub(crate) struct ShardData {
+pub struct ShardData {
     pub(crate) core: Arc<ShardDataCore>,
 }
 
@@ -4344,7 +4398,7 @@ impl ShardData {
     }
 }
 
-pub(crate) struct ShardDataCore {
+pub struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) inner_key_off: usize,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
@@ -5024,6 +5078,52 @@ impl ShardDataCore {
 
     pub(crate) fn is_sync(&self) -> bool {
         self.cfs[WRITE_CF].is_sync()
+    }
+
+    /// Whether reads of the CF never wait for a file. Blob values are resolved
+    /// while iterating WRITE_CF, so async (IA) blob tables make it async too.
+    pub(crate) fn is_cf_sync(&self, cf: usize) -> bool {
+        cf != WRITE_CF || self.is_sync() && self.blob_tbl_map.files.values().all(|t| t.is_sync())
+    }
+
+    /// Whether a source older than the writable memtable has a value of the
+    /// key. Only for a CF that [`Self::is_cf_sync`].
+    pub(crate) fn contains_in_older_table(
+        &self,
+        key: InnerKey<'_>,
+        cf: usize,
+    ) -> table::Result<bool> {
+        debug_assert!(self.is_cf_sync(cf));
+        let key_hash = farmhash::fingerprint64(key.deref());
+        let mut outer_val_owner = vec![];
+        for tbl in &self.mem_tbls[1..] {
+            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner)?;
+            if val.is_valid() {
+                return Ok(!val.is_deleted());
+            }
+        }
+        for l0 in &self.l0_tbls {
+            let l0_cf = l0.get_cf(cf);
+            if l0_cf.is_none() {
+                continue;
+            }
+            let l0_cf = l0_cf.as_ref().unwrap();
+            let mut owned_val = vec![];
+            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0)?;
+            if val.is_valid() {
+                return Ok(!val.is_deleted());
+            }
+        }
+        for l in self.get_cf(cf).levels.as_slice() {
+            if let Some(tbl) = l.get_table(key) {
+                let mut owned_val = vec![];
+                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level)?;
+                if val.is_valid() {
+                    return Ok(!val.is_deleted());
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {

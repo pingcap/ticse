@@ -1336,8 +1336,6 @@ impl EngineCore {
                 cs.ln_tables.len() + cs.blob_tables.len(),
             );
             shard.del_property(STORAGE_CLASS_KEY);
-            let mut pending_ops = shard.pending_ops.write().unwrap();
-            pending_ops.storage_class_spec = StorageClassSpec::default();
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(

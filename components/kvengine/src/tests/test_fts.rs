@@ -319,7 +319,7 @@ fn test_fts_destroy_range() {
     let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(keyspace_id);
     del_prefixes.merge_prefix_in_place(&outer_row_key(keyspace_id, table_id, 12));
     del_prefixes.merge_prefix_in_place(&outer_row_key(keyspace_id, table_id, 22));
-    shard.pending_ops.write().unwrap().del_prefixes = Arc::new(del_prefixes.clone());
+    shard.change_snap_meta(|meta| meta.del_prefixes = Arc::new(del_prefixes.clone()));
     shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
     let id_ver = shard.id_ver();
@@ -3216,7 +3216,7 @@ fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
                 datum("alpha row 3 v15");
             });
         })
-        .apply_to_cf(&mem_old, Some(&snap));
+        .apply_to_cf(&mem_old, Some(&shard.get_data()));
 
     // MVCC setup:
     // - 1: updated at ts=30 but still matches query.
@@ -3247,7 +3247,7 @@ fn test_fts_reader_mvcc_for_unindexed_rows_with_scored_and_unscored_queries() {
                 datum("alpha row 4 v32");
             });
         })
-        .apply_to_cf(&mem, Some(&snap));
+        .apply_to_cf(&mem, Some(&shard.get_data()));
 
     let read_ts_before = 20;
     let read_ts_after = 35;
@@ -3586,13 +3586,13 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
     let runtime = engine.fs.get_runtime().handle().clone();
 
     // Newer unindexed delete that should shadow the indexed hit for 1005.
-    // `CfTable::put_batch` needs a snapshot to decide whether to keep a tombstone
-    // (vs dropping it when no older versions exist).
+    // `CfTable::put_batch` needs the older tables to decide whether to keep a
+    // tombstone (vs dropping it when no older versions exist).
     new_write_batch()
         .table::<IntPk>(&table_schema, |row| {
             row.delete(1005, 60);
         })
-        .apply_to_cf(&mem, Some(&snap));
+        .apply_to_cf(&mem, Some(&shard.get_data()));
 
     let read_ts_before = 55;
     let read_ts_after = 70;
@@ -3757,7 +3757,7 @@ fn test_fts_reader_indexed_end_to_end_scored_and_unscored(
                     datum("alpha unrelated write");
                 });
             })
-            .apply_to_cf(&mem, Some(&snap));
+            .apply_to_cf(&mem, Some(&shard.get_data()));
         let reconstructed = SnapAccess::new_with_fts_caches(
             &shard,
             fts_delta_cache.clone(),

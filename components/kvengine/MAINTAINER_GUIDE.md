@@ -237,12 +237,19 @@ Why:
 
 ### 5.4 Pending Operations And Shard Properties
 
-- Shard pending operations track delayed actions such as delete prefixes,
-  truncate_ts, trim_over_bound, manual major compaction, storage class changes,
-  and GC of lock or extra CF files.
+- Shard pending operations track delayed actions such as truncate_ts,
+  trim_over_bound, manual major compaction, and GC of lock or extra CF files.
 - Pending ops are derived from shard properties and updated on apply, except
   the process-local schema-worker conversion flag used by status.
 - They drive compaction priority selection and background tasks.
+- `SnapMeta` holds the properties that each snapshot takes: delete prefixes,
+  the storage class spec, the encryption state, and `ENCRYPTION_META_KEY`. It is
+  their only parsed copy. `Shard::change_snap_meta` replaces it, and snapshots
+  that exist keep the one they have.
+- Invariant: code that changes one of these in `Shard::properties` directly has
+  to change `SnapMeta` too. `set_property` does both, and `del_property` does for
+  the storage class. Neither changes the key: use `set_encryption`, which
+  changes it together with `ENCRYPTION_META_KEY`.
 
 Why:
 
@@ -1759,7 +1766,7 @@ Why:
 
 - StorageClassSpec describes tiering rules per table or partition.
 - Encoded in schema metadata and persisted as a shard property.
-- Shard pending ops track the current storage class spec.
+- `SnapMeta` has the current storage class spec (§5.4).
 
 ### 23.2 IA Files
 
@@ -2310,7 +2317,7 @@ Why:
 
 ### 28.5 Storage Class And IA Changes
 
-- Keep StorageClassSpec and pending ops consistent.
+- Keep the storage class property and `SnapMeta` consistent.
 - Ensure transitions are idempotent and safe for concurrent reads.
 - Update stats and metrics to reflect new tiers.
 

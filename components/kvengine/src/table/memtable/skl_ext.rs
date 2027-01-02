@@ -15,7 +15,7 @@
 use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
 use crate::{
-    Iterator, SnapAccess,
+    Iterator, ShardData,
     table::{
         InnerKey, Value,
         memtable::{Hint, SkipList, ValueGuard, WriteBatch},
@@ -92,8 +92,8 @@ impl SkipListExt {
         self.size() == 0
     }
 
-    pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
-        self.skl.put_batch(batch, snap, cf);
+    pub fn put_batch(&self, batch: &mut WriteBatch, older: Option<&ShardData>, cf: usize) {
+        self.skl.put_batch(batch, older, cf);
     }
 
     /// Inserts a remotely reconstructed batch without eliding tombstones.

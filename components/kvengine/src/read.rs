@@ -24,7 +24,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use protobuf::Message;
-use schema::schema::StorageClassSpec;
 use serde::{Deserialize, Serialize};
 use tidb_query_datatype::{
     FieldTypeFlag,
@@ -634,10 +633,7 @@ pub struct SnapAccessCore {
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
-    deleting_prefixes: Arc<DeletePrefixes>,
-    encryption_key: Option<EncryptionKey>,
-    encryption_meta_bytes: Option<Bytes>,
-    storage_class_spec: StorageClassSpec,
+    meta: Arc<SnapMeta>,
     value_cache: Option<ValueCache>,
     fts_delta_cache: FtsDeltaCache,
     fts_prepared_doc_cache: FtsPreparedDocCache,
@@ -661,10 +657,7 @@ impl SnapAccessCore {
                 break (meta_seq, write_sequence, data);
             }
         };
-        // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
-        // tables require the async read path too.
-        let is_sync = data.is_sync() && data.blob_tbl_map.files.values().all(|t| t.is_sync());
-        let storage_class_spec = shard.get_storage_class_spec();
+        let is_sync = data.is_cf_sync(WRITE_CF);
         Ok(Self {
             tag: shard.tag(),
             write_sequence,
@@ -674,10 +667,7 @@ impl SnapAccessCore {
             data,
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
-            deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.try_get_encryption_key()?,
-            encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
-            storage_class_spec,
+            meta: shard.ready_snap_meta()?,
             value_cache,
             fts_delta_cache: FtsDeltaCache::disabled(),
             fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
@@ -806,7 +796,7 @@ impl SnapAccessCore {
                 prefetcher: BlobPrefetcher::new(
                     tables.clone(),
                     self.blob_table_prefetch_size,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                     reversed,
                 ),
                 stats_recorded: false,
@@ -815,7 +805,7 @@ impl SnapAccessCore {
             // An empty map must still report dangling references.
             BlobResolver::Eager {
                 owned_blob: None,
-                encryption_key: self.encryption_key.clone(),
+                encryption_key: self.get_encryption_key(),
             }
         }
     }
@@ -865,7 +855,7 @@ impl SnapAccessCore {
                 .ok_or_else(|| {
                     table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
                 })?;
-            let blob = table.get_by_ref(&blob_ref, &mut Vec::new(), self.encryption_key.clone())?;
+            let blob = table.get_by_ref(&blob_ref, &mut Vec::new(), self.get_encryption_key())?;
             item.val.fill_in_blob(item.owned_blob.insert(blob));
         }
         Ok(())
@@ -1037,7 +1027,7 @@ impl SnapAccessCore {
                 table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
             })?;
         table
-            .get_by_ref_async(&blob_ref, &mut Vec::new(), self.encryption_key.clone())
+            .get_by_ref_async(&blob_ref, &mut Vec::new(), self.get_encryption_key())
             .await
     }
 
@@ -1301,45 +1291,6 @@ impl SnapAccessCore {
             .collect()
     }
 
-    // Sync only.
-    pub(crate) fn contains_in_older_table(
-        &self,
-        key: InnerKey<'_>,
-        cf: usize,
-    ) -> table::Result<bool> {
-        self.check_sync(cf);
-        let key_hash = farmhash::fingerprint64(key.deref());
-        let mut outer_val_owner = vec![];
-        for tbl in &self.data.mem_tbls[1..] {
-            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner)?;
-            if val.is_valid() {
-                return Ok(!val.is_deleted());
-            }
-        }
-        for l0 in &self.data.l0_tbls {
-            let l0_cf = l0.get_cf(cf);
-            if l0_cf.is_none() {
-                continue;
-            }
-            let l0_cf = l0_cf.as_ref().unwrap();
-            let mut owned_val = vec![];
-            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0)?;
-            if val.is_valid() {
-                return Ok(!val.is_deleted());
-            }
-        }
-        for l in self.data.get_cf(cf).levels.as_slice() {
-            if let Some(tbl) = l.get_table(key) {
-                let mut owned_val = vec![];
-                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level)?;
-                if val.is_valid() {
-                    return Ok(!val.is_deleted());
-                }
-            }
-        }
-        Ok(false)
-    }
-
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
@@ -1347,21 +1298,21 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key {
+        if let Some(encryption_key) = self.meta.encryption_key() {
             if encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY {
                 properties.mut_keys().push(ENCRYPTION_KEY.to_string());
                 properties.mut_values().push(encryption_key.export());
             }
         }
-        if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
+        if let Some(encryption_meta_bytes) = &self.meta.encryption_meta {
             properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
             properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
-        if self.storage_class_spec.is_specified() {
+        if self.meta.storage_class_spec.is_specified() {
             set_shard_property(
                 STORAGE_CLASS_KEY,
                 &mut properties,
-                self.storage_class_spec.marshal(),
+                self.meta.storage_class_spec.marshal(),
             );
         }
 
@@ -1590,7 +1541,8 @@ impl SnapAccessCore {
         );
 
         let deleting_prefixes = self
-            .deleting_prefixes
+            .meta
+            .del_prefixes
             .build_split(ranges[0].0.as_ref(), ranges[0].1.as_ref());
         if !deleting_prefixes.is_empty() {
             set_shard_property(
@@ -1970,7 +1922,8 @@ impl SnapAccessCore {
             return None;
         };
         if self
-            .deleting_prefixes
+            .meta
+            .del_prefixes
             .cover_prefix(InnerKey::from_outer_key(prefix))
         {
             return None;
@@ -1984,7 +1937,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.clone()
+        self.meta.encryption_key().cloned()
     }
 
     pub fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> table::Result<usize> {
@@ -2333,7 +2286,7 @@ impl SnapAccessCore {
                     iter,
                     None,
                     false,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                 )?;
                 readers.push(Box::new(row_reader));
             }
@@ -2346,7 +2299,7 @@ impl SnapAccessCore {
                     iter,
                     None,
                     false,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                 )?;
                 readers.push(Box::new(row_reader));
             }
@@ -2363,7 +2316,7 @@ impl SnapAccessCore {
                     iter,
                     None,
                     false,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                 ) {
                     Ok(row_reader) => readers.push(Box::new(row_reader)),
                     Err(e) => {
@@ -2507,7 +2460,7 @@ impl SnapAccessCore {
                         &files,
                         early_schema.clone(),
                         filter_op.clone(),
-                        self.encryption_key.clone(),
+                        self.get_encryption_key(),
                     ),
                     l2_reader_id,
                 });
@@ -2524,7 +2477,7 @@ impl SnapAccessCore {
                         file,
                         full_schema.clone(),
                         filter_op.clone(),
-                        self.encryption_key.clone(),
+                        self.get_encryption_key(),
                     )?,
                 )));
             }
@@ -2605,7 +2558,7 @@ impl SnapAccessCore {
                     l2_files,
                     schema_to_read,
                     read_ts,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                     filter_op.clone(),
                 )?)));
             }
@@ -2616,7 +2569,7 @@ impl SnapAccessCore {
                     &columnar_level.files,
                     schema_to_read.clone(),
                     filter_op.clone(),
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                 );
                 readers.push(Box::new(concat_reader));
             } else {
@@ -2628,7 +2581,7 @@ impl SnapAccessCore {
                         col_file,
                         schema_to_read.clone(),
                         filter_op.clone(),
-                        self.encryption_key.clone(),
+                        self.get_encryption_key(),
                     )?;
                     readers.push(Box::new(col_reader));
                 }
@@ -2685,7 +2638,7 @@ impl SnapAccessCore {
             iters,
             blob_tbls,
             false, // match the row reader behavior in the normal columnar read path
-            self.encryption_key.clone(),
+            self.get_encryption_key(),
             read_ts,
         )?;
         Ok(vec![Box::new(row_reader)])
@@ -2916,7 +2869,7 @@ impl SnapAccessCore {
             &self.data.col_levels.unconverted_l0s,
             &self.data.col_levels.levels[0].files,
             self.data.blob_tbl_map.clone(),
-            self.encryption_key.clone(),
+            self.get_encryption_key(),
             start_handle,
             end_handle,
         )?;
@@ -2941,7 +2894,7 @@ impl SnapAccessCore {
             vec![row_iter],
             output_schema,
             self.data.blob_tbl_map.clone(),
-            self.encryption_key.clone(),
+            self.get_encryption_key(),
         )?;
 
         Ok(Box::new(join))
@@ -2987,7 +2940,7 @@ impl SnapAccessCore {
             end_handle,
             DataBound::new(self.get_inner_start(), self.get_inner_end(), false),
             &self.data.col_levels,
-            self.encryption_key.clone(),
+            self.get_encryption_key(),
             metric,
             enable_distance_proj,
         ) {
@@ -3047,7 +3000,7 @@ impl SnapAccessCore {
                     file,
                     schema_with_vec.clone(),
                     None,
-                    self.encryption_key.clone(),
+                    self.get_encryption_key(),
                 )?;
                 // The same as above, in distance projection, we wrap a distance projector over
                 // the reader who reads the vector column.
@@ -3085,7 +3038,7 @@ impl SnapAccessCore {
     /// Returns whether this snapshot is from an IA/Auto-IA region.
     #[inline]
     pub fn from_ia_region(&self) -> bool {
-        self.storage_class_spec.can_be_ia()
+        self.meta.storage_class_spec.can_be_ia()
     }
 
     #[inline]
@@ -5545,7 +5498,7 @@ impl CloudColumnarReader {
             )
         };
         let schema = self.schema.clone();
-        let key = self.lm_snap_access.encryption_key.clone();
+        let key = self.lm_snap_access.get_encryption_key();
         let result = columnar_cancel::block_on(&self.runtime, async {
             stream::iter(specs.into_iter().map(|(id, idx)| {
                 let plan = &plan;
@@ -5592,7 +5545,7 @@ impl CloudColumnarReader {
     pub fn ffi_read_late_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
         let runtime = self.runtime.clone();
         let schema = self.schema.clone();
-        let encryption_key = self.lm_snap_access.encryption_key.clone();
+        let encryption_key = self.lm_snap_access.get_encryption_key();
         let pending = self.pending_lm_batch.as_mut().ok_or_else(|| {
             crate::Error::Other(
                 "no late-materialization batch is pending"
@@ -5974,8 +5927,8 @@ mod tests {
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
     use cloud_encryption::{
-        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
-        ToEncryptionState,
+        EncryptionKey, EncryptionKeyError, EncryptionKeyManager, EncryptionState, MasterKey,
+        MasterKeyConfig, ToEncryptionState,
     };
     use futures::executor::block_on;
     use kvenginepb::{TableCreate, TxnFileRefs};
@@ -6710,9 +6663,111 @@ mod tests {
                 "test", &snap_ctx, change_set, false,
             ))
             .unwrap();
-            assert_eq!(remote_snap.storage_class_spec, storage_class_spec);
+            assert_eq!(remote_snap.meta.storage_class_spec, storage_class_spec);
             assert_eq!(remote_snap.from_ia_region(), storage_class_spec.can_be_ia());
         }
+    }
+
+    /// A change of what the snapshots of a shard share is in the next snapshot,
+    /// and not in the ones that exist.
+    #[test]
+    fn test_next_snapshot_has_changed_snap_meta() {
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            0,
+            Arc::new(crate::options::Options::default()),
+            &master_key,
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let spec: StorageClassSpec = StorageClass::Ia.into();
+        let key = master_key.generate_encryption_key();
+        let seen = || {
+            let snap = shard.new_snap_access();
+            (
+                snap.meta.del_prefixes.prefixes.clone(),
+                snap.from_ia_region(),
+                snap.meta.encryption_meta.clone(),
+                snap.get_encryption_key().is_some(),
+            )
+        };
+        let nothing = (vec![], false, None, false);
+        let first = shard.new_snap_access();
+        assert_eq!(seen(), nothing);
+
+        shard.merge_del_prefix(b"prefix");
+        assert_eq!(seen(), (vec![b"prefix".to_vec()], false, None, false));
+        shard.set_property(DEL_PREFIXES_KEY, b"");
+        assert_eq!(seen(), nothing);
+
+        shard.set_property(STORAGE_CLASS_KEY, &spec.marshal());
+        assert_eq!(seen(), (vec![], true, None, false));
+        shard.del_property(STORAGE_CLASS_KEY);
+        assert_eq!(seen(), nothing);
+
+        shard.set_property(ENCRYPTION_META_KEY, b"meta");
+        let meta = Bytes::from_static(b"meta");
+        assert_eq!(seen(), (vec![], false, Some(meta), false));
+        shard.del_property(ENCRYPTION_META_KEY);
+        assert_eq!(seen(), nothing);
+
+        shard.set_encryption_state(EncryptionState::Ready(key));
+        assert_eq!(seen(), (vec![], false, None, true));
+        let with_key = shard.new_snap_access();
+        let unavailable = EncryptionKeyError::MasterKeyUnavailable("test".to_owned());
+        shard.set_encryption_state(EncryptionState::from_error(None, unavailable));
+        assert!(matches!(
+            SnapAccess::new(&shard),
+            Err(crate::Error::EncryptionKeyUnavailable(_))
+        ));
+        shard.set_encryption_state(EncryptionState::Disabled);
+        assert_eq!(seen(), nothing);
+
+        assert!(with_key.get_encryption_key().is_some());
+        assert!(first.get_encryption_key().is_none() && !first.from_ia_region());
+    }
+
+    /// The first snapshot asks for a key that is pending. The shard keeps it
+    /// for the snapshots that follow.
+    #[test]
+    fn test_snapshot_resolves_pending_key_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let key_manager = Arc::new(EncryptionKeyManager::new());
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            0,
+            Arc::new(crate::options::Options::default()),
+            &MasterKey::new(&[1u8; 32]),
+            key_manager.clone(),
+        );
+        let meta = build_encryption_meta_for_test(&runtime, KEYSPACE_ID)
+            .write_to_bytes()
+            .unwrap();
+        let pending = cloud_encryption::encryption_state_from_meta_bytes(
+            key_manager,
+            &meta,
+            Some(KEYSPACE_ID),
+        );
+        assert!(matches!(pending, EncryptionState::Pending { .. }));
+        let key_id = pending.data_key_id();
+        let before = shard.new_snap_access();
+        shard.set_encryption_state(pending);
+
+        let snap = shard.new_snap_access();
+        let key = snap.get_encryption_key().unwrap();
+        assert_eq!(key.get_key_id().ok(), key_id);
+        let state = shard.get_encryption_state();
+        assert!(matches!(state, EncryptionState::Ready(_)));
+        assert_eq!(state.data_key_id(), key_id);
+        assert!(Arc::ptr_eq(&snap.meta, &shard.new_snap_access().meta));
+        assert!(before.get_encryption_key().is_none());
     }
 
     #[test]

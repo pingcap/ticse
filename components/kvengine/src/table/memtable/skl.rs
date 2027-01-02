@@ -15,7 +15,7 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use super::arena::*;
 use crate::{
-    SnapAccess,
+    ShardData,
     table::{
         InnerKey, is_deleted,
         table::{Iterator, VALUE_VERSION_LEN, VALUE_VERSION_OFF, Value},
@@ -352,8 +352,8 @@ impl SkipListCore {
         self.height.load(Acquire) as usize
     }
 
-    pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
-        self.put_batch_impl(batch, snap, cf);
+    pub fn put_batch(&self, batch: &mut WriteBatch, older: Option<&ShardData>, cf: usize) {
+        self.put_batch_impl(batch, older, cf);
     }
 
     /// Inserts a batch while preserving delete markers even when no local
@@ -365,20 +365,22 @@ impl SkipListCore {
         self.put_batch_impl_with_tombstone_policy(batch, None, cf, true);
     }
 
-    fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
-        self.put_batch_impl_with_tombstone_policy(batch, snap, cf, false);
+    fn put_batch_impl(&self, batch: &mut WriteBatch, older: Option<&ShardData>, cf: usize) {
+        self.put_batch_impl_with_tombstone_policy(batch, older, cf, false);
     }
 
     fn put_batch_impl_with_tombstone_policy(
         &self,
         batch: &mut WriteBatch,
-        snap: Option<&SnapAccess>,
+        older: Option<&ShardData>,
         cf: usize,
         preserve_tombstones: bool,
     ) {
         let mut hint = self.hint.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
+        // Found out at the first delete, as it looks at every blob file.
+        let mut older_is_sync = None;
         for i in 0..batch.entries.len() {
             let entry = &batch.entries[i];
             if is_deleted(entry.meta) {
@@ -386,10 +388,10 @@ impl SkipListCore {
                 // Do not call `contains_in_older_table` for async table as it is expensive and
                 // requires async execution.
                 if preserve_tombstones
-                    || snap
-                        .map(|snap| {
-                            !snap.is_cf_sync(cf)
-                                || snap
+                    || older
+                        .map(|older| {
+                            !*older_is_sync.get_or_insert_with(|| older.is_cf_sync(cf))
+                                || older
                                     .contains_in_older_table(InnerKey::from_inner_buf(key), cf)
                                     .expect("determine tombstone retention during committed apply")
                         })

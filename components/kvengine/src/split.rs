@@ -81,7 +81,7 @@ impl Engine {
             old_shard.tag(),
             old_data.lock_txn_files
         );
-        let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
+        let old_del_prefixes = old_shard.get_del_prefixes();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
         for i in 0..=split.keys.len() {
             let new_shard_id = new_shard_props[i].shard_id;

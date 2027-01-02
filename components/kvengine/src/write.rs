@@ -259,7 +259,8 @@ impl Engine {
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
         let mut data = shard.get_data();
-        let snap = shard.try_new_snap_access()?;
+        // Without the key the older tables can't be read: the write waits.
+        shard.ready_snap_meta()?;
         let mut mem_tbl = data.get_writable_mem_table();
         // Publish before modifying any CF. A reader that observes a removed
         // lock must reject an older cached snapshot or cursor even while
@@ -268,7 +269,7 @@ impl Engine {
         for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
                 .get_cf(cf)
-                .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
+                .put_batch(wb.get_cf_mut(cf), Some(&data), cf);
         }
         let mut need_refresh_shard_states = false;
 
@@ -356,7 +357,7 @@ impl Engine {
                             .encryption_key_manager
                             .register_current_encryption_state_for_shard(shard.id, &key_state);
                     }
-                    shard.properties.set(k.as_str(), v.chunk());
+                    shard.set_property(k.as_str(), v.chunk());
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
