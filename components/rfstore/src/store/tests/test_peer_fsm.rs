@@ -2961,6 +2961,40 @@ fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
 }
 
 #[test]
+fn test_new_leader_publishes_unchanged_buckets() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    raft_ctx.cfg.enable_region_bucket = true;
+    let mut update_in_term = |term, shard_changed| {
+        fsm.peer.raft_group.raft.term = term;
+        let mut applied = fsm.peer.get_store().apply_state();
+        applied.applied_index_term = term;
+        fsm.peer.mut_store().set_applied_state(applied);
+        if shard_changed {
+            fsm.peer.last_bucket_update_meta_sequence = u64::MAX;
+        }
+        let updated = fsm.peer.update_buckets(&raft_ctx);
+        let meta = fsm.peer.buckets.as_ref().unwrap().meta.clone();
+        (updated, meta)
+    };
+
+    let (updated, first) = update_in_term(7, true);
+    assert!(updated);
+    assert!(!update_in_term(7, true).0);
+
+    // Another peer led in term 8. PD has its buckets and ignores lower versions.
+    for (term, shard_changed) in [(9, true), (10, false)] {
+        let (updated, meta) = update_in_term(term, shard_changed);
+        assert!(updated);
+        assert_eq!(meta.keys, first.keys);
+        assert!(meta.version >= term << 32);
+        assert!(!update_in_term(term, shard_changed).0);
+    }
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_half_split_region() {
     ::test_util::init_log_for_test();
 
