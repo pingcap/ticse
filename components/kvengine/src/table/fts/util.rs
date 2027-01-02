@@ -23,7 +23,46 @@ use tidb_query_datatype::{
 };
 use tipb::ColumnInfo;
 
-use crate::table::{Error, Result};
+use crate::table::{
+    Error, Result,
+    columnar::{Block, ColumnBuffer},
+    schema_file::Schema,
+};
+
+/// A source field's location in the projected schema and its matching block.
+/// An integer clustered primary key lives in the handle buffer. Common handle
+/// components are ordinary columns, and a hidden row ID is not an FTS field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FtsColumn {
+    Handle,
+    Column(usize),
+}
+
+impl FtsColumn {
+    pub fn iter(schema: &Schema) -> impl Iterator<Item = (Self, &ColumnInfo)> + Clone {
+        let handle = &schema.handle_column;
+        schema
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| (Self::Column(idx), col))
+            .chain(handle.get_pk_handle().then_some((Self::Handle, handle)))
+    }
+
+    pub fn info(self, schema: &Schema) -> &ColumnInfo {
+        match self {
+            Self::Handle => &schema.handle_column,
+            Self::Column(idx) => &schema.columns[idx],
+        }
+    }
+
+    pub fn buffer(self, block: &Block) -> &ColumnBuffer {
+        match self {
+            Self::Handle => &block.handles,
+            Self::Column(idx) => &block.columns[idx],
+        }
+    }
+}
 
 /// Converts raw column bytes into UTF-8 text for FTS analyzers.
 ///

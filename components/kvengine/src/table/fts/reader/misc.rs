@@ -24,7 +24,7 @@ use tipb::ColumnInfo;
 use crate::table::{
     Error, Result,
     columnar::Block,
-    fts::util::{StringifyFn, build_stringify_fn, empty_stringify_fn},
+    fts::util::{FtsColumn, StringifyFn, build_stringify_fn, empty_stringify_fn},
     schema_file::Schema,
 };
 
@@ -126,7 +126,13 @@ pub(crate) fn validate_fts_source_score_schema(
     query: &Query,
     reader_name: &str,
 ) -> Result<()> {
-    let expected_source_columns = document_column_ids(query);
+    let mut expected_source_columns = document_column_ids(query);
+    let handle_id = schema.handle_column.get_column_id();
+    if schema.handle_column.get_pk_handle() && expected_source_columns.contains(&handle_id) {
+        check_fts_source_col(&schema.handle_column, handle_id, query)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        expected_source_columns.retain(|&id| id != handle_id);
+    }
     if schema.columns.len() != expected_source_columns.len() + 1 {
         return Err(Error::Other(format!(
             "{} expected {} source columns and one score column, got {} columns",
@@ -144,7 +150,7 @@ pub(crate) fn validate_fts_source_score_schema(
 }
 
 struct BruteDocumentColumn {
-    column_idx: usize,
+    source: FtsColumn,
     column_info: ColumnInfo,
     field_type: clara_fts::PhysicalFieldType,
     stringify: StringifyFn,
@@ -166,17 +172,14 @@ impl BruteDocumentBuilder {
     pub(crate) fn new(schema: &Schema, query: &Query) -> anyhow::Result<Self> {
         let mut columns = Vec::<BruteDocumentColumn>::new();
         for binding in query.document_fields() {
-            let column_idx = schema
-                .columns
-                .iter()
-                .position(|column| column.get_column_id() == binding.column_id())
+            let (source, column_info) = FtsColumn::iter(schema)
+                .find(|(_, column)| column.get_column_id() == binding.column_id())
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "missing FTS source column {} in brute-force reader schema",
                         binding.column_id()
                     )
                 })?;
-            let column_info = &schema.columns[column_idx];
             let source_field_type = clara_fts::exact_physical_field_type(column_info)
                 .with_context(|| {
                     format!(
@@ -193,17 +196,14 @@ impl BruteDocumentBuilder {
                     binding.field_type(),
                 );
             }
-            if let Some(column) = columns
-                .iter_mut()
-                .find(|column| column.column_idx == column_idx)
-            {
+            if let Some(column) = columns.iter_mut().find(|column| column.source == source) {
                 column.fields.push(binding.field());
                 continue;
             }
             let stringify =
                 build_stringify_fn(column_info).unwrap_or_else(|_| empty_stringify_fn());
             columns.push(BruteDocumentColumn {
-                column_idx,
+                source,
                 column_info: column_info.clone(),
                 field_type: source_field_type,
                 stringify,
@@ -216,7 +216,7 @@ impl BruteDocumentBuilder {
     pub(crate) fn build(&self, block: &Block, row: usize) -> anyhow::Result<TantivyDocument> {
         let mut document = TantivyDocument::new();
         for column in &self.columns {
-            let raw = block.columns[column.column_idx].get_value(row);
+            let raw = column.source.buffer(block).get_value(row);
             let value = match (raw, column.field_type) {
                 (None, _) => OwnedValue::Null,
                 (Some(raw), clara_fts::PhysicalFieldType::Text) => match (column.stringify)(raw) {
@@ -257,14 +257,17 @@ mod tests {
         BruteScoredSearcher, FTS_MATCH_EXPR_METADATA_VERSION, IndexLayout, Query,
         SingleFieldLayout, test_util::PlainFtsQueryInfo,
     };
-    use kvenginepb::fts::{FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption};
+    use kvenginepb::fts::{
+        FtsFieldLayout, FullTextAnalyzerType, FullTextIndexFieldDef, FullTextIndexFieldOption,
+    };
     use tantivy::{query::DocumentEvaluation, schema::Field};
     use tidb_query_datatype::FieldTypeTp;
 
     use super::BruteDocumentBuilder;
     use crate::table::fts::{
-        IntPk,
+        IntPk, new_tracked_index_meta,
         test_util::{SchemaBuilder, make_exact_match_expr_query, new_block},
+        tracked_index_layout_from_tracked_meta,
     };
 
     const TABLE_ID: i64 = 7;
@@ -453,6 +456,34 @@ mod tests {
             }
         }
         assert_eq!(matched_rows, vec![0]);
+    }
+
+    #[test]
+    fn exact_unsigned_handle_preserves_high_bit() {
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema_with_int_pk(
+            1,
+            FieldTypeTp::LongLong,
+            true,
+        );
+        let meta = new_tracked_index_meta(
+            TABLE_ID,
+            1,
+            vec![exact_index_field(1)],
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        );
+        let layout = tracked_index_layout_from_tracked_meta(&meta, &schema).unwrap();
+        let query =
+            make_exact_match_expr_query(u64::MAX, 1, 1, &layout.index_fields, &layout.index_layout)
+                .unwrap();
+        let builder = BruteDocumentBuilder::new(&schema, &query).unwrap();
+        // Integer handles store the same bits in an i64 regardless of SQL signedness.
+        let block = new_block::<IntPk>(&schema, |row| row(-1, 10, false, |_| {}));
+        let document = builder.build(&block, 0).unwrap();
+        let mut searcher = BruteScoredSearcher::new(&query).unwrap();
+        assert!(matches!(
+            searcher.evaluate_document(&document).unwrap(),
+            DocumentEvaluation::Match(_)
+        ));
     }
 
     #[test]

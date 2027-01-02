@@ -23,7 +23,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use super::util::build_fts_value_fn;
+use super::util::{FtsColumn, build_fts_value_fn};
 use crate::table::{
     ChecksumType, SnapVersion,
     blobtable::BlobTables,
@@ -363,11 +363,8 @@ async fn build_delta_index(
             tracked_index_layout.index_layout.fields().len()
         );
     }
-    let col_id_to_pos = schema
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(idx, col)| (col.get_column_id(), idx))
+    let col_id_to_pos = FtsColumn::iter(&schema)
+        .map(|(pos, col)| (col.get_column_id(), pos))
         .collect::<HashMap<_, _>>();
     let resolved_col_positions = tracked_index_fields
         .iter()
@@ -387,7 +384,7 @@ async fn build_delta_index(
         .iter()
         .zip(tracked_index_layout.index_layout.fields())
         .map(|(&col_pos, field_layout)| {
-            build_fts_value_fn(&schema.columns[col_pos], field_layout.field_type())
+            build_fts_value_fn(col_pos.info(&schema), field_layout.field_type())
         })
         .collect::<Vec<_>>();
     let mut index_writer = TantivyIndexWriter::new_in_memory_with_index_fields(
@@ -453,7 +450,7 @@ async fn build_delta_index(
                 .zip(tracked_index_layout.index_layout.fields().iter())
                 .enumerate()
             {
-                let Some(raw) = block.columns[col_pos].get_value(row) else {
+                let Some(raw) = col_pos.buffer(&block).get_value(row) else {
                     continue;
                 };
                 let Some(value) = (value_converters[field_i])(raw)? else {
@@ -551,8 +548,7 @@ mod tests {
             index_fields,
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout =
-            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta, &schema)?;
         let spec = FtsDeltaBuildSpec {
             kind: FtsDeltaKind::RowL0,
             source_id,
@@ -660,8 +656,7 @@ mod tests {
             index_fields,
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout =
-            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta, &schema)?;
         let spec = FtsDeltaBuildSpec {
             kind: FtsDeltaKind::RowL0,
             source_id,
@@ -737,8 +732,7 @@ mod tests {
             index_fields.clone(),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
         );
-        let tracked_layout =
-            tracked_index_layout_from_tracked_meta(&tracked_meta, &schema.columns)?;
+        let tracked_layout = tracked_index_layout_from_tracked_meta(&tracked_meta, &schema)?;
         let spec = FtsDeltaBuildSpec {
             kind: FtsDeltaKind::RowL0,
             source_id,

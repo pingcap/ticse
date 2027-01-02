@@ -29,6 +29,7 @@ use crate::table::{
         IntPk, PackedFile, PkReader, lp_key,
         test_util::{SchemaBuilder, make_exact_match_expr_query, new_columnar, new_schema_file},
     },
+    schema_file::Schema,
 };
 
 fn legacy_index_layouts(
@@ -40,7 +41,11 @@ fn legacy_index_layouts(
             let meta = crate::table::fts::new_legacy_tracked_index_meta(table_id, index_id);
             (
                 (table_id, index_id),
-                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta, &[]).unwrap(),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(
+                    &meta,
+                    &Schema::default(),
+                )
+                .unwrap(),
             )
         })
         .collect()
@@ -79,7 +84,7 @@ fn tracked_field_with_option(
 
 fn ordinal_index_layouts(
     entries: &[((i64, i64), Vec<FullTextIndexFieldDef>)],
-    columns: &[tipb::ColumnInfo],
+    schema: &Schema,
 ) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
     entries
         .iter()
@@ -92,7 +97,7 @@ fn ordinal_index_layouts(
             );
             (
                 (*table_id, *index_id),
-                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta, columns).unwrap(),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta, schema).unwrap(),
             )
         })
         .collect()
@@ -259,7 +264,7 @@ async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -
         .finish_as_file();
 
     let index_pairs = &[(table_id, 2)];
-    let index_layouts = ordinal_index_layouts(&[((table_id, 2), index_fields)], &schema.columns);
+    let index_layouts = ordinal_index_layouts(&[((table_id, 2), index_fields)], &schema);
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
@@ -335,7 +340,7 @@ async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers()
         .finish_as_file();
 
     let index_pairs = &[(table_id, 3)];
-    let index_layouts = ordinal_index_layouts(&[((table_id, 3), index_fields)], &schema.columns);
+    let index_layouts = ordinal_index_layouts(&[((table_id, 3), index_fields)], &schema);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
@@ -431,8 +436,7 @@ async fn test_build_stable_fts_l0_with_ngram_field_options() -> Result<()> {
         })
         .finish_as_file();
 
-    let index_layouts =
-        ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema.columns);
+    let index_layouts = ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema);
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
@@ -511,8 +515,7 @@ async fn test_build_stable_fts_l0_with_char_lowercase_and_bm25() -> Result<()> {
         })
         .finish_as_file();
 
-    let index_layouts =
-        ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema.columns);
+    let index_layouts = ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema);
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
@@ -633,10 +636,8 @@ async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
         })
         .finish_as_file();
 
-    let index_layouts = ordinal_index_layouts(
-        &[((table_id, index_id), index_fields.clone())],
-        &schema.columns,
-    );
+    let index_layouts =
+        ordinal_index_layouts(&[((table_id, index_id), index_fields.clone())], &schema);
     let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,

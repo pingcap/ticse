@@ -2736,7 +2736,10 @@ impl SnapAccessCore {
                         .into(),
                 )
             })?;
-            columns.push(column.clone());
+            // The handle already has a dedicated slot in the delta schema.
+            if !column.get_pk_handle() {
+                columns.push(column.clone());
+            }
         }
 
         Ok(Schema::new(SchemaBuf::new(
@@ -2796,6 +2799,13 @@ impl SnapAccessCore {
             );
         }
         let mut columns = schema.columns.iter().collect::<Vec<_>>();
+        if query
+            .document_fields()
+            .iter()
+            .any(|binding| binding.column_id() == schema.handle_column.get_column_id())
+        {
+            columns.push(&schema.handle_column);
+        }
         columns.sort_unstable_by_key(|column| column.get_column_id());
         append(&(columns.len() as u64).to_le_bytes());
         for column in columns {

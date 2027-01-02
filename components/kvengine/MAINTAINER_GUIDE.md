@@ -1616,11 +1616,12 @@ Invariants:
   referenced by the resolved query expression, with their original table
   nullability, plus a nullable internal score. TableScan columns used only for
   projection must not be read before filtering.
-- Query source columns are consumed and discarded by the conditional reader.
-  Its output contains only handle/version and, for scored queries, a non-NULL
-  score. `FtsJoinReader` materializes every final projected physical column by
-  exact handle/version lookup in row storage. Indexed source placeholders are
-  therefore ignored values and never use NULL as a control signal.
+- An integer clustered primary key used by FTS keeps its dedicated handle
+  slot in both the schema and block. Index writers and fallback readers must
+  read it there. Projecting it again in ordinary columns breaks block offsets.
+- The conditional reader outputs only handle/version and an optional non-NULL
+  score. `FtsJoinReader` loads projected data by exact handle/version lookup
+  in row storage. Indexed source placeholders are ignored, regardless of NULL.
 
 ## 21. TxnFile And Lock Handling
 

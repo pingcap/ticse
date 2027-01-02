@@ -117,9 +117,11 @@ fn native_bytes_options(enable_bm25: bool) -> BytesOptions {
 /// This does not build a Tantivy schema. Writers use [`PhysicalIndexSchema`]
 /// when creating a new index; readers only need this layout to lower exact
 /// values and validate the schema embedded in each existing index.
-pub fn resolve_physical_index_layout(
+/// The column iterator can include fields stored separately from ordinary
+/// columns, such as a clustered integer primary key.
+pub fn resolve_physical_index_layout<'a>(
     index_fields: &[FullTextIndexFieldDef],
-    columns: &[ColumnInfo],
+    columns: impl IntoIterator<Item = &'a ColumnInfo> + Clone,
     index_layout: &IndexLayout,
 ) -> Result<IndexLayout> {
     validate_index_fields(index_fields, index_layout)?;
@@ -132,7 +134,8 @@ pub fn resolve_physical_index_layout(
                 == FullTextAnalyzerType::FtsAnalyzerExactValueV1
             {
                 let column = columns
-                    .iter()
+                    .clone()
+                    .into_iter()
                     .find(|column| column.get_column_id() == index_field.get_col_id())
                     .ok_or_else(|| {
                         anyhow!(

@@ -308,7 +308,7 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
                     .into(),
                 )
             })?;
-            tracked_index_layout_from_tracked_meta(&pb_meta, &schema.columns)
+            tracked_index_layout_from_tracked_meta(&pb_meta, schema)
                 .map(|layout| ((table_id, index_id), layout))
                 .map_err(|e| Error::Other(e.to_string().into()))
         })
