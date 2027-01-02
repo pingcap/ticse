@@ -78,6 +78,173 @@ fn unit_bit(index: usize) -> Units {
     1 << index
 }
 
+fn production_unit(index: usize, fairness: bool) -> super::PersistUnit {
+    use raft_proto::eraftpb::Entry;
+    let mut batch = super::PersistBatch::new();
+    let (peer, keyspace) = if let Some((peer, keyspace)) = WORK[index].owner {
+        let peer = u64::from(peer);
+        let keyspace = u32::from(keyspace);
+        batch.append_raft_log(
+            peer,
+            peer * 10,
+            keyspace,
+            &Entry {
+                index: index as u64 + 1,
+                term: 1,
+                context: super::ProposalContext::INDEPENDENT_PEER_PERSIST
+                    .to_vec()
+                    .into(),
+                data: vec![index as u8; WORK[index].estimated_bytes * 16].into(),
+                ..Default::default()
+            },
+        );
+        (peer, keyspace)
+    } else {
+        // Use two actual peer updates for the model's atomic split envelope.
+        for peer in [10, 20] {
+            batch.unclassified_writes().set_state(
+                peer,
+                peer * 10,
+                0,
+                &[index as u8],
+                &[index as u8],
+            );
+        }
+        (10, 0)
+    };
+    batch.record_ready(
+        super::PersistReady {
+            region_id: peer * 10,
+            peer_id: peer,
+            keyspace_id: keyspace,
+            ready_number: index as u64 + 1,
+            check_merge_after_persist: false,
+            _commit_idx: index as u64 + 1,
+            raft_messages: vec![],
+        },
+        vec![],
+    );
+    let mut units = super::build_persist_units(batch, fairness).0;
+    assert_eq!(units.len(), 1);
+    let unit = units.pop().unwrap();
+    if fairness {
+        assert_eq!(
+            unit.peer_id.zip(unit.keyspace_id),
+            WORK[index].owner.map(|(p, k)| (u64::from(p), u32::from(k)))
+        );
+        assert_eq!(unit.barrier_reason.is_some(), WORK[index].owner.is_none());
+    }
+    unit
+}
+
+#[test]
+fn test_production_builder_and_queue_refine_crash_model() {
+    fn plans(pushed: usize, popped: usize, plan: &mut Vec<bool>, out: &mut Vec<Vec<bool>>) {
+        if popped == WORK.len() {
+            out.push(plan.clone());
+            return;
+        }
+        if pushed < WORK.len() {
+            plan.push(true);
+            plans(pushed + 1, popped, plan, out);
+            plan.pop();
+        }
+        if popped < pushed {
+            plan.push(false);
+            plans(pushed, popped + 1, plan, out);
+            plan.pop();
+        }
+    }
+    let mut inputs = vec![];
+    plans(0, 0, &mut vec![], &mut inputs);
+    assert_eq!(inputs.len(), 429);
+    let mut traces = 0;
+    let mut overtook = false;
+    for mode in [Mode::Fifo, Mode::Fair] {
+        let fairness = matches!(mode, Mode::Fair);
+        for plan in &inputs {
+            let mut queue = if fairness {
+                super::PersistQueue::Fair(super::ThroughputFairQueue::new(4, 8))
+            } else {
+                super::PersistQueue::Fifo(VecDeque::new())
+            };
+            // An existing hot tenant may retain debt from an earlier batch.
+            // This history is outside the seven operations being refined.
+            if fairness {
+                queue.push(production_unit(0, true));
+                queue.pop().unwrap();
+            }
+            let mut state = State::initial();
+            let mut pushed = 0;
+            let mut legal = true;
+            for &push in plan {
+                if push {
+                    let Some(next) = state.enqueue_next() else {
+                        assert_eq!(pushed, CLEANUP_PARENT);
+                        legal = false;
+                        break;
+                    };
+                    state = next;
+                    queue.push(production_unit(pushed, fairness));
+                    pushed += 1;
+                } else {
+                    // The abstract model intentionally admits any eligible head.
+                    // Production must select one of them, without copying its
+                    // ledger algorithm into the independent specification.
+                    let permitted = state.heads(mode);
+                    let (unit, barrier, ..) = queue.pop().unwrap();
+                    let index = unit.readies[0].ready_number as usize - 1;
+                    assert!(
+                        permitted.contains(&index),
+                        "mode={:?}, permitted={:?}, selected={}, plan={:?}",
+                        mode,
+                        permitted,
+                        index,
+                        plan
+                    );
+                    overtook |= fairness && state.media & WORK[0].records == 0 && index == 1;
+                    state.pending &= !unit_bit(index);
+                    state.phase = Phase::Selected(vec![index]);
+                    loop {
+                        assert_eq!(check(&state, mode), Ok(()), "{mode:?} {state:?}");
+                        // Pair every production selection with both legal
+                        // outcomes at its modeled write/crash boundary.
+                        for retain in [false, true] {
+                            if retain && !matches!(state.phase, Phase::Writing(_)) {
+                                continue;
+                            }
+                            let image = state.crash(retain);
+                            assert_eq!(check(&image, mode), Ok(()));
+                            let reopened = image.step(mode, BatchLimit::Units(1)).remove(0);
+                            assert_eq!(check(&reopened, mode), Ok(()));
+                        }
+                        if matches!(state.phase, Phase::Idle) {
+                            break;
+                        }
+                        state = state.step(mode, BatchLimit::Units(1)).remove(0);
+                    }
+                    if barrier {
+                        queue.finish_barrier();
+                    }
+                }
+            }
+            if legal {
+                assert_eq!(
+                    state.media,
+                    records_for(&(0..WORK.len()).collect::<Vec<_>>())
+                );
+                assert_eq!(state.notified, (1 << WORK.len()) - 1);
+                assert_eq!(queue.len(), 0);
+                assert!(queue.pop().is_none());
+                traces += 1;
+            }
+        }
+    }
+    assert_eq!(traces, 264);
+    assert!(overtook);
+    println!("production/model refinement checked {traces} legal enqueue/selection traces");
+}
+
 fn has_unit(records: Records, index: usize) -> bool {
     records & WORK[index].records == WORK[index].records
 }
@@ -202,18 +369,6 @@ impl State {
         next: &mut Vec<Self>,
     ) {
         for index in self.heads(mode) {
-            // Model a chosen head that cannot join the current batch. Its
-            // pending state stays intact until a later selection round.
-            if let BatchLimit::Bytes(max_bytes) = limit {
-                if !batch.is_empty()
-                    && batch_bytes(&batch) + WORK[index].estimated_bytes > max_bytes
-                {
-                    let mut full = self.clone();
-                    full.phase = Phase::Selected(batch.clone());
-                    next.push(full);
-                    continue;
-                }
-            }
             let mut selected = self.clone();
             selected.pending &= !unit_bit(index);
             let mut batch = batch.clone();
@@ -361,8 +516,9 @@ fn check(state: &State, mode: Mode) -> Result<(), &'static str> {
 
 fn check_byte_limit(state: &State, max_bytes: usize) -> Result<(), &'static str> {
     if let Phase::Selected(batch) | Phase::Writing(batch) = &state.phase {
-        if batch_bytes(batch) > max_bytes && batch.len() != 1 {
-            return Err("oversized unit shares a physical batch");
+        // Only the last unit may reach or cross the byte target.
+        if batch.len() > 1 && batch_bytes(&batch[..batch.len() - 1]) >= max_bytes {
+            return Err("batch continues after reaching the byte target");
         }
     }
     Ok(())
@@ -378,9 +534,9 @@ fn test_store_local_persistence_fault_model() {
         (Mode::Fair, BatchLimit::Units(1), 1970),
         (Mode::Fair, BatchLimit::Units(3), 1553),
         (Mode::Fair, BatchLimit::Bytes(0), 1970),
-        (Mode::Fair, BatchLimit::Bytes(1), 1970),
-        (Mode::Fair, BatchLimit::Bytes(3), 1759),
-        (Mode::Fair, BatchLimit::Bytes(4), 1726),
+        (Mode::Fair, BatchLimit::Bytes(1), 1938),
+        (Mode::Fair, BatchLimit::Bytes(3), 1751),
+        (Mode::Fair, BatchLimit::Bytes(4), 1565),
         (Mode::Fair, BatchLimit::Bytes(8), 1553),
     ] {
         let mut pending = VecDeque::from([State::initial()]);
@@ -422,7 +578,7 @@ fn test_store_local_persistence_fault_model() {
         assert_eq!(independent_reordering, matches!(mode, Mode::Fair));
         let allows_multiple = match limit {
             BatchLimit::Units(max_units) => max_units > 1,
-            BatchLimit::Bytes(max_bytes) => max_bytes > 1,
+            BatchLimit::Bytes(max_bytes) => max_bytes > 0,
         };
         assert_eq!(multiple_units, allows_multiple);
         assert_eq!(cases, expected_cases, "{mode:?} {limit:?}");
@@ -465,9 +621,11 @@ fn test_store_local_persistence_fault_oracle_rejects_invalid_recovery() {
     );
 
     state.phase = Phase::Selected(vec![0, 1]);
+    assert_eq!(check_byte_limit(&state, 1), Ok(()));
+    state.phase = Phase::Selected(vec![0, 1, 2]);
     assert_eq!(
         check_byte_limit(&state, 1),
-        Err("oversized unit shares a physical batch")
+        Err("batch continues after reaching the byte target")
     );
     state.phase = Phase::Selected(vec![1]);
     assert_eq!(check_byte_limit(&state, 1), Ok(()));

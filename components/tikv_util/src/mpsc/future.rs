@@ -70,6 +70,9 @@ pub enum WakePolicy {
 struct Queue<T> {
     queue: QueueType<T>,
     waker: AtomicWaker,
+    // Logical channel state only. The last sender publishes closure before
+    // waking the receiver, so both endpoints must retain ownership throughout
+    // Drop, even when the other endpoint observes closure and exits immediately.
     liveness: AtomicUsize,
     policy: WakePolicy,
 }
@@ -94,6 +97,9 @@ impl<T> Queue<T> {
 const SENDER_COUNT_BASE: usize = 1 << 1;
 const RECEIVER_COUNT_BASE: usize = 1;
 
+/// A sender keeps the channel storage alive until its own Drop completes.
+/// Queued messages that retain a sender for this same channel can form an
+/// ownership cycle if the receiver exits without draining them.
 pub struct Sender<T> {
     queue: Arc<Queue<T>>,
 }
@@ -148,6 +154,8 @@ pub struct Receiver<T> {
     queue: Arc<Queue<T>>,
     // Preserve the previous `Send` but not `Sync` behavior.
     _not_sync: PhantomData<Cell<()>>,
+    #[cfg(test)]
+    after_empty: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl<T: Send> Stream for Receiver<T> {
@@ -160,14 +168,12 @@ impl<T: Send> Stream for Receiver<T> {
             return Poll::Ready(Some(t));
         }
         queue.waker.register(cx.waker());
-        // In case the message is pushed right before registering waker.
-        if let Some(t) = queue.queue.pop_front() {
-            return Poll::Ready(Some(t));
+        // Recheck after registration, sharing the final-sender race with try_recv.
+        match self.get_mut().try_recv() {
+            Ok(item) => Poll::Ready(Some(item)),
+            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Disconnected) => Poll::Ready(None),
         }
-        if queue.liveness.load(Ordering::Acquire) & !RECEIVER_COUNT_BASE != 0 {
-            return Poll::Pending;
-        }
-        Poll::Ready(None)
     }
 }
 
@@ -178,10 +184,16 @@ impl<T: Send> Receiver<T> {
         if let Some(t) = queue.queue.pop_front() {
             return Ok(t);
         }
+        #[cfg(test)]
+        if let Some(after_empty) = self.after_empty.take() {
+            after_empty();
+        }
         if queue.liveness.load(Ordering::Acquire) & !RECEIVER_COUNT_BASE != 0 {
             return Err(TryRecvError::Empty);
         }
-        Err(TryRecvError::Disconnected)
+        // The last sender can enqueue and close between the empty pop and
+        // the acquire load. Only a pop after observing closure proves EOF.
+        queue.queue.pop_front().ok_or(TryRecvError::Disconnected)
     }
 
     pub fn recv_timeout(&mut self, dur: Duration) -> Result<T, RecvTimeoutError> {
@@ -228,6 +240,8 @@ fn with_queue<T>(queue: QueueType<T>, policy: WakePolicy) -> (Sender<T>, Receive
         Receiver {
             queue,
             _not_sync: PhantomData,
+            #[cfg(test)]
+            after_empty: None,
         },
     )
 }
@@ -321,6 +335,43 @@ mod tests {
     use tokio::runtime::{Builder, Runtime};
 
     use super::*;
+
+    #[test]
+    fn test_last_send_between_empty_and_close_is_drained() {
+        for bounded_queue in [false, true] {
+            let race = || {
+                let (tx, mut rx) = if bounded_queue {
+                    bounded(1, WakePolicy::Immediately)
+                } else {
+                    unbounded(WakePolicy::Immediately)
+                };
+                // Force the final successful send and drop in the exact gap.
+                rx.after_empty = Some(Box::new(move || {
+                    tx.send(42).unwrap();
+                    drop(tx);
+                }));
+                rx
+            };
+            let mut cx = Context::from_waker(task::noop_waker_ref());
+            let mut rx = race();
+            assert_eq!(rx.try_recv(), Ok(42));
+            assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+            let mut rx = race();
+            assert_eq!(rx.poll_next_unpin(&mut cx), Poll::Ready(Some(42)));
+            assert_eq!(rx.poll_next_unpin(&mut cx), Poll::Ready(None));
+            let mut batch = BatchReceiver::new(
+                race(),
+                2,
+                |i| vec![i],
+                |v, i| {
+                    v.push(i);
+                    None
+                },
+            );
+            assert_eq!(batch.poll_next_unpin(&mut cx), Poll::Ready(Some(vec![42])));
+            assert_eq!(batch.poll_next_unpin(&mut cx), Poll::Ready(None));
+        }
+    }
 
     fn spawn_and_wait<S: Stream + Send + 'static>(
         rx_builder: impl FnOnce() -> S,
@@ -737,6 +788,37 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn test_last_sender_keeps_queue_alive_while_waking_receiver() {
+        struct DropReceiver {
+            receiver: Mutex<Option<Receiver<SetOnDrop>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl ArcWake for DropReceiver {
+            fn wake_by_ref(this: &Arc<Self>) {
+                // The receiver can finish before the sender returns from wake.
+                drop(this.receiver.lock().unwrap().take().unwrap());
+                assert!(!this.dropped.load(Ordering::Acquire));
+            }
+        }
+
+        let (tx, mut rx) = bounded(1, WakePolicy::TillReach(2));
+        let task = Arc::new(DropReceiver {
+            receiver: Mutex::new(None),
+            dropped: Arc::default(),
+        });
+        let waker = task::waker_ref(&task);
+        let mut cx = Context::from_waker(&waker);
+        assert!(rx.poll_next_unpin(&mut cx).is_pending());
+        *task.receiver.lock().unwrap() = Some(rx);
+        // Leave an item in the queue to observe its lifetime. Only closing the
+        // channel wakes the task.
+        tx.send(SetOnDrop(task.dropped.clone())).unwrap();
+        drop(tx);
+        assert!(task.dropped.load(Ordering::Acquire));
     }
 
     #[test]

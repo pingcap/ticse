@@ -47,7 +47,7 @@ impl kvengine::MetaChangeListener for MetaChangeListener {
         fail_point!("rfstore_before_publish_flush", cs.has_flush(), |_| ());
         fail_point!(
             "rfstore_before_publish_row_compaction",
-            cs.get_compaction().size_driven_rewrite,
+            cs.has_compaction() && !cs.get_compaction().get_table_creates().is_empty(),
             |_| ()
         );
         self.send(StoreMsg::GenerateEngineChangeSet(cs, Callback::None));

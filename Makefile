@@ -612,6 +612,7 @@ test-cloud-engine: pre-test
 		$(UNIT_TEST_PACKAGES_STR) \
 		--features "$(UNIT_TEST_FEATURES)" \
 		--tests
+	python3 scripts/check-raft-io-tests.py unit target/nextest/ci/junit.xml
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
@@ -619,6 +620,7 @@ test-cloud-engine-integration: pre-test
 		--test cloud_engine_failpoints \
 		--test resource_metering_kvengine \
 		--test-threads=4
+	python3 scripts/check-raft-io-tests.py integration target/nextest/ci/junit.xml
 
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests \

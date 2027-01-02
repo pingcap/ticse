@@ -178,7 +178,14 @@ Raft worker threads.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
 - Before delegating an inbox, the main worker submits any pending Ready-only notifications. WAL writes, deferred releases, and ordering barriers keep the inboxes on the main worker for that round.
+- `PersistBatch::work` exhaustively classifies its fields for both submission
+  and auxiliary handoff. New post-persist actions must update this classification.
 - The main worker syncs with aux workers each loop to avoid races.
+- On normal exit the main worker drains auxiliary work before closing its task
+  senders. Every exit from its run loop signals IO explicitly, including unwind
+  and peer-channel disconnection. Configuration senders can outlive the worker,
+  so IO shutdown must not depend on the channel reaching EOF. Auxiliary workers
+  do not own their own task senders.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
 
@@ -315,20 +322,19 @@ IO batching.
   turns a changed attribution into a global barrier while older units remain.
   Selection retires this tracking; the selected batch finishes before more
   input is received, so drained peers need no ownership history.
-- With fairness enabled, the IO worker persists the current batch when the
-  next selected unit would exceed the size target. An oversized unit persists
-  alone, with its full scheduling charge.
+- FIFO and fair IO check the accumulated size before taking another unit.
+  The last whole unit may cross the target and incurs its full fair charge.
+  A global barrier may share a persist with predecessors and always ends it.
 - Live write eligibility is operation-bound: `PersistBatch` encapsulates
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
   from RaftKv into the replicated entry context before encryption and marks
   plain single-peer memtable switches independently of the fairness setting.
-  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
-  require a marked PRE_PROCESS log and local recovery checks at append and
-  commit. Only the audited peer and index can pass the final stored-header
-  check, and its manifest follows that same peer stream. Other metadata
-  proposals retain their Store fence.
+  All ChangeSets, including flushes and compactions, fence the envelope.
+  Decode legacy 0x88 as PRE_PROCESS but keep the raw byte for WAL replay.
+  A commit-only Ready must retain the fence even for duplicate entries.
+  Reject multi-byte entry contexts before Raft accepts an append or proposal.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain
