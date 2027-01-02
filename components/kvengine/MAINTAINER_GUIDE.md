@@ -1062,13 +1062,18 @@ Why:
 
 ### 15.1 Compaction Runner
 
-- Compaction is driven by a background runner consuming CompactMsg.
-- Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
-- Compaction priority is tracked in shard state.
+[CompactRunner](src/compaction/runner.rs) owns one entry per shard version.
+Running and draining attempts each occupy a slot. A successful attempt releases
+its slot and holds that version in AwaitApply. Apply and rejection refresh
+cached demand before sending Applied. Leadership activation carries the latest
+scheduled compaction sequence for the version, and retirement or deactivation
+clears the barrier and any local apply wait.
 
-Why:
-
-- A dedicated runner serializes decisions and avoids conflicting file selection.
+The runner reconciles cached demand by operation identity and selects the
+highest eligible scores in one bounded pass. Retries release their slots and
+keep their deadlines across score changes and recovery blocks. Pending work
+with no eligible location waits for capacity or a route change. An
+incompatible endpoint can be probed after its cooldown.
 
 ### 15.2 Priority Types
 
@@ -1126,30 +1131,35 @@ Why:
 
 Fallback behavior:
 
-- The configured URL and periodic worker registrations supply endpoints to
-  both routing modes. Clearing the URL or deregistering a worker removes only
-  that source, even when both use the same URL. The client picks a worker when
-  it sends the first request. An empty pool at dispatch sends legacy work to
-  the local executor and returns local-first overflow to the pending queue.
-- Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff. Each retry
-  selects an eligible endpoint after its delay; changing the route does not
-  cancel a request already sent.
-- Non-permanent remote endpoints can be removed after repeated failures.
-- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
-  task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` marks a result obsolete. The worker's finish guard
-  reports completion even if the future is dropped before polling, allowing
-  the runner to release the slot exactly once. On discarded completion, the
-  runner clears the compacting flag for the same shard version and retries its
-  published priority if the shard is ready. Reusing that priority preserves
-  work published by a concurrent flush.
-- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
-  total limit. Overflow waits for capacity or an eligible endpoint. The task
-  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
-  the configured local fallback policy after remote errors and retain the
-  remote slot through inline fallback. Restore compaction runs locally. Other
-  unscoped calls use legacy routing.
+- The configured URL and periodic worker registrations independently supply
+  endpoints. Clearing the URL or deregistering a worker removes only that
+  source, even when both use the same URL.
+- When `kvengine.num-local-compactors` is set, every admission prefers an
+  available local slot, including retries with local fallback disabled.
+  Overflow waits for total capacity and an eligible remote endpoint. The
+  effective local limit is capped by `num_compactors`.
+- The runner reserves a location at admission and the first RPC selects the
+  worker, preserving rotation for metadata-only work. If no eligible endpoint
+  remains, the attempt releases its slot and returns to the admission queue
+  with its retry state intact.
+- Local and remote failures share five fast retries per operation. With
+  fallback enabled, an incompatible worker or the exhausted fast remote
+  retry budget converts the job to local-only execution. All local execution
+  requires a local slot. Retryable failures after the fifth retry use a
+  jittered 150–300 second cooldown. Remote-only retries with no endpoints
+  wait for a route change and incompatible endpoints retain a timed probe.
+- Waiting retries hold no running slot. Restore compactions use the local
+  executor, including when the restore engine has a remote URL and local
+  fallback is disabled.
+- A registered worker can be removed after three ordinary failures on the
+  same operation. Local errors, busy responses, and incompatible responses
+  do not count toward eviction.
+- Running and draining attempts retain their assigned location and slot
+  until matching completion. Obsolete completion clears the compacting flag
+  and reconciles the published priority without refreshing shard state.
+- Demand metrics count pending jobs including delayed retries and blocked
+  jobs, with oldest age computed at scrape time. Running counts include
+  draining attempts and use their assigned location.
 
 Why:
 

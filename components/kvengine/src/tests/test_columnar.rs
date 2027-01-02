@@ -785,6 +785,8 @@ fn setup_l2_gc(
     vec_idx: bool,
 ) -> (TestEngine, Arc<crate::Shard>, Schema, crate::ShardMeta) {
     let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |o| {
+        // The fixture drives compaction and proposal callbacks directly.
+        o.for_restore = true;
         o.set_build_columnar(true);
         o.set_enable_columnar_gc(true);
         o.enable_watch_gc_states = true;
@@ -1221,7 +1223,7 @@ fn test_columnar_major_compaction() {
     // Remove schema file to avoid columnar major compaction to be re-triggered.
     builder.set_schema(0, 0, None);
     shard.set_data(builder.build());
-    engine.trigger_compact(id_ver);
+    engine.refresh_shard_states(&shard);
     info!("trigger remove columnar compaction {}", shard.tag());
     let ok = try_wait(
         || {

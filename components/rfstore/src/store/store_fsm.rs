@@ -2976,6 +2976,7 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
+        let id_ver = kvengine::IdVer::new(region_id, derived.get_region_epoch().get_version());
         let split_parent = RegionTrace::from_region(peer_fsm.peer.region());
 
         // Distribute in-memory pessimistic locks to new split regions.
@@ -3005,7 +3006,7 @@ impl<'a> StoreMsgHandler<'a> {
             .global
             .engines
             .kv
-            .set_shard_active(region_id, is_leader);
+            .set_shard_active_at(id_ver, is_leader, None);
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx, true);
@@ -3683,11 +3684,11 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx
-            .global
-            .engines
-            .kv
-            .set_shard_active(region.id, is_leader);
+        self.ctx.global.engines.kv.set_shard_active_at(
+            kvengine::IdVer::new(region.id, region.get_region_epoch().get_version()),
+            is_leader,
+            None,
+        );
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
@@ -3722,11 +3723,11 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
-        self.ctx
-            .global
-            .engines
-            .kv
-            .set_shard_active(region.id, is_leader);
+        self.ctx.global.engines.kv.set_shard_active_at(
+            kvengine::IdVer::new(region.id, region.get_region_epoch().get_version()),
+            is_leader,
+            None,
+        );
         self.ctx.store_meta.lock().unwrap().set_region(
             region.clone(),
             &mut peer_fsm.peer,
