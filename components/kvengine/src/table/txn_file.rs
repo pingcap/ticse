@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
+use std::{
+    cmp, convert::TryFrom, fmt, future::Future, iter::Iterator as StdIterator, ops::Deref,
+    sync::Arc,
+};
 
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState};
+use futures::FutureExt;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
@@ -23,11 +27,12 @@ use tikv_util::codec::number::{NumberEncoder, U8_SIZE};
 use crate::{
     USER_META_SIZE, UserMeta, table,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
-        Value, encode_val_to_outer_val_owner,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, LocalAddr,
+        OwnedInnerKey, Result, Value, encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         format, search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
+        table::truncated_entry,
     },
 };
 
@@ -46,6 +51,45 @@ pub const TXN_FILE_FORMAT_V1: u16 = 1;
 pub const TXN_FILE_FORMAT_V2: u16 = 2;
 const TXN_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
+
+/// Check the poll budget every 32 candidates, including non-matching keys.
+pub(crate) struct TxnFileScanBudget {
+    entries: usize,
+    cooperative: bool,
+}
+
+impl TxnFileScanBudget {
+    pub(crate) fn cooperative() -> Self {
+        Self {
+            entries: 0,
+            cooperative: true,
+        }
+    }
+
+    /// Local txn file, LOCK_CF and EXTRA_CF scans can only suspend at a
+    /// checkpoint. Disable checkpoints for synchronous callers without
+    /// blocking a worker.
+    pub(crate) fn run_sync<F: Future>(scan: impl FnOnce(Self) -> F) -> F::Output {
+        scan(Self {
+            entries: 0,
+            cooperative: false,
+        })
+        .now_or_never()
+        .expect("a local scan without checkpoints must complete synchronously")
+    }
+
+    #[inline]
+    pub(crate) async fn on_entry(&mut self) {
+        if !self.cooperative {
+            return;
+        }
+        self.entries += 1;
+        if self.entries == 32 {
+            self.entries = 0;
+            tikv_util::cooperative_checkpoint().await;
+        }
+    }
+}
 
 // Op values reference kvproto::kvrpcpb::Op.
 pub const OP_PUT: u8 = 0;
@@ -194,6 +238,12 @@ pub struct TxnFile {
     inner: Arc<TxnFileInner>,
 }
 
+// A checksum failure can unlink a file still held by the shared chunk.
+#[cold]
+fn txn_read_failed<T>(err: Error) -> T {
+    storage_panic!("failed to read txn chunk entry: {:?}", err)
+}
+
 impl TxnFile {
     pub fn new(id: TxnFileId, mut chunks: Vec<TxnChunk>, txn_ctx: TxnCtx) -> Result<Self> {
         debug_assert!(
@@ -242,15 +292,12 @@ impl TxnFile {
             return Ok((0, Value::new()));
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
-            if let Some(chunk_iter) = chunk
-                .get_value(key)
-                .expect("failed to read txn chunk entry")
-            {
+            if let Some(chunk_iter) = chunk.get_value(key).unwrap_or_else(txn_read_failed) {
                 let mut file_iter = TxnFileIterator::new(self.clone(), false);
                 file_iter.chunk_iter = Some(chunk_iter);
                 file_iter.chunk_idx = i;
                 file_iter.sync_val();
-                let op = file_iter.get_op().expect("invalid txn operation");
+                let op = file_iter.get_op().unwrap_or_else(txn_read_failed);
                 let value = file_iter.value();
                 return Ok((op, encode_val_to_outer_val_owner(value, outer_val_owner)));
             }
@@ -266,14 +313,14 @@ impl TxnFile {
         Ok(self.chunks.iter().any(|chunk| {
             chunk
                 .get_value(key)
-                .expect("failed to read txn chunk entry")
+                .unwrap_or_else(txn_read_failed)
                 .is_some()
         }))
     }
 
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> Result<bool> {
         for chunk in &self.chunks {
-            let hash_index = chunk.load_hash_index().unwrap();
+            let hash_index = chunk.load_hash_index().unwrap_or_else(txn_read_failed);
             if hash_index.any_exists(key_hashes) {
                 return Ok(true);
             }
@@ -405,14 +452,18 @@ impl TxnFile {
     /// Test key existence within both bounds without materializing a lock or
     /// write value.
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
-        Ok(self.find_map_key(bound, |_| Ok(Some(())))?.is_some())
+        let found = TxnFileScanBudget::run_sync(|budget| {
+            self.find_map_key(bound, budget, |_| Ok(Some(())))
+        })?;
+        Ok(found.is_some())
     }
 
     /// Visit raw keys in order. Stop at the first match or visitor error,
     /// without materializing a lock value.
-    pub(crate) fn find_map_key<T>(
+    pub(crate) async fn find_map_key<T>(
         &self,
         bound: DataBound<'_>,
+        mut budget: TxnFileScanBudget,
         mut visit: impl FnMut(InnerKey<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let lower = bound.lower_bound.max(self.lower_bound());
@@ -438,6 +489,7 @@ impl TxnFile {
                     return Ok(Some(result));
                 }
                 iter.next()?;
+                budget.on_entry().await;
             }
         }
         Ok(None)
@@ -447,29 +499,47 @@ impl TxnFile {
         self.lower_bound() < start || self.upper_bound() > end
     }
 
-    /// A checker returning `Ok(false)` stops iteration. Its errors propagate.
-    #[maybe_async::both]
-    pub async fn iter_check_entries<C: EntryChecker>(
+    fn constraint_chunks<'a>(
+        &'a self,
+        bound: DataBound<'a>,
+    ) -> impl StdIterator<Item = (&'a TxnChunk, Option<InnerKey<'a>>)> {
+        self.chunks
+            .iter()
+            .take_while(move |chunk| !bound.less_than_key(chunk.index.smallest()))
+            .filter(move |chunk| {
+                chunk.has_constraint() && !chunk.data_bound().less_than_key(bound.lower_bound)
+            })
+            .enumerate()
+            .map(move |(i, chunk)| (chunk, (i == 0).then_some(bound.lower_bound)))
+    }
+
+    /// Visits constraint entries in key order until the checker stops or fails.
+    pub fn iter_check_entries<C: EntryChecker>(
         &self,
         bound: DataBound<'_>,
         checker: &mut C,
     ) -> Result<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        let mut seek_key = Some(bound.lower_bound);
-        for chunk in &self.chunks {
-            if bound.less_than_key(chunk.index.smallest()) {
+        for (chunk, start) in self.constraint_chunks(bound) {
+            if !chunk.iter_check_entries(start, bound, checker)? {
                 break;
             }
-            if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
-                continue;
-            }
+        }
+        Ok(())
+    }
+
+    /// Retains traversal progress while the checker reads the current entry.
+    pub async fn iter_check_entries_async<C: EntryChecker + Send>(
+        &self,
+        bound: DataBound<'_>,
+        checker: &mut C,
+    ) -> Result<()> {
+        let mut budget = TxnFileScanBudget::cooperative();
+        for (chunk, start) in self.constraint_chunks(bound) {
             if !chunk
-                .iter_check_entries(seek_key.take(), bound, checker)
+                .iter_check_entries_with_budget(start, bound, checker, &mut budget)
                 .await?
             {
-                return Ok(());
+                break;
             }
         }
         Ok(())
@@ -503,7 +573,8 @@ impl Deref for TxnFile {
     }
 }
 
-#[maybe_async::async_trait]
+/// Checks transaction entries in order and can stop the scan at the current
+/// key.
 pub trait EntryChecker {
     fn should_check(&self, _entry: &TxnChunkIterator) -> Result<bool> {
         Ok(true)
@@ -511,8 +582,20 @@ pub trait EntryChecker {
 
     /// Return `Ok(false)` to stop at this entry, or `Err` if the check could
     /// not complete.
-    #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> Result<bool>;
+    fn check(&mut self, entry: &TxnChunkIterator) -> Result<bool>;
+
+    /// Retries only this entry on a cache miss. Commit checker side effects
+    /// after fallible reads, or override this method to resume a multi-step
+    /// check.
+    fn check_async(
+        &mut self,
+        entry: &TxnChunkIterator,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send
+    where
+        Self: Sized + Send,
+    {
+        table::with_not_ready_retry(move || self.check(entry))
+    }
 }
 
 pub struct TxnFileInner {
@@ -647,45 +730,60 @@ impl TxnChunk {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
     }
 
-    /// Return false to stop outer iteration.
-    ///
-    /// A checker returning `Ok(false)` stops iteration. Its errors propagate.
-    #[maybe_async::both]
-    pub async fn iter_check_entries<C: EntryChecker>(
+    /// Returns false when the upper bound or an early stop ends the file scan.
+    pub fn iter_check_entries<C: EntryChecker>(
         &self,
-        mut seek_key: Option<InnerKey<'_>>,
+        seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
         checker: &mut C,
     ) -> Result<bool> {
-        let mut iter = TxnChunkIterator::new(self.clone(), false);
-        let start_block = if let Some(key) = seek_key {
-            self.index.seek_block(key).saturating_sub(1)
-        } else {
-            0
-        };
-        for block_pos in start_block..self.index.num_blocks {
-            if !self.check_constraint_blocks.get(block_pos) {
-                continue;
+        let mut entries = ConstraintEntries::new(self, seek_key);
+        while let Some(entry) = entries.next()? {
+            if bound.less_than_key(entry.key())
+                || (checker.should_check(entry)? && !checker.check(entry)?)
+            {
+                return Ok(false);
             }
+        }
+        Ok(true)
+    }
 
-            iter.block_pos = block_pos;
-            iter.load_block()?;
-            if let Some(key) = seek_key.take() {
-                iter.block_iter.seek(key);
-            } else {
-                iter.block_iter.set_idx(0);
+    /// Keeps the current entry positioned until its asynchronous check
+    /// completes.
+    pub async fn iter_check_entries_async<C: EntryChecker + Send>(
+        &self,
+        seek_key: Option<InnerKey<'_>>,
+        bound: DataBound<'_>,
+        checker: &mut C,
+    ) -> Result<bool> {
+        self.iter_check_entries_with_budget(
+            seek_key,
+            bound,
+            checker,
+            &mut TxnFileScanBudget::cooperative(),
+        )
+        .await
+    }
+
+    async fn iter_check_entries_with_budget<C: EntryChecker + Send>(
+        &self,
+        seek_key: Option<InnerKey<'_>>,
+        bound: DataBound<'_>,
+        checker: &mut C,
+        budget: &mut TxnFileScanBudget,
+    ) -> Result<bool> {
+        let mut entries = ConstraintEntries::new(self, seek_key);
+        while let Some(entry) = entries.next()? {
+            if bound.less_than_key(entry.key()) {
+                return Ok(false);
             }
-            while iter.block_iter.valid() {
-                if bound.less_than_key(iter.key()) {
-                    return Ok(false);
-                }
-
-                if checker.should_check(&iter)? && !checker.check(&iter).await? {
-                    return Ok(false);
-                }
-
-                iter.block_iter.next();
+            let filter = &mut *checker;
+            let needs_check =
+                table::with_not_ready_retry(move || filter.should_check(entry)).await?;
+            if needs_check && !checker.check_async(entry).await? {
+                return Ok(false);
             }
+            budget.on_entry().await;
         }
         Ok(true)
     }
@@ -1045,7 +1143,7 @@ impl SkipOpTxnFileIterator {
 
     fn should_skip(&self) -> bool {
         if self.inner.valid() && (self.skip_lock || self.skip_check_not_exist) {
-            let op = self.inner.get_op().expect("invalid txn operation");
+            let op = self.inner.get_op().unwrap_or_else(txn_read_failed);
             if self.skip_lock && op == OP_LOCK {
                 return true;
             }
@@ -1158,18 +1256,16 @@ impl TxnFileIterator {
         {
             chunk_iter
                 .seek(self.file.upper_bound())
-                .expect("failed to read txn chunk entry");
+                .unwrap_or_else(txn_read_failed);
             if chunk_iter.valid() && chunk_iter.key() == self.file.upper_bound() {
-                chunk_iter.next().expect("failed to read txn chunk entry");
+                chunk_iter.next().unwrap_or_else(txn_read_failed);
             }
         } else if !self.reverse && chunk_idx == 0 && key < self.file.lower_bound() {
             chunk_iter
                 .seek(self.file.lower_bound())
-                .expect("failed to read txn chunk entry");
+                .unwrap_or_else(txn_read_failed);
         } else {
-            chunk_iter
-                .seek(key)
-                .expect("failed to read txn chunk entry");
+            chunk_iter.seek(key).unwrap_or_else(txn_read_failed);
         }
         self.chunk_iter = Some(chunk_iter);
         self.sync_val();
@@ -1200,7 +1296,7 @@ impl TxnFileIterator {
             // op of the lock may be different for each entry, it's at the first byte of the
             // lock prefix we need to sync it.
             self.val_buf[0] =
-                Self::op_to_lock_op(chunk_iter.get_op().expect("invalid txn lock operation"));
+                Self::op_to_lock_op(chunk_iter.get_op().unwrap_or_else(txn_read_failed));
             self.val_buf
                 .truncate(self.file.txn_ctx.lock_val_prefix.len());
             self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
@@ -1227,7 +1323,7 @@ impl Iterator for TxnFileIterator {
             return Ok(());
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
-        chunk_iter.next().expect("failed to read txn chunk entry");
+        chunk_iter.next().unwrap_or_else(txn_read_failed);
         if !chunk_iter.valid() {
             if self.reverse {
                 if self.chunk_idx == 0 {
@@ -1244,9 +1340,7 @@ impl Iterator for TxnFileIterator {
             }
             let mut new_chunk_iter =
                 TxnChunkIterator::new(self.file.chunks[self.chunk_idx].clone(), self.reverse);
-            new_chunk_iter
-                .rewind()
-                .expect("failed to read txn chunk entry");
+            new_chunk_iter.rewind().unwrap_or_else(txn_read_failed);
             self.chunk_iter = Some(new_chunk_iter);
         }
         self.sync_val();
@@ -1499,6 +1593,45 @@ impl TxnChunkIterator {
     }
 }
 
+/// Walks only blocks marked for constraint checks, reusing the chunk cursor and
+/// its decryption buffer across entries.
+struct ConstraintEntries<'a> {
+    iter: TxnChunkIterator,
+    blocks: std::ops::Range<usize>,
+    seek_key: Option<InnerKey<'a>>,
+}
+
+impl<'a> ConstraintEntries<'a> {
+    fn new(chunk: &TxnChunk, seek_key: Option<InnerKey<'a>>) -> Self {
+        let first = seek_key.map_or(0, |key| chunk.index.seek_block(key).saturating_sub(1));
+        Self {
+            iter: TxnChunkIterator::new(chunk.clone(), false),
+            blocks: first..chunk.index.num_blocks(),
+            seek_key,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<&TxnChunkIterator>> {
+        if self.iter.valid() {
+            self.iter.block_iter.next();
+        }
+        while !self.iter.valid() {
+            let marked = &self.iter.chunk.check_constraint_blocks;
+            let Some(pos) = self.blocks.find(|&pos| marked.get(pos)) else {
+                return Ok(None);
+            };
+            self.iter.block_pos = pos;
+            self.iter.load_block()?;
+            if let Some(key) = self.seek_key.take() {
+                self.iter.block_iter.seek(key);
+            } else {
+                self.iter.block_iter.set_idx(0);
+            }
+        }
+        Ok(Some(&self.iter))
+    }
+}
+
 struct TxnChunkBlockIterator {
     format_version: u16,
     num_keys: usize,
@@ -1580,11 +1713,8 @@ impl TxnChunkBlockIterator {
         InnerKey::from_inner_buf(&self.key_buf[..self.common_prefix_len])
     }
 
-    // The block envelope has been checked. Entry offsets and suffix lengths
-    // use the layout emitted by TxnChunkBuilder.
-    fn split_entry(mut record: &[u8]) -> (&[u8], &[u8]) {
-        let key_len = record.get_u16_le() as usize;
-        record.split_at(key_len)
+    fn entry_addr(&self, i: usize) -> LocalAddr {
+        LocalAddr::new(self.get_entry_off(i), self.get_entry_off(i + 1))
     }
 
     fn seek(&mut self, key: InnerKey<'_>) {
@@ -1595,8 +1725,7 @@ impl TxnChunkBlockIterator {
             cmp::Ordering::Greater => self.num_keys,
             cmp::Ordering::Equal if suffix.is_empty() => 0,
             cmp::Ordering::Equal => search(self.num_keys, |i| {
-                let record = &self.block_data[self.get_entry_off(i)..self.get_entry_off(i + 1)];
-                Self::split_entry(record).0 >= suffix
+                self.entry_addr(i).split_entry(&self.block_data).0 >= suffix
             }),
         };
         self.set_idx(idx as i32);
@@ -1609,18 +1738,16 @@ impl TxnChunkBlockIterator {
             return;
         }
 
-        let idx = i as usize;
-        let start = self.get_entry_off(idx);
-        let end = self.get_entry_off(idx + 1);
-        let (suffix, mut payload) = Self::split_entry(&self.block_data[start..end]);
+        let addr = self.entry_addr(i as usize);
+        let (suffix, mut payload) = addr.split_entry(&self.block_data);
         self.key_buf.truncate(self.common_prefix_len);
         self.key_buf.extend_from_slice(suffix);
-        self.op = payload.get_u8();
+        self.op = payload.try_get_u8().unwrap_or_else(truncated_entry);
         if self.format_version >= TXN_FILE_FORMAT_V2 {
-            self.pessimistic_action = payload.get_u8();
+            self.pessimistic_action = payload.try_get_u8().unwrap_or_else(truncated_entry);
         }
-        self.val_start = end - payload.len();
-        self.val_end = end;
+        self.val_start = addr.end - payload.len();
+        self.val_end = addr.end;
     }
 
     fn valid(&self) -> bool {
@@ -3424,6 +3551,21 @@ mod tests {
     }
 
     #[test]
+    fn test_cop_corrupt_txn_chunk_requires_restart() {
+        let txn = new_clone_with_ref_test_txn_file();
+        crate::table::tests::check_corrupt_read(
+            "test_cop_corrupt_txn_chunk_requires_restart",
+            &*txn.chunks[0].file,
+            |file| {
+                let chunk =
+                    TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+                let file = TxnFile::new(txn.id(), vec![chunk], txn.txn_ctx.clone()).unwrap();
+                let _ = file.get_value(file.smallest(), &mut vec![]);
+            },
+        );
+    }
+
+    #[test]
     fn test_txn_file_contains_key() {
         let kb = new_key_builder();
         let chunk = build_txn_chunk(0, 50, 1);
@@ -3586,38 +3728,102 @@ mod tests {
         entries: Vec<Vec<u8>>,
     }
 
-    #[maybe_async::async_trait]
     impl EntryChecker for DummyConstraintChecker {
         fn should_check(&self, entry: &TxnChunkIterator) -> super::Result<bool> {
             Ok(matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST))
         }
 
-        #[maybe_async]
-        async fn check(&mut self, entry: &TxnChunkIterator) -> super::Result<bool> {
+        fn check(&mut self, entry: &TxnChunkIterator) -> super::Result<bool> {
             self.entries.push(entry.key().to_vec());
             Ok(true)
         }
     }
 
-    #[maybe_async::test]
+    #[tokio::test]
     async fn test_txn_chunk_propagates_entry_checker_error() {
         use super::BoundedDataSet;
 
         struct FailingChecker;
 
-        #[maybe_async::async_trait]
         impl EntryChecker for FailingChecker {
-            #[maybe_async]
-            async fn check(&mut self, _: &TxnChunkIterator) -> super::Result<bool> {
+            fn check(&mut self, _: &TxnChunkIterator) -> super::Result<bool> {
                 Err(super::Error::Other("checker failed".into()))
             }
         }
 
         let chunk = build_txn_chunk_ext(0, 10, 1, |_| OP_INSERT, None, BLOCK_SIZE_DEF);
+        let result = chunk.iter_check_entries(None, chunk.data_bound(), &mut FailingChecker);
+        assert!(matches!(result, Err(super::Error::Other(message)) if message == "checker failed"));
         let result = chunk
-            .iter_check_entries(None, chunk.data_bound(), &mut FailingChecker)
+            .iter_check_entries_async(None, chunk.data_bound(), &mut FailingChecker)
             .await;
         assert!(matches!(result, Err(super::Error::Other(message)) if message == "checker failed"));
+    }
+
+    #[tokio::test]
+    async fn test_iter_check_entries_retries_only_the_cold_entry() {
+        use bytes::Bytes;
+
+        use crate::table::file::{self, File};
+
+        struct Checker {
+            file: Arc<dyn File>,
+            cold_filter_key: OwnedInnerKey,
+            cold_key: OwnedInnerKey,
+            stop_key: OwnedInnerKey,
+            attempts: Vec<Vec<u8>>,
+        }
+        impl EntryChecker for Checker {
+            fn should_check(&self, entry: &TxnChunkIterator) -> super::Result<bool> {
+                if entry.key() == self.cold_filter_key.as_ref() {
+                    file::read(&self.file, 1, 1)?;
+                }
+                Ok(true)
+            }
+            fn check(&mut self, entry: &TxnChunkIterator) -> super::Result<bool> {
+                self.attempts.push(entry.key().to_vec());
+                if entry.key() == self.cold_key.as_ref() {
+                    file::read(&self.file, 0, 1)?;
+                }
+                Ok(entry.key() != self.stop_key.as_ref())
+            }
+        }
+        let kb = new_key_builder();
+        let lo = kb.i_to_inner_key(2);
+        let hi = kb.i_to_inner_key(18);
+        let bound = DataBound::new(lo.as_ref(), hi.as_ref(), false);
+        let make_chunks = |start, end, id| {
+            build_txn_chunk_ext(start, end, id, |_| OP_INSERT, None, BLOCK_SIZE_DEF)
+        };
+        let file = TxnFile::new(
+            TxnFileId::new(1, 1, 5),
+            vec![make_chunks(0, 8, 1), make_chunks(8, 20, 2)],
+            TxnCtx::new(
+                UserMeta::new(5, 8).to_array().to_vec().into(),
+                Bytes::new(),
+                8,
+                lo.as_ref(),
+                hi.as_ref(),
+            ),
+        )
+        .unwrap();
+        let mut checker = Checker {
+            file: Arc::new(InMemFile::new_async_only(3, Bytes::from_static(b"xy"))),
+            cold_filter_key: kb.i_to_inner_key(8),
+            cold_key: kb.i_to_inner_key(10),
+            stop_key: kb.i_to_inner_key(14),
+            attempts: Vec::new(),
+        };
+        // Both misses are in the second chunk. The predicate suspends on 8 and
+        // the checker suspends on 10; neither can replay completed checks.
+        file.iter_check_entries_async(bound, &mut checker)
+            .await
+            .unwrap();
+        let expected: Vec<_> = [2, 4, 6, 8, 10, 10, 12, 14]
+            .iter()
+            .map(|&i| kb.i_to_inner_key(i).as_ref().to_vec())
+            .collect();
+        assert_eq!(checker.attempts, expected);
     }
 
     #[test]

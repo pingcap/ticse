@@ -464,8 +464,9 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
-- Row point reads and range probes carry misses, empty ranges and absent
-  conflicts in the successful `Result` value.
+- Missing keys and absent conflicts are successful results. Cold SST or blob
+  reads return `NotReady`. Async point reads retry from the memtable, while
+  prefix and conflict scans retain their iterator across fills.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
@@ -900,7 +901,9 @@ Why:
 - `prepare_change_set` resolves file ids and loads local handles.
 - When prepared, the ChangeSet contains actual table objects.
 - PrepareType can limit loading to row or columnar files.
-- Table filters can skip files during restore or partial recovery.
+- Table filters can skip files during restore or partial recovery. Callers may
+  classify files before preparation; the synchronous predicate consumes those
+  results while deferred descriptors remain available for lazy loading.
 - `PrepareOpts::io_type` defaults to `Other` and is passed explicitly through
   asynchronous table, schema, and transaction-chunk loading. It labels
   remote-read metrics and synchronous local OS I/O; rate-limiter scheduling
@@ -1642,6 +1645,9 @@ Invariants:
 - TxnFile is identified by (shard_id, shard_ver, start_ts).
 - Contains a list of TxnChunks, each with an index over key ranges.
 - TxnCtx records the key bounds and metadata used for reads.
+- Constraint checks pin the current entry through a cold read. Checkers must
+  defer side effects until their reads succeed or provide their own async
+  continuation. Completed entries are never replayed by the async scan.
 - `TxnChunkBuilder::add_entry` checks entry lengths and block/key addresses;
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
@@ -2079,6 +2085,10 @@ Why:
 ### 24.2 File Naming And Directories
 
 - File ids are allocated by an IdAllocator shared across components.
+- Keep Raft log segment metadata under one prefix. Each Store writes one
+  metadata object per publication, and restore can scan from an inclusive ID
+  without listing every hash partition. Segment data stays partitioned to
+  spread traffic.
 - File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
   [critical config check](../../src/config.rs) preserves both membership and
   order across restarts. Changing either would remap existing files.

@@ -48,12 +48,6 @@ core.*
 !/.claude/skills
 .codex/
 
-# Coverage directory
-/coverage/
-!scripts/coverage/
-!scripts/coverage/**
-scripts/coverage-site/.env
-scripts/coverage-site/public/
 scripts/flaky-governance/.env
 scripts/flaky-governance/.state/
 

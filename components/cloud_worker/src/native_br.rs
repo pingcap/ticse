@@ -117,21 +117,17 @@ pub(crate) async fn handle_backup(
     match *req.method() {
         Method::GET => {
             let ob_start_time = Instant::now();
-            let last_backup_time = query_pairs.get("last_backup_time").and_then(|s| {
-                NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT)
-                    .ok()
-                    .map(|t| DateTime::<Utc>::from_naive_utc_and_offset(t, Utc))
-            });
-            if last_backup_time.is_none() {
+            let Some(start_backup_time) = query_pairs
+                .get("last_backup_time")
+                .and_then(|s| NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT).ok())
+                .and_then(|t| t.checked_add_signed(chrono::Duration::seconds(1)))
+                .map(|t| t.and_utc())
+            else {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
                     "Last backup time is none or invalid",
                 ));
-            }
-            let start_backup_time = last_backup_time
-                .unwrap()
-                .checked_add_signed(chrono::Duration::seconds(1))
-                .unwrap();
+            };
             let max_count = if let Some(count) = query_pairs.get("max_count") {
                 match count.parse::<usize>() {
                     Ok(c) => c,
@@ -199,17 +195,13 @@ async fn parse_restore_source(
         ));
     }
     if existed_backup {
-        let backup_id = match get_param::<u64>(query_pairs, "backup_id") {
-            Some(id) => id,
-            None => {
-                return Err(Error::CheckError("Backup ID is invalid".to_string()));
-            }
-        };
+        let backup = get_param::<u64>(query_pairs, "backup_id")
+            .and_then(IncrementalBackupFile::try_from_id)
+            .ok_or_else(|| Error::CheckError("Backup ID is invalid".to_owned()))?;
         let backup_name = query_pairs
             .get("backup_name")
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let backup = IncrementalBackupFile::from_id(backup_id);
         if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
             return Err(Error::CheckError("Backup ID & name mismatch".to_string()));
         }
@@ -763,6 +755,7 @@ impl RestoreProgressReporter {
             RestoreStep::CaptureOnlineSnapshot => (10, "capture online snapshot"),
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
+            RestoreStep::ReplayRaftLogBackup => (35, "replay Raft-log backup"),
             RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
             RestoreStep::ResolveLocks => (48, "resolve locks"),
             RestoreStep::FlushShards => (50, "flush shards"),
@@ -1309,6 +1302,8 @@ pub struct NativeBrConfig {
     /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub restore_timeout_restore_snapshot: ReadableDuration,
     pub restore_snapshot_concurrency: usize,
+    /// Limits concurrent Region replays and archive reads per Raft-log restore.
+    pub restore_raft_log_concurrency: usize,
     /// The timeout for fetching the latest wal chunk from store.
     pub restore_timeout_fetch_wal: ReadableDuration,
     pub restore_timeout_pd_control: ReadableDuration,
@@ -1386,6 +1381,7 @@ impl Default for NativeBrConfig {
             restore_timeout_wait_flush: restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
             restore_timeout_restore_snapshot: restore::DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             restore_snapshot_concurrency: restore::DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY,
+            restore_raft_log_concurrency: restore::DEFAULT_RESTORE_RAFT_LOG_CONCURRENCY,
             restore_timeout_fetch_wal: restore::DEFAULT_TIMEOUT_FETCH_WAL,
             restore_timeout_pd_control: restore::DEFAULT_TIMEOUT_PD_CONTROL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
@@ -4943,6 +4939,46 @@ mod tests {
 
     use super::*;
     use crate::native_br::RestoreState::{Init, Running, Succeed};
+
+    #[test]
+    fn test_backup_handlers_reject_out_of_range_timestamps() {
+        let (manager, _dir) = new_test_br_manager("1h");
+        let manager = Arc::new(manager);
+        manager.context.runtime.block_on(async {
+            let latest = DateTime::<Utc>::MAX_UTC;
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("cluster_id", "42")
+                .append_pair(
+                    "last_backup_time",
+                    &latest.format(JSON_TIME_FORMAT).to_string(),
+                )
+                .finish();
+            let req = hyper::Request::get(format!("{BACKUPS_API_PATH}?{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = handle_backup(manager.clone(), req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+            // A wrapping cast of u64::MAX would match the last second of 1969.
+            for id in [latest.timestamp() as u64 + 1, u64::MAX] {
+                let uri = format!(
+                    "{RESTORE_KEYSPACE_API_PATH}1?cluster_id=42&keyspace=test\
+                     &backup_id={id}&backup_name=19691231235959"
+                );
+                let req = hyper::Request::put(uri).body(Body::empty()).unwrap();
+                let resp = handle_restore_keyspace(manager.clone(), req.into_parts().0)
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                assert!(
+                    std::str::from_utf8(&body)
+                        .unwrap()
+                        .contains("Backup ID is invalid")
+                );
+            }
+        });
+    }
 
     #[test]
     fn test_get_backup_rejects_out_of_range_point_in_time() {

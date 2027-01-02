@@ -216,7 +216,8 @@ IA enablement (conceptual):
 ## Server Surface and Request Dispatch
 
 The worker exposes two servers:
-- An HTTP server (hyper) for most APIs.
+- An HTTP/1.1 server (hyper) for most APIs, over plain TCP or TLS. The shared
+  TLS acceptor advertises only HTTP/1.1, matching the status server.
 - An optional gRPC server for delegate remote coprocessor requests.
 
 Request dispatch is centralized in `server::start`.
@@ -397,9 +398,11 @@ batch.
 Per-item metrics count logical items: each item records its range count, the
 processing gauge while it holds a permit, scan work, and the snapshot and
 process duration histograms on success. Per-request metrics count HTTP
-requests: the batch records one request duration after a successful finalizer,
+requests: the batch records one request duration after response encoding,
 covering items, merge, and encode, one outcome, and one failure reason for each
-error response. A cancelled batch records a failed outcome and no reason, since
+error response. A merge failure that discards the batch counts as one failed
+request with `process_error`, even though HTTP carries a protobuf response.
+A cancelled batch records a failed outcome and no reason, since
 no response is sent. Because items skip the DAG-only steps, the TopN rewrite
 counter, the prefetch duration histogram, and `prefetch_*` reasons count unary
 requests only.
@@ -886,7 +889,9 @@ Reasoning:
 
 ### Failure handling
 
-- Kubernetes API errors are logged and retried on the next loop.
+- The scaler and replication worker connect directly to the Kubernetes API.
+  [Their shared client](../replication_worker/src/kube.rs) limits idle reads
+  and leaves retries to the workers so a server retry delay cannot block cleanup.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
 

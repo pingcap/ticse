@@ -466,21 +466,21 @@ async-speed-limit = { version = "0.4.0", default-features = true }
 async-stream = { version = "0.2", default-features = true }
 async-trait = { version = "0.1", default-features = true }
 atty = { version = "0.2", default-features = true }
-aws-config = { version = "1", default-features = false }
+aws-config = { version = "1.8.13", default-features = false }
 aws-credential-types = { version = "1", features = [
     "hardcoded-credentials",
 ], default-features = true }
-aws-sdk-kms = { version = "=1.40.0", default-features = false }
-aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
+aws-sdk-kms = { version = "=1.99.0", default-features = false }
+aws-sdk-ec2 = { version = "=1.207.0", default-features = false, features = [
     "rt-tokio",
 ] }
-aws-sdk-s3 = { version = "=1.40.0", features = [
+aws-sdk-s3 = { version = "=1.122.0", features = [
     "rt-tokio",
 ], default-features = false }
-aws-smithy-runtime = { version = "1.4.0", features = [
+aws-smithy-runtime = { version = "1.16.1", features = [
     "client",
     "connector-hyper-0-14-x",
-    "test-util",
+    "legacy-test-util",
 ], default-features = true }
 aws-smithy-runtime-api = { version = "1", default-features = false }
 aws-smithy-types = { version = "1", features = [
@@ -561,7 +561,6 @@ futures-util = { version = "0.3.1", features = [
 ], default-features = false }
 fuzz-targets = { path = "fuzz/targets", default-features = true }
 fxhash = { version = "0.2.1", default-features = true }
-gag = { version = "1.0", default-features = true }
 getset = { version = "0.1", default-features = true }
 glob = { version = "0.3", default-features = true }
 heck = { version = "0.3", default-features = true }
@@ -594,11 +593,11 @@ itertools = { version = "0.10", default-features = true }
 jemalloc_pprof = { version = "0.8.2", features = [
     "flamegraph",
 ], default-features = true }
-k8s-openapi = { version = "0.20.0", features = [
-    "v1_26",
+k8s-openapi = { version = "0.28.0", features = [
+    "v1_32",
 ], default-features = true }
 keyed_priority_queue = { version = "0.4", default-features = true }
-kube = { version = "0.87.2", features = [
+kube = { version = "4.2.1", features = [
     "client",
     "derive",
     "openssl-tls",
