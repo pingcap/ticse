@@ -22,7 +22,7 @@ use dashmap::DashMap;
 use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use health_controller::space_usage::reset_update_storage_stats_interval;
+use health_controller::{HealthController, space_usage::reset_update_storage_stats_interval};
 use hyper::{Body, Request, http};
 use kvengine::{
     ShardStats, dfs,
@@ -450,6 +450,10 @@ impl ServerCluster {
 
     pub fn get_raft_kv(&self, node_id: u16) -> Option<RaftKv> {
         self.servers.get(&node_id).map(TikvServer::get_raft_kv)
+    }
+
+    pub fn get_health_controller(&self, node_id: u16) -> &HealthController {
+        self.servers.get(&node_id).unwrap().get_health_controller()
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {

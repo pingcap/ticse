@@ -6,6 +6,7 @@ edition = "2018"
 publish = false
 
 [features]
+goruntime-trial = ["dep:tidb-goruntime"]
 tcmalloc = ["tikv/tcmalloc"]
 jemalloc = ["tikv/jemalloc"]
 mimalloc = ["tikv/mimalloc"]
@@ -104,6 +105,7 @@ sst_importer = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+tidb-goruntime = { path = "../../vendor/tidb-goruntime", optional = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }

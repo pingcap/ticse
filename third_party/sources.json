@@ -54,6 +54,27 @@
       ]
     },
     {
+      "name": "TiDB goroutine scheduler",
+      "revisions": [
+        "856e5be868ccc3ab78d20502bfb36317565f7d20"
+      ],
+      "license": "Apache-2.0",
+      "url": "https://github.com/ngaut/tidb",
+      "sources": [
+        "vendor/tidb-goruntime from rust/crates/tidb-goruntime"
+      ],
+      "attributions": [
+        "Copyright 2026 PingCAP, Inc."
+      ],
+      "adaptation_notice": "Portions adapted by PingCAP, Inc.",
+      "license_files": [
+        {
+          "path": "THIRD-PARTY-LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
       "name": "aHash",
       "revisions": [
         "4b73276f6b670bed9a7c9b5683eb9680df35183a"

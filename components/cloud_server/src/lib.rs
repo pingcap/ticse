@@ -34,6 +34,8 @@ mod memory;
 #[cfg(feature = "testexport")]
 pub mod mock_kv_engine;
 mod raft_client;
+#[cfg(feature = "goruntime-trial")]
+mod read_runtime;
 mod resolve;
 pub mod status_server;
 mod tikv_server;

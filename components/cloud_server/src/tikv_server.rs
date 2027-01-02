@@ -231,6 +231,11 @@ impl TikvServer {
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
+
+    /// Returns the controller behind the gRPC health service.
+    pub fn get_health_controller(&self) -> &HealthController {
+        self.servers.as_ref().unwrap().server.health_controller()
+    }
 }
 
 impl TikvServer {
@@ -271,6 +276,23 @@ impl TikvServer {
         // TLS consumers must retain the environment-overridden paths, just like
         // the effective config used by validation and reload comparison.
         config.override_from_env();
+        #[cfg(feature = "goruntime-trial")]
+        {
+            let runtime_gate = crate::read_runtime::selected_runtime()
+                .unwrap_or_else(|e| fatal!("invalid CSE_READ_RUNTIME configuration: {}", e));
+            if runtime_gate.is_tonic_gate() && !config.security.ca_path.is_empty() {
+                fatal!("the plaintext goruntime read-runtime gate cannot run on a TLS store");
+            }
+            if runtime_gate.is_tonic_gate() && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
+            {
+                fatal!("CSE_READ_TRIAL_PORT cannot be combined with CSE_READ_RUNTIME");
+            }
+            if !config.security.ca_path.is_empty()
+                && std::env::var_os("CSE_READ_TRIAL_PORT").is_some()
+            {
+                fatal!("the plaintext goruntime trial cannot run on a TLS store");
+            }
+        }
         // PD and security settings are needed before full config validation to
         // establish the startup connection to PD.
         let security_mgr = Arc::new(

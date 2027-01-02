@@ -1,0 +1,18 @@
+[package]
+name = "tidb-goruntime"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+async-task = "4.7"
+corosensei = "0.3.4"
+crossbeam-channel = "0.5"
+event-listener = "5.4"
+libc = "0.2"
+mio = { version = "1", default-features = false, features = ["os-poll", "os-ext", "net"] }
+parking_lot = "0.12"
+rustix = { version = "1.1", features = ["time", "process"] }
+stacker = "0.1"
+tokio = { version = "1.51", features = ["macros", "io-util", "rt-multi-thread", "sync", "time", "net"] }
