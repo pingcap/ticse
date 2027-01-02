@@ -326,6 +326,112 @@ fn print_reports(reports: &[Report]) {
 }
 
 #[test]
+#[ignore = "Eight-worker CPU contention; run with --ignored --nocapture"]
+fn test_cop_fairness_cpu_shares_with_many_scan_digests() {
+    use std::sync::atomic::AtomicBool;
+
+    use cpu_time::ThreadTime;
+    use tikv_util::{
+        config::ReadableDuration,
+        yatp_pool::cop_fairness::{CopFairnessConfig, CopFairnessMode},
+    };
+
+    for (label, policy) in [
+        ("local", KeyspaceQueuePolicy::Multilevel),
+        ("worker", KeyspaceQueuePolicy::Fifo),
+    ] {
+        for digests in [10usize, 100] {
+            let cfg = UnifiedReadPoolConfig {
+                min_thread_count: 8,
+                max_thread_count: 8,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    cop: CopFairnessConfig {
+                        mode: CopFairnessMode::Enforce,
+                        cpu_threshold: ReadableDuration::secs(3600),
+                        normal_wait_target: ReadableDuration::secs(3600),
+                        max_waiting: 2048,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let pool =
+                build_keyspace_fair_read_pool(&format!("scan-{label}-{digests}"), &cfg, policy);
+            let handle = pool.handle();
+            let controller = handle.cop_fairness().unwrap();
+            let admit = |digest| {
+                controller
+                    .admit(1, digest, None, 0, handle.local_cop_limits(1 << 30))
+                    .unwrap()
+            };
+            for _ in 0..3 {
+                admit(Some([200; 32])).complete();
+            }
+            for d in 0..digests {
+                admit(Some([d as u8; 32])).observe_scan(0, 40_000);
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let cpu = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+            let (done, drained) = mpsc::channel();
+            // Hold aggregate load constant while changing the number of heavy templates.
+            for id in 0..132 {
+                let (class, fingerprint) = match id {
+                    0..16 => (0, Some([200; 32])),
+                    16..32 => (1, None),
+                    _ => (2, Some([((id - 32) % digests) as u8; 32])),
+                };
+                let ticket = admit(fingerprint);
+                let options = super::ReadPoolTaskOptions::default().with_cop_request(Some(ticket));
+                let stop = stop.clone();
+                let cpu = cpu.clone();
+                let done = done.clone();
+                handle
+                    .spawn_with_options(
+                        async move {
+                            while !stop.load(Ordering::Relaxed) {
+                                let us = {
+                                    let start = ThreadTime::now();
+                                    while start.elapsed() < Duration::from_micros(400) {
+                                        std::hint::spin_loop();
+                                    }
+                                    start.elapsed().as_micros() as u64
+                                };
+                                cpu[class].fetch_add(us, Ordering::Relaxed);
+                                yatp::task::future::reschedule().await;
+                            }
+                            done.send(()).unwrap();
+                        },
+                        CommandPri::Normal,
+                        1,
+                        id as u64,
+                        options,
+                    )
+                    .unwrap();
+            }
+            drop(done);
+            let snapshot = || std::array::from_fn::<_, 3, _>(|i| cpu[i].load(Ordering::Relaxed));
+            thread::sleep(Duration::from_millis(400));
+            let before = snapshot();
+            thread::sleep(Duration::from_secs(2));
+            let after = snapshot();
+            stop.store(true, Ordering::Relaxed);
+            for _ in 0..132 {
+                drained.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+            let delta = std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]);
+            let total = delta.iter().sum::<u64>() as f64;
+            let fractions = delta.map(|t| t as f64 / total);
+            println!("{label} {digests} digests, normal/probe/heavy CPU: {fractions:.3?}");
+            for (actual, expected) in fractions.iter().zip([0.225, 0.125, 0.65]) {
+                assert!((actual - expected).abs() < 0.07);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "CPU load scenarios; run manually with --ignored --nocapture"]
 fn test_active_set_keeps_fairness_and_throughput_with_many_keyspaces() {
     let scenarios = [

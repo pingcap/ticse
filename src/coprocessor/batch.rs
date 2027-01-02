@@ -196,11 +196,21 @@ fn attach_batch_responses(
             .filter_map(|response| response.trace_node())
             .all(|child| Arc::ptr_eq(node, &child))
     }));
+    if batch_responses.is_empty() {
+        let bytes = response.data.capacity();
+        response.retrace(bytes);
+        return response;
+    }
+    let mut reservations = Vec::new();
+    reservations.extend(response.take_reservation());
     let mut response = response.consume();
     response.set_batch_responses(
         batch_responses
             .into_iter()
-            .map(|mut response| response.consume())
+            .map(|mut response| {
+                reservations.extend(response.take_reservation());
+                response.consume()
+            })
             .collect::<Vec<_>>()
             .into(),
     );
@@ -210,10 +220,14 @@ fn attach_batch_responses(
         .fold(response.data.capacity(), |capacity, batch_response| {
             capacity.saturating_add(batch_response.data.capacity())
         });
-    match node {
+    let mut response = match node {
         Some(node) => node.trace_guard(response, retained_capacity),
         None => response.into(),
+    };
+    if !reservations.is_empty() {
+        response.hold_reservation(reservations);
     }
+    response
 }
 
 #[cfg(test)]

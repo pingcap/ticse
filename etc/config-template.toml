@@ -152,6 +152,23 @@
 ## recommended for nodes that serve many keyspaces.
 # max-active-keyspaces = 0
 
+[readpool.unified.keyspace-fairness.cop]
+## Adaptive per-keyspace scheduling of Cop requests. Requires keyspace fairness.
+## "observe" collects classification metrics. "enforce" also applies admission
+## and CPU shares. All settings in this table take effect on restart.
+# mode = "off"
+# cpu-threshold = "10ms"
+# scan-bytes-threshold = "4MiB"
+# scan-keys-threshold = 10000
+# normal-wait-target = "10ms"
+# initial-heavy-cpu-percent = 65
+# min-heavy-cpu-percent = 25
+# max-keyspaces = 256
+# max-digests-per-keyspace = 128
+# max-waiting = 128
+# max-executing = 16
+# max-bytes = "1GiB"
+
 [readpool.storage]
 ## Whether to use the unified read pool to handle storage requests.
 # use-unified-pool = true

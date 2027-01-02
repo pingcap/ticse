@@ -158,7 +158,12 @@ impl MemoryTrace {
     ) -> MemoryTraceGuard<T> {
         self.trace(TraceEvent::Add(size));
         let node = Some(self.clone());
-        MemoryTraceGuard { item, size, node }
+        MemoryTraceGuard {
+            item,
+            size,
+            node,
+            reservation: None,
+        }
     }
 
     pub fn snapshot(&self) -> MemoryTraceSnapshot {
@@ -241,9 +246,22 @@ pub struct MemoryTraceGuard<T: Default> {
     item: T,
     size: usize,
     node: Option<Arc<MemoryTrace>>,
+    reservation: Option<Box<dyn Send + Sync>>,
 }
 
 impl<T: Default> MemoryTraceGuard<T> {
+    /// Attach a quota reservation for the owned payload. Mapping the guard
+    /// carries it with the payload, including through a response-type change.
+    pub fn hold_reservation(&mut self, reservation: impl Send + Sync + 'static) {
+        debug_assert!(self.reservation.is_none());
+        self.reservation = Some(Box::new(reservation));
+    }
+
+    /// Move the external reservation when combining multiple guarded payloads.
+    pub fn take_reservation(&mut self) -> Option<Box<dyn Send + Sync>> {
+        self.reservation.take()
+    }
+
     /// Returns the node this guard traces memory against, if any.
     pub fn trace_node(&self) -> Option<Arc<MemoryTrace>> {
         self.node.clone()
@@ -258,6 +276,7 @@ impl<T: Default> MemoryTraceGuard<T> {
             item: f(item),
             size: self.size,
             node: self.node.take(),
+            reservation: self.reservation.take(),
         }
     }
 
@@ -296,6 +315,7 @@ impl<T: Default> From<T> for MemoryTraceGuard<T> {
             item,
             size: 0,
             node: None,
+            reservation: None,
         }
     }
 }
@@ -327,6 +347,21 @@ mod tests {
         self as tikv_alloc,
         trace::{Id, TraceEvent},
     };
+
+    #[test]
+    fn test_cop_fairness_response_reservation_follows_payload() {
+        let owner = std::sync::Arc::new(());
+        let mut response = super::MemoryTraceGuard::from(vec![1, 2]);
+        response.hold_reservation(owner.clone());
+        let mut mapped = response.map(|bytes| bytes.len());
+        let mut batch = super::MemoryTraceGuard::from(vec![mapped.consume()]);
+        batch.hold_reservation(mapped.take_reservation().unwrap());
+        drop(mapped);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 2);
+        assert_eq!(batch.consume(), vec![2]);
+        drop(batch);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+    }
 
     #[test]
     fn test_id_name() {

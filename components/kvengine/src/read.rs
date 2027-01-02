@@ -279,6 +279,29 @@ impl SnapAccess {
         snapshot: &[u8],
         memory_limiter: MemoryLimiter,
     ) -> Result<(Self, MemoryLimiterGuard)> {
+        let (snapshot, memory, ()) = Self::construct_snapshot_with_reservation(
+            tag,
+            ctx,
+            mem_table_data,
+            snapshot,
+            memory_limiter,
+            |_| Ok(()),
+        )
+        .await?;
+        Ok((snapshot, memory))
+    }
+
+    /// Reserve the caller's share of snapshot memory before cache reclamation
+    /// or table construction. Both guards belong to the resulting snapshot
+    /// work.
+    pub async fn construct_snapshot_with_reservation<G>(
+        tag: &str,
+        ctx: &SnapCtx,
+        mem_table_data: &[u8],
+        snapshot: &[u8],
+        memory_limiter: MemoryLimiter,
+        reserve: impl FnOnce(u64) -> Result<G>,
+    ) -> Result<(Self, MemoryLimiterGuard, G)> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).map_err(|err| {
             Error::RemoteRead(format!("{tag} invalid snapshot change set: {err}"))
@@ -294,6 +317,7 @@ impl SnapAccess {
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
+        let owner = reserve(tables_size as u64)?;
         let mut admission = memory_limiter.acquire(tables_size as u64);
         if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
             if tables_size as u64 <= memory_limiter.capacity() {
@@ -337,7 +361,7 @@ impl SnapAccess {
         )
         .await?;
         let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
-        Ok((snap, mem_limiter_guard))
+        Ok((snap, mem_limiter_guard, owner))
     }
 
     pub async fn construct_memtables(

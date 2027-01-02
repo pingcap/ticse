@@ -83,6 +83,8 @@ pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 
 /// Optional worker response headers for the combined write/default CF read
 /// flow.
+/// An explicit class quota rejection from a Cop Worker.
+pub const COP_GROUP_BUSY_HEADER: &str = "x-tikv-cop-group-busy";
 pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
 pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
 
@@ -221,6 +223,11 @@ async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                if status == StatusCode::SERVICE_UNAVAILABLE
+                    && response.headers().contains_key(COP_GROUP_BUSY_HEADER)
+                {
+                    return Err(Error::MaxPendingTasksExceeded);
+                }
                 // Workers without these headers provide no read-flow sample.
                 let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
@@ -1140,6 +1147,7 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
                     self.remote_tag;
                     "err" => ?err
                 );
+                let _scan_slot = super::acquire_local_scan_slot()?;
                 let admission = self.run_fallback_admission().await?;
                 let cpu_token_observer = self.fallback_cpu_token_observer.take();
                 let local = self.build_local()?;
@@ -1363,6 +1371,7 @@ impl RemoteDagDispatcher {
             usize::MAX,
         );
         let mut retry_state = RemoteDispatchRetryState::default();
+        let mut group_retries = 0;
         loop {
             match remote_request(
                 &self.remote_ctx,
@@ -1374,6 +1383,15 @@ impl RemoteDagDispatcher {
             .await
             {
                 Ok(data) => return Ok((data, met_newer_ts)),
+                Err(Error::MaxPendingTasksExceeded) if group_retries < 2 => {
+                    let delay = RETRY_BASE_DELAY * (1 << group_retries);
+                    if deadline.check().map_or(true, |left| left <= delay) {
+                        return Err(Error::MaxPendingTasksExceeded);
+                    }
+                    group_retries += 1;
+                    retry_state = RemoteDispatchRetryState::default();
+                    sleep_async(delay).await;
+                }
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -2544,6 +2562,64 @@ mod tests {
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(local_builds.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_cop_fairness_fallback_requires_a_local_scan_slot() {
+        use tikv_util::yatp_pool::{
+            KeyspaceQueuePolicy,
+            cop_fairness::{CopFairnessConfig, CopFairnessMode, CopRequest},
+        };
+        let pool = crate::read_pool::build_keyspace_fair_read_pool(
+            "cop-fallback-slot",
+            &crate::config::UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                keyspace_fairness: crate::config::FairnessConfig {
+                    enabled: true,
+                    cop: CopFairnessConfig {
+                        max_executing: 3,
+                        mode: CopFairnessMode::Enforce,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            KeyspaceQueuePolicy::Multilevel,
+        );
+        let handle = pool.handle();
+        let controller = handle.cop_fairness().unwrap();
+        let admit = || {
+            controller
+                .admit(1, Some([1; 32]), None, 0, handle.local_cop_limits(1024))
+                .unwrap()
+        };
+        let direct = admit();
+        direct.observe_scan(0, 40_000);
+        let occupied = direct.start().unwrap();
+        let request = admit();
+        let run = || {
+            let mut handler = RemoteThenLocalFallbackDagHandler::new(
+                Box::new(ErrRequestHandler {
+                    calls: Default::default(),
+                    err: Error::RemoteNetwork("connection closed".to_owned()),
+                }),
+                Box::new(|| {
+                    Ok(Box::new(OkRequestHandler {
+                        calls: Default::default(),
+                    }) as _)
+                }),
+                None,
+                "test".to_owned(),
+            );
+            CopRequest::enter(Some(&request), || {
+                futures::executor::block_on(handler.handle_request())
+            })
+        };
+        assert!(matches!(run(), Err(Error::MaxPendingTasksExceeded)));
+        drop(occupied);
+        run().unwrap();
     }
 
     #[test]

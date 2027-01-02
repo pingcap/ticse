@@ -1582,6 +1582,37 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
         worker_addr: Option<Arc<str>>,
     ) -> future::BoxFuture<'static, MemoryTraceGuard<coppb::Response>> {
+        let envelope = self
+            .read_pool
+            .cop_fairness()
+            .filter(|c| c.enforcing() && !req.get_tasks().is_empty())
+            .map(|c| {
+                let id = super::CopIdentity::from_context(req.get_context(), req.get_start_ts());
+                let count = req.get_tasks().len();
+                let cloned_header =
+                    req.get_context().compute_size() as u64 + req.get_data().len() as u64;
+                let bytes = u64::from(req.compute_size())
+                    .saturating_add(cloned_header.saturating_mul(count as u64));
+                c.admit(
+                    id.keyspace,
+                    id.digest,
+                    None,
+                    bytes,
+                    self.read_pool
+                        .local_cop_limits(self.memory_quota.capacity() as u64),
+                )
+                .filter(|ticket| ticket.can_expand(count))
+            });
+        if matches!(envelope, Some(None)) {
+            let mut response = make_error_response(Error::MaxPendingTasksExceeded);
+            for part in req.get_tasks() {
+                let mut child = coppb::StoreBatchTaskResponse::default();
+                child.set_task_id(part.get_task_id());
+                make_error_batch_response(&mut child, Error::MaxPendingTasksExceeded);
+                response.mut_batch_responses().push(child);
+            }
+            return future::ready(response.into()).boxed();
+        }
         let tracker_guard = RequestTrackerGuard::new(&req);
         let tracker = tracker_guard.token;
         let client_requested_paging =
@@ -1613,6 +1644,7 @@ impl<E: Engine> Endpoint<E> {
             )
             .map(|parsed| self.handle_unary_request(parsed));
         async move {
+            let _envelope = envelope.flatten();
             let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
@@ -2349,6 +2381,12 @@ fn remote_cop_exec_details(
     handler.collect_scan_statistics(&mut storage_stats);
     let mut read_flow = storage_stats.write.flow_stats.clone();
     read_flow.add(&storage_stats.data.flow_stats);
+    if let Some(r) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+        r.finish_scan(
+            storage_stats.total_size as u64,
+            storage_stats.write.total_op_count() as u64,
+        );
+    }
     let scan_stats = RemoteCopScanStats {
         request_kind,
         processed_keys: storage_stats.write.processed_keys as u64,
@@ -4334,6 +4372,115 @@ mod tests {
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
         );
+    }
+
+    #[test]
+    fn test_cop_fairness_group_overload_stops_remote_retries_without_local_fallback() {
+        let worker = ScriptedWorker::rejecting_scan_group();
+        let engine = TestKvEngine::new().unwrap();
+        let mut endpoint = build_db9_test_endpoint(engine.clone());
+        endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: worker.url.clone(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..Default::default()
+        })));
+        let res = block_on(endpoint.parse_and_handle_unary_request(
+            make_remote_cache_test_dag_request(&engine, u64::MAX),
+            None,
+        ));
+        assert!(res.get_region_error().has_server_is_busy(), "{:?}", *res);
+        assert_eq!(worker.bodies("/coprocessor").len(), 3);
+    }
+
+    #[test]
+    fn test_cop_fairness_local_dag_and_store_batch_admission() {
+        use tikv_util::yatp_pool::cop_fairness::{CopFairnessConfig, CopFairnessMode};
+
+        use crate::config::{FairnessConfig, UnifiedReadPoolConfig};
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = crate::read_pool::build_yatp_read_pool(
+            &UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    cop: CopFairnessConfig {
+                        mode: CopFairnessMode::Enforce,
+                        max_executing: 3,
+                        scan_keys_threshold: 1,
+                        cpu_threshold: tikv_util::config::ReadableDuration::secs(60),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DummyReadPoolReporter,
+            engine.clone(),
+            None,
+        );
+        let endpoint = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+        let request = |digest: u8| {
+            let mut req = index_request(if digest == 1 { 512 } else { 1 }, 10);
+            let mut tag = tipb::ResourceGroupTag::default();
+            tag.set_sql_digest(vec![digest; 32]);
+            req.mut_context()
+                .set_resource_group_tag(tag.write_to_bytes().unwrap());
+            req
+        };
+        let first = block_on(endpoint.parse_and_handle_unary_request(request(1), None));
+        assert!(
+            !first.has_region_error() && first.get_other_error().is_empty(),
+            "{:?}",
+            *first
+        );
+        let handle = pool.handle();
+        let controller = handle.cop_fairness().unwrap();
+        let tenant = request(1).get_context().get_keyspace_id();
+        let ticket = controller
+            .admit(
+                tenant,
+                Some([1; 32]),
+                None,
+                0,
+                handle.local_cop_limits(u64::MAX),
+            )
+            .unwrap();
+        let slot = ticket.start().unwrap();
+        let res = block_on(endpoint.parse_and_handle_unary_request(request(1), None));
+        assert!(res.get_region_error().has_server_is_busy());
+        let short = block_on(endpoint.parse_and_handle_unary_request(request(2), None));
+        assert!(
+            !short.has_region_error() && short.get_other_error().is_empty(),
+            "{:?}",
+            *short
+        );
+        drop(slot);
+        let mut batch = request(3);
+        for id in 1..=20 {
+            let mut task = coppb::StoreBatchTask::default();
+            task.set_task_id(id);
+            batch.mut_tasks().push(task);
+        }
+        let rejected = block_on(endpoint.parse_and_handle_unary_request(batch, None));
+        assert!(rejected.get_region_error().has_server_is_busy());
+        assert!(
+            rejected
+                .get_batch_responses()
+                .iter()
+                .enumerate()
+                .all(|(i, b)| b.get_task_id() == i as u64 + 1
+                    && b.get_region_error().has_server_is_busy())
+        );
+        assert_eq!(rejected.get_batch_responses().len(), 20);
     }
 
     #[test]
@@ -6653,25 +6800,50 @@ mod tests {
         }
     }
 
+    fn index_request(range_count: usize, start_ts: u64) -> coppb::Request {
+        let mut column = tipb::ColumnInfo::default();
+        column.set_column_id(1);
+        column.set_tp(tidb_query_datatype::FieldTypeTp::LongLong as i32);
+        let mut executor = Executor::default();
+        executor.set_tp(ExecType::TypeIndexScan);
+        executor.mut_idx_scan().set_table_id(1);
+        executor.mut_idx_scan().set_index_id(1);
+        executor.mut_idx_scan().mut_columns().push(column);
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(executor);
+        dag.mut_output_offsets().push(0);
+
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_DAG);
+        request.set_start_ts(start_ts);
+        request.set_data(dag.write_to_bytes().unwrap());
+        for i in 0..range_count {
+            let start = table::encode_index_seek_key(1, 1, &(i as u64).to_be_bytes());
+            let mut end = start.clone();
+            end.push(0);
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start);
+            range.set_end(end);
+            request.mut_ranges().push(range);
+        }
+        request
+    }
+
+    #[derive(Clone)]
+    struct DummyReadPoolReporter;
+    impl raftstore::store::FlowStatsReporter for DummyReadPoolReporter {
+        fn report_read_stats(&self, _: raftstore::store::ReadStats) {}
+        fn report_write_stats(&self, _: raftstore::store::WriteStats) {}
+    }
+
     #[test]
     fn test_empty_index_ranges_yield_to_short_request() {
         use futures::task::noop_waker;
-        use raftstore::store::{FlowStatsReporter, ReadStats, WriteStats};
-        use tidb_query_datatype::FieldTypeTp;
 
         use crate::{
             config::{FairnessConfig, UnifiedReadPoolConfig},
             read_pool::build_yatp_read_pool,
         };
-
-        #[derive(Clone)]
-        struct DummyReadPoolReporter;
-
-        impl FlowStatsReporter for DummyReadPoolReporter {
-            fn report_read_stats(&self, _read_stats: ReadStats) {}
-
-            fn report_write_stats(&self, _write_stats: WriteStats) {}
-        }
 
         struct RecordCompletion {
             inner: Box<dyn RequestHandler>,
@@ -6695,35 +6867,6 @@ mod tests {
             fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
                 self.inner.collect_scan_summary(dest);
             }
-        }
-
-        fn index_request(range_count: usize, start_ts: u64) -> coppb::Request {
-            let mut column = tipb::ColumnInfo::default();
-            column.set_column_id(1);
-            column.set_tp(FieldTypeTp::LongLong as i32);
-            let mut executor = Executor::default();
-            executor.set_tp(ExecType::TypeIndexScan);
-            executor.mut_idx_scan().set_table_id(1);
-            executor.mut_idx_scan().set_index_id(1);
-            executor.mut_idx_scan().mut_columns().push(column);
-            let mut dag = DagRequest::default();
-            dag.mut_executors().push(executor);
-            dag.mut_output_offsets().push(0);
-
-            let mut request = coppb::Request::default();
-            request.set_tp(REQ_TYPE_DAG);
-            request.set_start_ts(start_ts);
-            request.set_data(dag.write_to_bytes().unwrap());
-            for i in 0..range_count {
-                let start = table::encode_index_seek_key(1, 1, &(i as u64).to_be_bytes());
-                let mut end = start.clone();
-                end.push(0);
-                let mut range = coppb::KeyRange::default();
-                range.set_start(start);
-                range.set_end(end);
-                request.mut_ranges().push(range);
-            }
-            request
         }
 
         // Both requests use the real DAG/index executor and an empty test engine.

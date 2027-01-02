@@ -56,6 +56,23 @@ pub struct ScriptedWorker {
 impl ScriptedWorker {
     /// Starts a worker whose batch and unary routes each follow one script.
     pub fn start(batch: Vec<(StatusCode, Vec<u8>)>, unary: Vec<(StatusCode, Vec<u8>)>) -> Self {
+        Self::serve(batch, unary, false)
+    }
+
+    /// A worker which rejects every unary attempt at scan-group admission.
+    pub fn rejecting_scan_group() -> Self {
+        Self::serve(
+            vec![],
+            vec![(StatusCode::SERVICE_UNAVAILABLE, vec![])],
+            true,
+        )
+    }
+
+    fn serve(
+        batch: Vec<(StatusCode, Vec<u8>)>,
+        unary: Vec<(StatusCode, Vec<u8>)>,
+        group_busy: bool,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -90,11 +107,13 @@ impl ScriptedWorker {
                         let request_body =
                             hyper::body::to_bytes(request.into_body()).await.unwrap();
                         requests.lock().unwrap().push((path, request_body));
+                        let mut response = hyper::Response::builder().status(status);
+                        if group_busy {
+                            response = response
+                                .header(super::remote_dispatcher::COP_GROUP_BUSY_HEADER, "1");
+                        }
                         Ok::<_, std::convert::Infallible>(
-                            hyper::Response::builder()
-                                .status(status)
-                                .body(hyper::Body::from(body))
-                                .unwrap(),
+                            response.body(hyper::Body::from(body)).unwrap(),
                         )
                     }
                 }))
