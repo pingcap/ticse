@@ -73,6 +73,19 @@ impl TableIterator {
         let idx = t
             .try_load_index(fill_cache)
             .unwrap_or_else(|e| storage_panic!("load index: {:?}", e));
+        Self::with_index(t, idx, reversed, fill_cache)
+    }
+
+    /// Creates a cursor at the entry that `bi` has found in the block `b_pos`.
+    pub(super) fn new_at(t: SsTable, idx: Arc<Index>, b_pos: usize, bi: BlockIterator) -> Self {
+        let mut it = Self::with_index(t, idx, false, true);
+        it.b_pos = b_pos as i32;
+        it.bi = bi;
+        it.sync_block_iterator();
+        it
+    }
+
+    fn with_index(t: SsTable, idx: Arc<Index>, reversed: bool, fill_cache: bool) -> Self {
         Self {
             t,
             idx,
@@ -106,32 +119,16 @@ impl TableIterator {
     }
 
     fn set_block(&mut self, b_pos: i32) -> table::Result<()> {
-        let block = self
-            .t
-            .load_data_block(
-                DataBlockSection::Current,
-                &self.idx,
-                b_pos as usize,
-                &mut self.block_buf,
-                &mut self.decryption_buf,
-                self.fill_cache,
-            )
-            .and_then(|block| self.bi.set_block(block));
-        match block {
-            Ok(()) => {
-                self.b_pos = b_pos;
-                Ok(())
-            }
-            Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
-                not_ready.with_origin(FillOrigin::CurrentSstBlock),
-            )),
-            Err(err) => storage_panic!(
-                "failed to load block: {:?}, file: {}, block: {:?}",
-                err,
-                self.t.id(),
-                b_pos
-            ),
-        }
+        self.t.open_block(
+            &self.idx,
+            b_pos as usize,
+            &mut self.block_buf,
+            &mut self.decryption_buf,
+            self.fill_cache,
+            &mut self.bi,
+        )?;
+        self.b_pos = b_pos;
+        Ok(())
     }
 
     fn set_block_for_seek(&mut self, b_pos: usize) -> table::Result<()> {
