@@ -1271,6 +1271,43 @@ fn test_cold_campaign_expires_old_leader_lease(
 }
 
 #[rstest::rstest]
+#[case::members(false)]
+#[case::range(true)]
+fn test_leader_lease_after_region_change(#[case] range_changes: bool) {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let lease = initialize_leader_lease(&mut fsm, &mut raft_ctx);
+    assert_eq!(lease.inspect(None), LeaseState::Valid);
+
+    let mut meta = StoreMeta::new(1);
+    meta.cop_host = Some(raft_ctx.global.coprocessor_host.clone());
+    let mut region = fsm.peer.region().clone();
+    let epoch = region.mut_region_epoch();
+    let reason = if range_changes {
+        epoch.version += 1;
+        RegionChangeReason::Split
+    } else {
+        epoch.conf_ver += 1;
+        append_peer(&mut region, 2, 2);
+        RegionChangeReason::ChangePeer
+    };
+    meta.set_region(region.clone(), &mut fsm.peer, reason);
+
+    let readers = meta.readers.pin();
+    let reader = readers.get(&region.id).unwrap();
+    assert_eq!(*reader.region, region);
+    let state = reader.leader_lease.as_ref().map(|l| l.inspect(None));
+    // Only a new range ends local reads, until the peer publishes its lease again.
+    if range_changes {
+        assert_ne!(state, Some(LeaseState::Valid));
+        assert!(fsm.peer.leader_lease().remote_lease().is_none());
+    } else {
+        assert_eq!(state, Some(LeaseState::Valid));
+    }
+    mark_shutdown();
+}
+
+#[rstest::rstest]
 #[case::pre_vote(true, false)]
 #[case::no_pre_vote(false, false)]
 #[case::single_ready(false, true)]

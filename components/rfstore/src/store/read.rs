@@ -178,7 +178,9 @@ impl ReadDelegate {
             store_id,
             term: peer.term(),
             applied_index_term: peer.get_store().applied_index_term(),
-            leader_lease: None,
+            // The peer publishes its lease only once, so a new delegate has to keep it.
+            // The copy shares its expiry time with the peer, so it ends with the peer's.
+            leader_lease: peer.leader_lease().remote_lease().cloned(),
             last_valid_ts: Timespec::new(0, 0),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
