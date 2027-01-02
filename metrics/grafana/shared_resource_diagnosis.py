@@ -33,13 +33,21 @@ LOGICAL = 'sharedpool_id="$tidb_cluster",tidb_cluster_id=~"$cluster_id"'
 TIDB_PROCESS = 'sharedpool_id="$tidb_cluster",component=~"worker-tidb|tidb",tidb_cluster_id=~"$cluster_id"'
 PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 READ_POOL = TIKV + ',name=~"unified-read.*"'
+SCHEDULER_POOL = TIKV + ',name="sched-yatp-pool"'
 KEYSPACE_SELECTION = ',keyspace_id=~"$keyspace_id"'
 FAIR = READ_POOL + KEYSPACE_SELECTION
+SCHEDULER_FAIR = SCHEDULER_POOL + KEYSPACE_SELECTION
 EXCLUDE_RESERVED_KEYSPACES = ',keyspace_id!~"16777214|16777215|4294967295"'
 TENANT_READ_POOL = READ_POOL + ',keyspace_id=~"[0-9]+"' + EXCLUDE_RESERVED_KEYSPACES
 TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + KEYSPACE_SELECTION
 TENANT_AND_TAIL_READ_POOL_SELECTED = (
     READ_POOL
+    + ',keyspace_id=~"[0-9]+|tail"'
+    + EXCLUDE_RESERVED_KEYSPACES
+    + KEYSPACE_SELECTION
+)
+TENANT_AND_TAIL_SCHEDULER_POOL_SELECTED = (
+    SCHEDULER_POOL
     + ',keyspace_id=~"[0-9]+|tail"'
     + EXCLUDE_RESERVED_KEYSPACES
     + KEYSPACE_SELECTION
@@ -57,10 +65,10 @@ STREAM_TASKS = "tikv_grpc_batch_commands_stream_tasks"
 QUANTILES = ("0.5", "0.8", "0.95", "0.99", "0.999", "0.9999", "0.99999", "1")
 
 
-def dispatch_wait_buckets() -> str:
+def dispatch_wait_buckets(selector: str = FAIR) -> str:
     """Prefer dispatch timing per series before aggregating mixed TiKV versions."""
     prefix = "tikv_yatp_pool_keyspace_"
-    selector = "{" + FAIR + "}[" + RATE + "]"
+    selector = "{" + selector + "}[" + RATE + "]"
     return (
         f"(rate({prefix}task_dispatch_wait_duration_seconds_bucket{selector})"
         f" or rate({prefix}fair_queue_task_slice_wait_duration_seconds_bucket{selector}))"
@@ -387,6 +395,7 @@ def keyspace_quantile_panel(
     *,
     unit: str = "s",
     by_type: bool = False,
+    selector: str = FAIR,
 ) -> Panel:
     dimensions = "keyspace_id, type, le" if by_type else "keyspace_id, le"
     legend = "{{keyspace_display}} · {{type}}" if by_type else "{{keyspace_display}}"
@@ -395,7 +404,7 @@ def keyspace_quantile_panel(
         12,
         [
             keyspace_target(
-                quantile(sum_rate(metric + "_bucket", FAIR, dimensions)), legend
+                quantile(sum_rate(metric + "_bucket", selector, dimensions)), legend
             )
         ],
         unit=unit,
@@ -578,6 +587,126 @@ def read_pool_usage_panels() -> list[Panel]:
                 },
                 {"alias": "Read pool CPU · total", **reference_line},
             ],
+        ),
+    ]
+
+
+def scheduler_pool_panels() -> list[Panel]:
+    scheduler_cpu = sum_rate(READ_CPU + "_sum", SCHEDULER_FAIR, "keyspace_id")
+    scheduler_wall = sum_rate(READ_WALL, SCHEDULER_FAIR, "keyspace_id")
+    scheduler_polls = sum_rate(READ_CPU + "_count", SCHEDULER_FAIR, "keyspace_id")
+    return [
+        graph(
+            "Write Scheduler Pool Time by Tenant",
+            12,
+            [
+                keyspace_target(
+                    sum_rate(
+                        READ_CPU + "_sum",
+                        TENANT_AND_TAIL_SCHEDULER_POOL_SELECTED,
+                        "keyspace_id",
+                    ),
+                    "{{keyspace_display}} · CPU",
+                ),
+                keyspace_target(
+                    "sum by (keyspace_id) ("
+                    + sum_rate(
+                        READ_WALL,
+                        TENANT_AND_TAIL_SCHEDULER_POOL_SELECTED,
+                        "keyspace_id",
+                    )
+                    + " - "
+                    + sum_rate(
+                        READ_CPU + "_sum",
+                        TENANT_AND_TAIL_SCHEDULER_POOL_SELECTED,
+                        "keyspace_id",
+                    )
+                    + ")",
+                    "{{keyspace_display}} · Off-CPU",
+                    ref_id="B",
+                ),
+            ],
+            stacked=True,
+            tooltip_sort=2,
+            axis_label="Time (s/s)",
+            description="Write scheduler task CPU and off-CPU time per second by tenant. Tail aggregates shared lanes when all keyspace IDs are selected.",
+        ),
+        keyspace_quantile_panel(
+            "Write Scheduler Pool Fair Queue Length",
+            "tikv_yatp_pool_keyspace_fair_queue_length",
+            "Queued task slices observed when a slice enters the write scheduler fair queue.",
+            unit="short",
+            selector=SCHEDULER_FAIR,
+        ),
+        keyspace_quantile_panel(
+            "Write Scheduler Pool Fair Queue Task Slice Waits",
+            "tikv_yatp_pool_keyspace_fair_queue_task_slice_waits",
+            "Number of other task slices popped while a task slice waits in the write scheduler fair queue.",
+            unit="short",
+            selector=SCHEDULER_FAIR,
+        ),
+        graph(
+            "Write Scheduler Pool Task Slice CPU Time ($optional_quantile)",
+            12,
+            [
+                keyspace_target(
+                    quantile(
+                        sum_rate(
+                            READ_CPU + "_bucket", SCHEDULER_FAIR, "keyspace_id, le"
+                        )
+                    )
+                )
+            ],
+            unit="s",
+            description="CPU time spent polling a write scheduler task.",
+        ),
+        keyspace_quantile_panel(
+            "Write Scheduler Pool Task Slice Schedule Interval",
+            "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+            "Time from the later of the keyspace’s previous pop and the current enqueue to the current pop in the write scheduler pool.",
+            selector=SCHEDULER_FAIR,
+        ),
+        graph(
+            "Write Scheduler Pool Task Slice Dispatch Wait Time ($optional_quantile)",
+            12,
+            [
+                keyspace_target(
+                    quantile(
+                        f"sum by (keyspace_id, le) ({dispatch_wait_buckets(SCHEDULER_FAIR)})"
+                    )
+                )
+            ],
+            unit="s",
+            description="Enqueue-to-worker-dispatch time for the write scheduler pool, including the first dispatch and excluding suspended time. Older TiKV versions fall back to fair-queue enqueue-to-pop timing.",
+        ),
+        graph(
+            "Write Scheduler Pool Avg Slice Poll Time",
+            12,
+            [
+                keyspace_target(
+                    f"{scheduler_cpu} / ({scheduler_polls} > 0)",
+                    "CPU · {{keyspace_display}}",
+                ),
+                keyspace_target(
+                    f"clamp_min({scheduler_wall} - {scheduler_cpu}, 0) / ({scheduler_polls} > 0)",
+                    "Off-CPU · {{keyspace_display}}",
+                    ref_id="B",
+                ),
+            ],
+            unit="s",
+            description="Average CPU and off-CPU time per write scheduler poll by keyspace. Off-CPU is poll wall time minus poll CPU time.",
+        ),
+        graph(
+            "Write Scheduler Pool Active Fair Keyspace Groups",
+            12,
+            [
+                target(
+                    f"max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{{{SCHEDULER_POOL}}})",
+                    "{{instance}}",
+                )
+            ],
+            legend_values=False,
+            description="Current number of active keyspace groups in each TiKV write scheduler pool’s fair queue.",
         ),
     ]
 
@@ -837,6 +966,7 @@ def resource_control_panels() -> list[Panel]:
             legend_values=False,
             description="Current number of active keyspace groups in each TiKV read pool’s fair queue.",
         ),
+        *scheduler_pool_panels(),
     ]
 
 

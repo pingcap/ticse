@@ -5839,6 +5839,1100 @@
         "align": false,
         "alignLevel": 0
       }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Write scheduler task CPU and off-CPU time per second by tenant. Tail aggregates shared lanes when all keyspace IDs are selected.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 143
+      },
+      "hideTimeOverride": false,
+      "id": 49,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}} · CPU",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "label_replace(label_replace(label_replace(sum by (keyspace_id) (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) - sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(sum by (keyspace_id) (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) - sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"[0-9]+|tail\",keyspace_id!~\"16777214|16777215|4294967295\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}} · Off-CPU",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Time by Tenant",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 4,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": true,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 2,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "short",
+          "label": "Time (s/s)",
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Queued task slices observed when a slice enters the write scheduler fair queue.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 143
+      },
+      "hideTimeOverride": false,
+      "id": 50,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Fair Queue Length ($optional_quantile)",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Number of other task slices popped while a task slice waits in the write scheduler fair queue.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 150
+      },
+      "hideTimeOverride": false,
+      "id": 51,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Fair Queue Task Slice Waits ($optional_quantile)",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "CPU time spent polling a write scheduler task.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 150
+      },
+      "hideTimeOverride": false,
+      "id": 52,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Task Slice CPU Time ($optional_quantile)",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "s",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Time from the later of the keyspace’s previous pop and the current enqueue to the current pop in the write scheduler pool.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 157
+      },
+      "hideTimeOverride": false,
+      "id": 53,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Task Slice Schedule Interval ($optional_quantile)",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "s",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Enqueue-to-worker-dispatch time for the write scheduler pool, including the first dispatch and excluding suspended time. Older TiKV versions fall back to fair-queue enqueue-to-pop timing.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 157
+      },
+      "hideTimeOverride": false,
+      "id": 54,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(histogram_quantile($optional_quantile, sum by (keyspace_id, le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Task Slice Dispatch Wait Time ($optional_quantile)",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "s",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Average CPU and off-CPU time per write scheduler poll by keyspace. Off-CPU is poll wall time minus poll CPU time.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 164
+      },
+      "hideTimeOverride": false,
+      "id": 55,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "label_replace(label_replace(label_replace(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "CPU · {{keyspace_display}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        },
+        {
+          "expr": "label_replace(label_replace(label_replace(clamp_min(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) - sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])), 0) / (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "query": "label_replace(label_replace(label_replace(clamp_min(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) - sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])), 0) / (sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) > 0), \"keyspace_display\", \"KSID-$1\", \"keyspace_id\", \"([0-9]+)\"), \"keyspace_display\", \"SYSTEM\", \"keyspace_id\", \"16777214\"), \"keyspace_display\", \"Tail\", \"keyspace_id\", \"tail\")",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "Off-CPU · {{keyspace_display}}",
+          "metric": "",
+          "refId": "B",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Avg Slice Poll Time",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": true,
+        "max": true,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": true,
+        "alignAsTable": true,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "s",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
+    },
+    {
+      "cacheTimeout": null,
+      "datasource": "${DS_TEST-CLUSTER}",
+      "description": "Current number of active keyspace groups in each TiKV write scheduler pool’s fair queue.",
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          },
+          "unit": ""
+        }
+      },
+      "height": null,
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 164
+      },
+      "hideTimeOverride": false,
+      "id": 56,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": null,
+      "minSpan": null,
+      "repeat": null,
+      "repeatDirection": null,
+      "maxPerRow": null,
+      "span": null,
+      "targets": [
+        {
+          "expr": "max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\"})",
+          "query": "max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=\"sched-yatp-pool\"})",
+          "target": "",
+          "format": "time_series",
+          "hide": false,
+          "interval": "",
+          "intervalFactor": 1,
+          "legendFormat": "{{instance}}",
+          "metric": "",
+          "refId": "A",
+          "step": 10,
+          "instant": false,
+          "datasource": "${DS_TEST-CLUSTER}"
+        }
+      ],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Write Scheduler Pool Active Fair Keyspace Groups",
+      "transparent": false,
+      "transformations": [],
+      "aliasColors": {},
+      "bars": false,
+      "fill": 0,
+      "grid": {
+        "threshold1": null,
+        "threshold1Color": "rgba(216, 200, 27, 0.27)",
+        "threshold2": null,
+        "threshold2Color": "rgba(234, 112, 112, 0.22)"
+      },
+      "isNew": true,
+      "legend": {
+        "avg": false,
+        "current": false,
+        "max": false,
+        "min": false,
+        "show": true,
+        "total": false,
+        "values": false,
+        "alignAsTable": false,
+        "hideEmpty": false,
+        "hideZero": false,
+        "rightSide": true,
+        "sideWidth": null,
+        "sort": null,
+        "sortDesc": false
+      },
+      "lines": true,
+      "linewidth": 1,
+      "nullPointMode": "null",
+      "options": {
+        "dataLinks": [],
+        "alertThreshold": true
+      },
+      "percentage": false,
+      "pointradius": 5,
+      "points": false,
+      "renderer": "flot",
+      "seriesOverrides": [],
+      "stack": false,
+      "steppedLine": false,
+      "tooltip": {
+        "msResolution": true,
+        "shared": true,
+        "sort": 0,
+        "value_type": "individual"
+      },
+      "thresholds": [],
+      "type": "graph",
+      "xaxis": {
+        "mode": "time",
+        "name": null,
+        "values": [],
+        "show": true
+      },
+      "yaxes": [
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": 0,
+          "show": true
+        },
+        {
+          "decimals": null,
+          "format": "short",
+          "label": null,
+          "logBase": 1,
+          "max": null,
+          "min": null,
+          "show": false
+        }
+      ],
+      "yaxis": {
+        "align": false,
+        "alignLevel": 0
+      }
     }
   ],
   "__inputs": [
