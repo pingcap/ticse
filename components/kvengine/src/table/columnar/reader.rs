@@ -5765,13 +5765,13 @@ pub mod tests {
                     }
                 }
                 let block_off_before = block_off;
-                block_off = table_builder.append_block(&block, block_off);
+                block_off = table_builder.append_block(&block, block_off).unwrap();
                 append_rows += block_off - block_off_before;
             }
-            file_builder.add_table(table_builder);
+            file_builder.add_table(table_builder).unwrap();
         }
 
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         (
             Arc::new(InMemFile::new(file_id, file_data.into())),
             tables_ref_rows,
@@ -5825,12 +5825,12 @@ pub mod tests {
             ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level);
         let mut offset = 0;
         while offset < block.length() {
-            let next_offset = table_builder.append_block(block, offset);
+            let next_offset = table_builder.append_block(block, offset).unwrap();
             assert!(next_offset > offset);
             offset = next_offset;
         }
-        file_builder.add_table(table_builder);
-        let (file_data, _) = file_builder.build();
+        file_builder.add_table(table_builder).unwrap();
+        let (file_data, _) = file_builder.build().unwrap();
         Arc::new(InMemFile::new(file_id, file_data.into()))
     }
 
@@ -5846,12 +5846,12 @@ pub mod tests {
             ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level);
         let mut offset = 0;
         while offset < block.length() {
-            let next_offset = table_builder.append_block(block, offset);
+            let next_offset = table_builder.append_block(block, offset).unwrap();
             assert!(next_offset > offset);
             offset = next_offset;
         }
-        file_builder.add_table(table_builder);
-        let (file_data, _) = file_builder.build();
+        file_builder.add_table(table_builder).unwrap();
+        let (file_data, _) = file_builder.build().unwrap();
         Arc::new(InMemFile::new(file_id, file_data.into()))
     }
 
@@ -8369,10 +8369,10 @@ pub mod tests {
             ColumnarTableBuilder::new(storage_schema.clone(), opts, None, file_id, 0);
         let mut offset = 0;
         while offset < block.length() {
-            offset = table_builder.append_block(&block, offset);
+            offset = table_builder.append_block(&block, offset).unwrap();
         }
-        file_builder.add_table(table_builder);
-        let (file_data, _) = file_builder.build();
+        file_builder.add_table(table_builder).unwrap();
+        let (file_data, _) = file_builder.build().unwrap();
         let file: Arc<dyn File> = Arc::new(InMemFile::new(file_id, file_data.into()));
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 

@@ -1208,11 +1208,11 @@ impl TestColumnarFileBuilder {
             );
             let mut offset = 0;
             while offset < block.length() {
-                offset = table_builder.append_block(&block, offset);
+                offset = table_builder.append_block(&block, offset).unwrap();
             }
-            file_builder.add_table(table_builder);
+            file_builder.add_table(table_builder).unwrap();
         }
-        let (file_data, _) = file_builder.build();
+        let (file_data, _) = file_builder.build().unwrap();
         (Bytes::from(file_data), file_id)
     }
 

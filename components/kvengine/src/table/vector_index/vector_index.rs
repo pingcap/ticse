@@ -2014,10 +2014,10 @@ mod tests {
             file_id,
             level,
         );
-        assert_eq!(table.append_block(block, 0), block.length());
+        assert_eq!(table.append_block(block, 0).unwrap(), block.length());
         let mut builder = ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
-        builder.add_table(table);
-        let (data, _) = builder.build();
+        builder.add_table(table).unwrap();
+        let (data, _) = builder.build().unwrap();
         ColumnarFile::open(
             Arc::new(InMemFile::new(file_id, data.into())),
             None,

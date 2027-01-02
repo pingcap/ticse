@@ -37,6 +37,7 @@ use crate::{
             },
             columnar_meta_cache::ColumnarMetaCache,
         },
+        compression::lz4_compress_bound_checked,
         file::File,
         schema_file::Schema,
         search,
@@ -819,10 +820,17 @@ impl PackOffsets {
         (self.offsets[idx], self.row_offsets[idx])
     }
 
-    pub fn update_base(&mut self, base: u32) {
+    /// Relocate a sorted column's offsets without partially updating on
+    /// overflow.
+    pub fn update_base(&mut self, base: u32) -> crate::table::Result<()> {
+        self.end_offset()
+            .0
+            .checked_add(base)
+            .ok_or(Error::FormatLimitExceeded)?;
         for offset in &mut self.offsets {
             *offset += base;
         }
+        Ok(())
     }
 
     pub fn num_packs(&self) -> usize {
@@ -1357,6 +1365,14 @@ impl ColumnBuffer {
                     self.data_buf.len() * len
                 }
             }
+        }
+    }
+
+    pub(super) fn variable_data_size(&self, start: usize, end: usize) -> usize {
+        debug_assert_eq!(self.fixed_size, 0);
+        match self.kind {
+            ColumnBufferKind::Materialized => (self.offsets[end] - self.offsets[start]) as usize,
+            ColumnBufferKind::Const { .. } => self.data_buf.len() * (end - start),
         }
     }
 
@@ -2446,18 +2462,22 @@ pub(crate) fn decompress_pack(pack: &[u8], out_buf: &mut AVec<u8>) -> crate::tab
     Ok(())
 }
 
-pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8>) -> Vec<u8> {
-    let compress_bound: i32 =
-        unsafe { lz4::liblz4::LZ4_compressBound(uncompressed_buf.len() as i32) };
+pub(crate) fn compress_pack(
+    uncompressed_buf: &[u8],
+    compressed_buf: &mut Vec<u8>,
+) -> crate::table::Result<Vec<u8>> {
+    let compress_bound = lz4_compress_bound_checked(uncompressed_buf.len())?;
     compressed_buf.resize(compress_bound as usize + 4, 0);
-    let size =
-        lz4::block::compress_to_buffer(uncompressed_buf, None, true, compressed_buf).unwrap();
+    let size = lz4::block::compress_to_buffer(uncompressed_buf, None, true, compressed_buf)
+        .map_err(|_| Error::Lz4CompressionFailed {
+            input_size: uncompressed_buf.len(),
+        })?;
     let mut compressed_pack = Vec::with_capacity(size + 1 + 4);
     compressed_pack.extend_from_slice(&compressed_buf[..size]);
     compressed_pack.put_u8(LZ4_COMPRESSION);
     let checksum = crc32fast::hash(&compressed_pack);
     compressed_pack.put_u32_le(checksum);
-    compressed_pack
+    Ok(compressed_pack)
 }
 
 #[derive(Clone, Default)]
@@ -2807,7 +2827,7 @@ mod test_serialize_for_tiflash {
 
     #[test]
     fn test_columnar_pack_rejects_corruption() {
-        let mut compressed = super::compress_pack(b"column values", &mut Vec::new());
+        let mut compressed = super::compress_pack(b"column values", &mut Vec::new()).unwrap();
         let mut decoded = aligned_vec::avec![];
         super::decompress_pack(&compressed, &mut decoded).unwrap();
         assert_eq!(&decoded[..], b"column values");
@@ -2980,6 +3000,19 @@ mod test_serialize_for_tiflash {
     }
 
     #[test]
+    fn test_pack_offsets_reject_relocation_past_u32_max() {
+        let mut offsets = PackOffsets::default();
+        offsets.push(10, 2);
+        assert!(matches!(
+            offsets.update_base(u32::MAX - 9),
+            Err(super::Error::FormatLimitExceeded)
+        ));
+        assert_eq!(offsets.get(0), (0, 0));
+        offsets.update_base(u32::MAX - 10).unwrap();
+        assert_eq!(offsets.end_offset(), (u32::MAX, 2));
+    }
+
+    #[test]
     fn test_find_pack_idx_uses_column_local_physical_row_offsets() {
         let mut offsets = PackOffsets::default();
         offsets.push(100, 3);
@@ -3050,7 +3083,7 @@ mod test_serialize_for_tiflash {
             buf
         };
         let parse_col_meta = |raw: &[u8]| {
-            let buf = encode_col_meta(compress_pack(raw, &mut Vec::new()));
+            let buf = encode_col_meta(compress_pack(raw, &mut Vec::new()).unwrap());
             ColumnMeta::parse(&buf).map(|(m, rest)| {
                 assert!(rest.is_empty());
                 m.min_max.unwrap()
@@ -3064,7 +3097,7 @@ mod test_serialize_for_tiflash {
             parse_col_meta(&encode(0, false, &[None, None], true)),
             Err(Error::InvalidFileSize)
         ));
-        let mut corrupted = compress_pack(LEGACY_DECIMAL, &mut Vec::new());
+        let mut corrupted = compress_pack(LEGACY_DECIMAL, &mut Vec::new()).unwrap();
         corrupted[0] ^= 1;
         assert!(matches!(
             ColumnMeta::parse(&encode_col_meta(corrupted)),

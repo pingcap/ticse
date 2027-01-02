@@ -23,12 +23,14 @@ use tidb_query_datatype::{
 use tipb::ColumnInfo;
 
 use crate::table::{
-    ChecksumType, LZ4_COMPRESSION, SnapVersion, add_property,
+    ChecksumType, Error, LZ4_COMPRESSION, Result, SnapVersion, add_property,
     columnar::columnar::{
         Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
         PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
         VERSION_COL_ID, compress_pack, get_unsigned,
     },
+    compression::lz4_compress_bound_checked,
+    format::checked_u32_sum,
     schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
 };
@@ -37,6 +39,24 @@ pub const PACK_MAX_ROW_COUNT: usize = 8192;
 pub const PACK_FORMAT: u16 = 1;
 pub const ENCODING_TYPE_NONE: u16 = 0;
 pub const MAX_COLUMNAR_LEVEL: usize = 2;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static COLUMNAR_FILE_SIZE_LIMIT: usize;
+}
+
+// Unlike the rollover target, this limit cannot be exceeded even by one handle.
+fn checked_columnar_size(parts: &[usize]) -> Result<usize> {
+    let size = checked_u32_sum(parts)?;
+    #[cfg(test)]
+    if COLUMNAR_FILE_SIZE_LIMIT
+        .try_with(|&limit| size > limit)
+        .unwrap_or(false)
+    {
+        return Err(Error::FormatLimitExceeded);
+    }
+    Ok(size)
+}
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
@@ -77,7 +97,7 @@ pub struct ColumnarFileBuilder {
     pub file_id: u64,
     snap_version: Option<SnapVersion>,
     tables: Vec<ColumnarTableBuilder>,
-    pub(crate) estimated_size: usize,
+    estimated_size: usize,
     pub(crate) estimated_kv_size: usize,
     pub(crate) smallest: Vec<u8>,
     pub(crate) biggest: Vec<u8>,
@@ -100,10 +120,10 @@ impl TableOffsets {
         }
     }
 
-    fn push(&mut self, table_id: i64, packs_end_offset: usize, index_end_offset: usize) {
+    fn push(&mut self, table_id: i64, packs_end_offset: u32, index_end_offset: u32) {
         self.table_ids.push(table_id);
-        self.packs_offsets.push(packs_end_offset as u32);
-        self.index_offsets.push(index_end_offset as u32);
+        self.packs_offsets.push(packs_end_offset);
+        self.index_offsets.push(index_end_offset);
     }
 
     pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> crate::table::Result<Self> {
@@ -115,7 +135,7 @@ impl TableOffsets {
             let table_id = buf.get_i64_le();
             let packs_offset = buf.get_u32_le();
             let index_offset = buf.get_u32_le();
-            table_offsets.push(table_id, packs_offset as usize, index_offset as usize);
+            table_offsets.push(table_id, packs_offset, index_offset);
         }
         if !table_offsets.packs_offsets.is_sorted() || !table_offsets.index_offsets.is_sorted() {
             return Err(crate::table::Error::InvalidFileSize);
@@ -190,17 +210,25 @@ impl ColumnarFileBuilder {
         }
     }
 
-    pub fn add_table(&mut self, mut table: ColumnarTableBuilder) {
+    /// Flush buffered columns and account for all completed tables in this
+    /// file.
+    pub fn add_table(&mut self, mut table: ColumnarTableBuilder) -> Result<()> {
         // Finish the pack to get the data in buffer.
-        table.finish_pack();
-        self.estimated_size += table.get_estimated_size();
+        table.finish_pack()?;
+        self.estimated_size = self.size_with_table(&table)?;
         self.estimated_kv_size += table.get_estimated_kv_size();
         self.tables.push(table);
+        Ok(())
     }
 
-    pub fn build(&mut self) -> (Vec<u8>, usize) {
+    pub(crate) fn size_with_table(&self, table: &ColumnarTableBuilder) -> Result<usize> {
+        checked_columnar_size(&[self.estimated_size, table.get_estimated_size()])
+    }
+
+    /// Encode the file and return its checked metadata offset.
+    pub fn build(&mut self) -> Result<(Vec<u8>, u32)> {
         if self.tables.is_empty() {
-            return (vec![], 0);
+            return Ok((vec![], 0));
         }
         self.tables
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
@@ -212,14 +240,19 @@ impl ColumnarFileBuilder {
         let mut index_total_size = 0;
         let mut tables_offsets = TableOffsets::new();
         for table in &mut self.tables {
-            table.finish_table();
+            table.finish_table()?;
             max_version = max_version.max(table.max_version);
             rows += u64::from(table.row_count());
             reclaimable += table.pack_mvcc_stats_builder.reclaimable;
             let table_size = table.compute_size();
-            packs_total_size += table_size.packs_data_size;
-            index_total_size += table_size.index_size;
-            tables_offsets.push(table.schema.table_id, packs_total_size, index_total_size);
+            packs_total_size =
+                checked_columnar_size(&[packs_total_size, table_size.packs_data_size])?;
+            index_total_size = checked_columnar_size(&[index_total_size, table_size.index_size])?;
+            tables_offsets.push(
+                table.schema.table_id,
+                packs_total_size as u32,
+                index_total_size as u32,
+            );
         }
         let mut property_buf = vec![];
         let (smallest, biggest) = self.build_smallest_biggest();
@@ -260,14 +293,18 @@ impl ColumnarFileBuilder {
             PROP_KEY_ESTIMATED_KV_SIZE,
             &self.estimated_kv_size.to_le_bytes(),
         );
-        let file_total_size = packs_total_size
-            + index_total_size
-            + property_buf.len()
-            + TableOffsets::compute_size(self.tables.len())
-            + ColumnarFileFooter::compute_size();
+        // Validate the complete layout before allocating the output. This also
+        // bounds every column base, encryption offset and index section length.
+        let file_total_size = checked_columnar_size(&[
+            packs_total_size,
+            index_total_size,
+            property_buf.len(),
+            TableOffsets::compute_size(self.tables.len()),
+            ColumnarFileFooter::compute_size(),
+        ])?;
         let mut file_buffer = Vec::with_capacity(file_total_size);
         for tbl in &mut self.tables {
-            tbl.build_packs(&mut file_buffer);
+            tbl.build_packs(&mut file_buffer)?;
         }
         for tbl in &mut self.tables {
             tbl.build_index(&mut file_buffer);
@@ -284,7 +321,7 @@ impl ColumnarFileBuilder {
         };
         footer.write_to(&mut file_buffer);
         debug_assert_eq!(file_buffer.capacity(), file_buffer.len());
-        (file_buffer, packs_total_size)
+        Ok((file_buffer, tables_offsets.index_offset()))
     }
 
     fn build_smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
@@ -444,10 +481,19 @@ impl ColumnarTableBuilder {
         }
     }
 
-    pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
+    /// Make the current handle pack the last one in this table. Even after
+    /// filtering leaves a short block, `append_handle` must stop at the first
+    /// different handle so the caller can start a new file there.
+    pub(crate) fn finish_at_next_handle(&mut self) {
+        let rows = self.handle_builder.pack_buffer.length();
+        debug_assert!(rows > 0);
+        self.handle_builder.pack_max_row_count = rows;
+    }
+
+    pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> Result<usize> {
         let (end_offset, finish_pack) =
             self.handle_builder
-                .append_handle(&block.handles, start_offset, block.length());
+                .append_handle(&block.handles, start_offset, block.length())?;
         self.pack_mvcc_stats_builder
             .append(block, start_offset, end_offset);
         if finish_pack {
@@ -464,7 +510,7 @@ impl ColumnarTableBuilder {
             finish_pack,
             start_offset,
             end_offset,
-        );
+        )?;
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
             col_builder.append(
@@ -473,26 +519,26 @@ impl ColumnarTableBuilder {
                 finish_pack,
                 start_offset,
                 end_offset,
-            );
+            )?;
         }
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
         }
-        end_offset
+        Ok(end_offset)
     }
 
-    fn finish_pack(&mut self) {
-        self.handle_builder.finish_pack(None);
+    fn finish_pack(&mut self) -> Result<()> {
+        self.handle_builder.finish_pack(None)?;
         self.pack_mvcc_stats_builder.finish_pack();
-        self.version_builder.finish_pack(Some(&self.del_marks));
+        self.version_builder.finish_pack(Some(&self.del_marks))?;
         for col_builder in &mut self.column_builders {
-            col_builder.finish_pack(Some(&self.del_marks));
+            col_builder.finish_pack(Some(&self.del_marks))?;
         }
+        Ok(())
     }
 
-    fn finish_table(&mut self) {
-        self.handle_builder.finish_pack(None);
-        self.pack_mvcc_stats_builder.finish_pack();
+    fn finish_table(&mut self) -> Result<()> {
+        // add_table has already flushed the data packs.
         // handle index add the handle next to the max handle
         // to avoid out of range seek load the last pack.
         if self.handle_builder.col_meta.fixed_size > 0 {
@@ -508,14 +554,10 @@ impl ColumnarTableBuilder {
             next_handle.push(0);
             self.handle_builder.handle_index.push(next_handle);
         };
-        self.compressed_handle_index = self.handle_builder.build_handle_index();
-        self.version_builder.finish_pack(Some(&self.del_marks));
-        self.version_builder.finish_min_max_pack();
+        self.compressed_handle_index = self.handle_builder.build_handle_index()?;
+        self.version_builder.finish_min_max_pack()?;
         for col_builder in &mut self.column_builders {
-            col_builder.finish_pack(Some(&self.del_marks));
-        }
-        for col_builder in &mut self.column_builders {
-            col_builder.finish_min_max_pack();
+            col_builder.finish_min_max_pack()?;
         }
         add_property(
             &mut self.properties,
@@ -528,6 +570,7 @@ impl ColumnarTableBuilder {
             PROP_KEY_PACK_MVCC_STATS,
             &pack_mvcc_stats.encode(),
         );
+        Ok(())
     }
 
     pub(crate) fn compute_size(&self) -> DataSizeTuple {
@@ -550,36 +593,15 @@ impl ColumnarTableBuilder {
         total_size
     }
 
-    pub(crate) fn build_packs(&mut self, output_buf: &mut Vec<u8>) {
-        self.handle_builder
-            .col_meta
-            .pack_offsets
-            .update_base(output_buf.len() as u32);
-        for pack in &self.handle_builder.compressed_packs {
-            if let Some(encryption_key) = &self.encryption_key {
-                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
-            } else {
-                output_buf.extend_from_slice(pack);
-            }
-        }
-
-        self.version_builder
-            .col_meta
-            .pack_offsets
-            .update_base(output_buf.len() as u32);
-        for pack in &self.version_builder.compressed_packs {
-            if let Some(encryption_key) = &self.encryption_key {
-                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
-            } else {
-                output_buf.extend_from_slice(pack);
-            }
-        }
-
-        for column in &mut self.column_builders {
+    fn build_packs(&mut self, output_buf: &mut Vec<u8>) -> Result<()> {
+        for column in std::iter::once(&mut self.handle_builder)
+            .chain(std::iter::once(&mut self.version_builder))
+            .chain(&mut self.column_builders)
+        {
             column
                 .col_meta
                 .pack_offsets
-                .update_base(output_buf.len() as u32);
+                .update_base(output_buf.len() as u32)?;
             for pack in &column.compressed_packs {
                 if let Some(encryption_key) = &self.encryption_key {
                     encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
@@ -588,6 +610,7 @@ impl ColumnarTableBuilder {
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn build_index(&mut self, output_buf: &mut Vec<u8>) {
@@ -604,7 +627,7 @@ impl ColumnarTableBuilder {
         output_buf.extend_from_slice(&self.properties);
     }
 
-    pub(crate) fn get_estimated_size(&self) -> usize {
+    fn get_estimated_size(&self) -> usize {
         let mut estimated_size =
             self.handle_builder.estimated_size + self.version_builder.estimated_size;
         for cb in &self.column_builders {
@@ -695,13 +718,13 @@ impl ColumnarColumnBuilder {
         finish_pack: bool,
         row_offset: usize,
         row_end_off: usize,
-    ) {
+    ) -> Result<()> {
         // Ensure the fixed-size column has same pack index with handle column to use
         // filter
         if self.is_fixed() {
-            self.append_fixed(input, del_marks, finish_pack, row_offset, row_end_off);
+            self.append_fixed(input, del_marks, finish_pack, row_offset, row_end_off)
         } else {
-            self.append_var(input, del_marks, row_offset, row_end_off);
+            self.append_var(input, del_marks, row_offset, row_end_off)
         }
     }
 
@@ -712,12 +735,14 @@ impl ColumnarColumnBuilder {
         finish_pack: bool,
         row_offset: usize,
         row_end_off: usize,
-    ) {
+    ) -> Result<()> {
         self.pack_buffer.append(input, row_offset, row_end_off);
+        // The handle column has already checked the cumulative row count.
         self.row_count += (row_end_off - row_offset) as u32;
         if finish_pack {
-            self.finish_pack(del_marks);
+            self.finish_pack(del_marks)?;
         }
+        Ok(())
     }
 
     fn append_var(
@@ -726,7 +751,7 @@ impl ColumnarColumnBuilder {
         del_marks: Option<&[u8]>,
         row_offset: usize,
         row_end_off: usize,
-    ) {
+    ) -> Result<()> {
         let mut current_offset = row_offset;
         while current_offset < row_end_off {
             let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
@@ -736,16 +761,23 @@ impl ColumnarColumnBuilder {
                 input.get_end_idx_in_size_limit(current_offset, pack_size_remain);
             let limited_end_offset = std::cmp::min(end_idx_in_length_limit, end_idx_in_size_limit);
             let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
+            // The row crossing the soft pack size limit is included. Its byte
+            // offset must still fit when appended to the current buffer.
+            checked_u32_sum(&[
+                self.pack_buffer.data_size(),
+                input.variable_data_size(current_offset, current_end_offset),
+            ])?;
             self.pack_buffer
                 .append(input, current_offset, current_end_offset);
             self.row_count += (current_end_offset - current_offset) as u32;
             if self.pack_buffer.length() >= self.pack_max_row_count
                 || self.pack_buffer.data_size() >= self.pack_max_size
             {
-                self.finish_pack(del_marks);
+                self.finish_pack(del_marks)?;
             }
             current_offset = current_end_offset;
         }
+        Ok(())
     }
 
     pub(crate) fn append_handle(
@@ -753,7 +785,7 @@ impl ColumnarColumnBuilder {
         input: &ColumnBuffer,
         row_offset: usize,
         row_end_off: usize,
-    ) -> (usize, bool /* finish pack */) {
+    ) -> Result<(usize, bool /* finish pack */)> {
         debug_assert!(self.is_handle);
         for i in row_offset..row_end_off {
             let handle = input.get_not_null_value(i);
@@ -761,20 +793,26 @@ impl ColumnarColumnBuilder {
             if current_length >= self.pack_max_row_count {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
-                    self.finish_pack(None);
-                    return (i, true);
+                    self.finish_pack(None)?;
+                    return Ok((i, true));
                 }
             }
+            self.row_count = self
+                .row_count
+                .checked_add(1)
+                .ok_or(Error::FormatLimitExceeded)?;
+            if !self.is_fixed() {
+                checked_u32_sum(&[self.pack_buffer.data_size(), handle.len()])?;
+            }
             self.pack_buffer.push_value(handle);
-            self.row_count += 1;
         }
-        (row_end_off, false)
+        Ok((row_end_off, false))
     }
 
-    fn finish_pack(&mut self, del_marks: Option<&[u8]>) {
+    fn finish_pack(&mut self, del_marks: Option<&[u8]>) -> Result<()> {
         let current_length = self.pack_buffer.length();
         if current_length == 0 {
-            return;
+            return Ok(());
         }
         if self.is_handle {
             let pack_first_handle = self.pack_buffer.get_not_null_value(0).to_vec();
@@ -783,7 +821,7 @@ impl ColumnarColumnBuilder {
             self.max_handle.truncate(0);
             self.max_handle.extend_from_slice(last_handle);
         }
-        self.fill_uncompressed_buf();
+        self.fill_uncompressed_buf()?;
         let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
             let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
@@ -802,40 +840,50 @@ impl ColumnarColumnBuilder {
             }
             self.col_meta.min_max = Some(min_max);
         }
-        let pack = self.compress_pack();
-
-        self.col_meta
-            .pack_offsets
-            .push(total_len + pack.len() as u32, self.row_count);
-        self.estimated_size += pack.len();
+        let pack = self.compress_pack()?;
+        let end = checked_columnar_size(&[total_len as usize, pack.len()])?;
+        self.col_meta.pack_offsets.push(end as u32, self.row_count);
+        self.estimated_size = end;
         self.compressed_packs.push(pack);
         self.pack_buffer.reset();
+        Ok(())
     }
 
-    fn build_handle_index(&mut self) -> Vec<u8> {
+    fn build_handle_index(&mut self) -> Result<Vec<u8>> {
         debug_assert!(self.is_handle);
         for handle_val in &self.handle_index {
+            checked_u32_sum(&[self.pack_buffer.data_size(), handle_val.len()])?;
             self.pack_buffer.push_value(handle_val);
         }
-        self.fill_uncompressed_buf();
+        self.fill_uncompressed_buf()?;
         self.compress_pack()
     }
 
-    fn fill_uncompressed_buf(&mut self) {
+    fn fill_uncompressed_buf(&mut self) -> Result<()> {
+        // A handle can keep a pack open across many blocks. Check the expanded
+        // size before materializing constant values or copying a large buffer.
+        let rows = self.pack_buffer.length();
+        let offsets = if self.is_fixed() { 0 } else { (rows + 1) * 4 };
+        let nulls = if self.pack_buffer.nullable { rows } else { 0 };
+        let size = 8 + offsets + self.pack_buffer.data_size() + nulls;
+        lz4_compress_bound_checked(size)?;
         self.pack_buffer.write_to(&mut self.uncompressed_buf);
+        debug_assert_eq!(self.uncompressed_buf.len(), size);
+        Ok(())
     }
 
-    fn compress_pack(&mut self) -> Vec<u8> {
+    fn compress_pack(&mut self) -> Result<Vec<u8>> {
         self.estimated_kv_size += self.uncompressed_buf.len();
         compress_pack(&self.uncompressed_buf, &mut self.compressed_buf)
     }
 
-    fn finish_min_max_pack(&mut self) {
+    fn finish_min_max_pack(&mut self) -> Result<()> {
         if let Some(min_max) = self.col_meta.min_max.take() {
             min_max.write_to(&mut self.uncompressed_buf);
-            let compressed_buf = self.compress_pack();
+            let compressed_buf = self.compress_pack()?;
             self.col_meta.compressed_min_max_pack = compressed_buf;
         }
+        Ok(())
     }
 
     fn compute_min_max(&self, del_marks: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -945,5 +993,41 @@ impl ColumnarColumnBuilder {
     #[inline]
     fn is_fixed(&self) -> bool {
         self.col_meta.fixed_size > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_columnar_pack_rejects_oversized_constant_before_expansion() {
+        let mut column = ColumnarColumnBuilder::new(new_version_column_info(), 2, 32, false);
+        column
+            .pack_buffer
+            .append_const_value(&[0; 8], false, 1 << 28);
+        assert!(matches!(
+            column.finish_pack(None),
+            Err(Error::Lz4CompressBoundFailed { .. })
+        ));
+        assert!(column.uncompressed_buf.is_empty());
+    }
+
+    #[test]
+    fn test_columnar_pack_end_at_u32_limit() {
+        // Seed the previous end offset instead of allocating a 4 GiB column.
+        let finish = |start| {
+            let mut column =
+                ColumnarColumnBuilder::new(new_common_handle_column_info(), 2, 32, false);
+            column.col_meta.pack_offsets.push(start, 0);
+            column.pack_buffer.push_value(b"handle");
+            column.row_count = 1;
+            column.finish_pack(None)?;
+            Ok(column.col_meta.pack_offsets.end_offset().0)
+        };
+        let pack_len = finish(0).unwrap();
+        let exact = u32::MAX - pack_len;
+        assert_eq!(finish(exact).unwrap(), u32::MAX);
+        assert!(matches!(finish(exact + 1), Err(Error::FormatLimitExceeded)));
     }
 }

@@ -86,8 +86,8 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_int_handle_range,
-            is_virtual_generated_column,
+            GLOBAL_COMMON_HANDLE_END, MAX_COLUMNAR_LEVEL, RowToColumnarReader,
+            decode_int_handle_range, is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -5991,7 +5991,7 @@ async fn compact_destroy_range_for_columnar(
                 opts,
                 stats,
                 CompactionBytesSource::Columnar,
-            );
+            )?;
         }
     }
     let mut errors = vec![];
@@ -6268,7 +6268,7 @@ async fn compact_truncate_ts_for_columnar(
                 opts,
                 stats,
                 CompactionBytesSource::Columnar,
-            );
+            )?;
         }
     }
     let mut errors = vec![];
@@ -6548,7 +6548,7 @@ async fn compact_trim_over_bound_for_columnar(
                 opts,
                 stats,
                 CompactionBytesSource::Columnar,
-            );
+            )?;
         }
     }
 
@@ -6936,16 +6936,16 @@ fn persist_columnar_file(
     opts: dfs::Options,
     output_stats: &mut CompactionFileStats,
     bytes_source: CompactionBytesSource,
-) {
+) -> Result<()> {
     let id = builder.file_id;
-    let (buf, meta_offset) = builder.build();
+    let (buf, meta_offset) = builder.build()?;
     output_stats.record_source(bytes_source, buf.len() as u64);
     let columnar_create = new_columnar_create_pb(
         id,
         target_lvl,
         builder.smallest.clone(),
         builder.biggest.clone(),
-        meta_offset as u32,
+        meta_offset,
         builder.get_snap_version(),
     );
     let fs_clone = fs.clone();
@@ -6960,6 +6960,7 @@ fn persist_columnar_file(
             .await
             .map_err(|e| warn!("{} persist_columnar_file: {:?}", id, e));
     });
+    Ok(())
 }
 
 /// Wraps `compact_for_cf_internal` so `finish` also runs when the merge fails:
@@ -7590,11 +7591,25 @@ async fn compact_table_for_columnar(
     );
     let mut block_offset = 0;
     while res > 0 {
-        block_offset = tbl_builder.append_block(&block, block_offset);
-        let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
+        block_offset = tbl_builder.append_block(&block, block_offset)?;
+        let estimated_size = file_builder.size_with_table(&tbl_builder)?;
+        let block_consumed = block_offset == block.length();
+        if block_consumed {
+            block.reset();
+            block_offset = 0;
+            res = reader
+                .read_block(&mut block, columnar_config.pack_max_row_count)
+                .await?;
+        }
         if estimated_size > columnar_config.max_columnar_table_size {
+            // A variable-width pack can fill the file at a block boundary.
+            // The next block may still contain older versions of the same L2 key.
+            if target_lvl == MAX_COLUMNAR_LEVEL as u32 && block_consumed && res > 0 {
+                tbl_builder.finish_at_next_handle();
+                continue;
+            }
             output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
-            file_builder.add_table(tbl_builder);
+            file_builder.add_table(tbl_builder)?;
             *cnt += 1;
             persist_columnar_file(
                 target_lvl,
@@ -7604,7 +7619,7 @@ async fn compact_table_for_columnar(
                 opts,
                 output_stats,
                 bytes_source,
-            );
+            )?;
             file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
@@ -7614,19 +7629,10 @@ async fn compact_table_for_columnar(
                 target_lvl,
             );
         }
-        if block_offset < block.length() {
-            res = block.length() - block_offset;
-        } else {
-            block.reset();
-            block_offset = 0;
-            res = reader
-                .read_block(&mut block, columnar_config.pack_max_row_count)
-                .await?;
-        }
     }
     if !tbl_builder.is_empty() {
         output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
-        file_builder.add_table(tbl_builder);
+        file_builder.add_table(tbl_builder)?;
     }
     Ok(())
 }
@@ -7785,7 +7791,7 @@ async fn transform_for_columnar(
             opts,
             stats,
             CompactionBytesSource::Sst,
-        );
+        )?;
     }
     let mut errors = vec![];
     let mut columnar_creates = Vec::with_capacity(cnt);
@@ -7968,7 +7974,7 @@ async fn columnar_major_compact_for_clear_tables(
                 opts,
                 stats,
                 CompactionBytesSource::Columnar,
-            );
+            )?;
         }
     }
     let mut errors = vec![];
@@ -8219,7 +8225,7 @@ async fn convert_row_file_to_columnar_file(
             opts,
             stats,
             CompactionBytesSource::Sst,
-        );
+        )?;
     }
     let change = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -8367,7 +8373,7 @@ async fn compact_columnar_l0_files(
             opts,
             stats,
             CompactionBytesSource::Columnar,
-        );
+        )?;
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -8526,7 +8532,7 @@ async fn compact_columnar_l1_files(
             opts,
             stats,
             CompactionBytesSource::Columnar,
-        );
+        )?;
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -8671,7 +8677,7 @@ async fn compact_all_columnar_files(
             opts,
             stats,
             CompactionBytesSource::Columnar,
-        );
+        )?;
     }
 
     let tbl_changes = ret.mut_columnar_change();

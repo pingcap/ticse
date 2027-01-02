@@ -135,11 +135,11 @@ fn test_version_column_aliases_read_same_values(
             ColumnarTableBuilder::new(schema.clone(), opts, None, file_id, level as u32);
         let mut offset = 0;
         while offset < block.length() {
-            offset = table_builder.append_block(&block, offset);
+            offset = table_builder.append_block(&block, offset).unwrap();
         }
         let mut file_builder = ColumnarFileBuilder::new(file_id, Some(100.into()), None);
-        file_builder.add_table(table_builder);
-        let (data, _) = file_builder.build();
+        file_builder.add_table(table_builder).unwrap();
+        let (data, _) = file_builder.build().unwrap();
         let file = ColumnarFile::open(
             Arc::new(InMemFile::new(file_id, data.into())),
             None,
@@ -583,6 +583,198 @@ fn test_columnar_l0_compaction() {
     );
     assert_eq!(block2.length(), tbl_refs2.len());
     verify_with_ref_rows(&block2, &tbl_refs2);
+}
+
+fn rollover_handle(common_handle: bool, handle: i64) -> Vec<u8> {
+    if common_handle {
+        i_to_common_handle(handle as i32)
+    } else {
+        handle.to_le_bytes().to_vec()
+    }
+}
+
+fn setup_l1_rollover(
+    common_handle: bool,
+    rows: &[(i64, u64, bool)],
+) -> (TestEngine, Arc<crate::Shard>, Schema) {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+        opts.enable_watch_gc_states = true;
+        opts.set_build_columnar(true);
+        // Flush the variable-width column independently of the handle pack.
+        opts.columnar_build_options.pack_max_row_count = 2;
+        opts.columnar_build_options.pack_max_size = 1;
+        opts.columnar_build_options.max_columnar_table_size = 1;
+    });
+    let table_id = 30;
+    let shard_id = prepare_table_region(&engine, &tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, common_handle);
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let put_file = |id, data: Vec<u8>, file_type| {
+        let bytes = Bytes::from(data);
+        let opts = dfs::Options::default().with_type(file_type);
+        block_on(engine.fs.create(id, bytes.clone(), opts)).unwrap();
+        Arc::new(InMemFile::new(id, bytes))
+    };
+    let schema_data = build_schema_file(KEYSPACE_ID, 10, vec![schema.clone()], 0);
+    let schema_file =
+        SchemaFile::open(put_file(allocate_id(), schema_data, FileType::Schema)).unwrap();
+
+    let mut block = Block::new(&schema);
+    for &(handle, version, delete) in rows {
+        block
+            .handles
+            .push_value(&rollover_handle(common_handle, handle));
+        block.versions.push_version(version, delete);
+        block.columns[0].push_value(&handle.to_le_bytes());
+        block.columns[1].push_value(b"v");
+    }
+    let file_id = allocate_id();
+    let mut table = ColumnarTableBuilder::new(schema.clone(), Default::default(), None, file_id, 1);
+    assert_eq!(table.append_block(&block, 0).unwrap(), rows.len());
+    let mut file = ColumnarFileBuilder::new(file_id, Some(10.into()), None);
+    file.add_table(table).unwrap();
+    let l1 = put_file(file_id, file.build().unwrap().0, FileType::Columnar);
+    let mut levels = ColumnarLevels::new();
+    levels.add_file(1, ColumnarFile::open(l1, None, Default::default()).unwrap());
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_schema(10, 0, Some(schema_file));
+    data.set_columnar_table_ids(vec![table_id]);
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+    engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(super::gc_state(
+        KEYSPACE_ID,
+        true,
+        100,
+    ))]);
+
+    (engine, shard, schema)
+}
+
+#[rstest::rstest]
+#[case::integer(false)]
+#[case::common(true)]
+fn test_columnar_l1_rollover_keeps_handle_versions_together(#[case] common_handle: bool) {
+    use crate::table::columnar::{ColumnarCompactReader, ColumnarTableReader};
+
+    // The first block ends on a delete. Handle 2 continues across two more
+    // blocks, leaving just handle 3 before the next block starts on handle 4.
+    let rows = [
+        (1_i64, 200, false),
+        (2, 300, true),
+        (2, 250, false),
+        (2, 200, true),
+        (2, 100, false),
+        (3, 300, false),
+        (4, 300, false),
+        (4, 200, false),
+        (4, 100, false),
+        (4, 50, false),
+        (5, 100, true),
+    ];
+    let (engine, shard, schema) = setup_l1_rollover(common_handle, &rows);
+    let mut block = Block::new(&schema);
+    let cs = block_on(engine.trigger_columnar_l1_compaction(&shard))
+        .unwrap()
+        .unwrap();
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    let mut files: Vec<_> = prepared.col_files.values().collect();
+    files.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
+    assert_eq!(files.len(), 3);
+    for pair in files.windows(2) {
+        assert!(pair[0].get_biggest() < pair[1].get_smallest());
+    }
+
+    // At safe point 100 the last put and tombstone are pruned. At 300 the
+    // older delete of handle 2 is both a delete and an old version, counted once.
+    for (file, expected, reclaimable) in [
+        (files[0], &rows[..5], 4),
+        (files[1], &rows[5..6], 0),
+        (files[2], &rows[6..9], 2),
+    ] {
+        let mut reader = ColumnarTableReader::new(file, schema.clone(), None, None).unwrap();
+        block_on(reader.seek(&[])).unwrap();
+        block.reset();
+        assert_eq!(
+            block_on(reader.read(&mut block, usize::MAX)).unwrap(),
+            expected.len()
+        );
+        for (i, &(handle, version, delete)) in expected.iter().enumerate() {
+            assert_eq!(
+                block.handles.get_not_null_value(i),
+                rollover_handle(common_handle, handle)
+            );
+            assert_eq!(block.versions.get_version(i), version);
+            assert_eq!(block.versions.is_null(i), delete);
+        }
+        let mut gc = ColumnarCompactReader::new(Box::new(reader), 2, &schema, 300);
+        block_on(gc.set_unbounded_handle_range()).unwrap();
+        let live = block_on(gc.read_all());
+        assert_eq!(expected.len() - live.length(), reclaimable);
+    }
+}
+
+#[test]
+fn test_columnar_l1_rollover_retries_oversized_handle_after_gc() {
+    use crate::table::columnar::{COLUMNAR_FILE_SIZE_LIMIT, ColumnarTableReader};
+
+    let rows: Vec<_> = (1..=64).rev().map(|v| (1, v * 100, false)).collect();
+    let (engine, shard, schema) = setup_l1_rollover(false, &rows);
+    let compact = |limit| {
+        block_on(
+            COLUMNAR_FILE_SIZE_LIMIT.scope(limit, engine.trigger_columnar_l1_compaction(&shard)),
+        )
+        .unwrap()
+    };
+    // Measure the output so exact fit is independent of LZ4. Use enough
+    // variable packs that their combined size exceeds a complete one-row file.
+    let reference = engine
+        .prepare_change_set(compact(u32::MAX as usize).unwrap(), Default::default())
+        .unwrap();
+    assert_eq!(reference.col_files.len(), 1);
+    let file = reference.col_files.values().next().unwrap();
+    let size = file.size() as usize;
+    let packs = file.get_meta_offset() as usize;
+    let offsets = &file.get_table(schema.table_id).columns[&2].pack_offsets;
+    let var_bytes = (offsets.end_offset().0 - offsets.get(0).0) as usize;
+    compact(size).unwrap();
+
+    // Fail during variable pack accumulation, buffered column flush, and
+    // final index/footer assembly. No failed attempt can publish a change set.
+    let original = shard.get_data();
+    let sequence = shard.get_meta_sequence();
+    for limit in [var_bytes - 1, packs - 1, size - 1] {
+        assert!(matches!(
+            compact(limit),
+            Err(crate::Error::TableError(table::Error::FormatLimitExceeded))
+        ));
+        assert!(Arc::ptr_eq(&original.core, &shard.get_data().core));
+        assert_eq!(shard.get_meta_sequence(), sequence);
+    }
+
+    // Retry the same L1 input with the same file limit after GC can discard
+    // the older versions. Apply and read the replacement L2 file.
+    engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(super::gc_state(
+        KEYSPACE_ID,
+        true,
+        rows[0].1,
+    ))]);
+    let mut cs = compact(var_bytes - 1).unwrap();
+    cs.set_sequence(sequence + 1);
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    let data = shard.get_data();
+    assert!(data.col_levels.levels[1].files.is_empty());
+    let files = &data.col_levels.levels[2].files;
+    assert_eq!(files.len(), 1);
+    let mut reader = ColumnarTableReader::new(&files[0], schema.clone(), None, None).unwrap();
+    block_on(reader.seek(&[])).unwrap();
+    let mut block = Block::new(&schema);
+    assert_eq!(block_on(reader.read(&mut block, usize::MAX)).unwrap(), 1);
+    assert_eq!(block.handles.get_int_handle_value(0), 1);
+    assert_eq!(block.versions.get_version(0), rows[0].1);
 }
 
 #[test]
@@ -2516,10 +2708,10 @@ fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
             file_id,
             2,
         );
-        assert_eq!(table.append_block(&block, 0), 2);
+        assert_eq!(table.append_block(&block, 0).unwrap(), 2);
         let mut builder = ColumnarFileBuilder::new(file_id, Some(1.into()), None);
-        builder.add_table(table);
-        let data = Bytes::from(builder.build().0);
+        builder.add_table(table).unwrap();
+        let data = Bytes::from(builder.build().unwrap().0);
         let opts = dfs::Options::default().with_type(FileType::Columnar);
         block_on(engine.fs.create(file_id, data.clone(), opts)).unwrap();
         let file = Arc::new(InMemFile::new(file_id, data));
