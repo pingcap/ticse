@@ -30,6 +30,7 @@ use tidb_query_datatype::FieldTypeAccessor;
 mod bm25;
 pub use bm25::{Bm25Stats, PreparedBm25Stats};
 mod expr;
+mod phrase_prefix;
 mod tantivy_query;
 pub use expr::{
     FTS_MATCH_EXPR_METADATA_VERSION, FtsMatchExpr, FtsMatchExprKind, FtsMatchFieldRef,

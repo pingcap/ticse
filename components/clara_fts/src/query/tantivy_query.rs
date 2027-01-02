@@ -16,7 +16,7 @@ use tantivy::{
 
 use super::{
     FtsMatchExpr, FtsMatchExprKind, FtsMatchOptions, FtsMatchPredicate, FtsMatchType, FtsScoreMode,
-    FtsWordOperator, QueryDocumentField,
+    FtsWordOperator, QueryDocumentField, phrase_prefix::PhrasePrefixFilter,
 };
 use crate::physical_index_analysis::{ResolvedFieldKind, resolve_field_kind};
 
@@ -137,7 +137,7 @@ struct LoweringMetadata {
     document_fields: HashMap<Field, QueryDocumentField>,
     /// Terms whose document frequencies may be requested by BM25 scorers.
     bm25_terms: HashSet<Term>,
-    /// Total across all WORD leaves and resolved fields, including filters.
+    /// Includes filters and single-token phrase prefixes across all fields.
     word_automaton_input_bytes: usize,
 }
 
@@ -298,7 +298,8 @@ fn lower_field_match(
             )
         })?;
     let options = predicate.match_options;
-    if (options.distance > 0 || options.last_as_prefix)
+    if predicate.match_type == FtsMatchType::Word
+        && (options.distance > 0 || options.last_as_prefix)
         && matches!(
             analyzer_type,
             FullTextAnalyzerType::FtsAnalyzerNgramV1
@@ -381,8 +382,7 @@ fn lower_field_match(
         _ => lower_non_path_field_match(
             predicate,
             query_text,
-            resolved.field_layout.field(),
-            &resolved.index_field,
+            resolved,
             analyzer_type,
             record_option,
             score_contributes,
@@ -571,13 +571,14 @@ fn lower_not(child: LoweredQuery) -> LoweredQuery {
 fn lower_non_path_field_match(
     predicate: &FtsMatchPredicate,
     query_text: &str,
-    field: tantivy::schema::Field,
-    index_field: &FullTextIndexFieldDef,
+    resolved: &ResolvedMatchField,
     analyzer_type: FullTextAnalyzerType,
     record_option: IndexRecordOption,
     score_contributes: bool,
     metadata: &mut LoweringMetadata,
 ) -> Result<LoweredQuery> {
+    let field = resolved.field_layout.field();
+    let index_field = &resolved.index_field;
     let options = predicate.match_options;
     match predicate.match_type {
         FtsMatchType::Phrase => {
@@ -589,21 +590,7 @@ fn lower_non_path_field_match(
                 let token = stream.token();
                 terms.push((token.position, Term::from_field_text(field, &token.text)));
             }
-            if terms.is_empty() {
-                return Ok(LoweredQuery::Empty);
-            }
-            if terms.len() == 1 {
-                let (_, term) = terms.pop().unwrap();
-                return Ok(lower_term(term, record_option, score_contributes, metadata));
-            }
-            if score_contributes {
-                metadata
-                    .bm25_terms
-                    .extend(terms.iter().map(|(_, term)| term.clone()));
-            }
-            Ok(LoweredQuery::Query(Box::new(
-                PhraseQuery::new_with_offset_and_slop(terms, options.slop),
-            )))
+            lower_phrase(terms, options, record_option, score_contributes, metadata)
         }
         FtsMatchType::Word => {
             let analyzed_terms =
@@ -652,6 +639,51 @@ fn lower_non_path_field_match(
             )))
         }
     }
+}
+
+fn lower_phrase(
+    mut terms: Vec<(usize, Term)>,
+    options: FtsMatchOptions,
+    record_option: IndexRecordOption,
+    score_contributes: bool,
+    metadata: &mut LoweringMetadata,
+) -> Result<LoweredQuery> {
+    if terms.is_empty() {
+        return Ok(LoweredQuery::Empty);
+    }
+    if terms.len() == 1 {
+        let (_, term) = terms.pop().unwrap();
+        return lower_word_term(
+            term,
+            options,
+            true,
+            record_option,
+            score_contributes,
+            metadata,
+        );
+    }
+
+    let fixed_count = terms.len() - usize::from(options.last_as_prefix);
+    if score_contributes && fixed_count > 1 {
+        metadata
+            .bm25_terms
+            .extend(terms[..fixed_count].iter().map(|(_, term)| term.clone()));
+    }
+    if !options.last_as_prefix {
+        return Ok(LoweredQuery::Query(Box::new(
+            PhraseQuery::new_with_offset_and_slop(terms, options.slop),
+        )));
+    }
+
+    let (position, prefix) = terms.pop().unwrap();
+    let prefix = LoweredQuery::Query(Box::new(PhrasePrefixFilter::new(&terms, position, prefix)?));
+    if !score_contributes || fixed_count == 1 {
+        return Ok(prefix);
+    }
+    // Only the fixed phrase contributes BM25. Count all its occurrences
+    // using the same statistics provider as other phrase queries.
+    let fixed = LoweredQuery::Query(Box::new(PhraseQuery::new_with_offset(terms)));
+    Ok(lower_and(vec![fixed, prefix.wrap_const_score(0.0)]))
 }
 
 fn prefix_terms_query(
