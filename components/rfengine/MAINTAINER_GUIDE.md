@@ -488,6 +488,10 @@ Step details:
 - The compact worker waits for all spawned sub-compactions to finish before
   retrying a failed epoch, so retried writes do not overlap with stale outputs
   from the failed round.
+- A MANIFEST append is retried only at the same offset. If its bounded retries
+  are exhausted, the result is treated as uncertain and the worker fails fast;
+  it must never retry the whole epoch and truncate rlog paths that the record
+  may already reference.
 
 ### Rlog file format
 
@@ -553,6 +557,10 @@ The MANIFEST is a sequence of change sets that record:
 
 - The MANIFEST is rewritten after `REWRITE_DIFF` epochs.
 - Rewrite writes a full change set to a temporary file and renames it.
+- Startup replay atomically rewrites and directory-syncs the accepted valid
+  prefix before its epoch initializes the WAL-reuse watermark or any rlog GC
+  runs. This is the recovery barrier for a record whose prior sync may have
+  reported an error even though its bytes remained visible in page cache.
 
 Rationale:
 
@@ -572,7 +580,8 @@ Rationale:
 
 Invariant:
 
-- GC only occurs after a successful MANIFEST update.
+- GC only occurs after a successful MANIFEST update; startup GC additionally
+  requires the recovery rewrite barrier to succeed.
 
 ## Service worker: concurrency and task flow
 

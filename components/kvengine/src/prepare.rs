@@ -987,6 +987,13 @@ impl EngineCore {
         self.write_local_file_with_file_path(id, data, use_direct_io, io_type, &local_file_name)
     }
 
+    fn sync_local_file_parent(id: u64, file_path: &Path) -> Result<()> {
+        let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+        file_system::sync_dir(parent).table_ctx(id, "write_local_file.sync_dir")?;
+        record_local_dir_sync_success(parent);
+        Ok(())
+    }
+
     fn write_local_file_with_file_path(
         &self,
         id: u64,
@@ -1007,6 +1014,12 @@ impl EngineCore {
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)
                 .table_ctx(id, "write_local_file.create_tmp")?;
+            fail::fail_point!("kvengine::write_local_file_write_error", |_| {
+                Err(Error::Io {
+                    err: std::io::Error::other("injected: write_local_file write error"),
+                    ctx: "write_local_file.write_tmp".to_owned(),
+                })
+            });
             let synced_data = file_system::write_all_with_rate_limiter(
                 &mut file,
                 data.chunk(),
@@ -1016,6 +1029,12 @@ impl EngineCore {
             )
             .table_ctx(id, "write_local_file.write_tmp")?;
             if synced_data < data.len() {
+                fail::fail_point!("kvengine::write_local_file_sync_error", |_| {
+                    Err(Error::Io {
+                        err: std::io::Error::other("injected: write_local_file sync error"),
+                        ctx: "write_local_file.sync_tmp".to_owned(),
+                    })
+                });
                 file.sync_data()
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
@@ -1023,11 +1042,19 @@ impl EngineCore {
 
         fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
-        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        fail::fail_point!("kvengine::write_local_file_rename_error", |_| {
+            Err(Error::Io {
+                err: std::io::Error::other("injected: write_local_file rename error"),
+                ctx: "write_local_file.rename".to_owned(),
+            })
+        });
+        std::fs::rename(&tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        // The file content is durable before the rename, but the directory entry
+        // is not. Persist it so a crash after this call cannot lose a published
+        // file; this matters for the built-in DFS path, which has no object
+        // storage copy to fall back to.
+        Self::sync_local_file_parent(id, file_path)?;
         let end_time = Instant::now_coarse();
-        if let Some(local_dir) = file_path.parent() {
-            record_local_dir_sync_success(local_dir);
-        }
         let takes_msg = format!(
             "{:?}(w:{:?},r:{:?})", // total(write,sync,rename)
             end_time.saturating_duration_since(start_time),
@@ -1062,6 +1089,11 @@ impl EngineCore {
             if meta.size() != data.len() as u64 {
                 return Err(table::Error::InvalidFileSize.into());
             }
+            // A previous attempt may have completed the rename but failed to
+            // sync the directory. Seeing the final path is not enough to
+            // declare that publish durable; retry the directory sync before
+            // acknowledging this idempotent create.
+            Self::sync_local_file_parent(id, &file_path)?;
         }
         Ok(())
     }

@@ -2071,6 +2071,9 @@ Why:
   which one a value was computed with and picks the header from that. Single
   uploads and multipart parts use the same path. Only AWS repeats the checksum
   in the complete request - GCS verifies each part as it arrives.
+- Builtin DFS counts only successful store responses toward its write quorum,
+  including the one-store case; a non-success response can never be ignored as
+  if replication were unnecessary.
 
 ### 24.2 File Naming And Directories
 
@@ -2085,9 +2088,11 @@ Why:
 - Global file lock prevents multiple engines from opening the same dir.
 - rfstore fail-fast tracks local-disk forward progress per registered local dir,
   not as one global kvengine signal.
-- Only local temp-file publish completions are allowed to feed that signal
-  today, including `LocalFs::create` and temp-file publish flows used by
-  prepare and IA helpers after `rename`.
+- Only durable local temp-file publish completions are allowed to feed that
+  signal today, including `LocalFs::create` and temp-file publish flows used by
+  prepare and IA helpers after `rename` plus parent-directory sync. If a retry
+  finds the final path left by a failed directory sync, it must sync the parent
+  again before returning success.
 - Publish progress from subdirectories is attributed to the longest registered
   local-dir ancestor, so IA paths under `<local_dir>/ia/...` still refresh the
   correct local-dir signal without masking sibling local dirs.

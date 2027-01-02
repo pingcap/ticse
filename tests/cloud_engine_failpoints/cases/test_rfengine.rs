@@ -13,8 +13,13 @@
 // limitations under the License.
 
 use std::{
-    fs, io,
+    env,
+    fs::{self, File},
+    io,
+    os::unix::fs::FileExt,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
+    process::{self, Command},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -59,6 +64,66 @@ fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
         op: Op::SharedLock,
         ..Default::default()
     }
+}
+
+const MANIFEST_TEST_PEER_ID: u64 = 1;
+const MANIFEST_TEST_REGION_ID: u64 = 2;
+const MANIFEST_TEST_LOG_INDEX: u64 = 10;
+const MANIFEST_TEST_ROTATION_LOG_INDEX: u64 = 11;
+
+fn manifest_test_config() -> RfEngineConfig {
+    let mut cfg = RfEngineConfig::default();
+    cfg.target_file_size = ReadableSize::kb(1);
+    cfg.compaction_concurrency = 1;
+    cfg.compaction_batch_size = 1;
+    cfg
+}
+
+fn manifest_test_entry(index: u64) -> Entry {
+    let mut entry = Entry::new();
+    entry.set_index(index);
+    entry.set_term(1);
+    entry.set_data(vec![b'x'; 4 * 1024].into());
+    entry
+}
+
+fn manifest_test_batch(entry: &Entry) -> WriteBatch {
+    let mut batch = WriteBatch::new();
+    batch.append_raft_log(MANIFEST_TEST_PEER_ID, MANIFEST_TEST_REGION_ID, 0, entry);
+    batch.set_state(
+        MANIFEST_TEST_PEER_ID,
+        MANIFEST_TEST_REGION_ID,
+        0,
+        b"state",
+        b"value",
+    );
+    batch
+}
+
+fn prime_manifest_test_epoch(engine: &RfEngine) -> Entry {
+    let entry = manifest_test_entry(MANIFEST_TEST_LOG_INDEX);
+    engine.write(manifest_test_batch(&entry)).unwrap();
+    must_wait(
+        || engine.pending_compaction_wals() == 0,
+        10,
+        || "timed out waiting for the empty initial epoch to compact".to_string(),
+    );
+    entry
+}
+
+fn append_manifest_record(file: &File, offset: u64, change_set: &rfenginepb::ChangeSet) -> u64 {
+    let data = change_set.write_to_bytes().unwrap();
+    let mut header = [0; 8];
+    header[..4].copy_from_slice(&crc32c::crc32c(&data).to_le_bytes());
+    header[4..].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    file.write_all_at(&header, offset).unwrap();
+    file.write_all_at(&data, offset + header.len() as u64)
+        .unwrap();
+    offset + header.len() as u64 + data.len() as u64
+}
+
+fn manifest_test_rlog_path(dir: &Path, peer_id: u64, first: u64, last: u64) -> std::path::PathBuf {
+    dir.join(format!("{peer_id:016x}_{first:016x}_{last:016x}.rlog"))
 }
 
 #[test]
@@ -125,6 +190,361 @@ fn test_rfengine_recover_from_unhealthy() {
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();
+}
+
+/// A manifest persist may fail after the complete record has been written but
+/// before `sync_data` reports success. The record can therefore be durable even
+/// though the worker saw an error. Retrying the compaction in place rewrites
+/// (truncates) the same rlog names that record may already reference, and a
+/// crash during that retry can leave recovery at epoch N with an incomplete
+/// rlog while WAL epoch N is skipped.
+///
+/// The fix retries only the idempotent manifest append. Once those bounded
+/// retries are exhausted, the typed terminal error must fail the worker instead
+/// of entering the whole-epoch retry loop. Recovery then establishes a durable
+/// MANIFEST checkpoint before accepting that epoch.
+#[test]
+fn test_manifest_persist_uncertain_does_not_recompact_epoch() {
+    const CHILD_DIR_ENV: &str = "CSE_MANIFEST_UNCERTAIN_WORKER_CHILD_DIR";
+    const CHILD_TEST: &str =
+        "cases::test_rfengine::test_manifest_persist_uncertain_does_not_recompact_epoch";
+
+    // Other tests can install a process-exiting panic hook. Let only the child
+    // restore Rust's default hook so this test can observe the worker unwind.
+    if let Some(dir) = env::var_os(CHILD_DIR_ENV) {
+        drop(std::panic::take_hook());
+        check_manifest_uncertainty_worker(Path::new(&dir));
+        fs::write(Path::new(&dir).join("worker-checked"), b"").unwrap();
+        return;
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", CHILD_TEST, "--nocapture"])
+        .env(CHILD_DIR_ENV, temp_dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && temp_dir.path().join("worker-checked").exists(),
+        "MANIFEST worker checks must pass in the child:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn check_manifest_uncertainty_worker(dir: &Path) {
+    const COMPACT_ATTEMPT_FP: &str = "rfengine::compact_attempt";
+    const MANIFEST_PERSIST_ATTEMPT_FP: &str = "rfengine::manifest_persist_attempt";
+    const MANIFEST_PERSIST_UNCERTAIN_FP: &str = "rfengine::manifest_persist_uncertain";
+    const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
+
+    test_util::init_log_for_test();
+    let cfg = manifest_test_config();
+    let engine = RfEngine::open(dir, &cfg, None, None).unwrap();
+    let expected_entry = prime_manifest_test_epoch(&engine);
+
+    let compact_attempts = Arc::new(AtomicUsize::new(0));
+    let persist_attempts = Arc::new(AtomicUsize::new(0));
+    let uncertain_results = Arc::new(AtomicUsize::new(0));
+    let failpoints = FailpointGuard::new()
+        .cfg_callback(COMPACT_ATTEMPT_FP, {
+            let compact_attempts = compact_attempts.clone();
+            move || {
+                compact_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(MANIFEST_PERSIST_ATTEMPT_FP, {
+            let persist_attempts = persist_attempts.clone();
+            move || {
+                persist_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(MANIFEST_PERSIST_UNCERTAIN_FP, {
+            let uncertain_results = uncertain_results.clone();
+            move || {
+                uncertain_results.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg(MANIFEST_SYNC_ERROR_FP, "return");
+
+    // Rotate the epoch containing `expected_entry`. The persistent MANIFEST
+    // error must not cause that epoch's rlog to be regenerated in place.
+    engine
+        .write(manifest_test_batch(&manifest_test_entry(
+            MANIFEST_TEST_ROTATION_LOG_INDEX,
+        )))
+        .unwrap();
+
+    must_wait(
+        || uncertain_results.load(Ordering::SeqCst) == 1,
+        10,
+        || "timed out waiting for bounded MANIFEST retries to exhaust".to_string(),
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(persist_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(compact_attempts.load(Ordering::SeqCst), 1);
+
+    drop(failpoints);
+    let stop_result = catch_unwind(AssertUnwindSafe(|| drop(engine)));
+    assert!(
+        stop_result.is_err(),
+        "an uncertain MANIFEST persist must fail the worker"
+    );
+
+    // The complete record written before the injected sync errors is visible.
+    // Opening the engine must durably rewrite that accepted prefix before it
+    // initializes the compacted epoch and replays the next WAL.
+    let reopened = RfEngine::open(dir, &cfg, None, None).unwrap();
+    assert_eq!(
+        reopened
+            .get_state(MANIFEST_TEST_PEER_ID, b"state")
+            .as_deref(),
+        Some(&b"value"[..])
+    );
+    let mut entries = Vec::new();
+    reopened
+        .fetch_raft_entries_to(
+            MANIFEST_TEST_PEER_ID,
+            MANIFEST_TEST_LOG_INDEX,
+            MANIFEST_TEST_LOG_INDEX + 1,
+            None,
+            &mut entries,
+            None,
+        )
+        .unwrap();
+    assert_eq!(entries, vec![expected_entry]);
+    reopened.stop_worker(true);
+}
+
+#[test]
+fn test_manifest_transient_sync_failure_retries_without_recompaction() {
+    const COMPACT_AFTER_MANIFEST_PERSIST_FP: &str = "rfengine::compact_after_manifest_persist";
+    const COMPACT_ATTEMPT_FP: &str = "rfengine::compact_attempt";
+    const MANIFEST_PERSIST_ATTEMPT_FP: &str = "rfengine::manifest_persist_attempt";
+    const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
+
+    test_util::init_log_for_test();
+    let temp_dir = tempfile::tempdir().unwrap();
+    let cfg = manifest_test_config();
+    let engine = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    let expected_entry = prime_manifest_test_epoch(&engine);
+
+    let compact_attempts = Arc::new(AtomicUsize::new(0));
+    let persist_attempts = Arc::new(AtomicUsize::new(0));
+    let persisted_compactions = Arc::new(AtomicUsize::new(0));
+    let failpoints = FailpointGuard::new()
+        .cfg_callback(COMPACT_ATTEMPT_FP, {
+            let compact_attempts = compact_attempts.clone();
+            move || {
+                compact_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(MANIFEST_PERSIST_ATTEMPT_FP, {
+            let persist_attempts = persist_attempts.clone();
+            move || {
+                persist_attempts.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg_callback(COMPACT_AFTER_MANIFEST_PERSIST_FP, {
+            let persisted_compactions = persisted_compactions.clone();
+            move || {
+                persisted_compactions.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .cfg(MANIFEST_SYNC_ERROR_FP, "1*return");
+
+    engine
+        .write(manifest_test_batch(&manifest_test_entry(
+            MANIFEST_TEST_ROTATION_LOG_INDEX,
+        )))
+        .unwrap();
+
+    must_wait(
+        || persisted_compactions.load(Ordering::SeqCst) == 1,
+        10,
+        || "timed out waiting for the retried MANIFEST append to persist".to_string(),
+    );
+    must_wait(
+        || engine.pending_compaction_wals() == 0,
+        10,
+        || "timed out waiting for compacted_epoch to advance".to_string(),
+    );
+    assert_eq!(persist_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(compact_attempts.load(Ordering::SeqCst), 1);
+
+    drop(failpoints);
+    engine.stop_worker(true);
+    drop(engine);
+
+    let reopened = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    let mut entries = Vec::new();
+    assert_eq!(
+        reopened
+            .fetch_raft_entries_to(
+                MANIFEST_TEST_PEER_ID,
+                MANIFEST_TEST_LOG_INDEX,
+                MANIFEST_TEST_LOG_INDEX + 1,
+                None,
+                &mut entries,
+                None,
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(entries, vec![expected_entry]);
+    reopened.stop_worker(true);
+}
+
+fn run_manifest_uncertainty_process_child(dir: &Path) -> ! {
+    const MANIFEST_PERSIST_UNCERTAIN_FP: &str = "rfengine::manifest_persist_uncertain";
+    const MANIFEST_SYNC_ERROR_FP: &str = "rfengine::manifest_sync_error";
+
+    test_util::init_log_for_test();
+    tikv_util::set_panic_hook(false, dir.to_str().unwrap());
+
+    let cfg = manifest_test_config();
+    let engine = RfEngine::open(dir, &cfg, None, None).unwrap();
+    prime_manifest_test_epoch(&engine);
+    let marker = dir.join("manifest-persist-uncertain-reached");
+    let _failpoints = FailpointGuard::new()
+        .cfg_callback(MANIFEST_PERSIST_UNCERTAIN_FP, move || {
+            fs::write(&marker, b"reached").unwrap();
+        })
+        .cfg(MANIFEST_SYNC_ERROR_FP, "return");
+
+    engine
+        .write(manifest_test_batch(&manifest_test_entry(
+            MANIFEST_TEST_ROTATION_LOG_INDEX,
+        )))
+        .unwrap();
+
+    // The production panic hook should terminate the process from the compact
+    // worker. Exit with a distinct code if that never happens.
+    thread::sleep(Duration::from_secs(30));
+    process::exit(2);
+}
+
+#[test]
+fn test_manifest_uncertainty_exits_process_and_recovers_rlog() {
+    const CHILD_DIR_ENV: &str = "CSE_MANIFEST_UNCERTAINTY_CHILD_DIR";
+    const CHILD_TEST_FILTER: &str = "test_manifest_uncertainty_exits_process_and_recovers_rlog";
+
+    if let Some(dir) = env::var_os(CHILD_DIR_ENV) {
+        run_manifest_uncertainty_process_child(Path::new(&dir));
+    }
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args([CHILD_TEST_FILTER, "--nocapture"])
+        .env(CHILD_DIR_ENV, temp_dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "child must exit through the production panic hook:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        temp_dir
+            .path()
+            .join("manifest-persist-uncertain-reached")
+            .exists(),
+        "child exited before exhausting the MANIFEST retries"
+    );
+
+    // Startup accepts the complete record left by the child only after the
+    // recovery rewrite is durable. WAL for that epoch is skipped, so this
+    // fetch reads the entry from the referenced rlog file.
+    let cfg = manifest_test_config();
+    let reopened = RfEngine::open(temp_dir.path(), &cfg, None, None).unwrap();
+    let mut entries = Vec::new();
+    assert_eq!(
+        reopened
+            .fetch_raft_entries_to(
+                MANIFEST_TEST_PEER_ID,
+                MANIFEST_TEST_LOG_INDEX,
+                MANIFEST_TEST_LOG_INDEX + 1,
+                None,
+                &mut entries,
+                None,
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(entries, vec![manifest_test_entry(MANIFEST_TEST_LOG_INDEX)]);
+    reopened.stop_worker(true);
+}
+
+#[test]
+fn test_startup_manifest_sync_failure_prevents_rlog_gc() {
+    const MANIFEST_BEFORE_SYNC_DIR_FP: &str = "rfengine::manifest_before_sync_dir";
+    const SYNC_DIR_ERROR_FP: &str = "file_system::sync_dir_error";
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir.path();
+    let obsolete_rlog = manifest_test_rlog_path(dir, MANIFEST_TEST_PEER_ID, 1, 10);
+    let live_rlog = manifest_test_rlog_path(dir, MANIFEST_TEST_PEER_ID, 11, 20);
+
+    let mut initial = rfenginepb::ChangeSet::new();
+    initial.set_epoch_id(1);
+    let mut peer = rfenginepb::PeerMeta::new();
+    peer.set_peer_id(MANIFEST_TEST_PEER_ID);
+    peer.set_region_id(MANIFEST_TEST_REGION_ID);
+    for (first, last) in [(1, 10), (11, 20)] {
+        let mut rlog = rfenginepb::RaftLogFile::default();
+        rlog.set_epoch_id(1);
+        rlog.set_first_index(first);
+        rlog.set_last_index(last);
+        rlog.set_last_term(1);
+        peer.mut_files().push(rlog);
+    }
+    initial.mut_peers().push(peer);
+
+    let mut truncate = rfenginepb::ChangeSet::new();
+    truncate.set_epoch_id(2);
+    let mut peer = rfenginepb::PeerMeta::new();
+    peer.set_peer_id(MANIFEST_TEST_PEER_ID);
+    peer.set_region_id(MANIFEST_TEST_REGION_ID);
+    peer.set_truncated_index(10);
+    truncate.mut_peers().push(peer);
+
+    let manifest = File::create(dir.join("MANIFEST")).unwrap();
+    let offset = append_manifest_record(&manifest, 0, &initial);
+    append_manifest_record(&manifest, offset, &truncate);
+    manifest.sync_data().unwrap();
+    drop(manifest);
+    fs::write(&obsolete_rlog, b"obsolete").unwrap();
+    fs::write(&live_rlog, b"live").unwrap();
+
+    let sync_failure_action = format!("return({})", dir.display());
+    let failures = FailpointGuard::new()
+        .cfg(SYNC_DIR_ERROR_FP, "off")
+        .cfg_callback(MANIFEST_BEFORE_SYNC_DIR_FP, move || {
+            fail::cfg(SYNC_DIR_ERROR_FP, sync_failure_action.as_str()).unwrap();
+        });
+    let mut cfg = manifest_test_config();
+    cfg.disable_compaction = true;
+    let open_result = RfEngine::open(dir, &cfg, None, None);
+    assert!(
+        open_result.is_err(),
+        "startup must fail when its barrier fails"
+    );
+    assert!(
+        obsolete_rlog.exists(),
+        "startup GC must not run before the MANIFEST barrier succeeds"
+    );
+    assert!(live_rlog.exists());
+    drop(failures);
+
+    let reopened = RfEngine::open(dir, &cfg, None, None).unwrap();
+    assert!(
+        !obsolete_rlog.exists(),
+        "startup GC should run after the recovery barrier succeeds"
+    );
+    assert!(live_rlog.exists());
+    reopened.stop_worker(true);
 }
 
 // A failed directory fsync must leave compaction unpublished. Recover an image

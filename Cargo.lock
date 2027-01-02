@@ -11311,6 +11311,7 @@ dependencies = [
  "codec",
  "collections",
  "concurrency_manager",
+ "crc32c",
  "crc64fast",
  "criterion 0.3.6",
  "criterion-cpu-time",
