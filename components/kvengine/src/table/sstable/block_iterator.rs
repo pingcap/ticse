@@ -234,9 +234,9 @@ impl BlockIterator {
             Equal => {}
         };
         let diff_key = &key[common_prefix.len()..];
+        // Only the entry that is found is worth decoding.
         let found_idx = search(self.num_entries(), |i| {
-            self.set_idx(i as i32);
-            self.get_diff_key() >= diff_key
+            self.get_entry_addr(i).split_entry(&self.b).0 >= diff_key
         });
         self.set_idx(found_idx as i32);
     }

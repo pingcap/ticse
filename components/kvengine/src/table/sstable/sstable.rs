@@ -20,7 +20,7 @@ use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{
-    TableIterator,
+    BlockIterator, TableIterator,
     builder::*,
     cache_item::{CacheItem, DataBlockHandle},
 };
@@ -30,7 +30,7 @@ use crate::{
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     table::{
         self,
-        file::{self, File},
+        file::{self, File, FillOrigin},
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
@@ -169,21 +169,78 @@ impl SsTable {
                 return Ok(table::Value::new());
             }
         }
-        let mut it = self.new_iterator(false, true);
-        it.seek(key)?;
-        if !it.valid() || key != it.key() {
+        // The newest version is read from its block directly. Only an older one
+        // needs an iterator, which can go on to the blocks of old versions.
+        let index = self
+            .try_load_index(true)
+            .unwrap_or_else(|e| storage_panic!("load index: {:?}", e));
+        if index.num_blocks() == 0 {
             return Ok(table::Value::new());
         }
+        // The index gives the first block starting strictly after the key, or
+        // the first block of all, which may start with the key.
+        let pos = index.seek_block(key).saturating_sub(1);
+        let mut block = BlockIterator::default();
+        self.open_block(&index, pos, &mut vec![], &mut vec![], true, &mut block)?;
+        block.seek(key);
+        if !block.valid() || !block.key_equals(key) {
+            return Ok(table::Value::new());
+        }
+        if block.version() <= version {
+            return Ok(Self::copy_value(block.value(), out_val_owner));
+        }
+        if block.old_version() == 0 {
+            return Ok(table::Value::new());
+        }
+        let mut it = TableIterator::new_at(self.clone(), index, pos, block);
         while it.value().version > version {
             if !it.next_version()? {
                 return Ok(table::Value::new());
             }
         }
-        // Reconstruct the value to avoid the lifetime issue.
-        let val = it.value();
+        Ok(Self::copy_value(it.value(), out_val_owner))
+    }
+
+    /// Moves the value out of its block, whose lifetime ends with the read.
+    fn copy_value(val: table::Value, out_val_owner: &mut Vec<u8>) -> table::Value {
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Ok(Value::decode(out_val_owner.as_slice()))
+        Value::decode(out_val_owner.as_slice())
+    }
+
+    /// Opens a block of current versions. Only a block that isn't ready is an
+    /// error that the caller can handle.
+    pub(super) fn open_block(
+        &self,
+        index: &Index,
+        position: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+        block: &mut BlockIterator,
+    ) -> Result<()> {
+        let opened = self
+            .load_data_block(
+                DataBlockSection::Current,
+                index,
+                position,
+                buf,
+                decryption_buf,
+                fill_cache,
+            )
+            .and_then(|data| block.set_block(data));
+        match opened {
+            Ok(()) => Ok(()),
+            Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
+                not_ready.with_origin(FillOrigin::CurrentSstBlock),
+            )),
+            Err(err) => storage_panic!(
+                "failed to load block: {:?}, file: {}, block: {:?}",
+                err,
+                self.id(),
+                position
+            ),
+        }
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
