@@ -103,7 +103,7 @@ use crate::{
         sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
     },
-    table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
+    table_id::{is_bound_overlap_with_table_ids, overlaps_records},
     util::{
         append_fts_update, new_blob_create_pb, new_columnar_create_pb, new_table_create_pb,
         new_vector_index_file_pb, patch_remove_to_fts_update,
@@ -458,6 +458,27 @@ impl CompactionClient {
             // here than anywhere else.
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         };
+        let mut cs = self.dispatch_compaction(&ctx).await?;
+        let req = &ctx.req;
+        if let CompactionType::ColumnarMajor(conversion) = &req.compaction_tp {
+            if cs.shard_id != req.shard_id
+                || cs.shard_ver != req.shard_ver
+                || !cs.has_columnar_compaction()
+                || !conversion.matches_result(cs.get_columnar_compaction())
+            {
+                return Err(box_err!(
+                    "{} invalid columnar conversion result",
+                    req.get_tag()
+                ));
+            }
+        }
+        // The requesting engine selects the rules. A newer worker may also
+        // serve pre-upgrade leaders that forward unknown protobuf fields.
+        cs.columnar_version = COLUMNAR_VERSION;
+        Ok(cs)
+    }
+
+    async fn dispatch_compaction(&self, ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         let req = &ctx.req;
         let destination = if self.for_restore {
             CompactionDestination::Local
@@ -467,7 +488,7 @@ impl CompactionClient {
                 .unwrap_or(CompactionDestination::LegacyRemote)
         };
         let mut remote_compactor = match destination {
-            CompactionDestination::Local => return local_compact(&ctx).await,
+            CompactionDestination::Local => return local_compact(ctx).await,
             CompactionDestination::LegacyRemote | CompactionDestination::Remote => {
                 self.get_remote_compactor()
             }
@@ -476,7 +497,7 @@ impl CompactionClient {
             if matches!(destination, CompactionDestination::Remote) {
                 return Err(RemoteCompactorUnavailable);
             }
-            local_compact(&ctx).await
+            local_compact(ctx).await
         } else {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
@@ -487,7 +508,7 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
-                            break local_compact(&ctx).await;
+                            break local_compact(ctx).await;
                         } else {
                             warn!("{} remote compactor is incompatible: {:?}", tag, e);
                             break Err(FallbackLocalCompactorDisabled);
@@ -537,7 +558,7 @@ impl CompactionClient {
                             }
                         }
                         if self.allow_fallback_local {
-                            break local_compact(&ctx).await;
+                            break local_compact(ctx).await;
                         }
                         warn!("{} no remote compactor available", tag);
                         break Err(FallbackLocalCompactorDisabled);
@@ -1080,7 +1101,7 @@ pub struct ColumnarCompaction {
     metrics_type: String,
 }
 
-/// Cross-format full columnar rebuild (Columnar Major Compaction).
+/// Builds columnar tables from row files and converts pending ingests to L0.
 ///
 /// Triggered by schema changes (ALTER TABLE add/remove tiflash replica) or
 /// manual major compaction. Converts row-format SSTs, Ln SSTs, and Blob files
@@ -1115,13 +1136,32 @@ pub struct ColumnarMajorCompaction {
     table_ids: (Vec<i64>, Vec<i64>),
     columnar_config: ColumnarTableBuildOptions,
     snap_version: SnapVersion,
-    /// Target level for newly created columnar files. Typically 2; degrades to
-    /// 1 when the to-add tables overlap with existing L2 columnar files.
+    /// Incremental conversion targets L0. A first build targets L2 or L1
+    /// when existing L2 files overlap the added tables.
     target_level: u32,
     /// Metrics `type` label for process/throughput counters; empty falls back
     /// to `columnar_major` for requests from older compactors.
     #[serde(default)]
     metrics_type: String,
+}
+
+impl ColumnarMajorCompaction {
+    fn row_ssts(&self) -> impl std::iter::Iterator<Item = u64> + '_ {
+        self.ln_tables
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+    }
+
+    // Check the worker's acknowledgement before restoring the pending queue order.
+    fn matches_result(&self, result: &pb::ColumnarCompaction) -> bool {
+        result.target_level == self.target_level
+            && result.snap_version == self.snap_version.into_inner()
+            && result.row_l0s == self.l0_tables
+            && self.row_ssts().eq(result.row_ssts.iter().copied())
+            && result.columnar_table_ids == self.table_ids.0
+            && result.columnar_table_ids_to_clear == self.table_ids.1
+            && (self.target_level != 0 || result.get_columnar_change().columnar_deletes.is_empty())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1482,6 +1522,9 @@ macro_rules! try_set_alloc_ids_for_request {
     };
 }
 
+// Reserve an independent slot for each source so continuous flushes and
+// small ingest requests can both make progress in FIFO order.
+const MAX_INGEST_FILES_PER_CONVERSION: usize = 32;
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
@@ -1884,11 +1927,11 @@ impl Engine {
                 self.trigger_gc_lock_file(&shard).transpose()
             }
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => {
+            Some(CompactionPriority::SstToColumnar) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
-                self.trigger_l0_to_columnar(&shard).await
+                self.trigger_sst_to_columnar(&shard).await
             }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -2185,7 +2228,7 @@ impl Engine {
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             direct_destroy_stats.observe(COMPACTION_TYPE_DESTROY_RANGE);
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs.mut_destroy_range()
                 .set_columnar_deletes(columnar_deletes.into());
@@ -2222,8 +2265,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
         cs.mut_destroy_range()
@@ -2288,7 +2329,7 @@ impl Engine {
 
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             // Must `set_truncate_ts` for checking the type of ChangeSet properly.
             cs.set_truncate_ts(pb::TableChange::default());
             cs
@@ -2317,8 +2358,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         Ok(Some(cs))
     }
 
@@ -2412,7 +2451,7 @@ impl Engine {
         let need_fts = fts_pending.has_tasks();
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() && !need_fts {
             direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs.mut_trim_over_bound()
                 .set_columnar_deletes(columnar_deletes.into());
@@ -2448,8 +2487,6 @@ impl Engine {
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
         cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
 
@@ -2505,7 +2542,7 @@ impl Engine {
         );
 
         let mut res_cs = if over_bounds.is_empty() && col_over_bounds.is_empty() {
-            let mut cs = pb::ChangeSet::default();
+            let mut cs = new_change_set(meta.id, meta.ver);
             if !deletes.is_empty() {
                 cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             }
@@ -2541,8 +2578,6 @@ impl Engine {
             tc.set_columnar_deletes(columnar_deletes.into());
             cs
         };
-        res_cs.set_shard_id(meta.id);
-        res_cs.set_shard_ver(meta.ver);
         res_cs.set_property_key(TRIM_OVER_BOUND.to_string());
         res_cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
         Ok(res_cs)
@@ -2780,6 +2815,9 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
+        if data.col_levels.has_pending_ingests() {
+            return None;
+        }
         if data.l0_tbls.is_empty() {
             info!("{} zero L0 tables", tag);
             return None;
@@ -2981,6 +3019,9 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
+        if data.col_levels.has_pending_ingests() {
+            return None;
+        }
         let scf = data.get_cf(cf as usize);
         let bottommost_level = scf.levels.last().unwrap().level;
         // A bottommost-level pick rewrites in place: there is no lower level, so
@@ -3333,14 +3374,12 @@ impl Engine {
             ))));
         }
         let data = shard.get_data();
-        // We checked the unconverted_l0s in `refresh_compaction_priority`, but new l0s
-        // may be added after the check. The compact is running in the background, so we
-        // need to check it again.
-        if data.has_unconverted_l0s() {
+        // Flush or ingest can add files after priority selection.
+        if data.col_levels.has_pending_inputs() {
             info!(
-                "{} trigger_major_compaction skipped due to unconverted_l0s {:?}",
+                "{} skip major compaction with {} pending columnar inputs",
                 shard.tag(),
-                data.get_unconverted_l0s()
+                data.col_levels.pending_input_count()
             );
             return None;
         }
@@ -3394,9 +3433,7 @@ impl Engine {
             );
             if is_manual {
                 // Return empty change set to remove the manual compaction property.
-                let mut cs = pb::ChangeSet::new();
-                cs.set_shard_id(shard.id);
-                cs.set_shard_ver(shard.ver);
+                let mut cs = new_change_set(shard.id, shard.ver);
                 cs.set_major_compaction(pb::MajorCompaction::new());
                 return Some(Ok(cs));
             } else {
@@ -3471,22 +3508,28 @@ impl Engine {
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("{} start remove columnar", tag);
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_columnar_inputs(req, &data).await)
     }
 
-    pub(crate) async fn trigger_l0_to_columnar(
+    pub(crate) async fn trigger_sst_to_columnar(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if data.col_levels.unconverted_l0s.is_empty() {
-            info!("{} no unconverted l0s to convert to columnar", tag);
+        // Legacy ingest may invalidate the last table. Acknowledge the L0s
+        // with no output so the existing schema can drive the rebuild.
+        if !data.col_levels.has_pending_inputs() {
+            info!("{} no columnar inputs ready for conversion", tag);
             return None;
         }
-        debug_assert!(!data.columnar_table_ids.is_empty());
 
-        let schema_file = shard.get_schema_file()?;
+        let schema_file = data.schema_file.as_ref()?;
+        if data.col_levels.has_pending_ingests() {
+            return self
+                .trigger_ingest_to_columnar(shard, &data, schema_file)
+                .await;
+        }
         let mut req = self.new_compact_request_with_shard(shard);
         let mut source_row_tables = vec![];
         let mut snap_version = SnapVersion::zero();
@@ -3500,7 +3543,7 @@ impl Engine {
         // After merge, the target shard persisted snap version may be greater than the
         // snap_version of the unconverted l0s. We should use the greater one to
         // guarantee the columnar l0 file version monotonically increasing.
-        snap_version = snap_version.max(data.fts_levels.l0_snap_version + 1);
+        snap_version = snap_version.max(data.next_columnar_version());
 
         let num_l0s = source_row_tables.len();
         // columnar_table_ids is sorted.
@@ -3524,7 +3567,130 @@ impl Engine {
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_columnar_inputs(req, &data).await)
+    }
+
+    // The leader records the schema and revision from the snapshot used to
+    // build the request, even if the shard changed while the worker ran.
+    async fn compact_columnar_inputs(
+        &self,
+        req: CompactionRequest,
+        data: &ShardData,
+    ) -> Result<pb::ChangeSet> {
+        let mut cs = self.comp_client.compact(req).await?;
+        let result = cs.mut_columnar_compaction();
+        let input = result.mut_input_schema();
+        input.file_id = data.schema_file_id().unwrap_or_default();
+        input.version = data.schema_version;
+        input.restore_version = data.restore_version;
+        result.input_columnar_revision = data.col_levels.revision;
+        Ok(cs)
+    }
+
+    /// Reuse the ordinary SST loader (including BlobRef remapping). The
+    /// columnar L0 decoder only understands multi-CF row L0 files.
+    async fn trigger_ingest_to_columnar(
+        &self,
+        shard: &Shard,
+        data: &ShardData,
+        schema: &SchemaFile,
+    ) -> Option<Result<pb::ChangeSet>> {
+        if !data.schema_covers_columnar_tables(schema) {
+            return None;
+        }
+        let pending = &data.col_levels.unconverted_ingest_files;
+        let selected = &pending[..pending.len().min(MAX_INGEST_FILES_PER_CONVERSION)];
+        let inputs = match data.pending_ingest_tables(selected) {
+            Ok(inputs) => inputs,
+            Err(err) => return Some(Err(err)),
+        };
+        let mut req = self.new_compact_request_with_shard(shard);
+        let mut ln_tables = Vec::new();
+        let mut input_size = 0;
+        for tables in inputs.chunk_by(|a, b| a.0 == b.0) {
+            ln_tables.push((tables[0].0, tables.iter().map(|(_, t)| t.id()).collect()));
+            input_size += tables.iter().map(|(_, t)| t.size()).sum::<u64>();
+        }
+        let mut blob_tables = vec![];
+        for blob in data.blob_tbl_map.files.values() {
+            if inputs
+                .iter()
+                .any(|(_, t)| blob.overlap_bound(t.data_bound()))
+            {
+                blob_tables.push(blob.id());
+                input_size += blob.size();
+            }
+        }
+        // Split and range rewrites can reconstruct L0s in hash order. Pick
+        // the same bounded batch before and after a metadata reload.
+        let mut l0_tables = Vec::new();
+        let mut snap_version = data.next_columnar_version();
+        for (version, id, size) in data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|t| (t.snap_version(), t.id(), t.size()))
+            .k_smallest(MAX_INGEST_FILES_PER_CONVERSION)
+        {
+            l0_tables.push(id);
+            input_size += size;
+            snap_version = snap_version.max(version);
+        }
+        let options = self.opts.columnar_build_options;
+        let count = inputs.len() + blob_tables.len() + l0_tables.len();
+        let estimate = input_size as usize / options.max_columnar_table_size;
+        try_set_alloc_ids_for_request!(&mut req, self.id_allocator, count, estimate);
+        req.input_size = input_size;
+        let conversion = ColumnarMajorCompaction {
+            gc_safe_point: req.gc_safe_point,
+            l0_tables,
+            ln_tables,
+            blob_tables,
+            old_columnar_tables: vec![],
+            schema_file_id: schema.get_file_id(),
+            table_ids: (data.columnar_table_ids.clone(), vec![]),
+            columnar_config: options,
+            snap_version,
+            target_level: 0,
+            metrics_type: COMPACTION_TYPE_L0_TO_COLUMNAR.to_string(),
+        };
+        info!("{} convert ingested SSTs to columnar L0", shard.tag(); "inputs" => ?selected, "input_size" => input_size);
+        Some(
+            self.compact_ssts_to_columnar(shard, data, req, conversion)
+                .await,
+        )
+    }
+
+    async fn compact_ssts_to_columnar(
+        &self,
+        shard: &Shard,
+        data: &ShardData,
+        mut req: CompactionRequest,
+        conversion: ColumnarMajorCompaction,
+    ) -> Result<pb::ChangeSet> {
+        if !data.blob_tbl_map.id_map.is_empty() {
+            let blobs: HashSet<_> = conversion.blob_tables.iter().copied().collect();
+            req.blob_id_map = data
+                .blob_tbl_map
+                .id_map
+                .iter()
+                .filter(|(_, id)| blobs.contains(id))
+                .map(|(&reference, &physical)| (reference, physical))
+                .collect();
+        }
+        shard.record_max_used_gc_safe_point(conversion.gc_safe_point.into());
+        req.compaction_tp = CompactionType::ColumnarMajor(conversion);
+        let mut cs = self.compact_columnar_inputs(req, data).await?;
+        let result = cs.mut_columnar_compaction();
+        if result.target_level == 0 {
+            // The request groups SSTs by level, while the persisted queue is FIFO.
+            let count = result.row_ssts.len();
+            result
+                .row_ssts
+                .copy_from_slice(&data.col_levels.unconverted_ingest_files[..count]);
+            result.columnar_table_ids.clear();
+        }
+        Ok(cs)
     }
 
     pub(crate) async fn trigger_fts_create_l0(
@@ -3704,9 +3870,7 @@ impl Engine {
 
             // Updating tracked index is a small metadata update, so no need to go through
             // the full remote compaction path.
-            let mut ret = pb::ChangeSet::new();
-            ret.set_shard_id(shard.id);
-            ret.set_shard_ver(shard.ver);
+            let mut ret = new_change_set(shard.id, shard.ver);
             ret.set_fts_update(fts_update);
 
             info!(
@@ -3775,9 +3939,7 @@ impl Engine {
             update.mut_remove_tracked_indexes().push(tbl_idx_id);
         }
 
-        let mut cs = pb::ChangeSet::default();
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
+        let mut cs = new_change_set(shard.id, shard.ver);
         cs.set_fts_update(update);
 
         info!(
@@ -4093,6 +4255,9 @@ impl Engine {
         let (tables_to_add, tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
+        if data.col_levels.has_pending_ingests() {
+            return None;
+        }
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
                 "{} trigger_columnar_major_compaction: disabled or no schema, skip",
@@ -4112,7 +4277,7 @@ impl Engine {
             );
             return None;
         }
-        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        let schema_file_id = schema_file.get_file_id();
         info!(
             "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
             shard.tag(),
@@ -4131,12 +4296,7 @@ impl Engine {
                 lh.tables
                     .iter()
                     .filter_map(|t| {
-                        let data_bound = t.data_bound();
-                        let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                        if tables_to_add
-                            .iter()
-                            .any(|&id| id >= min_table_id && id <= max_table_id)
-                        {
+                        if overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add) {
                             total_size += t.size();
                             Some(t.id())
                         } else {
@@ -4165,20 +4325,22 @@ impl Engine {
                 });
         });
 
+        let unconverted_l0s: HashSet<_> = data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|t| t.id())
+            .collect();
         let l0_tbls = data
             .l0_tbls
             .iter()
             .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-                    && !data.get_unconverted_l0s().contains(&t.id())
+                !unconverted_l0s.contains(&t.id())
+                    && overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add)
             })
             .collect::<Vec<_>>();
 
-        let mut snap_version = shard.get_columnar_l2_snap_version();
+        let mut snap_version = data.col_levels.l2_snap_version;
         let target_level = if !has_columnar_file_overlap {
             // If target_level is 2 and snap_version is 0, snap_version should be updated.
             if snap_version.is_zero() {
@@ -4192,18 +4354,16 @@ impl Engine {
         } else {
             1
         };
+        // Zero is reserved for clearing all columnar data.
+        if snap_version.is_zero() {
+            snap_version = data.next_columnar_version();
+        }
 
         let blob_tbls = data
             .blob_tbl_map
             .files
             .values()
-            .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-            })
+            .filter(|t| overlaps_records(t.data_bound(), data.data_bound(), &tables_to_add))
             .collect::<Vec<_>>();
 
         total_size += l0_tbls.iter().map(|t| t.size()).sum::<u64>();
@@ -4220,16 +4380,6 @@ impl Engine {
             l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files
         );
-        if !data.blob_tbl_map.id_map.is_empty() {
-            let blob_ids: HashSet<_> = blob_tbls.iter().map(|t| t.id()).collect();
-            req.blob_id_map = data
-                .blob_tbl_map
-                .id_map
-                .iter()
-                .filter(|(_, id)| blob_ids.contains(id))
-                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
-                .collect();
-        }
         let major_compaction = ColumnarMajorCompaction {
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
@@ -4243,9 +4393,7 @@ impl Engine {
             target_level,
             metrics_type: COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST.to_string(),
         };
-        shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.input_size = total_size;
-        req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
             "{} start columnar major compact from sst, num_ids: {}, input_size: {}",
             shard.tag(),
@@ -4253,7 +4401,10 @@ impl Engine {
             total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(
+            self.compact_ssts_to_columnar(shard, &data, req, major_compaction)
+                .await,
+        )
     }
 
     async fn trigger_columnar_major_compaction_from_col(
@@ -4659,9 +4810,7 @@ impl Engine {
                 "{} trigger vector index removed in local, table_id: {}, index_id: {}, col_id: {}",
                 tag, table_id, index_id, col_id
             );
-            let mut cs = pb::ChangeSet::default();
-            cs.set_shard_id(shard.id);
-            cs.set_shard_ver(shard.ver);
+            let mut cs = new_change_set(shard.id, shard.ver);
             cs.set_update_vector_index(vector_index_update.to_pb_without_added());
             return Some(Ok(cs));
         }
@@ -4818,7 +4967,7 @@ pub(crate) enum CompactionPriority {
     TrimOverBound,
     GcLockFile,
     GcExtraFile,
-    L0ToColumnar,
+    SstToColumnar,
     ColumnarL0 {
         score: f64,
     },
@@ -4882,7 +5031,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => f64::MAX,
             CompactionPriority::GcLockFile => 1.5,
             CompactionPriority::GcExtraFile => 1.5,
-            CompactionPriority::L0ToColumnar => 2.0,
+            CompactionPriority::SstToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
             CompactionPriority::ColumnarL2Gc { .. } => 0.0,
@@ -4909,7 +5058,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::GcLockFile => -1,
             CompactionPriority::GcExtraFile => -1,
-            CompactionPriority::L0ToColumnar => 0,
+            CompactionPriority::SstToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
             CompactionPriority::ColumnarL2Gc { .. } => 2,
@@ -4936,7 +5085,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::GcLockFile => 1,
             CompactionPriority::GcExtraFile => 2,
-            CompactionPriority::L0ToColumnar => 0,
+            CompactionPriority::SstToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
             CompactionPriority::ColumnarL2Gc { .. } => -1,
@@ -5210,7 +5359,7 @@ impl EngineCore {
             return;
         }
         let data = shard.get_data();
-        if data.blob_tbl_map.files.is_empty() || data.has_unconverted_l0s() {
+        if data.blob_tbl_map.files.is_empty() || data.col_levels.has_pending_inputs() {
             return;
         }
         let mut priority = shard.compaction_priority.write().unwrap();
@@ -7631,16 +7780,17 @@ async fn compact_table_for_columnar(
     Ok(())
 }
 
+/// Half-open handles for the intersection of a key range with one physical
+/// table.
 #[derive(Debug, PartialEq, Eq)]
-enum TableHandleRange {
+pub enum TableHandleRange {
     Common { start: Vec<u8>, end: Vec<u8> },
     Int { start: i64, end: Option<i64> },
 }
 
-/// Returns the handle range owned by this shard for one table, if the table
-/// overlaps the shard at all. SSTs can be shared by adjacent shards after a
-/// split, so row-to-columnar conversion must not scan the whole table in them.
-fn shard_table_handle_range(
+/// Project half-open outer keys onto one table's records. Conversion and DAG
+/// scans must agree at split boundaries, including splits inside a row key.
+pub fn shard_table_handle_range(
     table_id: i64,
     outer_start: &[u8],
     outer_end: &[u8],
@@ -8058,6 +8208,8 @@ async fn columnar_major_compact(
             pb::TableChange::new()
         };
 
+    // Acknowledge only after every iterator and output upload completed.
+    ret.row_ssts = major_compaction.row_ssts().collect();
     ret.converted_kv_bytes = stats.converted_kv_bytes;
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
@@ -9936,27 +10088,29 @@ mod tests {
 
     #[test]
     fn test_columnar_split_after_int_handle_owns_row_on_left_only() {
-        let table_id = 33;
-        let mut split = ApiV2::get_txn_keyspace_prefix(1);
-        split.extend_from_slice(&encode_row_key(table_id, 10));
-        split.push(0);
-
         let prefix = ApiV2::get_txn_keyspace_prefix(1);
         let next_prefix = ApiV2::get_txn_keyspace_prefix(2);
-        assert_eq!(
-            shard_table_handle_range(table_id, &prefix, &split, false),
-            Some(TableHandleRange::Int {
-                start: i64::MIN,
-                end: Some(11),
-            })
-        );
-        assert_eq!(
-            shard_table_handle_range(table_id, &split, &next_prefix, false),
-            Some(TableHandleRange::Int {
-                start: 11,
-                end: None,
-            })
-        );
+        for handle in [i64::MIN, 10, i64::MAX] {
+            let mut row = prefix.clone();
+            row.extend_from_slice(&encode_row_key(33, handle));
+            let split = [row.as_slice(), &[0]].concat();
+            let end = handle.checked_add(1);
+            assert_eq!(
+                shard_table_handle_range(33, &row, &split, false),
+                Some(TableHandleRange::Int { start: handle, end })
+            );
+            assert_eq!(
+                shard_table_handle_range(33, &prefix, &split, false),
+                Some(TableHandleRange::Int {
+                    start: i64::MIN,
+                    end
+                })
+            );
+            assert_eq!(
+                shard_table_handle_range(33, &split, &next_prefix, false),
+                end.map(|start| TableHandleRange::Int { start, end: None })
+            );
+        }
     }
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
@@ -10973,6 +11127,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
             assert_eq!(result.shard_id, 42);
+            assert_eq!(result.columnar_version, COLUMNAR_VERSION);
             assert!(client.get_remote_compactors().is_empty());
 
             let fallback_url = format!("http://{addr}/incompatible/compact");

@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+use anyhow::anyhow;
 use api_version::KvFormat;
 use async_trait::async_trait;
 use collections::HashMap;
@@ -14,6 +15,7 @@ use kvproto::coprocessor::KeyRange;
 use smallvec::SmallVec;
 use tidb_query_common::{
     Result,
+    error::StorageError,
     storage::{IntervalRange, Storage, scanner::ScanRescheduleOptions},
 };
 use tidb_query_datatype::{
@@ -119,6 +121,20 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         } else {
             None
         };
+
+        // Only the FTS reader evaluates this predicate. Check here because
+        // the caller can disable columnar scanning altogether.
+        if columnar_scanner.is_none()
+            && table_scan
+                .get_used_columnar_indexes()
+                .iter()
+                .any(|index| index.has_fts_query_info())
+        {
+            return Err(StorageError(anyhow!(
+                "FTS scanner unavailable, retry with a single range on an FTS-capable reader"
+            ))
+            .into());
+        }
 
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();

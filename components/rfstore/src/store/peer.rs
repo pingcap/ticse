@@ -3075,7 +3075,7 @@ impl PreprocessRef<'_> {
             // create a same-level WRITE_CF overlap while an ingest SST is
             // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_overlap_for_ingest(ingest_files)
+                shard_meta.check_raft_ingest_overlap(&cs)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -3231,8 +3231,7 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            // Cleanup's new index and term are not in the original change set;
-            // replace the metadata base so diff rewrites retain this boundary.
+            // Whole-keyspace cleanup also advances the persisted index and term.
             if clear_keyspace {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             } else if let (true, PreprocessWriteTarget::Online(batch)) =
@@ -3609,7 +3608,7 @@ impl PreprocessRef<'_> {
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
             return;
         }
-        if !shard_meta.unconverted_l0s.is_empty() {
+        if shard_meta.has_pending_columnar_inputs() {
             // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!(
                 "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
@@ -4317,7 +4316,7 @@ impl Peer {
         ctx: &mut RaftContext,
         trace_ctx: TraceContext,
         mut cb: Callback,
-        req: RaftCmdRequest,
+        mut req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
         source: ProposalSource,
     ) -> bool {
@@ -4347,6 +4346,39 @@ impl Peer {
                 || cs.has_trim_over_bound()
                 || cs.has_restore_shard()
         });
+        if let Some(mut cs) = engine_meta_cs {
+            let meta = self.get_store().shard_meta.as_ref().unwrap();
+            // Proposals can cross Raft workers with different cached settings.
+            let version = if meta.columnar_version != 0 {
+                meta.columnar_version
+            } else if ctx.global.cfg.value().enable_incremental_columnar_ingest {
+                kvengine::COLUMNAR_VERSION
+            } else {
+                // Before using legacy rules, catch up with a previous leader's
+                // activation. Flush and property updates can proceed meanwhile.
+                if (tracks_columnar_meta || cs.has_compaction() || cs.has_major_compaction())
+                    && !self.has_applied_to_current_term()
+                {
+                    notify_stale_req(self.term(), cb, "waiting for columnar version");
+                    return false;
+                }
+                if kvenginepb::get_any_snap_from_changeset(&cs)
+                    .is_some_and(|snap| !snap.unconverted_ingest_files.is_empty())
+                {
+                    let err =
+                        box_err!("pending ingest snapshot requires incremental columnar ingest");
+                    cb.invoke_with_response(cmd_resp::err_resp(err, self.term()));
+                    return false;
+                }
+                0
+            };
+            if cs.columnar_version != version {
+                cs.columnar_version = version;
+                let mut builder = rlog::CustomBuilder::new();
+                builder.set_change_set(&cs);
+                req.set_custom_request(builder.build());
+            }
+        }
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -6486,7 +6518,11 @@ fn ordinary_maintenance_envelope(req: &RaftCmdRequest, region: &Region) -> bool 
 }
 
 fn ordinary_maintenance_change_set(cs: &mut kvenginepb::ChangeSet, meta: &ShardMeta) -> bool {
-    let plain = kvengine::new_change_set(meta.id, meta.ver);
+    if cs.columnar_version > kvengine::COLUMNAR_VERSION {
+        return false;
+    }
+    let mut plain = kvengine::new_change_set(meta.id, meta.ver);
+    plain.columnar_version = cs.columnar_version;
     // Compare the rest of the message without copying its file lists. Restore
     // the operation before returning the decoded ChangeSet to preprocessing.
     if cs.has_flush() {
@@ -6619,6 +6655,11 @@ mod tests {
         c.mut_table_creates().push(table);
         for cs in [&flush, &compaction] {
             assert!(check(cs, &meta));
+            let mut other_version = cs.clone();
+            other_version.columnar_version = 0;
+            assert!(check(&other_version, &meta));
+            other_version.columnar_version = kvengine::COLUMNAR_VERSION + 1;
+            assert!(!check(&other_version, &meta));
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;

@@ -21,7 +21,7 @@ use crate::{
     meta::is_move_down,
     metrics::*,
     table::{
-        BoundedDataSet, SnapVersion, TxnFile,
+        BoundedDataSet, DataBound, InnerKey, SnapVersion, TxnFile,
         blobtable::{BlobTables, blobtable::BlobTable},
         columnar::{ColumnarFile, ColumnarFileCache, ColumnarLevels, ColumnarMetaCache},
         file::File,
@@ -31,7 +31,6 @@ use crate::{
         tiny_meta::{MetaPackScheduler, SstTinyMeta, TypedTinyMeta},
         vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
     },
-    table_id::get_table_id_from_ingest_files,
     *,
 };
 
@@ -250,6 +249,63 @@ impl ChangeSet {
     }
 }
 
+/// Use the same row inputs for admission, file preparation and ShardData.
+/// The exporter has already projected pending IDs onto the requested ranges.
+pub(crate) fn snapshot_row_files(
+    snap: &pb::Snapshot,
+    prepare_type: PrepareType,
+) -> (
+    impl Iterator<Item = &pb::TableCreate>,
+    impl Iterator<Item = &pb::BlobCreate>,
+) {
+    let all = prepare_type != PrepareType::ColumnarOnly;
+    let (tables, blobs) = if all || !snap.unconverted_ingest_files.is_empty() {
+        (snap.get_table_creates(), snap.get_blob_creates())
+    } else {
+        (&[][..], &[][..])
+    };
+    let pending: HashSet<_> = if all {
+        HashSet::new()
+    } else {
+        snap.unconverted_ingest_files.iter().copied().collect()
+    };
+    let shard = DataBound::new(
+        InnerKey::from_outer_key(snap.get_outer_start()),
+        InnerKey::from_outer_end_key(snap.get_outer_end()),
+        false,
+    );
+    let mut ranges = Vec::new();
+    if !all && !blobs.is_empty() {
+        // SSTs across levels can overlap. Coalesce their closed intervals
+        // before looking up the physical blobs shared by split children.
+        ranges.extend(
+            tables
+                .iter()
+                .filter(|t| pending.contains(&t.id) && t.overlap_bound(shard))
+                .map(|t| t.data_bound()),
+        );
+        ranges.sort_unstable_by_key(|range| range.lower_bound);
+        ranges.dedup_by(|next, prev| {
+            if !prev.overlap_bound(*next) {
+                return false;
+            }
+            prev.upper_bound = prev.upper_bound.max(next.upper_bound);
+            true
+        });
+    }
+    let tables = tables
+        .iter()
+        .filter(move |t| all || pending.contains(&t.id));
+    let blobs = blobs.iter().filter(move |blob| {
+        if all {
+            return true;
+        }
+        let pos = ranges.partition_point(|range| range.less_than_key(blob.lower_bound()));
+        blob.overlap_bound(shard) && ranges.get(pos).is_some_and(|r| blob.overlap_bound(*r))
+    });
+    (tables, blobs)
+}
+
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
 // `tables`. Should only happen in "ignore lock" or restoration (`for_restore`).
 // Note: keep consistency with `estimate_tables_size_from_snapshot`.
@@ -265,11 +321,7 @@ pub(crate) fn create_snapshot_tables(
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.
-    let blob_creates = snap.get_blob_creates();
-    let mut blob_tbl_map = BlobTables {
-        files: HashMap::new(),
-        id_map: snap.blob_id_map.clone(),
-    };
+    let mut blob_tbl_map = BlobTables::default();
     let mut scf_builders = vec![];
     let mut l0_tbls = vec![];
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -292,7 +344,8 @@ pub(crate) fn create_snapshot_tables(
     }
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
 
-    if prepare_sst {
+    if prepare_sst || !snap.unconverted_ingest_files.is_empty() {
+        let (table_creates, blob_creates) = snapshot_row_files(snap, prepare_type);
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
                 blob_tbl_map.files.insert(blob_create.id, blob_tbl.clone());
@@ -304,12 +357,16 @@ pub(crate) fn create_snapshot_tables(
                 );
             }
         }
+        blob_tbl_map.id_map = snap.blob_id_map.clone();
+        if !prepare_sst {
+            blob_tbl_map.retain_id_map();
+        }
 
         for cf in 0..NUM_CFS {
             let scf = ShardCfBuilder::new(cf);
             scf_builders.push(scf);
         }
-        for table_create in snap.get_table_creates() {
+        for table_create in table_creates {
             if let Some(tbl) = tables.ln_tables.get(&table_create.id) {
                 let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
                 scf.add_table(tbl.clone(), table_create.level as usize);
@@ -353,6 +410,8 @@ pub(crate) fn create_snapshot_tables(
                 );
             }
         }
+        col_levels.unconverted_ingest_files = snap.unconverted_ingest_files.clone();
+        col_levels.revision = snap.columnar_revision;
         col_levels.l2_snap_version = snap.columnar_l2_snap_version.into();
         col_levels.sort();
         for vec_idx_pb in snap.get_vector_indexes() {
@@ -451,18 +510,9 @@ pub(crate) fn estimate_tables_size_from_snapshot(
         }
         tables_size += l0_create.size as usize;
     }
-    if prepare_sst {
-        tables_size += snap
-            .get_table_creates()
-            .iter()
-            .map(|t| t.meta_offset as usize)
-            .sum::<usize>();
-        tables_size += snap
-            .get_blob_creates()
-            .iter()
-            .map(|t| t.meta_offset as usize)
-            .sum::<usize>();
-    }
+    let (tables, blobs) = snapshot_row_files(snap, prepare_type);
+    tables_size += tables.map(|t| t.meta_offset as usize).sum::<usize>();
+    tables_size += blobs.map(|t| t.meta_offset as usize).sum::<usize>();
     if prepare_columnar {
         tables_size += snap
             .get_columnar_creates()
@@ -943,6 +993,12 @@ impl EngineCore {
         buidler.set_cfs(new_cfs);
 
         let mut new_col_levels = data.col_levels.clone();
+        ColumnarRules::from_change_set(cs).apply_table_change(
+            cs.sequence,
+            tc,
+            &mut new_col_levels.revision,
+            &mut new_col_levels.unconverted_ingest_files,
+        );
         if !tc.get_file_ids_map().is_empty() {
             // Update unconverted_l0s
             let unconverted_l0_ids: Vec<u64> = new_col_levels
@@ -1189,15 +1245,22 @@ impl EngineCore {
         let new_cf = scf_builder.build();
         let mut new_cfs = old_data.cfs.clone();
         let mut columnar_table_ids = old_data.columnar_table_ids.clone();
-        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
-            columnar_table_ids.retain(|id| *id != table_id);
-        }
+        let mut col_levels = old_data.col_levels.clone();
+        ColumnarRules::from_change_set(cs).apply_ingest(
+            ingest_files,
+            old_data.data_bound(),
+            &mut columnar_table_ids,
+            &mut col_levels.unconverted_ingest_files,
+            &mut col_levels.unconverted_l0s,
+            |id| cs.l0_tables[&id].clone(),
+        );
         new_cfs[0] = new_cf;
         let mut builder = ShardDataBuilder::new(old_data);
+        builder.set_columnar_table_ids(columnar_table_ids);
+        builder.set_columnar_levels(col_levels);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
-        builder.set_columnar_table_ids(columnar_table_ids);
         // Ingest changes persisted tables without touching memtables; advance the
         // persisted version and write sequence to invalidate read caches.
         let new_persisted_version = SnapVersion::new(shard.get_base_version(), cs.sequence);
@@ -1362,9 +1425,12 @@ impl EngineCore {
             restore_version
         );
         let old_data = shard.get_data();
+        let mut levels = ColumnarLevels::new();
+        levels.revision = ColumnarRules::from_change_set(cs)
+            .revision_after_clear(old_data.col_levels.revision, cs.sequence);
         let mut builder = ShardDataBuilder::new(old_data);
         builder.clear_schema(restore_version);
-        builder.set_columnar_levels(ColumnarLevels::new());
+        builder.set_columnar_levels(levels);
         builder.set_vector_indexes(VectorIndexes::default());
         builder.set_fts_levels(FtsLevels::default());
         builder.set_columnar_table_ids(vec![]);
@@ -1381,6 +1447,21 @@ impl EngineCore {
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
+        // The ordered ShardMeta check already accepted this exact transition.
+        let rules = ColumnarRules::from_change_set(cs);
+        rules.finish_ingest_conversion(
+            cs.sequence,
+            col_comp,
+            &mut new_col_levels.revision,
+            &mut new_col_levels.unconverted_ingest_files,
+            old_data.data_bound(),
+            old_data
+                .get_cf(WRITE_CF)
+                .levels
+                .iter()
+                .flat_map(|level| level.tables.iter())
+                .map(|t| (t.id(), t.data_bound())),
+        );
         if col_comp.target_level == 2 {
             new_col_levels.l2_snap_version = col_comp.get_snap_version().into();
         }
@@ -1410,17 +1491,8 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
-        let mut clear_schema = false;
         if col_comp.get_snap_version() == 0 {
-            new_col_levels.unconverted_l0s.clear();
             columnar_table_ids.clear();
-
-            // Clear the schema to re-sync.
-            clear_schema = old_data.has_too_many_unconverted_l0s();
-            if clear_schema {
-                warn!("{} apply columnar compaction: too many unconverted l0s, clear schema", shard.tag();
-                    "schema_file" => ?old_data.schema_file_id(), "schema_version" => old_data.schema_version);
-            }
         } else {
             columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
             columnar_table_ids.sort_unstable();
@@ -1428,9 +1500,9 @@ impl EngineCore {
             columnar_table_ids
                 .retain(|id| !col_comp.get_columnar_table_ids_to_clear().contains(id));
         };
-        // If columnar_table_ids is empty, this must be a major compaction to clear the
-        // last table. Make sure all unconverted l0s are cleared.
+        // A clear or removal of the last table releases both queues.
         if columnar_table_ids.is_empty() {
+            new_col_levels.unconverted_ingest_files.clear();
             new_col_levels.unconverted_l0s.clear();
         }
         let mut vector_indexes = old_data.vector_indexes.clone();
@@ -1446,7 +1518,7 @@ impl EngineCore {
 
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
-        if clear_schema {
+        if rules.compaction_clears_schema(col_comp) {
             builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);
@@ -1721,21 +1793,37 @@ mod tests {
         // admission must reserve their size too.
         let mut snap = pb::Snapshot::default();
         snap.mut_table_creates().push(pb::TableCreate {
+            id: 1,
+            level: 2,
+            cf: WRITE_CF as i32,
+            smallest: b"a".to_vec(),
+            biggest: b"b".to_vec(),
             meta_offset: 100,
             ..Default::default()
         });
+        snap.unconverted_ingest_files.push(1);
         snap.mut_blob_creates().push(pb::BlobCreate {
+            id: 2,
+            smallest: b"b".to_vec(),
+            biggest: b"c".to_vec(),
             meta_offset: 5000,
+            ..Default::default()
+        });
+        snap.mut_blob_creates().push(pb::BlobCreate {
+            id: 3,
+            smallest: b"d".to_vec(),
+            biggest: b"e".to_vec(),
+            meta_offset: 6000,
             ..Default::default()
         });
 
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::SstOnly),
-            100 + 5000
+            100 + 5000 + 6000
         );
         assert_eq!(
             estimate_tables_size_from_snapshot(&snap, PrepareType::ColumnarOnly),
-            0
+            100 + 5000
         );
     }
 }

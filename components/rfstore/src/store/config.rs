@@ -805,6 +805,9 @@ pub struct Config {
     // The percent of kv engine meta diff to rewrite. Default is 50.
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
+    /// Enable once all stores and columnar readers support pending SSTs.
+    pub enable_incremental_columnar_ingest: bool,
+
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
     // Restart-only: the PD worker copies it at startup.
     #[online_config(skip)]
@@ -990,6 +993,7 @@ impl Default for Config {
             ia_kv_size_discount: 0.0,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
+            enable_incremental_columnar_ingest: false,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
             gc_safe_point_metrics_keyspace_count_threshold: 256,
         }

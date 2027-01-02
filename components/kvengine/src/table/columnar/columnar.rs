@@ -2512,14 +2512,31 @@ impl ColumnarLevel {
 #[derive(Clone)]
 pub(crate) struct ColumnarLevels {
     pub(crate) unconverted_l0s: Vec<L0Table>,
+    pub(crate) unconverted_ingest_files: Vec<u64>,
+    /// Mirrors `ShardMeta::columnar_revision` for this immutable shard view.
+    pub(crate) revision: u64,
     pub(crate) levels: Vec<ColumnarLevel>,
     pub(crate) l2_snap_version: SnapVersion,
 }
 
 impl ColumnarLevels {
+    pub(crate) fn has_pending_ingests(&self) -> bool {
+        !self.unconverted_ingest_files.is_empty()
+    }
+
+    pub(crate) fn pending_input_count(&self) -> usize {
+        self.unconverted_l0s.len() + self.unconverted_ingest_files.len()
+    }
+
+    pub(crate) fn has_pending_inputs(&self) -> bool {
+        self.pending_input_count() != 0
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             unconverted_l0s: vec![],
+            unconverted_ingest_files: vec![],
+            revision: 0,
             levels: vec![
                 ColumnarLevel::new(0),
                 ColumnarLevel::new(1),

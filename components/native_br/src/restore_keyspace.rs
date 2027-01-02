@@ -5065,7 +5065,10 @@ impl BackupCluster {
         // A physical file ID is allocated after the MVCC timestamps represented
         // by that file. Therefore ID <= truncate_ts proves that the file cannot
         // contain post-truncate data; larger IDs are conservatively rebuilt.
-        let retain_columnar = source_columnar_table_ids == expected_columnar_table_ids
+        // Restore may combine shards with different coverage of a split SST.
+        // In that case only the restored row snapshot is authoritative.
+        let retain_columnar = shard.meta.unconverted_ingest_files.is_empty()
+            && source_columnar_table_ids == expected_columnar_table_ids
             && columnar_file_ids
                 .iter()
                 .all(|&file_id| file_id <= truncate_ts)
@@ -8053,6 +8056,11 @@ mod tests {
             HashSet::from_iter([(1, 3, 2)])
         );
 
+        shard.meta.unconverted_ingest_files.push(42);
+        let pending =
+            BackupCluster::derive_metadata_retention(&restored_schema, &shard, TRUNCATE_TS);
+        assert!(!pending.retain_columnar);
+        shard.meta.unconverted_ingest_files.clear();
         shard.meta.add_file(
             TRUNCATE_TS + 1,
             new_columnar_file(TRUNCATE_TS + 1, 11, &start, &end),

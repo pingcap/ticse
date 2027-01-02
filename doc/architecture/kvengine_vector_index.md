@@ -52,7 +52,7 @@ Key improvements in V2:
 **Process**:
 
 1. Row data in LSM-Tree (MemTable -> L0 SSTable -> Ln SSTable)
-2. `L0ToColumnar` compaction converts row data to columnar format
+2. `SstToColumnar` compaction converts L0s and ingested SSTs to columnar format
 3. `ColumnarFileBuilder` (`components/kvengine/src/table/columnar/builder.rs:61`) organizes data by column
 4. Each columnar file can contain multiple TiDB tables with column-oriented layout
 

@@ -11,7 +11,7 @@ use kvengine::{
     Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
     collect_snap_lock_txn_file_refs,
     table::{
-        SnapVersion,
+        BoundedDataSet, SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
     },
 };
@@ -312,16 +312,19 @@ impl RecoverHandler {
                 let is_split_or_prepare_merge = admin.has_splits() || admin.has_prepare_merge();
                 if is_split_or_prepare_merge && shard.has_txn_file_locks() {
                     info!("{} recover: split/prepare_merge is ignored due to txn file locks", tag; "log_index" => ctx.exec_log_index);
-                } else if is_split_or_prepare_merge || admin.has_commit_merge() {
-                    // We are recovering an parent shard, we need to switch the mem-table for
-                    // children to copy.
+                } else if is_parent
+                    && ctx.exec_log_index == preprocessed_index
+                    && (is_split_or_prepare_merge || admin.has_commit_merge())
+                {
+                    // Only a version change seals the parent's Raft state at this
+                    // index. A rejected PrepareMerge can precede more writes and
+                    // a split that prunes the parent's pending ingest files.
                     ctx.engine.switch_mem_table(
                         shard,
                         SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
-                    // It is the last command for a parent shard, we should return here.
                     return Ok(());
                 } else {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
@@ -425,6 +428,22 @@ fn recover_change_set(
     if !is_property_change_set(&cs) {
         cs.sequence = e.get_index();
         if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+            // A rejected entry can be newer than the last persisted metadata
+            // change. Repeat the peer's overlap checks after file-ID dedup.
+            if cs.has_ingest_files() {
+                let ingest = cs.get_ingest_files();
+                if meta.check_raft_ingest_overlap(&cs).is_some()
+                    || (kvengine::is_legacy_ingest(ingest).is_none()
+                        && ingest
+                            .get_table_creates()
+                            .iter()
+                            .any(|file| !meta.range.contains_bound(file.data_bound())))
+                {
+                    return Ok(cs);
+                }
+            } else if meta.check_overlap_for_compaction(&cs).is_some() {
+                return Ok(cs);
+            }
             // We don't have a background region worker now, should do it
             // synchronously.
             let cs1 = ctx.engine.prepare_change_set(
@@ -701,4 +720,69 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[test]
+fn test_recover_skips_overlapping_compaction_and_other_rejected_edits() {
+    use kvengine::{FileMeta, WRITE_CF, util::new_table_create_pb};
+
+    let (engines, _dir) = crate::store::tests::new_test_engines();
+    let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
+    let mut meta = crate::store::load_engine_meta(&engines.raft, 1, 1).unwrap();
+    let table = |id, lo, hi| new_table_create_pb(id, 3, WRITE_CF as i32, vec![lo], vec![hi], 0);
+    meta.add_file(903, FileMeta::from_table(&table(903, 4, 5)));
+    let mut entry = eraftpb::Entry::default();
+    entry.set_index(meta.seq + 1);
+
+    // Rejected outputs can already be gone. Replaying the same log again
+    // must never try to prepare those files or advance the shard metadata.
+    let mut check = |cs: kvenginepb::ChangeSet| {
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_change_set(&cs);
+        let req = builder.build();
+        let log = CustomRaftLog::new_from_data(req.get_data());
+        let shard = engines.kv.get_shard(meta.id).unwrap();
+        let seq = shard.get_meta_sequence();
+        for _ in 0..2 {
+            recover_change_set(&mut ctx, &entry, &meta, None, &log, None).unwrap();
+            assert_eq!(shard.get_meta_sequence(), seq);
+        }
+    };
+    let edit = || kvengine::new_change_set(meta.id, meta.ver);
+    for major in [false, true] {
+        let mut cs = edit();
+        let creates = if major {
+            cs.mut_major_compaction()
+                .mut_sstable_change()
+                .mut_table_creates()
+        } else {
+            cs.mut_compaction().level = 2;
+            cs.mut_compaction().mut_table_creates()
+        };
+        creates.push(table(904, 1, 9));
+        check(cs);
+    }
+    let mut ingest = edit();
+    ingest
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(table(904, 1, 9));
+    check(ingest);
+    let mut destroy = edit();
+    let change = destroy.mut_destroy_range();
+    change.mut_table_deletes().push(kvenginepb::TableDelete {
+        id: 902,
+        level: 3,
+        ..Default::default()
+    });
+    change.mut_table_creates().push(table(904, 1, 2));
+    check(destroy);
+    for snap_version in [0, 10] {
+        let mut cs = edit();
+        let comp = cs.mut_columnar_compaction();
+        comp.target_level = 2;
+        comp.snap_version = snap_version;
+        comp.mut_input_schema().set_file_id(700);
+        check(cs);
+    }
 }

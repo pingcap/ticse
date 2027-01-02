@@ -50,6 +50,9 @@ message ChangeSet {
   Snapshot snapshot_diff = 27;
   ClearColumnar clear_columnar_with_restore_version = 28;
   FtsUpdate fts_update = 29;
+  // Raft and metadata diffs use 1 for incremental conversion. Unmarked
+  // entries invalidate columnar coverage on ingest.
+  uint32 columnar_version = 30;
 }
 
 // A set of small changesets of the same peer.
@@ -93,6 +96,11 @@ message ColumnarCompaction {
   bool is_manual_major_compaction = 7;
   // Original SST KV bytes of entries converted to columnar in this task.
   uint64 converted_kv_bytes = 8;
+  // L1+ inputs in pending queue order for L0, or the frozen set for a first build.
+  repeated uint64 row_ssts = 9;
+  // Row conversions, table changes and full clears carry both input fences.
+  SchemaMeta input_schema = 10;
+  uint64 input_columnar_revision = 11;
 }
 
 message UpdateVectorIndex {
@@ -138,6 +146,10 @@ message Snapshot {
   bytes raft_log_backup_region_state = 20;
   // Raft index of the last installed backup publication, initially zero.
   uint64 raft_log_backup_revision = 21;
+  // WRITE_CF tableCreates awaiting conversion for this shard's built tables.
+  repeated uint64 unconverted_ingest_files = 22;
+  // Raft index of the last columnar publication within this shard epoch.
+  uint64 columnar_revision = 23;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;

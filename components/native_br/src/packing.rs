@@ -812,6 +812,8 @@ fn collect_snapshot_file_refs(
 /// files.
 fn validate_derived_index_ids(changeset: &ChangeSet) -> Result<()> {
     let snapshot = changeset.get_snapshot();
+    kvengine::validate_pending_ingests(snapshot)
+        .map_err(|err| Error::Incompatible(err.to_string()))?;
     if !snapshot.get_unconverted_l0s().is_empty() {
         let l0_ids: HashSet<u64> = snapshot
             .get_l0_creates()
@@ -1362,6 +1364,9 @@ impl UnpackRun {
         }
         for l0_create in snap.mut_l0_creates().iter_mut() {
             remap(&mut l0_create.id, "L0TableFile")?;
+        }
+        for id in &mut snap.unconverted_ingest_files {
+            remap(id, "UnconvertedIngestFile")?;
         }
         for unconverted_l0 in snap.mut_unconverted_l0s().iter_mut() {
             remap(unconverted_l0, "UnconvertedL0")?;
@@ -2373,6 +2378,14 @@ mod tests {
             cs.mut_snapshot().mut_blob_creates().push(blob);
         }
         cs.mut_snapshot().blob_id_map.insert(100, 900);
+        let snap = cs.mut_snapshot();
+        snap.columnar_table_ids.push(30);
+        snap.unconverted_ingest_files.push(902);
+        snap.mut_table_creates().push(kvenginepb::TableCreate {
+            id: 902,
+            level: 3,
+            ..Default::default()
+        });
         cs.set_parent(cs.clone());
 
         for (old_ids, new_ids) in [([900, 901], [1200, 1201]), ([1200, 1201], [1500, 1501])] {
@@ -2381,7 +2394,12 @@ mod tests {
                 .copied()
                 .zip(new_ids.iter().copied())
                 .collect();
+            run.id_remap.insert(old_ids[1] + 1, new_ids[1] + 1);
             run.rewrite_changeset(&mut cs).unwrap();
+            for snapshot in [cs.get_snapshot(), cs.get_parent().get_snapshot()] {
+                assert_eq!(snapshot.unconverted_ingest_files, [new_ids[1] + 1]);
+                kvengine::validate_pending_ingests(snapshot).unwrap();
+            }
             assert_eq!(
                 cs.get_snapshot().blob_id_map,
                 HashMap::from([(100, new_ids[0]), (901, new_ids[1])])

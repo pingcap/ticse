@@ -928,12 +928,16 @@ Why:
   back to one `ShardMeta` snapshot and conservatively uses all-CF physical L0
   ranges because L0 metadata does not retain CF ranges. Before apply,
   rfstore revalidates same-level WRITE_CF overlap so a compaction that raced
-  with conversion cannot violate L1+ ordering.
+  with conversion cannot violate L1+ ordering. Legacy conversion writes inline
+  values and retains the destination's blob mappings. Older entries may
+  reference a live blob again only with identical physical metadata.
 - Load-data omits the ingest id property. Its WRITE_CF level selector ignores
   L1+ files from other CFs, and rfstore revalidates same-level WRITE_CF overlap
   when the committed ChangeSet is preprocessed.
-- Ingest updates can adjust `columnar_table_ids` to force re-derivation
-  of columnar data for that table id.
+- Legacy ingest invalidates the table's columnar coverage. If the last table
+  is invalidated, pending L0s can finish without output so the schema can
+  drive a rebuild. With incremental ingest, built tables track WRITE_CF L1+
+  SSTs in `unconverted_ingest_files` by record range, including after splits.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
   the shard version to invalidate earlier ChangeSets.
 
@@ -1079,7 +1083,7 @@ CompactionPriority includes:
 - Major compaction (manual or automatic).
 - Destroy range, truncate_ts, trim_over_bound.
 - GC of lock files or extra CF files.
-- L0 to columnar conversion.
+- Columnar conversion of L0s and ingested SSTs.
 - Columnar L0/L1/major/clear.
 - Vector index update (incremental or rebuild).
 - FTS maintenance (incremental build, new index build, etc).
@@ -1335,17 +1339,29 @@ Why:
 - Columnar layout allows efficient scans and predicate pushdown;
 - Packs enable vectorized processing and compression efficiency.
 
-### 17.3 Unconverted L0 Tracking
+### 17.3 Pending Row Files
 
 - Shards track `unconverted_l0s` for row files not yet converted.
 - Keep tracking new flushed L0s as long as `columnar_table_ids` is non-empty,
   even if the schema file is temporarily cleared during schema refresh or
   non-overlap handling.
 - Conversion is triggered as a compaction priority when schema is ready.
-- Columnar conversion validates row data against schema and will fail with
-  `SchemaOutOfDate` (and wait for schema refresh) if the schema is too old
-  to interpret the row correctly (for example, row contains `NULL` for a column
-  marked `NOT NULL` in the local schema).
+- `SstToColumnar` consumes up to 32 pending ordinary SSTs and 32 flushed
+  files together. Incremental output goes to columnar L0.
+  Upgrade workers before TiKV and roll them back last. Both versions use
+  compactor protocol v3, so TiKV checks the worker's `row_ssts` response
+  against the requested ordinary SSTs before publishing the result.
+  Publication checks the schema, restore version and columnar revision,
+  and removes only acknowledged inputs. A first build queues ordinary SSTs
+  that arrived after its inputs were frozen.
+- Reads merge pending rows with the same snapshot's columnar data through
+  MVCC. Row compaction and blob GC must preserve the pending files until
+  publication. A merge source must drain both queues.
+- `SchemaOutOfDate` suspends conversion until schema refresh. Only the
+  unconverted L0 count triggers overflow cleanup, since one ingest can add
+  many SSTs. On overflow, clear derived files and release both queues. Keep the
+  schema in metadata and snapshots. The columnar reader checks readiness
+  before filtering empty tables so an unbuilt table triggers a retry.
 
 Why:
 

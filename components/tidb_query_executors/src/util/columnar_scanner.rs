@@ -21,8 +21,9 @@ use anyhow::anyhow;
 use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Bytes, buf::Buf};
 use kvengine::{
-    LOCK_CF,
+    LOCK_CF, TableHandleRange,
     read::Iterator,
+    shard_table_handle_range,
     table::columnar::{
         Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx, is_version_column,
     },
@@ -40,7 +41,6 @@ use tidb_query_datatype::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         data_type::{ChunkedVec, Enum, Real, VectorValue},
         mysql::{DecimalDecoder, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
-        table,
         table::{PREFIX_LEN, encode_common_handle_row_key, encode_row_key},
     },
     expr::EvalContext,
@@ -129,28 +129,34 @@ impl ColumnarScanner {
         range
     }
 
-    pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+    async fn read_block(&mut self, scan_rows: usize) -> kvengine::table::Result<usize> {
         if let Some((start_handle, end_handle)) = self.handle_range.take() {
             if self.reader.get_schema().is_common_handle() {
+                let end_handle = end_handle.ok_or_else(|| {
+                    kvengine::table::Error::Other("missing common handle end".to_owned())
+                })?;
                 self.reader
-                    .set_handle_range(&start_handle, &end_handle.unwrap())
-                    .await
-                    .unwrap();
+                    .set_handle_range(&start_handle, &end_handle)
+                    .await?;
             } else {
                 let end_handle = end_handle.as_ref().map(|h| h.as_slice().get_i64_le());
                 self.reader
                     .set_int_handle_range(start_handle.as_slice().get_i64_le(), end_handle)
-                    .await
-                    .unwrap();
+                    .await?;
             }
         }
+        self.reader.read_block(&mut self.block, scan_rows).await
+    }
+
+    pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
         let mut column_vec =
             new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
-        let read_size = self
-            .reader
-            .read_block(&mut self.block, scan_rows)
-            .await
-            .unwrap();
+        // A failed read may have filled part of the block. Only project a
+        // successfully completed block into the executor's output columns.
+        let read_size = match self.read_block(scan_rows).await {
+            Ok(size) => size,
+            Err(err) => return (column_vec.into(), Err(StorageError(err.into()).into())),
+        };
         if read_size > 0 {
             let schema = self.reader.get_schema();
             let mut eval_ctx = EvalContext::default();
@@ -360,23 +366,18 @@ fn build_columnar_scanner_internal(
             "columnar scan range end is shorter than the keyspace prefix"
         ))
     })?;
-    let (start_handle, end_handle) = if schema.is_common_handle() {
-        let start_handle = table::decode_common_handle(start_table_key)?;
-        let end_handle = table::decode_common_handle(end_table_key)?;
-        (start_handle.to_vec(), Some(end_handle.to_vec()))
-    } else {
-        let start_handle = table::decode_int_handle(start_table_key).unwrap_or(i64::MIN);
-        let end_handle = {
-            let h = table::decode_int_handle(end_table_key).unwrap_or(i64::MAX);
-            if h == i64::MAX && end_table_key.len() > PREFIX_LEN + 8 {
-                // If the end handle is i64::MAX appended a 0, then we need to include the
-                // i64::MAX value, use None to represent there is no upper bound.
-                None
-            } else {
-                Some(h.to_le_bytes().to_vec())
-            }
-        };
-        (start_handle.to_le_bytes().to_vec(), end_handle)
+    let (start_handle, end_handle) = match shard_table_handle_range(
+        table_id,
+        key_range.get_start().max(snap.get_start_key()),
+        key_range.get_end().min(snap.get_end_key()),
+        schema.is_common_handle(),
+    ) {
+        Some(TableHandleRange::Common { start, end }) => (start, Some(end)),
+        Some(TableHandleRange::Int { start, end }) => (
+            start.to_le_bytes().to_vec(),
+            end.map(|handle| handle.to_le_bytes().to_vec()),
+        ),
+        None => return Ok(None),
     };
     // Check locks before create columnar reader. Or the locks may be committed
     // after the reader created. It will result to data loss.
@@ -391,9 +392,8 @@ fn build_columnar_scanner_internal(
 
     if let Some(fts_query) = fts_query {
         // `SnapAccessCore::new_fts_reader` blocks on a small async stub (to cooperate
-        // with `maybe_async`), so we must have a Tokio runtime handle here. If
-        // there is no runtime in the current context, fall back to row-based
-        // scan by returning `None`.
+        // with `maybe_async`), so we must have a Tokio runtime handle here.
+        // The table scan executor rejects an unavailable FTS scanner.
         let runtime = match tokio::runtime::Handle::try_current() {
             Ok(rt) => rt,
             Err(_) => return Ok(None),
@@ -601,6 +601,113 @@ mod tests {
 
     use super::*;
 
+    fn test_scanner(ids: &[i64], versions: &[u64], missing_blob: bool) -> ColumnarScanner {
+        let mut scan = TableScan::default();
+        let columns = ids
+            .iter()
+            .map(|&id| {
+                let mut column = if is_version_column(id) {
+                    new_version_column_info()
+                } else if id == HANDLE_COL_ID as i64 {
+                    new_int_handle_column_info()
+                } else {
+                    let mut column = ColumnInfo::default();
+                    column.as_mut_accessor().set_tp(match id {
+                        1 => FieldTypeTp::LongLong,
+                        2 => FieldTypeTp::VarChar,
+                        _ => FieldTypeTp::Enum,
+                    });
+                    if id == 3 {
+                        column.set_elems(vec!["first".to_string()].into());
+                    }
+                    column
+                };
+                column.set_column_id(id);
+                column
+            })
+            .collect::<Vec<_>>();
+        scan.set_columns(columns.clone().into());
+        let ordinary_columns = columns
+            .into_iter()
+            .filter(|column| {
+                !is_version_column(column.get_column_id())
+                    && column.get_column_id() != HANDLE_COL_ID as i64
+            })
+            .collect();
+        let mut builder = SchemaBufBuilder::new(42);
+        builder.columns(
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            ordinary_columns,
+            vec![],
+            3,
+            vec![],
+            vec![],
+        );
+        let schema = Schema::new(builder.build());
+        // Read actual row data through MVCC so no test-only buffer API can
+        // disguise a mismatch between schema columns and dedicated slots.
+        let table = CfTable::new();
+        let mut writes = WriteBatch::new();
+        for (row, &version) in versions.iter().enumerate() {
+            let key = encode_row_key(schema.table_id, row as i64);
+            let value = datum::encode_value(
+                &mut EvalContext::default(),
+                &[
+                    Datum::I64(1),
+                    Datum::I64(row as i64 + 10),
+                    Datum::I64(2),
+                    Datum::Bytes(b"value".to_vec()),
+                    Datum::I64(3),
+                    Datum::U64(1),
+                ],
+            )
+            .unwrap();
+            writes.put(InnerKey::from_inner_buf(&key), 0, &[], version, &value);
+        }
+        if missing_blob {
+            let key = encode_row_key(schema.table_id, versions.len() as i64);
+            let blob = [0; std::mem::size_of::<kvengine::table::blobtable::BlobRef>()];
+            writes.put(
+                InnerKey::from_inner_buf(&key),
+                kvengine::table::BIT_BLOB_REF,
+                &[],
+                100,
+                &blob,
+            );
+        }
+        table
+            .get_cf(WRITE_CF)
+            .put_batch(&mut writes, None, WRITE_CF);
+        let row_reader = ColumnarRowTableReader::new(
+            schema.clone(),
+            table.get_cf(WRITE_CF).new_iterator(false),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let reader = ColumnarMvccReader::new(Box::new(row_reader), &schema, u64::MAX);
+        ColumnarScanner::new(
+            Box::new(reader),
+            get_output_offsets(&scan),
+            0,
+            vec![],
+            (i64::MIN.to_le_bytes().to_vec(), None),
+        )
+    }
+
+    #[test]
+    fn test_missing_blob_discards_partial_columnar_batch() {
+        // Append a missing BlobRef after a valid row in the same block.
+        let mut scanner = test_scanner(&[1], &[100], true);
+        let (batch, result) = block_on(scanner.scan(10));
+        assert_eq!(batch.rows_len(), 0);
+        assert!(
+            matches!(*result.unwrap_err().0, ErrorInner::Storage(err) if err.to_string().contains("blob table not found"))
+        );
+    }
+
     #[test]
     fn test_version_projection_uses_dedicated_buffer_and_preserves_column_offsets() {
         let versions = [100, i64::MAX as u64 + 1, u64::MAX];
@@ -614,88 +721,7 @@ mod tests {
             vec![HANDLE_COL_ID as i64, -5, 1],
             vec![-1024, 3, 1, -5],
         ] {
-            let mut scan = TableScan::default();
-            let columns = ids
-                .iter()
-                .map(|&id| {
-                    let mut column = if is_version_column(id) {
-                        new_version_column_info()
-                    } else if id == HANDLE_COL_ID as i64 {
-                        new_int_handle_column_info()
-                    } else {
-                        let mut column = ColumnInfo::default();
-                        column.as_mut_accessor().set_tp(match id {
-                            1 => FieldTypeTp::LongLong,
-                            2 => FieldTypeTp::VarChar,
-                            _ => FieldTypeTp::Enum,
-                        });
-                        if id == 3 {
-                            column.set_elems(vec!["first".to_string()].into());
-                        }
-                        column
-                    };
-                    column.set_column_id(id);
-                    column
-                })
-                .collect::<Vec<_>>();
-            scan.set_columns(columns.clone().into());
-            let ordinary_columns = columns
-                .into_iter()
-                .filter(|column| {
-                    !is_version_column(column.get_column_id())
-                        && column.get_column_id() != HANDLE_COL_ID as i64
-                })
-                .collect();
-            let mut builder = SchemaBufBuilder::new(42);
-            builder.columns(
-                new_int_handle_column_info(),
-                new_version_column_info(),
-                ordinary_columns,
-                vec![],
-                3,
-                vec![],
-                vec![],
-            );
-            let schema = Schema::new(builder.build());
-            // Read actual row data through MVCC so no test-only buffer API can
-            // disguise a mismatch between schema columns and dedicated slots.
-            let table = CfTable::new();
-            let mut writes = WriteBatch::new();
-            for (row, &version) in versions.iter().enumerate() {
-                let key = encode_row_key(schema.table_id, row as i64);
-                let value = datum::encode_value(
-                    &mut EvalContext::default(),
-                    &[
-                        Datum::I64(1),
-                        Datum::I64(row as i64 + 10),
-                        Datum::I64(2),
-                        Datum::Bytes(b"value".to_vec()),
-                        Datum::I64(3),
-                        Datum::U64(1),
-                    ],
-                )
-                .unwrap();
-                writes.put(InnerKey::from_inner_buf(&key), 0, &[], version, &value);
-            }
-            table
-                .get_cf(WRITE_CF)
-                .put_batch(&mut writes, None, WRITE_CF);
-            let row_reader = ColumnarRowTableReader::new(
-                schema.clone(),
-                table.get_cf(WRITE_CF).new_iterator(false),
-                None,
-                false,
-                None,
-            )
-            .unwrap();
-            let reader = ColumnarMvccReader::new(Box::new(row_reader), &schema, u64::MAX);
-            let mut scanner = ColumnarScanner::new(
-                Box::new(reader),
-                get_output_offsets(&scan),
-                0,
-                vec![],
-                (i64::MIN.to_le_bytes().to_vec(), None),
-            );
+            let mut scanner = test_scanner(&ids, &versions, false);
             let (batch, drained) = block_on(scanner.scan(8));
             assert!(!drained.unwrap());
             assert_eq!(batch.rows_len(), versions.len());

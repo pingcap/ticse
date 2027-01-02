@@ -1761,37 +1761,12 @@ impl StatusServer {
         let mut delegate_resp = DelegateResponse::default();
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
-                if !for_new_snapshot_cache {
-                    if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
-                        let server_meta_seq = shard.get_meta_sequence();
-                        let server_write_seq = shard.get_write_sequence();
-
-                        if client_meta_seq == server_meta_seq
-                            && client_write_seq == server_write_seq
-                        {
-                            debug!(
-                                "legacy cache hit for shard {} with meta_seq={}, write_seq={}",
-                                shard_id, server_meta_seq, server_write_seq
-                            );
-                            observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
-                            return Ok(Response::builder()
-                                .status(StatusCode::NOT_MODIFIED)
-                                .body(Body::empty())
-                                .unwrap());
-                        }
-                    }
-                }
                 let (outer_start, outer_end) = match Self::snapshot_range(&query_pairs, &shard) {
                     Ok(range) => range,
                     Err(response) => return Ok(response),
                 };
-                let memory_elapsed = match checked {
-                    Some((range, result, elapsed)) if range == shard.range => {
-                        if let Err(err) = result {
-                            return Ok(lock_error(err, elapsed));
-                        }
-                        elapsed
-                    }
+                let (memory_result, memory_elapsed) = match checked {
+                    Some((range, result, elapsed)) if range == shard.range => (result, elapsed),
                     _ => {
                         return Ok(make_response(
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -1809,6 +1784,24 @@ impl StatusServer {
                         ));
                     }
                 };
+                let cache_matches = client_cache_validation
+                    .is_some_and(|(meta, write)| snap_access.matches_snapshot_cache(meta, write));
+                if !for_new_snapshot_cache && cache_matches {
+                    debug!(
+                        "legacy cache hit for shard {} with meta_seq={}, write_seq={}",
+                        shard_id,
+                        snap_access.get_meta_seq(),
+                        snap_access.get_write_sequence()
+                    );
+                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
+                    return Ok(Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .body(Body::empty())
+                        .unwrap());
+                }
+                if let Err(err) = memory_result {
+                    return Ok(lock_error(err, memory_elapsed));
+                }
                 fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     snap_access.clone(),
@@ -1830,31 +1823,26 @@ impl StatusServer {
                     return Ok(lock_error(err, elapsed));
                 }
                 observe_snapshot_lock_check(SNAPSHOT_LOCK_CHECK_OK, elapsed);
-                if for_new_snapshot_cache {
-                    if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
-                        let server_meta_seq = snap_access.get_meta_seq();
-                        let server_write_seq = snap_access.get_write_sequence();
-
-                        // Read the live start watermark after checking locks.
-                        // The snapshot's completed sequence can predate a
-                        // resolve that has already removed its lock.
-                        if client_meta_seq == server_meta_seq
-                            && client_write_seq == server_write_seq
-                            && !snap_access.has_memtable_write_started_after_snapshot()
-                        {
-                            debug!(
-                                "cache hit for shard {} with meta_seq={}, write_seq={}",
-                                shard_id, server_meta_seq, server_write_seq
-                            );
-                            observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
-                            return Ok(with_snapshot_cache_capability(
-                                Response::builder()
-                                    .status(StatusCode::NOT_MODIFIED)
-                                    .body(Body::empty())
-                                    .unwrap(),
-                            ));
-                        }
-                    }
+                // Read the live start watermark after checking locks.
+                // The snapshot's completed sequence can predate a
+                // resolve that has already removed its lock.
+                if for_new_snapshot_cache
+                    && cache_matches
+                    && !snap_access.has_memtable_write_started_after_snapshot()
+                {
+                    debug!(
+                        "cache hit for shard {} with meta_seq={}, write_seq={}",
+                        shard_id,
+                        snap_access.get_meta_seq(),
+                        snap_access.get_write_sequence()
+                    );
+                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
+                    return Ok(with_snapshot_cache_capability(
+                        Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .body(Body::empty())
+                            .unwrap(),
+                    ));
                 }
                 observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_MISS);
                 let outer_ranges = vec![(outer_start, outer_end)];

@@ -59,6 +59,33 @@ pub struct SnapCtx {
     pub strict_file_memory_quota_wait_timeout: Duration,
 }
 
+#[cfg(any(test, feature = "testexport"))]
+impl SnapCtx {
+    pub fn for_test(dfs: Arc<dyn dfs::Dfs>, txn_chunk_manager: TxnChunkManager) -> Self {
+        Self {
+            dfs,
+            master_key: MasterKey::new(&[1u8; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            prepare_on_caller: false,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB
 
 pub fn new_meta_file_cache(

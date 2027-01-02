@@ -31,7 +31,7 @@ use crate::{
     },
     table_id::{
         get_table_id_from_data_bound, has_consistent_tracked_fts_indexes,
-        keys_belong_to_same_table, merge_columnar_table_ids,
+        keys_belong_to_same_table, merge_columnar_table_ids, overlaps_records,
     },
     *,
 };
@@ -149,6 +149,12 @@ impl Engine {
             .iter()
             .map(|l0| l0.id())
             .collect();
+        // Resolve files once and preserve the parent's FIFO order in each child.
+        let pending_ids = &old_data.col_levels.unconverted_ingest_files;
+        let pending_bounds: HashMap<_, _> = old_data
+            .loaded_ingest_tables(pending_ids)
+            .map(|(_, table)| (table.id(), table.data_bound()))
+            .collect();
         for new_shard in &new_shards {
             if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
@@ -205,6 +211,16 @@ impl Engine {
             let schema_file = old_data.schema_file.clone();
             let mut new_col_levels = ColumnarLevels::new();
             new_col_levels.unconverted_l0s = new_unconverted_l0s;
+            let shard_bound = new_shard.data_bound();
+            new_col_levels.unconverted_ingest_files = pending_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    pending_bounds.get(id).is_some_and(|&bound| {
+                        overlaps_records(bound, shard_bound, &columnar_table_ids)
+                    })
+                })
+                .collect();
             for col_level in &old_data.col_levels.levels {
                 let new_col_level = &mut new_col_levels.levels[col_level.level];
                 for col_file in &col_level.files {
@@ -234,7 +250,6 @@ impl Engine {
                     vec_index.snap_version,
                 );
             }
-            let shard_bound = new_shard.data_bound();
             let columnar_l0_file_ids: Vec<u64> = new_col_levels.levels[0]
                 .files
                 .iter()
@@ -443,16 +458,11 @@ impl Engine {
             ));
         }
 
-        if !old_data.col_levels.unconverted_l0s.is_empty() {
+        if old_data.col_levels.has_pending_inputs() {
             warn!(
-                "{} prepare_merge denied, unconverted l0s : {:?}",
+                "{} prepare_merge denied, {} pending columnar inputs",
                 old_shard.tag(),
-                old_data
-                    .col_levels
-                    .unconverted_l0s
-                    .iter()
-                    .map(|l0| l0.id())
-                    .collect::<Vec<_>>()
+                old_data.col_levels.pending_input_count()
             );
             return Err(Error::Other(
                 MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG.into(),
@@ -670,21 +680,23 @@ impl Engine {
                 );
             }
             let mut fts_levels = Self::merge_fts(&old_data, source);
-            let mut schema_version = old_data.schema_version;
-            let mut restore_version = old_data.restore_version;
-            let mut schema_file = old_data.schema_file.clone();
-            // If the target shard has no schema file and the source has schema file, we
-            // should merge the schema file to target.
-            if schema_file.is_none() {
-                if let Some(source_schema_file) = source.schema_file.as_ref() {
-                    schema_version = source_schema_file.get_version();
-                    restore_version = source_schema_file.get_restore_version();
-                    schema_file = source.schema_file.clone();
-                }
+            // Conversion proposals must stamp the same schema that ShardMeta
+            // chose at preprocessing, even when the selected file was cleared.
+            let mut schema = SchemaFileMeta::from_shard_data(&old_data);
+            if source_snap.has_schema_meta() {
+                schema.merge_from(
+                    &old_shard.tag(),
+                    &SchemaFileMeta::from_snapshot(source_snap),
+                );
             }
+            let schema_file = if schema.file_id() == old_data.schema_file_id().unwrap_or_default() {
+                old_data.schema_file.clone()
+            } else {
+                source.schema_file.clone()
+            };
             let source_data_bound = DataBound::new(
                 InnerKey::from_outer_key(source_snap.get_outer_start()),
-                InnerKey::from_outer_key(source_snap.get_outer_end()),
+                InnerKey::from_outer_end_key(source_snap.get_outer_end()),
                 false,
             );
             let columnar_table_ids = merge_columnar_table_ids(
@@ -712,7 +724,7 @@ impl Engine {
             builder.set_unloaded_tbls(unloaded_tbls);
             builder.set_lock_txn_files(lock_txn_files);
             builder.set_columnar_levels(columnar_levels);
-            builder.set_schema(schema_version, restore_version, schema_file);
+            builder.set_schema(schema.file_ver(), schema.restore_ver(), schema_file);
             builder.set_vector_indexes(vector_indexes);
             builder.set_fts_levels(fts_levels);
             builder.set_columnar_table_ids(columnar_table_ids);
@@ -918,6 +930,7 @@ fn retain_columnar_and_vector(
     });
     if columnar_table_ids.is_empty() {
         col_levels.unconverted_l0s.clear();
+        col_levels.unconverted_ingest_files.clear();
     }
     vector_indexes.retain(|idx| columnar_table_ids.contains(&idx.table_id));
     let columnar_l0_ids: Vec<u64> = col_levels.levels[0]

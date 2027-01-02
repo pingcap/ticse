@@ -1324,10 +1324,17 @@ Check `LOCK_CF` on that snapshot over the same clipped
 range before reading the captured memtable generation's live started version.
 Only a successful check permits a payload or a cache hit. Return 304
 only when it is no newer than the snapshot's captured `SnapVersion` and both
-client sequences match. Using the shard's current memtable is unsafe: a switch
+client sequences match. The captured persisted version and columnar revision
+must also be covered by those sequences because apply installs files first.
+Using the shard's current memtable is unsafe: a switch
 can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
+The columnar reader checks each requested table's readiness on both fresh
+and cached snapshots before filtering empty tables.
+For built tables, `ColumnarOnly` merges the snapshot's pending ingest SSTs.
+Upgrade every TiFlash Hub to a KVEngine with this support before enabling
+these exports. Older readers can ignore the pending IDs and return partial rows.
 `u64::MAX` reads skip timestamp publication. A matching legacy cache version
 still returns 304 for rolling upgrades. Every fresh snapshot must check both
 memory and persisted locks, including 1PC or async commit writes awaiting apply.

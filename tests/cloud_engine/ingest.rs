@@ -54,6 +54,10 @@ struct TestCluster {
 
 /// Setup a basic test cluster
 fn setup_test_cluster(test_name: &str) -> TestCluster {
+    setup_cluster(test_name, false)
+}
+
+fn setup_cluster(test_name: &str, columnar: bool) -> TestCluster {
     let base_dir = tempfile::Builder::new()
         .prefix(test_name)
         .tempdir()
@@ -80,6 +84,9 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
     let nodes: Vec<_> = (0..NODES_SIZE).map(|_| alloc_node_id()).collect();
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
+        conf.kvengine.build_columnar = columnar;
+        conf.kvengine.read_columnar = columnar;
+        conf.kvengine.build_fts_index = columnar;
     })
     .pd_server_cnt(1)
     .tikv_worker_cnt(1)
@@ -469,6 +476,223 @@ fn test_ingest_without_overlap() {
         levels_files[2].is_empty(),
         "L2 should be empty (no overlap, no compaction triggered)"
     );
+}
+
+#[rstest::rstest]
+#[case::first_build(false, false)]
+#[case::built(true, false)]
+#[case::schema_refresh(true, true)]
+fn test_pending_ingest_snapshot_and_leader_transfer(#[case] built: bool, #[case] stale: bool) {
+    use std::sync::Mutex;
+
+    use bytes::Buf;
+    use kvengine::{
+        SnapAccess,
+        context::{PrepareType, SnapCtx},
+        dfs,
+        table::{
+            fts::{IntPk, test_util::SchemaBuilder},
+            schema_file::build_schema_file,
+        },
+    };
+    use test_cloud_server::{
+        try_wait,
+        util::{broadcast_schema_file_request, get_table_split_keys},
+    };
+    use tidb_query_datatype::{FieldTypeTp, expr::EvalContext};
+    use tikv_util::memory::MemoryLimiter;
+
+    use crate::columnar::{gen_row_key, gen_row_val, gen_row_val_with_null, gen_str_val};
+
+    let ctx = setup_cluster("pending-ingest", true);
+    let cluster = &ctx.cluster;
+    let dfs = cluster.get_dfs().unwrap();
+    let runtime = dfs.get_runtime();
+    let pd = cluster.get_pd_client();
+    let key = |i| gen_row_key(KEYSPACE_ID, 30, i);
+    let splits = get_table_split_keys(KEYSPACE_ID, &[30]);
+    let split = pd.split_regions_with_retry(splits, Duration::from_secs(10));
+    runtime.block_on(split).unwrap();
+    cluster.wait_region_replicated(&key(0), NODES_SIZE);
+    let probe = tikv_util::codec::bytes::encode_bytes(&key(0));
+    let id = pd.get_region(&probe).unwrap().id;
+    let leader = cluster.leader_of_region(id).unwrap();
+    let node = cluster.get_server_node_id(leader.store_id).unwrap();
+    let engine = cluster.get_kvengine(node);
+    let shard = engine.get_shard(id).unwrap();
+    let ver = shard.ver;
+
+    // Suspend the initial build or wait until a baseline exists.
+    let builder = || SchemaBuilder::<IntPk>::new(30).column(1, FieldTypeTp::LongLong);
+    let schema = builder().column(2, FieldTypeTp::String).schema();
+    let stores = pd.get_all_stores(true).unwrap();
+    let timeout = Duration::from_secs(2);
+    let install = |file_id, version, schema| {
+        let file = build_schema_file(KEYSPACE_ID, version, vec![schema], 0);
+        let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+        runtime
+            .block_on(dfs.create(file_id, file.into(), opts))
+            .unwrap();
+        let broadcast = || broadcast_schema_file_request(&stores, KEYSPACE_ID, file_id, timeout);
+        let installed = || {
+            runtime.block_on(broadcast());
+            shard
+                .get_schema_file()
+                .is_some_and(|s| s.get_version() == version)
+        };
+        assert!(try_wait(installed, 15), "install schema v{}", version);
+    };
+    if !built {
+        assert!(try_wait(|| shard.get_initial_flushed(), 15));
+        engine.set_shard_active(id, false);
+    }
+    let value = if stale {
+        let initial = builder().column_not_null(2, FieldTypeTp::String).schema();
+        install(100, 10, initial);
+        gen_row_val_with_null
+    } else {
+        install(100, 10, schema.clone());
+        gen_row_val
+    };
+    if built {
+        assert!(try_wait(|| shard.has_columnar_table(30), 15));
+        engine.set_shard_active(id, false);
+    }
+
+    // Only this leader opts in. Its successor must use the committed version.
+    crate::kvengine_online_config::update_config(
+        cluster.status_addr(node),
+        "raftstore.enable-incremental-columnar-ingest",
+        "true",
+    );
+    // Exceed one conversion batch with ordinary SSTs alone.
+    let eval = Mutex::new(EvalContext::default());
+    let count = if built { 33 } else { 1 };
+    let data: Vec<_> = (0..count * 10).map(|i| (key(i), value(&eval, i))).collect();
+    let mut files = data.chunks(10).map(|rows| write_sst(cluster, rows, 200));
+    let first = files.next().unwrap();
+    ingest_sst(cluster, &[node], &first, &probe);
+    let first_snap = shard.new_snap_access();
+    let addr = cluster.status_addr(node);
+    let cluster_id = pd.get_cluster_id().unwrap();
+    let url = format!(
+        "http://{addr}/ingest_s3?cluster_id={cluster_id}&region_id={id}&epoch_version={ver}"
+    );
+    let http = Client::new();
+    let requests = files.map(|file| {
+        let req = Request::post(&url)
+            .header("Content-Type", "application/json")
+            .body(Body::from(json!(file).to_string()))
+            .unwrap();
+        http.request(req)
+    });
+    for response in runtime.block_on(futures::future::join_all(requests)) {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+    ingest_sst(cluster, &[node], &first, &probe);
+    let applied = shard.new_snap_access().display();
+    let pending_files = &applied.get_snapshot().unconverted_ingest_files;
+    assert_eq!(pending_files.len(), if built { count } else { 0 });
+
+    // A NULL in a NOT NULL column pauses conversion until the schema refresh.
+    if stale {
+        engine.set_shard_active(id, true);
+        assert!(try_wait(
+            || !shard.has_compaction_priority() && !shard.is_compacting(),
+            15
+        ));
+    }
+    let snap = shard.new_snap_access();
+    assert_eq!(snap.has_unconverted_ingest_files(), built);
+    assert_eq!(snap.can_read_columnar_table(30), built);
+    assert_eq!(snap.get_schema_file().unwrap().get_version(), 10);
+    verify_data(&mut cluster.new_client(), &data);
+
+    // Read both the exported snapshot and the new leader's converted files.
+    let check_rows = |snap: &SnapAccess, ts| {
+        // Pack clean read can substitute placeholder handles in converted files.
+        let mut reader = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(30, &schema.columns, None, ts, None)
+            .unwrap()
+            .unwrap();
+        runtime
+            .block_on(reader.set_int_handle_range(0, None))
+            .unwrap();
+        let rows = runtime.block_on(reader.read_all());
+        assert_eq!(rows.length(), data.len());
+        let columns = rows.get_columns();
+        for i in 0..data.len() {
+            assert_eq!(rows.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(columns[0].get_not_null_value(i).get_i64_le(), i as i64);
+            let expected = (!stale).then(|| gen_str_val(i));
+            assert_eq!(columns[1].get_value(i), expected.as_deref());
+        }
+    };
+
+    let request = |node, ts, query: &str| {
+        let addr = cluster.status_addr(node);
+        let url =
+            format!("http://{addr}/kvengine/snapshot/{id}?shard_ver={ver}&start_ts={ts}&{query}");
+        runtime.block_on(http.get(url.parse().unwrap())).unwrap()
+    };
+    let status = |node, ts, query: &str| request(node, ts, query).status();
+    let cache = |snap: &SnapAccess| {
+        let (meta, write) = (snap.get_meta_seq(), snap.get_write_sequence());
+        format!("meta_seq={meta}&write_seq={write}")
+    };
+    for ts in [u64::MAX, 300] {
+        let response = request(node, ts, "");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(status(node, ts, &cache(&snap)), StatusCode::NOT_MODIFIED);
+        let body = runtime.block_on(hyper::body::to_bytes(response)).unwrap();
+        let payload: kvproto::coprocessor::DelegateResponse =
+            protobuf::parse_from_bytes(&body).unwrap();
+        let mut ctx = SnapCtx::for_test(dfs.clone(), engine.get_txn_chunk_manager());
+        ctx.prepare_type = PrepareType::ColumnarOnly;
+        let (remote, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
+                "pending",
+                &ctx,
+                payload.get_mem_table_data(),
+                payload.get_snapshot(),
+                MemoryLimiter::new(u64::MAX, None),
+            ))
+            .unwrap();
+        assert_eq!(remote.get_meta_seq(), snap.get_meta_seq());
+        assert_eq!(payload.get_mem_table_sequence(), snap.get_write_sequence());
+        let tables = remote.filter_columnar_table_ids_not_empty(&[30]);
+        if !built {
+            // A first build must not look like an empty table.
+            let err = tables.unwrap_err();
+            assert!(err.to_string().contains("columnar table 30 is not ready"));
+            continue;
+        }
+        assert!(tables.unwrap().contains(&30));
+        assert_eq!(status(node, ts, &cache(&first_snap)), StatusCode::OK);
+        check_rows(&remote, ts);
+    }
+
+    // The new leader drains the queue and both cache protocols can reuse the
+    // snapshot.
+    let next = cluster.get_other_peer(id).unwrap();
+    let node = cluster.get_server_node_id(next.store_id).unwrap();
+    cluster.transfer_leader(id, next);
+    if stale {
+        install(101, 11, schema.clone());
+    }
+    let current = cluster.get_kvengine(node).get_shard(id).unwrap();
+    let drained = || {
+        let snap = current.new_snap_access();
+        snap.can_read_columnar_table(30) && !snap.has_unconverted_ingest_files()
+    };
+    assert!(try_wait(drained, 15));
+    check_rows(&current.new_snap_access(), 300);
+    for ts in [u64::MAX, 300] {
+        assert_eq!(status(node, ts, &cache(&snap)), StatusCode::OK);
+        let cached =
+            || status(node, ts, &cache(&current.new_snap_access())) == StatusCode::NOT_MODIFIED;
+        assert!(try_wait(cached, 5), "cache miss for start_ts={}", ts);
+    }
 }
 
 /// Test "Compact on Ingest Overlap" workflow when ingest would go to L0.

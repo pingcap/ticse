@@ -24,6 +24,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use collections::HashSet;
 use futures::executor::block_on;
+use kvenginepb::ChangeSet;
 use rand::prelude::*;
 use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{
@@ -35,12 +36,13 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
 };
+use tikv_util::mpsc::{Sender, bounded};
 
 use crate::{
     DEL_PREFIXES_KEY, DeletePrefixes, EXTRA_CF, IdVer, LOCK_CF, LevelHandler, SnapAccess, WRITE_CF,
     WriteBatch,
     compaction::CompactionPriority,
-    context::IaCtx,
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs,
     dfs::FileType,
     read::{CloudColumnarReader, CloudColumnarReaders, TableCtx},
@@ -64,6 +66,7 @@ use crate::{
         sstable::{BlockCache, SsTable},
         vector_index::{VectorIndexBuilder, VectorIndexFile, VectorIndexes},
     },
+    test_engine::ApplyTask,
     tests::{
         DEF_BLOCK_SIZE, KEYSPACE_ID, Splitter, TestEngine, keyspace_prefix, new_test_engine_opt,
         new_test_engine_opt_with_custom_options, prepare_table_region, try_wait, write_data,
@@ -779,6 +782,29 @@ fn put_l2_gc_col(
     f
 }
 
+fn install_table_schema(
+    engine: &TestEngine,
+    tx: &Sender<ApplyTask>,
+    schema: &Schema,
+    built: bool,
+) -> (Arc<crate::Shard>, u64) {
+    let shard_id = prepare_table_region(engine, tx, KEYSPACE_ID, schema.table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let sid = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let bytes = Bytes::from(build_schema_file(KEYSPACE_ID, 10, vec![schema.clone()], 0));
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    block_on(engine.fs.create(sid, bytes.clone(), opts)).unwrap();
+    let sf = SchemaFile::open(Arc::new(InMemFile::new(sid, bytes))).unwrap();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(10, 0, Some(sf));
+    if built {
+        builder.set_columnar_table_ids(vec![schema.table_id]);
+    }
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    (shard, sid)
+}
+
 fn setup_l2_gc(
     tid: i64,
     ch: bool,
@@ -790,8 +816,6 @@ fn setup_l2_gc(
         o.enable_watch_gc_states = true;
         o.set_build_fts_index(false);
     });
-    let sid_r = prepare_table_region(&engine, &tx, KEYSPACE_ID, tid);
-    let shard = engine.get_shard(sid_r).unwrap();
     let mut s = new_schema(tid, ch);
     if vec_idx {
         let vi = crate::table::columnar::VectorIndexDef {
@@ -814,16 +838,7 @@ fn setup_l2_gc(
             None,
         ));
     }
-    let sid = engine.id_allocator.alloc_id(1).unwrap()[0];
-    let sb: Bytes = build_schema_file(KEYSPACE_ID, 10, vec![s.clone()], 0).into();
-    let opts = dfs::Options::default().with_type(FileType::Schema);
-    block_on(engine.fs.create(sid, sb.clone(), opts)).unwrap();
-    let sf = SchemaFile::open(Arc::new(InMemFile::new(sid, sb))).unwrap();
-    let mut d = ShardDataBuilder::new(shard.get_data());
-    d.set_schema(10, 0, Some(sf));
-    d.set_columnar_table_ids(vec![tid]);
-    shard.set_data(d.build());
-    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let (shard, sid) = install_table_schema(&engine, &tx, &s, true);
     let mut meta = crate::ShardMeta::default();
     (meta.seq, meta.ver, meta.columnar_table_ids) = (1, shard.ver, vec![tid]);
     meta.columnar_l2_snap_version = 20.into();
@@ -1074,6 +1089,320 @@ fn test_columnar_empty_manual_major_eligibility_and_switch(
         engine.try_trigger_compact(&shard);
         assert!(!shard.is_compacting() && !check_empty(&meta));
     }
+}
+
+fn ingest_sst(engine: &TestEngine, start: usize, version: u64) -> SsTable {
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    new_sst_table_for_columnar(engine, id, 30, start, start + 10, version, &mut vec![])
+}
+
+fn read_ingest_rows(snap: &SnapAccess, schema: &Schema, read_ts: u64, end: Option<i64>) -> Block {
+    let mut reader = snap
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, read_ts, None)
+        .unwrap()
+        .unwrap();
+    block_on(reader.set_int_handle_range(0, end)).unwrap();
+    block_on(reader.read_all())
+}
+
+fn restore_ingest_snapshot(
+    engine: &TestEngine,
+    cs: ChangeSet,
+    prepare_type: PrepareType,
+) -> crate::Result<SnapAccess> {
+    let mut ctx = SnapCtx::for_test(engine.fs.clone(), engine.get_txn_chunk_manager());
+    ctx.prepare_type = prepare_type;
+    engine
+        .fs
+        .get_runtime()
+        .block_on(SnapAccess::from_change_set("pending", &ctx, cs, true))
+}
+
+fn run_compaction(
+    engine: &TestEngine,
+    task: impl std::future::Future<Output = Option<crate::Result<ChangeSet>>>,
+) -> ChangeSet {
+    engine.fs.get_runtime().block_on(task).unwrap().unwrap()
+}
+
+fn apply_synchronously(engine: &TestEngine, shard: &crate::Shard, mut cs: ChangeSet) -> ChangeSet {
+    cs.sequence = shard.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    prepared.change_set
+}
+
+fn setup_ingest(
+    built: bool,
+    for_restore: bool,
+) -> (TestEngine, Sender<ApplyTask>, Arc<crate::Shard>, Schema) {
+    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+        opts.for_restore = for_restore;
+        opts.set_build_columnar(true);
+    });
+    let schema = new_schema(30, false);
+    let (shard, _) = install_table_schema(&engine, &tx, &schema, built);
+    (engine, tx, shard, schema)
+}
+
+#[rstest::rstest]
+#[case(true, false)]
+#[case(false, false)]
+#[case(true, true)]
+fn test_ingest_during_columnar_conversion(#[case] built: bool, #[case] flush: bool) {
+    let (engine, tx, shard, schema) = setup_ingest(built, true);
+    let apply = |cs| {
+        let (result, rx) = bounded(1);
+        tx.send(ApplyTask::new_cs(cs, result)).unwrap();
+        rx.recv().unwrap().unwrap()
+    };
+    let ingest = |start, level| {
+        let sst = ingest_sst(&engine, start, 100);
+        apply(ingest_change(&shard, &sst, level));
+        sst
+    };
+    let compact = || run_compaction(&engine, engine.compact(shard.clone()));
+    let key = |i| engine.key_builder.gen_row_outer_key(30, i);
+    let ctx = Mutex::new(EvalContext::default());
+    let value = |i| engine.key_builder.gen_row_val(&ctx, i);
+    let force_flush = |mut wb: WriteBatch| {
+        let count = shard.get_data().l0_tbls.len();
+        wb.set_switch_mem_table();
+        write_data(wb, &tx);
+        assert!(try_wait(|| shard.get_data().l0_tbls.len() > count, 5));
+    };
+    if flush {
+        let mut wb = WriteBatch::new(shard.id);
+        wb.put(WRITE_CF, &key(40), &value(40), 0, &[], 110);
+        force_flush(wb);
+    }
+
+    // Freeze before two late ingests arrive in reverse level order.
+    let first = ingest(0, 3);
+    let mut frozen = compact();
+    let result = frozen.get_columnar_compaction();
+    assert_eq!(result.target_level, if built { 0 } else { 2 });
+    assert_eq!(result.row_ssts, [first.id()]);
+    if !flush {
+        assert_eq!(result.converted_kv_bytes, first.kv_size);
+    }
+    let late = ingest(20, 3);
+    let last = ingest(10, 1);
+    let pending = [late.id(), last.id()];
+    if flush {
+        let mut wb = WriteBatch::new(shard.id);
+        wb.delete(WRITE_CF, &key(10), 120);
+        wb.put(WRITE_CF, &key(29), &value(99), 0, &[], 120);
+        force_flush(wb);
+    }
+
+    // Compare merged columnar reads with point reads and the row iterator.
+    let check_rows = |snap: &SnapAccess, columnar: &SnapAccess, ts| {
+        let block = read_ingest_rows(columnar, &schema, ts, Some(30));
+        let changed = flush && ts >= 120;
+        assert_eq!(block.length(), 30 - usize::from(changed));
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(ts), false);
+        iter.set_range(key(0).into(), key(30).into()).unwrap();
+        for (row, i) in (0..30).filter(|&i| !changed || i != 10).enumerate() {
+            let updated = changed && i == 29;
+            let expected = if updated { 99 } else { i };
+            let item = snap.get(WRITE_CF, &key(i), ts).unwrap();
+            assert_eq!(item.version, if updated { 120 } else { 100 });
+            assert_eq!(item.get_value(), value(expected));
+            assert_eq!(iter.key(), key(i));
+            assert_eq!(iter.version(), item.version);
+            assert_eq!(iter.val().unwrap(), item.get_value());
+            iter.next().unwrap();
+            assert_eq!(block.handles.get_int_handle_value(row), i as i64);
+            assert_eq!(block.versions.get_version(row), item.version);
+            let number = block.columns[0].get_not_null_value(row).get_i64_le();
+            let text = "abc_1".repeat(1 + expected % 16);
+            assert_eq!(number, expected as i64);
+            assert_eq!(block.columns[1].get_not_null_value(row), text.as_bytes());
+        }
+        assert!(!iter.valid());
+    };
+    let before = shard.new_snap_access();
+    let visible = before.filter_columnar_table_ids_not_empty(&[30]);
+    assert_eq!(visible.is_ok(), built);
+    if built {
+        check_rows(&before, &before, 150);
+    }
+    let mut meta = crate::ShardMeta::new(1, &before.display());
+    let clear = run_compaction(&engine, engine.trigger_remove_columnar_compaction(&shard));
+    let clear = clear.get_columnar_compaction();
+    for comp in [result, clear] {
+        assert!(!meta.is_duplicated_columnar_compaction(comp));
+        let mut missing_schema = comp.clone();
+        missing_schema.clear_input_schema();
+        assert!(meta.is_duplicated_columnar_compaction(&missing_schema));
+    }
+    let mut stale = meta.clone();
+    stale.schema.update_by_restore(meta.schema.file_id(), 10, 1);
+    assert!(stale.is_duplicated_columnar_compaction(result));
+    frozen.sequence = apply(frozen.clone());
+    meta.apply_change_set(&frozen);
+    assert!(meta.is_duplicated_columnar_compaction(clear));
+    let after = shard.new_snap_access();
+    let ranges = [(shard.outer_start.clone(), shard.outer_end.clone())];
+    let saved = protobuf::parse_from_bytes(&after.marshal(&ranges, true, false).1).unwrap();
+    let restored = crate::ShardMeta::new(1, &saved);
+    for state in [&meta, &restored] {
+        assert_eq!(state.unconverted_ingest_files, pending);
+        assert_eq!(state.unconverted_l0s.len(), usize::from(flush));
+        assert_eq!(state.columnar_table_ids, [30]);
+        assert_eq!(state.columnar_revision, frozen.sequence);
+        assert!(state.is_duplicated_columnar_compaction(frozen.get_columnar_compaction()));
+    }
+    let restore = |cs| restore_ingest_snapshot(&engine, cs, PrepareType::ColumnarOnly);
+    let columnar = restore(saved.clone()).unwrap();
+    let files = columnar.get_all_sst_files();
+    assert_eq!(files.len(), pending.len() + usize::from(flush));
+    assert!(!files.contains(&first.id()));
+    check_rows(&after, &columnar, 150);
+    if built && !flush {
+        let full = restore_ingest_snapshot(&engine, saved.clone(), PrepareType::All).unwrap();
+        check_rows(&full, &full, 150);
+        // A split inside the pending SST must bound a full-table read.
+        let mut child = before.display();
+        let snap = child.mut_snapshot();
+        (snap.outer_start, snap.outer_end) = (key(12), key(18));
+        let block = read_ingest_rows(&restore(child).unwrap(), &schema, 150, None);
+        assert_eq!(block.length(), 6);
+        assert_eq!(block.handles.get_int_handle_value(0), 12);
+        assert_eq!(block.handles.get_int_handle_value(5), 17);
+        let mut broken = saved;
+        broken.mut_snapshot().unconverted_ingest_files[0] = u64::MAX;
+        restore(broken).unwrap_err();
+    }
+    let next = compact();
+    let result = next.get_columnar_compaction();
+    assert_eq!(result.target_level, 0);
+    assert!(result.get_columnar_change().columnar_deletes.is_empty());
+    assert_eq!(result.row_ssts, pending);
+    assert!(!meta.is_duplicated_columnar_compaction(result));
+    if !flush {
+        assert_eq!(result.converted_kv_bytes, late.kv_size + last.kv_size);
+    }
+    apply(next);
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
+    let drained = shard.new_snap_access();
+    for ts in [110, 150] {
+        check_rows(&after, &after, ts);
+        check_rows(&drained, &drained, ts);
+        check_rows(&after, &columnar, ts);
+    }
+}
+
+fn ingest_change(shard: &crate::Shard, sst: &SsTable, level: usize) -> ChangeSet {
+    let mut cs = crate::new_change_set(shard.id, shard.ver);
+    let table = sst.to_table_create(WRITE_CF, level);
+    cs.mut_ingest_files().table_creates.push(table);
+    cs
+}
+
+fn stale_schema_shard(count: usize) -> (TestEngine, Arc<crate::Shard>) {
+    let (engine, shard, ..) = setup_l2_gc(30, false, false);
+    shard.set_active(false);
+    shard.set_outdated_schema_ver(10);
+    let mut cs = crate::new_change_set(shard.id, shard.ver);
+    let tables = cs.mut_ingest_files().mut_table_creates();
+    for i in 0..count {
+        let sst = ingest_sst(&engine, i * 10, 100);
+        tables.push(sst.to_table_create(WRITE_CF, 3));
+    }
+    apply_synchronously(&engine, &shard, cs);
+    let data = shard.get_data();
+    assert_eq!(data.col_levels.unconverted_ingest_files.len(), count);
+    assert!(shard.get_compaction_priority().is_none());
+    (engine, shard)
+}
+
+#[test]
+fn test_stale_schema_clear_retains_unbuilt_table_on_replay() {
+    let (engine, shard) = stale_schema_shard(33);
+
+    // Only the 33rd L0 triggers a clear, even with 33 pending ingest SSTs.
+    let add_l0s = |count| {
+        let mut cs = crate::new_change_set(shard.id, shard.ver);
+        let key = engine.key_builder.gen_row_inner_key(30, 0);
+        for id in engine.id_allocator.alloc_id(count).unwrap() {
+            let mut builder =
+                super::L0Builder::new(id, DEF_BLOCK_SIZE, id.into(), ChecksumType::Crc32, None);
+            let value = table::Value::new_with_meta_version(table::BIT_DELETE, id, 0, &[]);
+            builder.add(WRITE_CF, key.as_ref(), &value, None).unwrap();
+            let (l0, bytes) = builder.finish().unwrap();
+            block_on(engine.fs.create(id, bytes, dfs::Options::default())).unwrap();
+            cs.mut_ingest_files().l0_creates.push(l0);
+        }
+        apply_synchronously(&engine, &shard, cs);
+    };
+    add_l0s(32);
+    assert!(shard.get_compaction_priority().is_none());
+    add_l0s(1);
+    let priority = shard.get_compaction_priority();
+    assert!(matches!(priority, Some(CompactionPriority::ColumnarClear)));
+    let snapshot = || shard.new_snap_access().display();
+    let mut meta = crate::ShardMeta::new(1, &snapshot());
+    let schema_id = meta.schema.file_id();
+    let clear = run_compaction(&engine, engine.trigger_remove_columnar_compaction(&shard));
+    let clear = apply_synchronously(&engine, &shard, clear);
+    meta.apply_change_set(&clear);
+    // Clearing columnar state releases the L0s for row compaction.
+    assert!(matches!(
+        shard.get_compaction_priority(),
+        Some(CompactionPriority::L0 { .. })
+    ));
+    for saved in [meta.to_change_set(), snapshot()] {
+        let replay = crate::ShardMeta::new(1, &saved);
+        assert_eq!(replay.schema.file_id(), schema_id);
+        assert_eq!(replay.schema.file_ver(), 10);
+        assert!(replay.columnar_table_ids.is_empty());
+        assert!(!replay.has_pending_columnar_inputs());
+        assert!(replay.is_duplicated_columnar_compaction(clear.get_columnar_compaction()));
+    }
+}
+
+#[test]
+fn test_legacy_ingest_rebuilds_last_table_with_pending_l0() {
+    use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+    let (engine, tx, shard, schema) = setup_ingest(true, false);
+    // Keep the index flush pending until the unmarked ingest invalidates table 30.
+    shard.set_outdated_schema_ver(10);
+    let mut key = keyspace_prefix(KEYSPACE_ID);
+    key.extend(encode_index_seek_key(30, 1, b"index"));
+    let mut wb = WriteBatch::new(shard.id);
+    wb.put(WRITE_CF, &key, b"v", 0, &[], 100);
+    wb.set_switch_mem_table();
+    write_data(wb, &tx);
+    assert!(try_wait(|| shard.has_unconverted_l0s(), 5));
+
+    let apply_legacy = |mut cs: ChangeSet| {
+        cs.columnar_version = 0;
+        cs.sequence = write_data(WriteBatch::new(shard.id), &tx);
+        let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+        engine.apply_change_set(&prepared).unwrap();
+    };
+    shard.set_active(false);
+    shard.set_outdated_schema_ver(0);
+    apply_legacy(ingest_change(&shard, &ingest_sst(&engine, 0, 100), 3));
+    let priority = shard.get_compaction_priority();
+    assert!(matches!(priority, Some(CompactionPriority::SstToColumnar)));
+    let drain = run_compaction(&engine, engine.trigger_sst_to_columnar(&shard));
+    let comp = drain.get_columnar_compaction();
+    assert!(comp.get_columnar_change().get_columnar_creates().is_empty());
+    let meta = crate::ShardMeta::new(1, &shard.new_snap_access().display());
+    assert!(!meta.is_duplicated_columnar_compaction(comp));
+    apply_legacy(drain);
+    assert!(shard.get_schema_file().is_some());
+
+    engine.set_shard_active(shard.id, true);
+    assert!(wait_columnar_compaction_idle(&engine, &shard));
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
+    assert_eq!(shard.get_data().columnar_table_ids, [30]);
+    let rows = read_ingest_rows(&shard.new_snap_access(), &schema, 150, None);
+    assert_eq!(rows.length(), 10);
 }
 
 #[test]
@@ -1595,6 +1924,97 @@ fn test_columnar_major_compaction_multiple_tables() {
     assert!(ok);
     assert_eq!(shard.get_columnar_snap_version(), SnapVersion::zero());
     assert!(shard.get_data().schema_file.is_some());
+}
+
+#[test]
+fn test_clear_keyspace_accepts_only_new_columnar_build() {
+    let (engine, _tx, shard, _) = setup_ingest(false, true);
+    let build = || {
+        let task =
+            engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10);
+        run_compaction(&engine, task).take_columnar_compaction()
+    };
+    let old = build();
+    let prefixes = DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID)
+        .merge_prefix(&keyspace_prefix(KEYSPACE_ID));
+    shard.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+    let mut meta = crate::ShardMeta::new(1, &shard.new_snap_access().display());
+    assert!(!meta.is_duplicated_columnar_compaction(&old));
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+    let destroy = run_compaction(&engine, engine.compact(shard.clone()));
+    let destroy = apply_synchronously(&engine, &shard, destroy);
+    meta.apply_change_set(&destroy);
+    assert!(meta.clear_destroyed_keyspace(&destroy, 9));
+    let flush = crate::flush::InitialFlush {
+        mem_tbls: vec![],
+        base_version: meta.base_version,
+        data_sequence: meta.data_sequence,
+        shard_data: shard.get_data(),
+        columnar_table_ids: vec![],
+        max_ts: meta.max_ts,
+        properties: None,
+    };
+    let task = crate::flush::FlushTask::new_initial(&shard, flush);
+    let initial = block_on(engine.flush_initial(task)).unwrap();
+    let live = shard.new_snap_access().display();
+    for cs in [meta.to_change_set(), live, initial] {
+        let restored = crate::ShardMeta::new(1, &cs);
+        assert!(!restored.schema.is_valid());
+        assert_eq!(restored.schema.file_ver(), 10);
+        assert_eq!(restored.columnar_revision, destroy.sequence);
+        engine.prepare_change_set(cs, Default::default()).unwrap();
+    }
+
+    // Reinstall the same schema so only the cleanup revision fences the old build.
+    let mut install = crate::new_change_set(shard.id, shard.ver);
+    install.sequence = destroy.sequence + 1;
+    install.set_update_schema_meta(old.get_input_schema().clone());
+    assert!(!meta.is_duplicated_change_set(&mut install));
+    meta.apply_change_set(&apply_synchronously(&engine, &shard, install));
+    let new = build();
+    assert_eq!(new.input_columnar_revision, destroy.sequence);
+    assert!(meta.is_duplicated_columnar_compaction(&old));
+    assert!(!meta.is_duplicated_columnar_compaction(&new));
+}
+
+#[test]
+fn test_stale_schema_wait_allows_only_eligible_whole_keyspace_destroy_range() {
+    let (engine, shard) = stale_schema_shard(1);
+    let keyspace = keyspace_prefix(KEYSPACE_ID);
+    let schedule = |prefix: &[u8], schedule_at| {
+        let mut prefixes = DeletePrefixes::new_with_keyspace_id(KEYSPACE_ID).merge_prefix(prefix);
+        shard.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+        prefixes.schedule_at = schedule_at;
+        shard.pending_ops.write().unwrap().del_prefixes = Arc::new(prefixes);
+        shard.refresh_states();
+        shard.get_compaction_priority()
+    };
+    let mut table = keyspace.clone();
+    table.extend_from_slice(&encode_row_key_prefix(30));
+    assert!(schedule(&table, 0).is_none());
+    assert!(schedule(&keyspace, u64::MAX).is_none());
+
+    // Even an expired whole-keyspace delete waits for overlapping memtable keys.
+    let mut wb = WriteBatch::new(shard.id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    let key = engine.key_builder.gen_row_outer_key(30, 99);
+    wb.put(WRITE_CF, &key, b"v", 0, &[], 200);
+    engine.write(&mut wb, &[]);
+    assert!(schedule(&keyspace, 0).is_none());
+    let empty = shard.get_writable_mem_table().new_empty_like();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_mem_tbls(vec![empty]);
+    shard.set_data(builder.build());
+    let priority = schedule(&keyspace, 0);
+    assert!(matches!(priority, Some(CompactionPriority::DestroyRange)));
+    shard.set_active(true);
+    let destroy = run_compaction(&engine, engine.compact(shard.clone()));
+    assert!(destroy.get_destroy_range().clear_keyspace);
+    let destroy = apply_synchronously(&engine, &shard, destroy);
+    let snap = shard.new_snap_access();
+    assert!(!snap.has_unconverted_ingest_files());
+    assert!(snap.write_cf_level_n_is_empty());
+    assert_eq!(shard.get_data().col_levels.revision, destroy.sequence);
 }
 
 #[test]
@@ -2245,6 +2665,104 @@ fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
         cs.get_columnar_compaction().converted_kv_bytes,
         expected_kv_bytes
     );
+}
+
+fn setup_blob_ingest(level: usize, with_blob: bool) -> (TestEngine, Arc<crate::Shard>, Schema) {
+    let (engine, shard, schema, _) = setup_l2_gc(30, false, false);
+    shard.set_active(false);
+    let (sst, blobs) = new_blob_sst_table_for_columnar(&engine, 30, 0, 10, 100, true);
+    if with_blob {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_blob_tbls(blobs);
+        shard.set_data(builder.build());
+    }
+    let ingest = ingest_change(&shard, &sst, level);
+    apply_synchronously(&engine, &shard, ingest);
+    (engine, shard, schema)
+}
+
+#[test]
+fn test_legacy_ingest_preserves_existing_blob_mapping() {
+    let (engine, shard, _) = setup_blob_ingest(3, true);
+    let converted = run_compaction(&engine, engine.trigger_sst_to_columnar(&shard));
+    apply_synchronously(&engine, &shard, converted);
+    let saved = shard.new_snap_access().display();
+    let mut meta = crate::ShardMeta::new(1, &saved);
+    let snapshot = saved.get_snapshot();
+    let blob = &snapshot.blob_creates[0];
+    assert_eq!(meta.blob_id_map.len(), 1);
+    let mut iter = ingest_sst(&engine, 20, 110).new_iterator(false, false);
+    let operation = b"new-operation".to_vec();
+    let mut cs = engine
+        .build_ingest_files(shard.id, shard.ver, &mut *iter, operation, meta.clone())
+        .unwrap();
+    cs.sequence = meta.seq + 1;
+    assert!(!meta.is_duplicated_change_set(&mut cs));
+    let ingest = cs.get_ingest_files();
+    assert_eq!(ingest.table_creates.len(), 1);
+    assert!(ingest.blob_creates.is_empty());
+    assert_eq!(meta.check_raft_ingest_overlap(&cs), None);
+
+    // Older builders copied the destination blob into the Raft entry.
+    let mut old = cs.clone();
+    old.mut_ingest_files().blob_creates.push(blob.clone());
+    assert_eq!(meta.check_raft_ingest_overlap(&old), None);
+    old.mut_ingest_files().blob_creates[0].meta_offset += 1;
+    assert_eq!(
+        meta.check_raft_ingest_overlap(&old),
+        Some((blob.id, blob.id))
+    );
+    old.mut_ingest_files().blob_creates = vec![blob.clone(), blob.clone()].into();
+    assert!(meta.check_raft_ingest_overlap(&old).is_some());
+    old.mut_ingest_files().blob_creates.clear();
+    old.mut_ingest_files().table_creates[0].id = blob.id;
+    assert!(meta.check_raft_ingest_overlap(&old).is_some());
+
+    meta.apply_change_set(&cs);
+    let restored = crate::ShardMeta::new(1, &meta.to_change_set());
+    assert_eq!(restored.blob_id_map, snapshot.blob_id_map);
+    let id = ingest.table_creates[0].id;
+    assert_eq!(restored.unconverted_ingest_files, [id]);
+    cs.sequence += 1;
+    assert!(restored.is_duplicated_change_set(&mut cs));
+}
+
+#[rstest::rstest]
+#[case::mapped(true)]
+#[case::missing(false)]
+fn test_ingest_runner_converts_remapped_blob_values(#[case] with_blob: bool) {
+    let (engine, shard, schema) = setup_blob_ingest(2, with_blob);
+    let saved = shard.new_snap_access().display();
+    let snap = restore_ingest_snapshot(&engine, saved, PrepareType::ColumnarOnly).unwrap();
+    if !with_blob {
+        let mut reader = snap
+            .new_columnar_mvcc_reader(30, &schema.columns, None, 150, None)
+            .unwrap()
+            .unwrap();
+        let mut block = Block::new(&schema);
+        let err = block_on(async {
+            reader.set_int_handle_range(0, Some(10)).await?;
+            reader.read_block(&mut block, 10).await
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("blob table not found"));
+        return;
+    }
+    let check = |snap: &SnapAccess| {
+        let block = read_ingest_rows(snap, &schema, 150, None);
+        assert_eq!(block.length(), 10);
+        let column = &block.columns[0];
+        for i in 0..10 {
+            assert_eq!(column.get_not_null_value(i).get_i64_le(), i as i64);
+        }
+    };
+    check(&snap);
+    engine.set_shard_active(shard.id, true);
+    assert!(wait_columnar_compaction_idle(&engine, &shard));
+    assert!(!shard.get_data().col_levels.has_pending_inputs());
+    assert!(!shard.get_data().col_levels.levels[0].files.is_empty());
+    check(&shard.new_snap_access());
+    check(&snap);
 }
 
 #[test]

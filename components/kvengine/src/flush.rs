@@ -320,6 +320,11 @@ impl Engine {
                         })
                         .collect();
                     initial_flush.set_unconverted_l0s(unconverted_l0s);
+                    let levels = &flush.shard_data.col_levels;
+                    initial_flush.unconverted_ingest_files = crate::meta::snapshot_pending_ingests(
+                        initial_flush,
+                        &levels.unconverted_ingest_files,
+                    );
 
                     flush.shard_data.for_each_columnar_level(|cl| {
                         for col_file in cl.files.iter() {
@@ -417,11 +422,8 @@ impl Engine {
             }
         }
 
-        // If the shard is restored, we need to retain the restore version.
-        if flush.shard_data.restore_version > 0 {
-            let schema_meta = initial_flush.mut_schema_meta();
-            schema_meta.set_restore_version(flush.shard_data.restore_version);
-        }
+        flush.shard_data.write_schema_versions(initial_flush);
+        initial_flush.columnar_revision = flush.shard_data.col_levels.revision;
 
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;

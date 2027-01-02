@@ -754,8 +754,12 @@ Where change sets originate.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
-- Duplicated change sets are detected and skipped.
-- Ingest change sets check overlap (unless legacy ingest).
+- `Peer::propose` selects `ChangeSet.columnar_version` for new edits. Enable
+  `raftstore.enable-incremental-columnar-ingest` only after all stores and
+  columnar readers support pending SSTs. The first accepted v1 edit activates
+  the shard. Snapshots and metadata diffs carry its highest committed version
+  across restarts and leader transfers. Each log entry's own version selects
+  duplicate checks, ingest validation and apply rules during replay.
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
 Legacy SST conversion consumes caller-supplied metadata and records. Validation
@@ -768,7 +772,8 @@ Meta persistence strategy.
 - Diffs are stored under `KV_ENGINE_META_DIFF_KEY` when enabled.
 - Snapshot diffs are stored under `KV_ENGINE_META_SNAP_DIFF_KEY`.
 - Diffs are merged on load to reconstruct full `ShardMeta`.
-- When diffs grow beyond a threshold, metadata is rewritten fully.
+- Replay each diff using its own `columnar_version`. Rewrite the full
+  metadata when diffs exceed the size threshold.
 
 Prepare and apply phases.
 - `ApplyMsg::PrepareChangeSet` calls `engine.prepare_change_set` in a background thread.

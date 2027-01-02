@@ -91,7 +91,11 @@ impl RfstoreConfigManager {
             }
         }
         let mut new_config = self.config.value().clone();
+        let incremental_ingest = new_config.enable_incremental_columnar_ingest;
         new_config.update(change.clone())?;
+        if incremental_ingest && !new_config.enable_incremental_columnar_ingest {
+            return Err("raftstore.enable-incremental-columnar-ingest cannot be disabled".into());
+        }
         new_config.validate_durations()?;
         if cold_region_policy.is_some()
             || change.contains_key("split_region_check_tick_interval")
@@ -478,9 +482,12 @@ mod tests {
     #[test]
     fn test_dispatch_updates_config_and_limiter_on_success() {
         let (mut manager, limiter, apply_pool) = build_manager(1);
+        let gate = "enable_incremental_columnar_ingest";
+        assert!(!manager.get_config().enable_incremental_columnar_ingest);
         let mut active_resolve_change = ConfigChange::new();
         active_resolve_change.insert("concurrency".to_owned(), ConfigValue::Usize(4));
         let mut change = ConfigChange::new();
+        change.insert(gate.to_owned(), ConfigValue::Bool(true));
         change.insert(
             "txn_file_lock_active_resolve".to_owned(),
             ConfigValue::Module(active_resolve_change),
@@ -498,6 +505,10 @@ mod tests {
         assert_eq!(limiter.configured_concurrency(), 4);
         assert_eq!(limiter.available_permits(), 4);
 
+        let mut disable = ConfigChange::new();
+        disable.insert(gate.to_owned(), ConfigValue::Bool(false));
+        assert!(manager.dispatch(disable).is_err());
+        assert!(manager.get_config().enable_incremental_columnar_ingest);
         apply_pool.shutdown();
     }
 
