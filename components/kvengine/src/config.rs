@@ -222,7 +222,7 @@ pub struct Config {
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
-    /// Enable building columnar table. Default is false.
+    /// Build columnar tables by default.
     #[online_config(skip)]
     pub build_columnar: bool,
     /// Rewrite the entire columnar L2 when its reclaimable row fraction (old
@@ -233,7 +233,7 @@ pub struct Config {
     /// when the number of keyspaces is small enough. Requires restart.
     #[online_config(skip)]
     pub enable_columnar_sync_keyspace_metrics: bool,
-    /// Enable building fts index. Default is false.
+    /// Build full-text indexes by default. Requires `build-columnar`.
     #[online_config(skip)]
     pub build_fts_index: bool,
     /// Enable columnar table read. Default is false.
@@ -387,10 +387,10 @@ impl Default for Config {
             vector_index_build_options: Default::default(),
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
-            build_columnar: false,
+            build_columnar: true,
             enable_columnar_gc: false,
             enable_columnar_sync_keyspace_metrics: false,
-            build_fts_index: false,
+            build_fts_index: true,
             read_columnar: false,
             gc_lock_extra_cf: true,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
@@ -438,6 +438,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.extra_dirs.iter().any(|dir| dir.trim().is_empty()) {
             return Err("kvengine.extra-dirs cannot contain an empty path".into());
+        }
+        if self.build_fts_index && !self.build_columnar {
+            return Err("kvengine.build-fts-index requires kvengine.build-columnar = true".into());
         }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
