@@ -2207,7 +2207,11 @@ impl Peer {
             // Update the buckets whenever the shard meta sequence change, so the bucket
             // keys would be more accurate than size diff.
             let meta_sequence = shard.get_meta_sequence();
-            if meta_sequence == self.last_bucket_update_meta_sequence {
+            // PD keeps the buckets with the highest version, and the term comes first in
+            // it. So a new leader has to publish its buckets again even if they are the
+            // ones of its last term: PD may have other ones from a leader in between.
+            let published_in_term = self.bucket_version >> 32 == self.term();
+            if published_in_term && meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
                 return false;
@@ -2239,7 +2243,7 @@ impl Peer {
             }
             bucket_keys.push(self.region().get_end_key().to_vec());
             if let Some(old_buckets) = self.buckets.as_ref() {
-                if old_buckets.meta.keys == bucket_keys {
+                if published_in_term && old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
                     return false;
