@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import re
 import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import quote
 
 
 RUN_RE = re.compile(
@@ -18,6 +20,13 @@ RUN_RE = re.compile(
 FATAL_KEYWORD_RE = re.compile(r"\b(?:CRIT|FATAL|panicked)\b", re.IGNORECASE)
 STRUCTURED_PREFIX_RE = re.compile(r"\[\d{4}/\d{2}/\d{2} [^\]]+\] \[(?:CRIT|FATAL)\]")
 THREAD_NAME_RE = re.compile(r"\[thread_name=.*?\]")
+STRUCTURED_THREAD_RE = re.compile(r"\[thread_name=([^\]]+)\]")
+PANIC_THREAD_RE = re.compile(r"thread '([^']+)' panicked")
+STRUCTURED_MESSAGE_RE = re.compile(r'\["((?:[^"\\]|\\.)*)"\]')
+PANIC_QUOTED_PAYLOAD_RE = re.compile(r"thread '[^']+' panicked at '(?P<payload>(?:[^'\\]|\\.)*)'(?:,|$)")
+PANIC_INLINE_PAYLOAD_RE = re.compile(
+    r"thread '[^']+' panicked at [^ ,]+\.rs:\d+(?::\d+)?: (?P<payload>.+)$"
+)
 LOCATION_RE = re.compile(r"\[location=([^\]:]+(?:/[^\]:]+)*):(\d+)\]")
 BACKTRACE_RE = re.compile(r'\[backtrace="(.*?)"\](?:(?: \[location=)|$)', re.S)
 FRAME_RE = re.compile(r"^\s*\d+:\s+(.*)$")
@@ -27,6 +36,7 @@ SIGNATURE_START_RE = re.compile(
 )
 FN_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 LOG_COMMIT_RE = re.compile(r"Git Commit Hash:\s+([0-9a-f]{7,40})")
+LOG_PREFIX_RE = re.compile(r"^\[\d{4}/\d{2}/\d{2} [^\]]+\] \[[A-Z]+\]")
 
 IGNORE_FRAME_PREFIXES = (
     "tikv_util::set_panic_hook",
@@ -67,6 +77,8 @@ TIME_FORMATS = (
     "%Y%m%d%H%M%S",
     "%Y%m%d",
 )
+
+MAX_CRASH_VIEW_GAP_LINES = 2
 
 
 class GitResolver:
@@ -190,9 +202,20 @@ def sanitize_structured(text: str) -> str | None:
     if not matched:
         return None
     cleaned = text[matched.start() :].replace("\r", "").replace("\n", " ")
+    cutoffs = []
     thread_match = THREAD_NAME_RE.search(cleaned)
     if thread_match:
-        cleaned = cleaned[: thread_match.end()]
+        cutoffs.append(thread_match.end())
+    location_match = LOCATION_RE.search(cleaned)
+    if location_match:
+        cutoffs.append(location_match.end())
+    backtrace_start = cleaned.find('[backtrace="')
+    if backtrace_start >= 0:
+        backtrace_end = cleaned.find('"]', backtrace_start + len('[backtrace="'))
+        if backtrace_end >= 0:
+            cutoffs.append(backtrace_end + 2)
+    if cutoffs:
+        cleaned = cleaned[: max(cutoffs)]
     return re.sub(r" {2,}", " ", cleaned).strip()
 
 
@@ -203,34 +226,32 @@ def iter_structured_candidates(text: str):
         if not matched:
             continue
         chunk = line[matched.start() :].rstrip()
+        end_line = index + 1
         next_index = index + 1
         while "[thread_name=" not in chunk and next_index < len(lines) and next_index < index + 20:
             next_line = lines[next_index].rstrip()
             if STRUCTURED_PREFIX_RE.search(next_line):
                 break
             chunk += " " + next_line
+            end_line = next_index + 1
             if "[thread_name=" in next_line:
                 break
             next_index += 1
         cleaned = sanitize_structured(chunk)
         if cleaned:
-            yield {"type": "structured", "text": cleaned, "line": index + 1}
+            yield {"type": "structured", "text": cleaned, "line": index + 1, "end_line": end_line}
 
 
 def iter_panic_candidates(text: str):
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        lower = line.lower()
-        if "panicked" not in lower:
+        stripped_line = line.lstrip()
+        panic_header = PANIC_THREAD_RE.match(stripped_line)
+        if panic_header is None:
             continue
-        timestamp_pos = line.find("[")
-        if timestamp_pos >= 0 and "panicked" in line[timestamp_pos:].lower():
-            chunk = line[timestamp_pos:].rstrip()
-        else:
-            panic_pos = lower.find("panicked")
-            thread_pos = line.find("thread ")
-            chunk = line[thread_pos:].rstrip() if 0 <= thread_pos < panic_pos else line[panic_pos:].rstrip()
+        chunk = stripped_line.rstrip()
         suffix: list[str] = []
+        end_line = index + 1
         next_index = index + 1
         while next_index < len(lines) and next_index < index + 30:
             next_line = lines[next_index].rstrip("\n")
@@ -238,25 +259,186 @@ def iter_panic_candidates(text: str):
             if not stripped:
                 if suffix:
                     suffix.append("")
+                    end_line = next_index + 1
                 next_index += 1
+                continue
+            if STRUCTURED_PREFIX_RE.search(next_line) or PANIC_THREAD_RE.match(stripped):
+                break
+            if LOG_PREFIX_RE.match(stripped):
+                break
+            suffix.append(next_line.rstrip())
+            end_line = next_index + 1
+            next_index += 1
+        full = chunk if not suffix else chunk + "\n" + "\n".join(suffix)
+        yield {"type": "panic", "text": full.strip(), "line": index + 1, "end_line": end_line}
+
+
+def candidate_thread_name(candidate: dict[str, object]) -> str | None:
+    text = str(candidate["text"])
+    if candidate["type"] == "structured":
+        matched = STRUCTURED_THREAD_RE.search(text)
+    else:
+        matched = PANIC_THREAD_RE.search(text.splitlines()[0])
+    return matched.group(1) if matched else None
+
+
+def candidate_end_line(candidate: dict[str, object]) -> int:
+    return int(candidate.get("end_line", candidate["line"]))
+
+
+def candidate_view_gap_lines(
+    structured_candidate: dict[str, object], panic_candidate: dict[str, object]
+) -> int:
+    structured_line = int(structured_candidate["line"])
+    panic_line = int(panic_candidate["line"])
+    if structured_line <= panic_line:
+        return max(0, panic_line - candidate_end_line(structured_candidate) - 1)
+    return max(0, structured_line - candidate_end_line(panic_candidate) - 1)
+
+
+def candidate_has_metadata(fields: dict[str, object]) -> bool:
+    return (
+        bool(fields["location_file"] and fields["location_line"] is not None)
+        or bool(fields["frame"])
+    )
+
+
+def normalize_candidate_message(message: str | None) -> str | None:
+    if not message:
+        return None
+    return re.sub(r"\s+", " ", message.strip()).lower() or None
+
+
+def unescape_structured_message(message: str) -> str:
+    try:
+        return str(json.loads(f'"{message}"'))
+    except json.JSONDecodeError:
+        return message.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def candidate_message(candidate: dict[str, object]) -> str | None:
+    text = str(candidate["text"])
+    if candidate["type"] == "structured":
+        matched = STRUCTURED_MESSAGE_RE.search(text)
+        if not matched:
+            return None
+        return normalize_candidate_message(unescape_structured_message(matched.group(1)))
+
+    lines = text.splitlines()
+    first_line = lines[0]
+    for pattern in (PANIC_QUOTED_PAYLOAD_RE, PANIC_INLINE_PAYLOAD_RE):
+        matched = pattern.search(first_line)
+        if matched:
+            return normalize_candidate_message(matched.group("payload"))
+    if len(lines) > 1:
+        payload_lines: list[str] = []
+        for line in lines[1:]:
+            stripped = line.strip()
+            if not stripped:
+                if payload_lines:
+                    payload_lines.append("")
                 continue
             if stripped.startswith("stack backtrace:") or stripped.startswith("note:") or FRAME_RE.match(stripped):
-                suffix.append(next_line.rstrip())
-                next_index += 1
-                continue
-            if STRUCTURED_PREFIX_RE.search(next_line) or FATAL_KEYWORD_RE.search(next_line):
                 break
-            break
-        full = chunk if not suffix else chunk + "\n" + "\n".join(suffix)
-        yield {"type": "panic", "text": full.strip(), "line": index + 1}
-
-
-def choose_candidate(text: str) -> dict[str, object] | None:
-    for candidate in iter_structured_candidates(text):
-        return candidate
-    for candidate in iter_panic_candidates(text):
-        return candidate
+            payload_lines.append(stripped)
+        if payload_lines:
+            payload = "\n".join(payload_lines)
+            return normalize_candidate_message(payload)
     return None
+
+
+def structured_candidate_can_merge_panic(structured_candidate: dict[str, object]) -> bool:
+    return "panic_text" not in structured_candidate
+
+
+def candidates_describe_same_crash(
+    structured_candidate: dict[str, object],
+    panic_candidate: dict[str, object],
+) -> bool:
+    if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
+        return False
+
+    structured_fields = parse_candidate_fields(structured_candidate)
+    panic_fields = parse_candidate_fields(panic_candidate)
+
+    structured_location = (
+        structured_fields["location_file"],
+        structured_fields["location_line"],
+    )
+    panic_location = (panic_fields["location_file"], panic_fields["location_line"])
+    structured_frame = normalize_frame(structured_fields["frame"])
+    panic_frame = normalize_frame(panic_fields["frame"])
+    structured_message = candidate_message(structured_candidate)
+    panic_message = candidate_message(panic_candidate)
+    structured_thread = candidate_thread_name(structured_candidate)
+    panic_thread = candidate_thread_name(panic_candidate)
+
+    if structured_thread is not None and panic_thread is not None and structured_thread != panic_thread:
+        return False
+    if structured_message is not None and panic_message is not None and structured_message != panic_message:
+        return False
+
+    structured_has_metadata = candidate_has_metadata(structured_fields)
+    panic_has_metadata = candidate_has_metadata(panic_fields)
+    if structured_has_metadata and panic_has_metadata:
+        if structured_location[0] and panic_location[0]:
+            return structured_location == panic_location
+
+    if structured_location[0] and structured_location == panic_location:
+        return True
+
+    if structured_frame and structured_frame == panic_frame:
+        return True
+
+    if structured_has_metadata and panic_has_metadata:
+        return False
+
+    if structured_thread is None or structured_thread != panic_thread:
+        return False
+
+    return (
+        structured_message is not None
+        and panic_message is not None
+        and structured_message == panic_message
+    )
+
+
+def merge_candidate_views(
+    structured_candidate: dict[str, object], panic_candidate: dict[str, object]
+) -> None:
+    structured_candidate["panic_text"] = panic_candidate["text"]
+    structured_candidate["panic_line"] = panic_candidate["line"]
+    structured_candidate["end_line"] = max(
+        candidate_end_line(structured_candidate),
+        candidate_end_line(panic_candidate),
+    )
+
+
+def collect_candidates(text: str) -> list[dict[str, object]]:
+    structured_candidates = list(iter_structured_candidates(text))
+    candidates = list(structured_candidates)
+    for panic_candidate in iter_panic_candidates(text):
+        merged = False
+        nearby_structured_candidates = sorted(
+            structured_candidates,
+            key=lambda candidate: (
+                candidate_view_gap_lines(candidate, panic_candidate),
+                abs(int(candidate["line"]) - int(panic_candidate["line"])),
+            ),
+        )
+        for structured_candidate in nearby_structured_candidates:
+            if not structured_candidate_can_merge_panic(structured_candidate):
+                continue
+            if candidate_view_gap_lines(structured_candidate, panic_candidate) > MAX_CRASH_VIEW_GAP_LINES:
+                break
+            if candidates_describe_same_crash(structured_candidate, panic_candidate):
+                merge_candidate_views(structured_candidate, panic_candidate)
+                merged = True
+                break
+        if not merged:
+            candidates.append(panic_candidate)
+    candidates.sort(key=lambda candidate: (int(candidate["line"]), candidate["type"] != "structured"))
+    return candidates
 
 
 def parse_timestamp(text: str) -> dt.datetime | None:
@@ -318,12 +500,28 @@ def parse_candidate_fields(candidate: dict[str, object]) -> dict[str, object]:
             location_line = int(matched.group(2))
         if "\n" in text:
             backtrace = text.split("\n", 1)[1]
+    frame = select_user_frame(backtrace) if backtrace else None
+    if candidate["type"] == "structured" and "panic_text" in candidate:
+        if location_file is None or location_line is None or frame is None:
+            panic_fields = parse_candidate_fields(
+                {
+                    "type": "panic",
+                    "text": candidate["panic_text"],
+                    "line": candidate.get("panic_line", candidate["line"]),
+                }
+            )
+            if location_file is None:
+                location_file = panic_fields["location_file"]
+            if location_line is None:
+                location_line = panic_fields["location_line"]
+            if frame is None:
+                frame = panic_fields["frame"]
     return {
         "fatal_text": text,
         "fatal_dt": parse_timestamp(text),
         "location_file": location_file,
         "location_line": location_line,
-        "frame": select_user_frame(backtrace) if backtrace else None,
+        "frame": frame,
         "candidate_line": int(candidate["line"]),
     }
 
@@ -333,17 +531,24 @@ def resolve_commit_from_detail_logs(run_path: Path, error_stem: str, git_resolve
     if not detail_dir.exists():
         return None
     for log_path in sorted(detail_dir.glob("tikv*.log")):
-        try:
-            lines = log_path.read_text("utf-8", errors="replace").splitlines()
-        except OSError:
+        commit = resolve_commit_from_log(log_path, git_resolver)
+        if commit:
+            return commit
+    return None
+
+
+def resolve_commit_from_log(log_path: Path, git_resolver: GitResolver) -> str | None:
+    try:
+        lines = log_path.read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines[:300]:
+        matched = LOG_COMMIT_RE.search(line)
+        if not matched:
             continue
-        for line in lines[:300]:
-            matched = LOG_COMMIT_RE.search(line)
-            if not matched:
-                continue
-            commit = git_resolver.resolve_commit(matched.group(1))
-            if commit:
-                return commit
+        commit = git_resolver.resolve_commit(matched.group(1))
+        if commit:
+            return commit
     return None
 
 
@@ -371,6 +576,11 @@ def fn_name(signature: str | None, normalized_frame_value: str | None) -> str:
 
 def short_commit(commit_hash: str | None, fallback: str) -> str:
     return commit_hash[:9] if commit_hash else fallback
+
+
+def occurrence_reference(source_log: Path, candidate_line: int) -> tuple[str, tuple[str, int]]:
+    source_log_text = str(source_log)
+    return f"{source_log_text}:{candidate_line}", (source_log_text, candidate_line)
 
 
 def determine_output_path(logs_root: Path, output: str | None) -> Path:
@@ -418,10 +628,21 @@ def collect_runs(logs_root: Path, since: dt.datetime | None, until: dt.datetime 
     return runs
 
 
-def summarize_occurrence_paths(occ_paths: list[str]) -> tuple[str, list[str], int]:
-    if len(occ_paths) <= 6:
-        return "all occurrences", occ_paths, 0
-    return "first 3 and last 3 occurrences", occ_paths[:3] + occ_paths[-3:], len(occ_paths) - 6
+def summarize_occurrence_paths(occ_paths: list[str]) -> tuple[str, list[str]]:
+    total = len(occ_paths)
+    label = f"{total} occurrence" if total == 1 else f"{total} occurrences"
+    if total <= 6:
+        return label, occ_paths
+    omitted_occurrences = len(occ_paths) - 6
+    displayed_paths = occ_paths[:3] + [f"<omitted {omitted_occurrences} occurrences>"] + occ_paths[-3:]
+    return label, displayed_paths
+
+
+def markdown_code_span(value: str) -> str:
+    longest_run = max((len(match.group()) for match in re.finditer(r"`+", value)), default=0)
+    delimiter = "`" * (longest_run + 1)
+    padding = " " if value.startswith("`") or value.endswith("`") else ""
+    return f"{delimiter}{padding}{value}{padding}{delimiter}"
 
 
 def render_report(
@@ -448,7 +669,7 @@ def render_report(
     append("# Random Test Fatal Report")
     append("")
     append(f"- Generated at: `{now.strftime('%Y-%m-%d %H:%M:%S')}`")
-    append(f"- Logs root parsed: `{logs_root}`")
+    append(f"- Logs root parsed: {markdown_code_span(str(logs_root))}")
     if since or until:
         since_text = since.strftime("%Y-%m-%d %H:%M:%S") if since else "beginning"
         until_text = until.strftime("%Y-%m-%d %H:%M:%S") if until else "latest"
@@ -460,7 +681,7 @@ def render_report(
     append("")
     append("## Parsed Log Paths")
     for run in sorted(runs, key=lambda item: item["run_dt"]):
-        append(f"- `{run['path']}`")
+        append(f"- {markdown_code_span(str(run['path']))}")
     append("")
     append("## Test Cases")
 
@@ -472,7 +693,10 @@ def render_report(
             key=lambda group: (-int(group["count"]), group["first_dt"] or run_list[0]["run_dt"]),
         )
         append("")
-        append(f"### Test Case `{case_name}`")
+        if case_name[0].isspace() or case_name[-1].isspace():
+            append(f"### Test Case urlencoded:{quote(case_name, safe='')}")
+        else:
+            append(f"### Test Case {markdown_code_span(case_name)}")
         append(
             f"- Time span of logs: `{run_list[0]['run_dt'].strftime('%Y-%m-%d %H:%M:%S')}` ~ "
             f"`{run_list[-1]['run_dt'].strftime('%Y-%m-%d %H:%M:%S')}`"
@@ -508,14 +732,10 @@ def render_report(
                 append("```text")
                 append(group["first_text"])
                 append("```")
-            occurrence_label, displayed_paths, omitted_occurrences = summarize_occurrence_paths(
-                group["occ_paths"]
-            )
+            occurrence_label, displayed_paths = summarize_occurrence_paths(group["occ_paths"])
             append(f"- Logs path of {occurrence_label}:")
             for occurrence_path in displayed_paths:
-                append(f"  - `{occurrence_path}`")
-            if omitted_occurrences:
-                append(f"- Omitted middle occurrences: `{omitted_occurrences}`")
+                append(f"  - {markdown_code_span(occurrence_path)}")
 
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -576,93 +796,120 @@ def main() -> int:
             if not error_file.is_file():
                 continue
             text = error_file.read_text("utf-8", errors="replace")
-            candidate = choose_candidate(text) if FATAL_KEYWORD_RE.search(text) else None
-            source_log = error_file
-            if candidate is None:
+            occurrences = (
+                [(error_file, candidate) for candidate in collect_candidates(text)]
+                if FATAL_KEYWORD_RE.search(text)
+                else []
+            )
+            if not occurrences:
                 detail_dir = run_path / "logs" / f"{error_file.stem}_tc"
                 if detail_dir.exists():
                     for detail_file in sorted(detail_dir.glob("tikv*.log")):
                         detail_text = detail_file.read_text("utf-8", errors="replace")
                         if not FATAL_KEYWORD_RE.search(detail_text):
                             continue
-                        candidate = choose_candidate(detail_text)
-                        if candidate:
-                            source_log = detail_file
-                            break
-            if candidate is None:
+                        for candidate in collect_candidates(detail_text):
+                            occurrences.append((detail_file, candidate))
+            if not occurrences:
                 continue
+            source_log_commits: dict[Path, str | None] = {}
+            error_log_commit = run_commit
+            if error_log_commit is None:
+                error_log_commit = resolve_commit_from_detail_logs(
+                    run_path, error_file.stem, git_resolver
+                )
+            for source_log, _ in occurrences:
+                if source_log in source_log_commits:
+                    continue
+                commit_hash = run_commit
+                if source_log == error_file:
+                    commit_hash = error_log_commit
+                else:
+                    detail_commit = resolve_commit_from_log(source_log, git_resolver)
+                    if detail_commit is not None:
+                        commit_hash = detail_commit
+                source_log_commits[source_log] = commit_hash
 
-            parsed = parse_candidate_fields(candidate)
-            commit_hash = run_commit
-            if commit_hash is None:
-                commit_hash = resolve_commit_from_detail_logs(run_path, error_file.stem, git_resolver)
+            for source_log, candidate in occurrences:
+                commit_hash = source_log_commits[source_log]
+                parsed = parse_candidate_fields(candidate)
 
-            source_line = None
-            signature = None
-            if parsed["location_file"] and parsed["location_line"]:
-                source_line, signature = git_resolver.resolve_source(
-                    commit_hash,
-                    str(parsed["location_file"]),
-                    int(parsed["location_line"]),
+                source_line = None
+                signature = None
+                if parsed["location_file"] and parsed["location_line"]:
+                    source_line, signature = git_resolver.resolve_source(
+                        commit_hash,
+                        str(parsed["location_file"]),
+                        int(parsed["location_line"]),
+                    )
+
+                normalized_frame_value = normalize_frame(parsed["frame"])
+                group_key = (
+                    normalized_frame_value or signature or source_key_fragment(parsed["location_file"]),
+                    source_key_fragment(parsed["location_file"]),
+                    normalized_source_line(source_line, parsed["location_line"]),
                 )
 
-            normalized_frame_value = normalize_frame(parsed["frame"])
-            group_key = (
-                normalized_frame_value or signature or source_key_fragment(parsed["location_file"]),
-                source_key_fragment(parsed["location_file"]),
-                normalized_source_line(source_line, parsed["location_line"]),
-            )
+                case_name = str(run["case"])
+                groups = case_groups[case_name]
+                if group_key not in groups:
+                    groups[group_key] = {
+                        "count": 0,
+                        "first_dt": None,
+                        "first_path": None,
+                        "first_occurrence_key": None,
+                        "first_text": None,
+                        "title_name": None,
+                        "title_file": None,
+                        "variants": {},
+                        "occ_paths": [],
+                        "all_texts": [] if "tpc" in case_name.lower() else None,
+                    }
+                group = groups[group_key]
+                fatal_dt = parsed["fatal_dt"] or run["run_dt"]
+                occurrence_path, occurrence_key = occurrence_reference(
+                    source_log, int(parsed["candidate_line"])
+                )
+                group["count"] += 1
+                group["occ_paths"].append(occurrence_path)
+                if group["all_texts"] is not None:
+                    group["all_texts"].append(parsed["fatal_text"])
+                if (
+                    group["first_dt"] is None
+                    or fatal_dt < group["first_dt"]
+                    or (
+                        fatal_dt == group["first_dt"]
+                        and (
+                            group["first_occurrence_key"] is None
+                            or occurrence_key < group["first_occurrence_key"]
+                        )
+                    )
+                ):
+                    group["first_dt"] = fatal_dt
+                    group["first_path"] = occurrence_path
+                    group["first_occurrence_key"] = occurrence_key
+                    group["first_text"] = parsed["fatal_text"]
+                    group["title_name"] = fn_name(signature, normalized_frame_value)
+                    group["title_file"] = parsed["location_file"] or "<unknown-file>"
 
-            case_name = str(run["case"])
-            groups = case_groups[case_name]
-            if group_key not in groups:
-                groups[group_key] = {
-                    "count": 0,
-                    "first_dt": None,
-                    "first_path": None,
-                    "first_text": None,
-                    "title_name": None,
-                    "title_file": None,
-                    "variants": {},
-                    "occ_paths": [],
-                    "all_texts": [] if "tpc" in case_name.lower() else None,
-                }
-            group = groups[group_key]
-            fatal_dt = parsed["fatal_dt"] or run["run_dt"]
-            occurrence_path = f"{source_log}:{parsed['candidate_line']}"
-            group["count"] += 1
-            group["occ_paths"].append(occurrence_path)
-            if group["all_texts"] is not None:
-                group["all_texts"].append(parsed["fatal_text"])
-            if (
-                group["first_dt"] is None
-                or fatal_dt < group["first_dt"]
-                or (fatal_dt == group["first_dt"] and occurrence_path < group["first_path"])
-            ):
-                group["first_dt"] = fatal_dt
-                group["first_path"] = occurrence_path
-                group["first_text"] = parsed["fatal_text"]
-                group["title_name"] = fn_name(signature, normalized_frame_value)
-                group["title_file"] = parsed["location_file"] or "<unknown-file>"
-
-            variant_key = (
-                signature or normalized_frame_value or "<unknown-signature>",
-                parsed["location_file"] or "<unknown-file>",
-                parsed["location_line"] or 0,
-                normalized_source_line(source_line, parsed["location_line"]),
-            )
-            if variant_key not in group["variants"]:
-                group["variants"][variant_key] = {
-                    "commits": set(),
-                    "signature": signature,
-                    "frame": normalized_frame_value,
-                    "file": parsed["location_file"],
-                    "line": parsed["location_line"],
-                    "source_line": source_line,
-                }
-            group["variants"][variant_key]["commits"].add(
-                short_commit(commit_hash, str(run["short_hash"]))
-            )
+                variant_key = (
+                    signature or normalized_frame_value or "<unknown-signature>",
+                    parsed["location_file"] or "<unknown-file>",
+                    parsed["location_line"] or 0,
+                    normalized_source_line(source_line, parsed["location_line"]),
+                )
+                if variant_key not in group["variants"]:
+                    group["variants"][variant_key] = {
+                        "commits": set(),
+                        "signature": signature,
+                        "frame": normalized_frame_value,
+                        "file": parsed["location_file"],
+                        "line": parsed["location_line"],
+                        "source_line": source_line,
+                    }
+                group["variants"][variant_key]["commits"].add(
+                    short_commit(commit_hash, str(run["short_hash"]))
+                )
 
     output_path = determine_output_path(logs_root, args.output)
     render_report(logs_root, runs, case_groups, output_path, since, until)

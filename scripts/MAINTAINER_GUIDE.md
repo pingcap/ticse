@@ -55,6 +55,10 @@ Non-goals:
      (all, TiDB, replication, CDC, upgrade scenarios).
    - `scripts/random-all.sh`, `scripts/random-tidb.sh` — ad hoc local random loops.
    - `scripts/merge-test.sh`, `scripts/br-test.sh` — legacy focused stress loops.
+   - `scripts/random-test-report/*` — cron-facing Feishu delivery for immutable
+     random-test fatal reports. Hostname is transient card metadata; the Summary
+     and each Test Case are separate, hard delivery boundaries. See
+     `scripts/random-test-report/README.md` for operation and recovery details.
 
 ### Key design patterns
 
@@ -98,6 +102,9 @@ Makefile dist_release -> build -> scripts/check-bins.py --check-release
 scripts/test-all -> scripts/check-bins.py --check-tests
 scripts/docker-random/all.sh -> make-bin.sh -> docker-run-random.sh
   -> run-random.sh
+scripts/random-test-report/cron-report.sh -> one hostname capture + generate_report.sh
+  -> immutable skill generator -> per-Test-Case payload builder -> send_to_feishu.sh
+  -> response validator
 ```
 
 ## 4. File layout
@@ -131,6 +138,13 @@ scripts/
 ├── gen-tikv-details-dashboard # Regenerates Grafana dashboard JSON + SHA256
 ├── merge-test.sh              # Brute-force random merge test loop
 ├── random-all.sh              # Ad hoc random test loop (all scenarios)
+├── random-test-report/        # Cron-facing random-test Feishu delivery
+│   ├── cron-report.sh         # Captures hostname and composes the pipeline
+│   ├── generate_report.sh     # Invokes the immutable skill generator
+│   ├── build_feishu_payloads.py # Builds Summary/Test Case card payload streams
+│   ├── send_to_feishu.sh      # Ordered webhook transport
+│   ├── validate_feishu_response.py # Feishu response acceptance boundary
+│   └── README.md              # Operator setup, cron, and recovery details
 ├── random-tidb.sh             # Ad hoc random test loop (with TiDB)
 ├── run-cargo.sh               # Makefile-driven cargo profile helper
 ├── test                       # Main cargo test wrapper
@@ -167,6 +181,13 @@ Quick start:
 cd scripts/docker-random
 ./all.sh    # or tidb.sh, replication.sh, cdc.sh, upgrade.sh
 ```
+
+### Random test Feishu delivery
+
+See `scripts/random-test-report/README.md` for setup, cron scheduling, retention,
+and recovery procedures. The retained Markdown report is never annotated or
+rewritten by delivery; hostname and delivery partitioning exist only in transient
+Feishu payloads.
 
 ### Grafana dashboard regeneration
 
