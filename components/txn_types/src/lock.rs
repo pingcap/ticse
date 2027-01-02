@@ -222,7 +222,7 @@ impl Lock {
             self.lock_type != LockType::Shared,
             "use SharedLocks to encode shared locks"
         );
-        let mut b = Vec::with_capacity(self.pre_allocate_size());
+        let mut b = Vec::with_capacity(self.encoded_size());
         b.push(self.lock_type.to_u8());
         b.encode_compact_bytes(&self.primary).unwrap();
         b.encode_var_u64(self.ts.into_inner()).unwrap();
@@ -273,10 +273,20 @@ impl Lock {
         b
     }
 
-    fn pre_allocate_size(&self) -> usize {
-        let mut size = 1 + MAX_VAR_I64_LEN + self.primary.len() + MAX_VAR_U64_LEN * 2;
+    /// Returns the exact encoded size of a non-shared lock without allocating.
+    pub fn encoded_size(&self) -> usize {
+        assert!(
+            self.lock_type != LockType::Shared,
+            "use SharedLocks for shared locks"
+        );
+        let varint_len = |n: u64| ((u64::BITS - (n | 1).leading_zeros()) as usize).div_ceil(7);
+        let compact_len = |len: usize| varint_len(len as u64 * 2) + len;
+        let mut size = 1
+            + compact_len(self.primary.len())
+            + varint_len(self.ts.into_inner())
+            + varint_len(self.ttl);
         if let Some(v) = &self.short_value {
-            size += 1 + MAX_VAR_U64_LEN + v.len();
+            size += 1 + varint_len(v.len() as u64) + v.len();
         }
         if !self.for_update_ts.is_zero() {
             size += 1 + size_of::<u64>();
@@ -289,21 +299,26 @@ impl Lock {
         }
         if self.use_async_commit {
             size += 1
-                + MAX_VAR_U64_LEN
+                + varint_len(self.secondaries.len() as u64)
                 + self
                     .secondaries
                     .iter()
-                    .map(|k| MAX_VAR_I64_LEN + k.len())
+                    .map(|k| compact_len(k.len()))
                     .sum::<usize>();
         }
         if !self.rollback_ts.is_empty() {
-            size += 1 + MAX_VAR_U64_LEN + size_of::<u64>() * self.rollback_ts.len();
+            size += 1
+                + varint_len(self.rollback_ts.len() as u64)
+                + size_of::<u64>() * self.rollback_ts.len();
         }
         if !self.last_change_ts.is_zero() || self.versions_to_last_change != 0 {
-            size += 1 + size_of::<u64>() + MAX_VAR_U64_LEN;
+            size += 1 + size_of::<u64>() + varint_len(self.versions_to_last_change);
         }
         if self.txn_source != 0 {
-            size += 1 + MAX_VAR_U64_LEN;
+            size += 1 + varint_len(self.txn_source);
+        }
+        if self.is_txn_file {
+            size += 1;
         }
         size
     }
@@ -1102,7 +1117,7 @@ impl SharedLocks {
                     MAX_VAR_I64_LEN
                         + match lock {
                             Either::Left(v) => v.len(),
-                            Either::Right(lock) => lock.pre_allocate_size(),
+                            Either::Right(lock) => lock.encoded_size(),
                         }
                 })
                 .sum::<usize>()
@@ -1451,7 +1466,7 @@ mod tests {
             let v = lock.to_bytes();
             let l = Lock::parse(&v[..]).unwrap_or_else(|e| panic!("#{} parse() err: {:?}", i, e));
             assert_eq!(l, lock, "#{} expect {:?}, but got {:?}", i, lock, l);
-            assert!(lock.pre_allocate_size() >= v.len());
+            assert_eq!(lock.encoded_size(), v.len());
 
             // Borrowing the value must still decode all trailing metadata.
             let parsed = LockWithValueRef::parse(&v).unwrap();
@@ -1496,6 +1511,33 @@ mod tests {
         let (mut metadata, value) = Lock::parse_with_value_ref(&v).unwrap();
         metadata.short_value = value.map(<[u8]>::to_vec);
         assert_eq!(metadata, lock);
+    }
+
+    #[test]
+    fn test_encoded_size_matches_bytes_at_varint_boundaries() {
+        for len in [0, 63, 64, 65, 127, 128, 16383, 16384] {
+            for n in [0, 127, 128, 16383, 16384, u64::MAX] {
+                let mut lock = Lock::new(
+                    LockType::Put,
+                    vec![b'p'; len],
+                    n.into(),
+                    n,
+                    Some(vec![b'v'; len]),
+                    n.into(),
+                    n,
+                    n.into(),
+                );
+                assert_eq!(lock.encoded_size(), lock.to_bytes().len());
+                lock.use_async_commit = true;
+                lock.secondaries = vec![vec![], vec![b's'; len]];
+                lock.rollback_ts = vec![TimeStamp::zero(), n.into()];
+                lock.last_change_ts = n.into();
+                lock.versions_to_last_change = n;
+                lock.txn_source = n;
+                lock.is_txn_file = true;
+                assert_eq!(lock.encoded_size(), lock.to_bytes().len());
+            }
+        }
     }
 
     #[test]

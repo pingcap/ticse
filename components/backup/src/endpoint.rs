@@ -360,7 +360,7 @@ impl BackupRange {
                 let this_end_key = entries.as_slice().first().map_or_else(
                     || Err(Error::Other(box_err!("get entry error: nothing in batch"))),
                     |x| {
-                        x.to_key().map(|k| k.into_raw().unwrap()).map_err(|e| {
+                        x.key().to_raw().map_err(|e| {
                             error!(?e; "backup save file failed");
                             Error::Other(box_err!("Decode error: {:?}", e))
                         })

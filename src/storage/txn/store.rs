@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, ValueEntry, WriteRef};
+use txn_types::{Key, KvPair, Lock, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, Value, ValueEntry};
 
 use super::{Error, ErrorInner, Result};
 use crate::storage::{
@@ -304,147 +304,111 @@ pub trait TxnEntryScanner: Send {
     fn take_statistics(&mut self) -> Statistics;
 }
 
-/// A transaction entry in underlying storage.
+/// A logical transaction record returned by a cloud scanner.
+/// Keys have no timestamp suffix. Committed values are complete user values;
+/// an empty value denotes a deletion, as in the cloud engine. Prewrites retain
+/// the parsed lock, whose `short_value` contains the full value at any length.
+/// Backup writers construct the legacy CF records only at the output boundary.
 #[derive(PartialEq, Clone)]
 pub enum TxnEntry {
     Prewrite {
-        default: KvPair,
-        lock: KvPair,
+        key: Key,
+        /// Boxed to keep batches of committed records compact.
+        lock: Box<Lock>,
         old_value: OldValue,
     },
     Commit {
-        default: KvPair,
-        write: KvPair,
+        key: Key,
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+        value: Value,
         old_value: OldValue,
     },
-    // TODO: Add more entry if needed.
 }
 
 impl std::fmt::Debug for TxnEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TxnEntry::Prewrite {
-                default,
-                lock,
+            TxnEntry::Prewrite { key, old_value, .. } => f
+                .debug_struct("Prewrite")
+                .field("key", key)
+                .field("old_value", old_value)
+                .finish(),
+            TxnEntry::Commit {
+                key,
+                commit_ts,
                 old_value,
                 ..
             } => f
-                .debug_struct("Prewrite")
-                .field("default", &log_wrappers::Value::key(&default.0))
-                .field("lock", &log_wrappers::Value::key(&lock.0))
-                .field("old_value", &old_value)
-                .finish(),
-            TxnEntry::Commit {
-                default,
-                write,
-                old_value,
-            } => f
                 .debug_struct("Commit")
-                .field("default", &log_wrappers::Value::key(&default.0))
-                .field("write", &log_wrappers::Value::key(&write.0))
-                .field("old_value", &old_value)
+                .field("key", key)
+                .field("commit_ts", commit_ts)
+                .field("old_value", old_value)
                 .finish(),
         }
     }
 }
 
 impl TxnEntry {
+    /// Returns the logical key without a timestamp suffix for either record
+    /// kind.
+    pub fn key(&self) -> &Key {
+        match self {
+            TxnEntry::Prewrite { key, .. } | TxnEntry::Commit { key, .. } => key,
+        }
+    }
+
     pub fn old_value(&mut self) -> &mut OldValue {
         match self {
-            TxnEntry::Prewrite {
-                ref mut old_value, ..
-            } => old_value,
-            TxnEntry::Commit {
-                ref mut old_value, ..
-            } => old_value,
+            TxnEntry::Prewrite { old_value, .. } | TxnEntry::Commit { old_value, .. } => old_value,
         }
     }
 
-    pub fn erasing_last_change_ts(&self) -> TxnEntry {
-        let mut e = self.clone();
-        match &mut e {
-            TxnEntry::Prewrite {
-                lock: (_, value), ..
-            } => {
-                let l = txn_types::parse_non_shared_lock(value).unwrap();
-                *value = l.set_last_change(TimeStamp::zero(), 0).to_bytes();
-            }
-            TxnEntry::Commit {
-                write: (_, value), ..
-            } => {
-                let mut w = WriteRef::parse(value).unwrap();
-                w.last_change_ts = TimeStamp::zero();
-                w.versions_to_last_change = 0;
-                *value = w.to_bytes();
-            }
-        }
-        e
-    }
-}
-
-impl TxnEntry {
-    /// This method will return a kv pair whose
-    /// content and encode are same as a kv pair
-    /// reture by ```StoreScanner::next```
+    /// Returns the raw key and full user value of a committed record.
+    /// Prewrite records are not supported.
     pub fn into_kvpair(self) -> Result<(Vec<u8>, Vec<u8>)> {
         match self {
-            TxnEntry::Commit { default, write, .. } => {
-                if !default.0.is_empty() {
-                    let k = Key::from_encoded(default.0).truncate_ts()?;
-                    let k = k.into_raw()?;
-                    Ok((k, default.1))
-                } else {
-                    let k = Key::from_encoded(write.0).truncate_ts()?;
-                    let k = k.into_raw()?;
-                    let v = WriteRef::parse(&write.1)
-                        .map_err(MvccError::from)?
-                        .to_owned();
-                    let v = v.short_value.unwrap_or_default();
-                    Ok((k, v))
-                }
-            }
-            // Prewrite are not support
-            _ => unreachable!(),
-        }
-    }
-    /// This method will generate this kv pair's key
-    pub fn to_key(&self) -> Result<Key> {
-        match self {
-            TxnEntry::Commit { write, .. } => Ok(Key::from_encoded_slice(
-                Key::truncate_ts_for(&write.0).unwrap(),
-            )),
-            // Prewrite are not support
-            _ => unreachable!(),
+            TxnEntry::Commit { key, value, .. } => Ok((key.into_raw()?, value)),
+            TxnEntry::Prewrite { .. } => unreachable!(),
         }
     }
 
+    /// Returns the legacy delta-scan byte count used for CDC throttling.
+    /// Accounts for virtual timestamp suffixes and long-value CF records
+    /// without constructing or encoding them. Delta commits used a strict
+    /// `< SHORT_VALUE_MAX_LEN` inline threshold; locks included that limit.
     pub fn size(&self) -> usize {
-        let mut size = 0;
+        let varint_len = |n: u64| ((u64::BITS - (n | 1).leading_zeros()) as usize).div_ceil(7);
+        let key_len = self.key().len();
         match self {
             TxnEntry::Commit {
-                default,
-                write,
+                start_ts,
+                value,
                 old_value,
+                ..
             } => {
-                size += default.0.len();
-                size += default.1.len();
-                size += write.0.len();
-                size += write.1.len();
-                size += old_value.value_size();
+                let write_len = 1 + varint_len(start_ts.into_inner());
+                let value_len = if value.len() < SHORT_VALUE_MAX_LEN {
+                    2 + value.len()
+                } else {
+                    key_len + 8 + value.len()
+                };
+                key_len + 8 + write_len + value_len + old_value.value_size()
             }
             TxnEntry::Prewrite {
-                default,
-                lock,
-                old_value,
+                lock, old_value, ..
             } => {
-                size += default.0.len();
-                size += default.1.len();
-                size += lock.0.len();
-                size += lock.1.len();
-                size += old_value.value_size();
+                let mut size = key_len + lock.encoded_size();
+                if let Some(value) = &lock.short_value {
+                    if value.len() > SHORT_VALUE_MAX_LEN {
+                        // Replace the embedded-value prefix with a default-CF key.
+                        size -= 1 + varint_len(value.len() as u64);
+                        size += key_len + 8;
+                    }
+                }
+                size + old_value.value_size()
             }
         }
-        size
     }
 }
 
@@ -989,46 +953,100 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_entry_size() {
-        assert_eq!(
-            TxnEntry::Prewrite {
-                default: (vec![0; 10], vec![0; 10]),
-                lock: (vec![0; 10], vec![0; 10]),
-                old_value: OldValue::None,
-            }
-            .size(),
-            40
-        );
+    fn test_txn_entry_size_preserves_delta_scan_accounting() {
+        use txn_types::{LockType, Write, WriteType};
 
-        assert_eq!(
-            TxnEntry::Prewrite {
-                default: (vec![0; 10], vec![0; 10]),
-                lock: (vec![0; 10], vec![0; 10]),
-                old_value: OldValue::value(vec![0; 10]),
-            }
-            .size(),
-            50
-        );
+        let key = Key::from_raw(b"key\0");
+        for len in [
+            0,
+            127,
+            128,
+            SHORT_VALUE_MAX_LEN - 1,
+            SHORT_VALUE_MAX_LEN,
+            SHORT_VALUE_MAX_LEN + 1,
+            16384,
+        ] {
+            let value = vec![b'v'; len];
+            for ts in [0, 127, 128, 16383, 16384, u64::MAX] {
+                for old_value in [OldValue::None, OldValue::value(vec![0; 10])] {
+                    // Reproduce the former CF records only to check byte accounting.
+                    let write = Write::new(
+                        if value.is_empty() {
+                            WriteType::Delete
+                        } else {
+                            WriteType::Put
+                        },
+                        ts.into(),
+                        if len < SHORT_VALUE_MAX_LEN {
+                            Some(value.clone())
+                        } else {
+                            None
+                        },
+                    );
+                    let default_size = if len < SHORT_VALUE_MAX_LEN {
+                        0
+                    } else {
+                        key.len() + 8 + len
+                    };
+                    let expected = key.len()
+                        + 8
+                        + write.as_ref().to_bytes().len()
+                        + default_size
+                        + old_value.value_size();
+                    let commit = TxnEntry::Commit {
+                        key: key.clone(),
+                        start_ts: ts.into(),
+                        commit_ts: TimeStamp::max(),
+                        value: value.clone(),
+                        old_value: old_value.clone(),
+                    };
+                    assert_eq!(commit.key(), &key);
+                    assert_eq!(commit.size(), expected);
+                    assert_eq!(
+                        commit.into_kvpair().unwrap(),
+                        (b"key\0".to_vec(), value.clone())
+                    );
 
-        assert_eq!(
-            TxnEntry::Commit {
-                default: (vec![0; 10], vec![0; 10]),
-                write: (vec![0; 10], vec![0; 10]),
-                old_value: OldValue::None,
+                    for short_value in [None, Some(value.clone())] {
+                        let lock = Lock::new(
+                            if short_value.is_none() {
+                                LockType::Delete
+                            } else {
+                                LockType::Put
+                            },
+                            b"primary".to_vec(),
+                            ts.into(),
+                            3000,
+                            short_value,
+                            TimeStamp::zero(),
+                            0,
+                            TimeStamp::zero(),
+                        )
+                        .set_txn_source(128);
+                        let prewrite = TxnEntry::Prewrite {
+                            key: key.clone(),
+                            lock: Box::new(lock.clone()),
+                            old_value: old_value.clone(),
+                        };
+                        let mut legacy_lock = lock;
+                        let default_size = if len > SHORT_VALUE_MAX_LEN {
+                            legacy_lock
+                                .short_value
+                                .take()
+                                .map_or(0, |v| key.len() + 8 + v.len())
+                        } else {
+                            0
+                        };
+                        let expected = key.len()
+                            + legacy_lock.to_bytes().len()
+                            + default_size
+                            + old_value.value_size();
+                        assert_eq!(prewrite.key(), &key);
+                        assert_eq!(prewrite.size(), expected);
+                    }
+                }
             }
-            .size(),
-            40
-        );
-
-        assert_eq!(
-            TxnEntry::Commit {
-                default: (vec![0; 10], vec![0; 10]),
-                write: (vec![0; 10], vec![0; 10]),
-                old_value: OldValue::value(vec![0; 10]),
-            }
-            .size(),
-            50
-        );
+        }
     }
 }
 
