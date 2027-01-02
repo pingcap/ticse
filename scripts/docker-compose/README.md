@@ -1,6 +1,6 @@
 # TiDB NextGen Local Docker Compose
 
-This directory starts a local non-TLS TiDB NextGen cluster with one PD, three TiKV stores, one default `tikv-worker`, one coprocessor worker, one `SYSTEM` TiDB, one `local_normal` TiDB, and MinIO-backed DFS/S3.
+This directory starts a local non-TLS TiDB NextGen cluster with one PD, three TiKV stores, one default `tikv-worker`, one coprocessor router, one coprocessor worker, one `SYSTEM` TiDB, one `local_normal` TiDB, and MinIO-backed DFS/S3.
 
 ## Start
 
@@ -238,3 +238,26 @@ TiDB source/tests on this branch accept `endpoint`, `access-key`, `secret-access
 MinIO is explicitly configured with `MINIO_REGION=us-west-2` and `MINIO_REGION_NAME=us-west-2`. Without that, MinIO reports the default bucket region as `us-east-1`, and TiDB rejects the `tidb_cloud_storage_uri` region check.
 
 The compose file also clears inherited proxy variables and sets `NO_PROXY`/`no_proxy` for the local service names. This is required in proxy-enabled shells because PD and gRPC clients must not route `pd:2379`, `minio:9000`, or TiKV worker URLs through a host proxy.
+
+## Coprocessor routing and scaling
+
+TiKV sends remote DAGs to `copr-router:19000`, where HAProxy routes requests to
+ready workers. The stack starts with one worker. To run a fixed pool of three,
+use `docker compose up -d --scale copr-worker=3 --wait`.
+
+For automatic scaling, run one controller per project from `scripts/docker-compose`
+after starting the stack. Omit `--apply` for a dry run.
+
+```bash
+python3 scaling/controller.py "$COMPOSE_PROJECT_NAME" \
+  --prometheus "http://127.0.0.1:${PROMETHEUS_PORT:-9090}" --apply
+```
+
+The controller checks average worker CPU every five seconds using a 30-second
+window. By default, it keeps 1–5 workers and waits 30 seconds between changes.
+
+- **Scale out** by one when average CPU exceeds 80%.
+- **Scale in** by one when projected CPU **after removal** stays below 60% for
+  five minutes. For `N` equal-sized workers, the projection is `average CPU × N / (N - 1)`.
+
+Stop the controller before running `docker compose down`.

@@ -355,14 +355,13 @@ impl ReqContextInner {
     pub fn new(
         context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
         ranges: Vec<coppb::KeyRange>,
-        max_handle_duration: Duration,
+        deadline: Deadline,
         peer: Option<String>,
         is_desc_scan: Option<bool>,
         txn_start_ts: TimeStamp,
         cache_match_version: Option<u64>,
         lazy_remote_pattern: Option<String>,
     ) -> Self {
-        let deadline = Deadline::from_now(max_execution_duration(&context, max_handle_duration));
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
         let (lower_bound, upper_bound) = raw_key_span(&ranges)
@@ -391,7 +390,7 @@ impl ReqContextInner {
         Self::new(
             Default::default(),
             Vec::new(),
-            Duration::from_secs(100),
+            Deadline::from_now(Duration::from_secs(100)),
             None,
             None,
             TimeStamp::max(),
@@ -432,13 +431,12 @@ fn raw_key_span(ranges: &[coppb::KeyRange]) -> Option<(&[u8], &[u8])> {
     Some((start, end))
 }
 
-/// The time a request may run: `max_execution_duration_ms` if the client set
-/// it, and `max_handle_duration` otherwise.
-fn max_execution_duration(context: &kvrpcpb::Context, max_handle_duration: Duration) -> Duration {
-    match context.get_max_execution_duration_ms() {
+/// Anchor a local request to the client timeout or the endpoint default.
+fn request_deadline(context: &kvrpcpb::Context, max_handle_duration: Duration) -> Deadline {
+    Deadline::from_now(match context.get_max_execution_duration_ms() {
         0 => max_handle_duration,
         ms => Duration::from_millis(ms),
-    }
+    })
 }
 
 /// ReqContext provides the context for the coprocessor request.
@@ -466,7 +464,7 @@ impl ReqContext {
     pub fn new(
         context: kvrpcpb::Context,
         ranges: Vec<coppb::KeyRange>,
-        max_handle_duration: Duration,
+        deadline: Deadline,
         peer: Option<String>,
         is_desc_scan: Option<bool>,
         txn_start_ts: TimeStamp,
@@ -476,7 +474,7 @@ impl ReqContext {
         ReqContextInner::new(
             context,
             ranges,
-            max_handle_duration,
+            deadline,
             peer,
             is_desc_scan,
             txn_start_ts,
@@ -549,22 +547,6 @@ lazy_static! {
 mod tests {
     use super::*;
 
-    fn default_req_ctx_with_ctx_duration(
-        context: kvrpcpb::Context,
-        max_handle_duration: Duration,
-    ) -> ReqContext {
-        ReqContext::new(
-            context,
-            Vec::new(),
-            max_handle_duration,
-            None,
-            None,
-            TimeStamp::max(),
-            None,
-            None,
-        )
-    }
-
     #[test]
     fn test_build_task_id() {
         let mut inner = ReqContextInner::default_for_test();
@@ -583,32 +565,28 @@ mod tests {
     }
 
     #[test]
-    fn test_deadline_from_req_ctx() {
-        let ctx = kvrpcpb::Context::default();
-        let max_handle_duration = Duration::from_millis(100);
-        let req_ctx = default_req_ctx_with_ctx_duration(ctx, max_handle_duration);
-        // sleep at least 100ms
-        std::thread::sleep(Duration::from_millis(200));
-        req_ctx
-            .deadline
-            .check()
-            .expect_err("deadline should exceed");
-
-        let mut ctx = kvrpcpb::Context::default();
-        ctx.max_execution_duration_ms = 100_000;
-        let req_ctx = default_req_ctx_with_ctx_duration(ctx, max_handle_duration);
-        // sleep at least 100ms
-        std::thread::sleep(Duration::from_millis(200));
-        req_ctx
-            .deadline
-            .check()
-            .expect("deadline should not exceed");
+    fn test_request_deadline_uses_client_timeout_or_endpoint_default() {
+        let mut context = kvrpcpb::Context::default();
+        let fallback = Duration::from_secs(10);
+        for ms in [0, 5000, 100_000] {
+            context.set_max_execution_duration_ms(ms);
+            let expected = if ms == 0 {
+                fallback
+            } else {
+                Duration::from_millis(ms)
+            };
+            let before = Deadline::from_now(expected);
+            let deadline = request_deadline(&context, fallback);
+            assert!(deadline.inner() >= before.inner());
+            assert!(deadline.inner() <= Deadline::from_now(expected).inner());
+        }
     }
 
     #[test]
     fn test_req_ctx_new_match_inner() {
         let pb_ctx = kvrpcpb::Context {
             region_id: 12345,
+            max_execution_duration_ms: 100_000,
             ..Default::default()
         };
         let ranges = vec![coppb::KeyRange {
@@ -616,16 +594,16 @@ mod tests {
             end: vec![4, 5, 6],
             ..Default::default()
         }];
-        let max_handle_duration = Duration::from_secs(100);
+        let deadline = Deadline::from_now(Duration::from_secs(1));
         let peer = Some(String::from("1223"));
         let is_desc_scan = Some(true);
         let txn_start_ts = TimeStamp::new(9898);
         let cache_match_version = Some(42);
 
-        let mut inner = ReqContextInner::new(
+        let inner = ReqContextInner::new(
             pb_ctx.clone(),
             ranges.clone(),
-            max_handle_duration,
+            deadline,
             peer.clone(),
             is_desc_scan,
             txn_start_ts,
@@ -636,7 +614,7 @@ mod tests {
         let ctx = ReqContext::new(
             pb_ctx,
             ranges,
-            max_handle_duration,
+            deadline,
             peer,
             is_desc_scan,
             txn_start_ts,
@@ -644,16 +622,8 @@ mod tests {
             None,
         );
 
-        // deadlines are not exactly equal, just compare the delta
-        assert!(
-            ctx.deadline.inner().duration_since(inner.deadline.inner()) < Duration::from_secs(1),
-            "{:?} - {:?} > 1s",
-            ctx.deadline,
-            inner.deadline
-        );
-        inner.deadline = ctx.deadline;
-        // test ReqContextInner::new and ReqContext::new should match
-        assert_eq!(ctx.0.as_ref().clone(), inner);
+        assert_eq!(inner.deadline, deadline);
+        assert_eq!(ctx.0.as_ref(), &inner);
     }
 
     pub(super) fn req_ctx(
@@ -672,7 +642,7 @@ mod tests {
         ReqContext::new(
             context,
             ranges,
-            Duration::from_secs(1),
+            Deadline::from_now(Duration::from_secs(1)),
             None,
             Some(descending),
             TimeStamp::max(),

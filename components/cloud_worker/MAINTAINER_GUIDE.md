@@ -462,14 +462,19 @@ scan ends. The processing gauge counts started tasks until they finish, even
 after an HTTP disconnect. Queue wait and preparation consume the original deadline.
 Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
 including protobuf encoding and local file reads, cannot be preempted.
-Pool saturation returns HTTP 503. Both modes create the deadline before waiting
-for a permit. ON anchors it to `handle_start` and uses the remaining budget for
-permit acquisition and execution through encoding. Permit wait timeout remains
-HTTP 503 with `wait_timeout`. After admission, ON deadline failures use
-`process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
-OFF retains its existing stage-specific timeout responses and starts tracker
-accounting after snapshot construction. ON includes caller-polled snapshot work
-in request accounting.
+Both modes anchor the deadline to the handler start before admission. Unary
+HTTP DAGs share one `coprocessor-limiter.wait-timeout` across both semaphores
+(default 100 ms, zero for immediate acquisition). Other unary requests wait up
+to the request deadline. Admission checks the deadline before acquiring permits
+and again before using a permit or reporting saturation, since Tokio can poll
+acquisition first when the timer is ready.
+
+For every unary request type, permit exhaustion and fair-pool saturation
+return HTTP 503 with `x-tikv-coprocessor-busy: permits`. Expiry during admission
+or immediately before execution uses `process_timeout` and HTTP 500, with
+protobuf `server_is_busy` when requested. ON carries the deadline through
+encoding and includes snapshot work in tracking. OFF has stage-specific
+snapshot and prefetch errors and starts tracking after snapshot construction.
 
 Normal worker shutdown drains common execution ownership before dropping the
 service owner. Its destructor closes pool admission, cancels any remaining tasks
@@ -557,7 +562,8 @@ reserve space for additional cold segments.
 
 Errors are mapped to:
 - `500` for internal failures.
-- `503` for retryable failures (permit timeout, memory limit, deadline).
+- `503` for capacity, memory pressure, drain and retryable stage timeouts.
+  The admission rules above define which DAGs qualify for fast retry.
 - If the client accepted protobuf, error responses are serialized
   in protobuf format to avoid client-side parsing issues. This covers
   both prefetch and processing errors; a prefetch deadline error becomes

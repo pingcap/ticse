@@ -258,15 +258,37 @@ until scan finishes. Prefetch and scan IO waits are cancellable. Started snapsho
 construction must drain non-abortable blocking file work before releasing those
 owners. This also applies during shutdown, which has no hard drain deadline.
 See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.md#optional-keyspace-fair-execution).
-OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
-responses and the tracker boundary after snapshot construction.
+OFF retains eager DFS task spawning, prefetch JoinError handling and the
+tracker boundary after snapshot construction.
 
-Both modes create the deadline before waiting for a permit. ON anchors it to
-the handler start and uses the remaining budget through encoding. Permit wait
-timeout returns HTTP 503 with `wait_timeout`. After admission, ON reports deadline
-failures, including prefetch timeouts, as HTTP 500 with `process_timeout` and
-protobuf `server_is_busy` when requested. ON request statistics include snapshot
-IA reads, while OFF starts tracking after snapshot construction.
+TiKV sends the same absolute Unix deadline in milliseconds in
+`x-tikv-coprocessor-deadline-ms` on every remote HTTP coprocessor attempt, including Analyze batches. Serial batches reserve merge time from the capped budget. Workers
+cap the original timeout by the time left at decode and use a monotonic
+clock thereafter. Hosts must synchronize clocks. A fast worker clock can
+expire a request early and a slow clock can extend work beyond TiKV's wait.
+Older workers ignore the header. Workers retain the original timeout when
+the header is absent and reject malformed or repeated values with HTTP 400.
+
+Single HTTP DAG requests share one `coprocessor-limiter.wait-timeout` budget
+(default `100ms`) across keyspace and global permits. Set `0ms` for immediate
+admission. Other unary requests wait up to the request deadline.
+With fairness enabled, the pool also checks its per-keyspace task limit before
+enqueueing. Request expiry takes precedence over saturation. For any unary
+request type, a capacity rejection returns HTTP 503 with
+`x-tikv-coprocessor-busy: permits`. TiKV can fast-retry a DAG twice with
+0–10 ms jitter against the configured service after receiving this marker.
+Backend selection depends on the load balancer. Further DAG rejections and
+rejections for other request types use service backoff. All attempts share the
+dispatch deadline.
+The `cancelled` event counts fast attempts the dispatcher stopped awaiting.
+The `response` event of `tikv_coprocessor_permit_retry_total` counts completed
+HTTP exchanges accepted for decoding, including protobuf error responses.
+
+Both modes report unary request expiry during admission or immediately before
+execution as HTTP 500 with `process_timeout` and protobuf `server_is_busy` when
+requested. ON also uses this response for queued execution and prefetch expiry.
+ON carries the deadline through encoding and includes snapshot IA reads in
+request statistics. OFF starts tracking after snapshot construction.
 
 Validation requires a time slice of 100-100000 microseconds, precharge at most
 1000000 microseconds and more than one task per keyspace. Any nonzero or nonfinite

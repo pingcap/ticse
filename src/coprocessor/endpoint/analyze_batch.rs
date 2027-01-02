@@ -26,10 +26,7 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: RemoteContext,
         worker_addr: Arc<str>,
     ) -> future::BoxFuture<'static, TracedResponse> {
-        let deadline = Deadline::from_now(max_execution_duration(
-            request.get_context(),
-            self.max_handle_duration,
-        ));
+        let deadline = request_deadline(request.get_context(), self.max_handle_duration);
         let execute_serially = request.get_execute_batch_tasks_serially();
         let resource_tag = self.resource_tag_factory.new_tag(request.get_context());
         let mut tasks = request.take_tasks();

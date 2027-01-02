@@ -32,9 +32,9 @@ use crate::{
     metrics::*,
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     server::{
-        Context, DEFAULT_COP_TIMEOUT, coprocessor_draining_response, get_cop_req_tag,
-        get_dfs_remote_cache_addr, is_strict_file_memory_quota_err, make_coprocessor_response,
-        memory_pressure_response, receive_body_while_accepting,
+        Context, coprocessor_draining_response, get_cop_req_tag, get_dfs_remote_cache_addr,
+        is_strict_file_memory_quota_err, make_coprocessor_response, memory_pressure_response,
+        receive_body_while_accepting,
     },
     worker_limiter::{AcceptedWork, Permit, PermitError},
 };
@@ -546,19 +546,19 @@ async fn execute_remote_coprocessor_batch_item(
     // stage the unary route reports as `snapshot_timeout`. Like a handler that
     // runs out of time, this is the item's own outcome: rejecting the batch
     // here would discard the items that already finished.
-    let Ok(remaining) = deadline.check() else {
+    if deadline.check().is_err() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
             .snapshot_timeout
             .inc();
         return Ok(Err(tikv::coprocessor::Error::DeadlineExceeded));
-    };
+    }
     let snap = RegionSnapshot::from_snapshot(snap_access, None);
     let process_start = Instant::now_coarse();
     fail::fail_point!("worker_cop_batch_before_execute");
     let output = parse_request_and_handle_remote_cop_for_batch(
         request,
         None,
-        remaining,
+        deadline,
         ctx.config.cop_max_resp_size.0,
         snap,
     )
@@ -651,21 +651,25 @@ async fn try_execute_remote_coprocessor_batch(
         Arc::clone(&body),
     )?;
 
-    let mut request_budget = Duration::from_millis(
+    let request_deadline = crate::server::coprocessor_deadline(
+        &parts.headers,
         prepared
             .top
             .request
             .get_context()
             .get_max_execution_duration_ms(),
-    );
-    if request_budget.is_zero() {
-        request_budget = DEFAULT_COP_TIMEOUT;
-    }
-    let deadline = Deadline::from_now(if execute_serially {
-        serial_batch_item_budget(request_budget, prepared.children.len())
+        Instant::now_coarse(),
+    )
+    .map_err(|message| BatchHttpError::new(StatusCode::BAD_REQUEST, message))?;
+    let remaining = request_deadline
+        .check()
+        .map_err(|_| batch_timeout_error())?;
+    let deadline = if execute_serially {
+        let reserve = remaining - serial_batch_item_budget(remaining, prepared.children.len());
+        Deadline::new(request_deadline.inner() - reserve)
     } else {
-        request_budget
-    });
+        request_deadline
+    };
     let top_context = prepared.top.request.get_context().clone();
     let top_tag = get_cop_req_tag(&prepared.top.request);
     let query_digest = decode_query_digest(top_context.get_resource_group_tag());

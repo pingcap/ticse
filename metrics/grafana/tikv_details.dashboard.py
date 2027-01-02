@@ -5424,6 +5424,24 @@ def CoprocessorDetail() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="Remote Copr Fast Retries",
+                description="Fast DAG retries per second after a permit rejection. Each attempt ends with one outcome (response, busy, error or cancelled). A response can contain a protobuf error. Zero counters may be absent.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_permit_retry_total",
+                            label_selectors=['instance=~"${instance:regex}"'],
+                            by_labels=["event"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{event}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
         ]
     )
     layout.row(
@@ -7968,6 +7986,67 @@ def CloudWorkerService(
                         ),
                         legend_format="{{type}} - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    copr_selectors = [copr_process_selector, 'instance=~"$worker_instance"']
+    permit_selectors = [*copr_selectors, 'type="coprocessor"']
+    layout.row(
+        [
+            graph_panel(
+                title="Coprocessor Global Permits",
+                description="Configured global limit and permits available at scrape time for each coprocessor worker.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_max(
+                            metric,
+                            label_selectors=permit_selectors,
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format=label + " - {{instance}}",
+                    )
+                    for metric, label in [
+                        ("tikv_worker_limiter_global_permits_limit", "limit"),
+                        ("tikv_worker_limiter_global_available_permits", "available"),
+                    ]
+                ],
+            ),
+            graph_panel(
+                title="Coprocessor Exhausted Keyspaces",
+                description="Number of keyspaces with no permits available on each worker at scrape time.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_worker_limiter_exhausted_keyspaces",
+                            label_selectors=permit_selectors,
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Coprocessor Capacity Rejections",
+                description="Unary requests per second rejected before execution due to permit exhaustion or fair pool saturation. Covers all unary request types. Workers omit zero counters, so the rate can miss the first rejection.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                null_point_mode=NULL_AS_NULL,
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_coprocessor_capacity_rejections_total",
+                            label_selectors=copr_selectors,
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
                     ),
                 ],
             ),

@@ -33,7 +33,9 @@ use tikv::coprocessor::{
     RemoteCopRequestType, RemoteCopScanStats, parse_request_and_handle_remote_cop,
     remote_cop_request_type,
 };
-use tikv_util::{defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn};
+use tikv_util::{
+    deadline::Deadline, defer, info, sys::thread::GRPC_SERVER_THREAD, thd_name, time::Instant, warn,
+};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
     set_tls_tracker_token,
@@ -273,7 +275,7 @@ impl Tikv for CopService {
                 parse_request_and_handle_remote_cop(
                     req,
                     peer,
-                    max_handle_duration,
+                    Deadline::from_now(max_handle_duration),
                     max_resp_size,
                     snapshot,
                 )

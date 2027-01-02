@@ -668,6 +668,12 @@ It provides an HTTP path and an optional gRPC delegate path.
 For HTTP DAG and DB9 offload, TiKV decodes large worker responses with the
 RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
 
+For unary HTTP DAGs, only HTTP 503 with `x-tikv-coprocessor-busy: permits`
+allows fast retry. TiKV reuses the dispatch deadline and service address for
+up to two fast retries. Further capacity rejections use service backoff.
+A capacity rejection resets the consecutive transport failure count and cannot
+trigger local fallback. See [worker admission](doc/features/remote_coprocessor.md).
+
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
 serialization observed data absent from that snapshot. The origin

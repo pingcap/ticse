@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::{Buf, Bytes};
@@ -63,8 +63,8 @@ use tikv::{
         REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
         remote_dispatcher::{
-            COP_READ_BYTES_HEADER, COP_READ_KEYS_HEADER, decode_remote_cop_request,
-            large_topn_paging_size,
+            COP_BUSY_HEADER, COP_BUSY_PERMITS, COP_DEADLINE_HEADER, COP_READ_BYTES_HEADER,
+            COP_READ_KEYS_HEADER, decode_remote_cop_request, large_topn_paging_size,
         },
     },
     server::status_server::StatusServer,
@@ -1116,6 +1116,46 @@ impl RemoteCopOutcomeRecorder {
     }
 }
 
+/// Convert the dispatcher's wall-clock deadline once, before local admission.
+pub(crate) fn coprocessor_deadline(
+    headers: &hyper::HeaderMap,
+    max_execution_ms: u64,
+    start: Instant,
+) -> Result<Deadline, &'static str> {
+    let limit = if max_execution_ms == 0 {
+        DEFAULT_COP_TIMEOUT
+    } else {
+        Duration::from_millis(max_execution_ms)
+    };
+    let local = start + limit;
+    let mut values = headers.get_all(COP_DEADLINE_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(Deadline::new(local));
+    };
+    let invalid = "invalid coprocessor deadline";
+    if values.next().is_some() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
+        return Err(invalid);
+    }
+    let ms = value
+        .to_str()
+        .map_err(|_| invalid)?
+        .parse::<u64>()
+        .map_err(|_| invalid)?;
+    Ok(cap_dispatch_deadline(
+        local,
+        ms,
+        Instant::now_coarse(),
+        SystemTime::now(),
+    ))
+}
+
+/// The wire budget already includes time since the handler started.
+fn cap_dispatch_deadline(local: Instant, ms: u64, now: Instant, wall: SystemTime) -> Deadline {
+    let elapsed = wall.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let remaining = Duration::from_millis(ms).saturating_sub(elapsed);
+    Deadline::new(now + remaining.min(local.saturating_duration_since(now)))
+}
+
 // Return `StatusCode::SERVICE_UNAVAILABLE` to indicate that the request can be
 // retried later.
 async fn handle_remote_coprocessor(
@@ -1148,20 +1188,13 @@ async fn handle_remote_coprocessor(
         outcome.record_failure(RemoteCopFailureType::black_list);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
     }
-    let mut timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
-    if timeout.is_zero() {
-        timeout = DEFAULT_COP_TIMEOUT;
-    }
-    let deadline = if ctx.coprocessor_pool.is_some() {
-        Deadline::new(handle_start + timeout)
-    } else {
-        Deadline::from_now(timeout)
-    };
-
-    let permit_timeout = if ctx.coprocessor_pool.is_some() {
-        deadline.check().unwrap_or_default()
-    } else {
-        timeout
+    let deadline = match coprocessor_deadline(
+        &parts.headers,
+        cop_ctx.get_max_execution_duration_ms(),
+        handle_start,
+    ) {
+        Ok(deadline) => deadline,
+        Err(message) => return http_response!(StatusCode::BAD_REQUEST, message),
     };
     let res = tokio::select! {
         biased;
@@ -1172,13 +1205,32 @@ async fn handle_remote_coprocessor(
                 accept_pb,
             );
         }
-        res = tokio::time::timeout(
-            permit_timeout,
-            ctx.coprocessor_limiter.acquire_permit(keyspace_id),
-        ) => res,
+        res = async {
+            // Tokio can grant a ready permit even when its timer has expired.
+            let permit_timeout = deadline.check().map_err(|_| ExecutionError::Deadline)?;
+            tokio::time::timeout(permit_timeout, async {
+                if cop_req.get_tp() == REQ_TYPE_DAG {
+                    ctx.coprocessor_limiter.acquire_dag_permit(keyspace_id).await
+                } else {
+                    ctx.coprocessor_limiter.acquire_permit(keyspace_id).await
+                }
+            })
+            .await
+            .map_err(|_| ExecutionError::Deadline)
+        } => match res {
+            Ok(res) => res,
+            Err(err) => return coprocessor_execution_error_response(err, &outcome, accept_pb),
+        },
     };
+    if res.is_ok() {
+        fail::fail_point!("worker_cop_after_permit");
+    }
+    // A ready permit or a capacity rejection can race the request timer.
+    if !matches!(res, Err(PermitError::Closed)) && deadline.check().is_err() {
+        return coprocessor_execution_error_response(ExecutionError::Deadline, &outcome, accept_pb);
+    }
     match res {
-        Ok(Ok(permit)) => {
+        Ok(permit) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1207,7 +1259,6 @@ async fn handle_remote_coprocessor(
                             mem_data,
                             snap_data,
                             handle_start,
-                            timeout,
                             deadline,
                             tag,
                             accept_pb,
@@ -1239,6 +1290,19 @@ async fn handle_remote_coprocessor(
                 };
                 match result.and_then(std::convert::identity) {
                     Ok(response) => Ok(response),
+                    Err(
+                        err @ ExecutionError::Pool(
+                            tikv::read_pool::ReadPoolError::UnifiedReadPoolFull,
+                        ),
+                    ) => {
+                        fail::fail_point!("worker_cop_pool_full");
+                        let err = if deadline.check().is_err() {
+                            ExecutionError::Deadline
+                        } else {
+                            err
+                        };
+                        coprocessor_execution_error_response(err, &outcome, accept_pb)
+                    }
                     Err(err) => coprocessor_execution_error_response(err, &outcome, accept_pb),
                 }
             } else {
@@ -1250,23 +1314,27 @@ async fn handle_remote_coprocessor(
                 }
             }
         }
-        Ok(Err(PermitError::Closed)) => {
+        Err(PermitError::Closed) => {
             outcome.record_failure(RemoteCopFailureType::draining);
             http_response!(StatusCode::SERVICE_UNAVAILABLE, "worker is draining")
         }
-        Ok(Err(PermitError::QueueFull)) => {
+        Err(PermitError::QueueFull) => {
             outcome.record_failure(RemoteCopFailureType::queue_full);
-            http_response!(
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "coprocessor request wait queue is full"
-            )
-        }
-        Err(_) => {
-            // Timeout
-            outcome.record_failure(RemoteCopFailureType::wait_timeout);
-            http_response!(http::StatusCode::SERVICE_UNAVAILABLE, "wait permit timeout")
+            coprocessor_capacity_rejection("coprocessor permits exhausted")
         }
     }
+}
+
+/// Mark unary admission failures caused by capacity exhaustion.
+fn coprocessor_capacity_rejection(
+    message: impl Into<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    crate::metrics::COP_CAPACITY_REJECTIONS.inc();
+    Ok(hyper::Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(COP_BUSY_HEADER, COP_BUSY_PERMITS)
+        .body(message.into())
+        .unwrap())
 }
 
 fn coprocessor_error_response(
@@ -1319,6 +1387,12 @@ fn coprocessor_execution_error_response(
     };
     outcome.record_failure(reason);
     fail::fail_point!("worker_cop_after_record_execution_error");
+    if matches!(
+        err,
+        ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull)
+    ) {
+        return coprocessor_capacity_rejection(err.to_string());
+    }
     http_response!(status, err.to_string())
 }
 
@@ -1353,7 +1427,6 @@ async fn handle_remote_coprocessor_internal(
     mem_data: Bytes,
     snap_data: Bytes,
     handle_start: Instant,
-    timeout: Duration,
     deadline: Deadline,
     tag: String,
     accept_pb: bool,
@@ -1416,7 +1489,7 @@ async fn handle_remote_coprocessor_internal(
         outcome.record_failure(reason);
         return http_response!(status_code, format!("{:?}", err));
     }
-    if control.is_none() && handle_start.saturating_elapsed() > timeout {
+    if control.is_none() && deadline.check().is_err() {
         info!("construct snapshot timeout"; "tag" => tag);
         outcome.record_failure(RemoteCopFailureType::snapshot_timeout);
         return http_response!(
@@ -1500,29 +1573,12 @@ async fn handle_remote_coprocessor_internal(
         fail::fail_point!("worker_cop_before_process");
         let snap = RegionSnapshot::from_snapshot(snap_access, None);
         let process_start = Instant::now_coarse();
-        let before_duration = process_start.saturating_duration_since(handle_start);
-        // Calculate the remaining duration of the request timeout for cop processing
-        let remaining_duration = if on_fair_pool {
-            deadline.check().map_err(|_| ExecutionError::Deadline)?
-        } else {
-            match timeout.checked_sub(before_duration) {
-                Some(dur) => dur,
-                None => {
-                    info!("before process timeout"; "tag" => tag);
-                    outcome.record_failure(RemoteCopFailureType::process_timeout);
-                    let body = hyper::Body::from("before process timeout");
-                    return Ok(hyper::Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(body)
-                        .unwrap());
-                }
-            }
-        };
+        deadline.check().map_err(|_| ExecutionError::Deadline)?;
         fail::fail_point!("worker_cop_before_execute");
         let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
             cop_req,
             None,
-            remaining_duration,
+            deadline,
             ctx.config.cop_max_resp_size.0,
             snap,
         )
@@ -1595,7 +1651,7 @@ async fn handle_remote_coprocessor_internal(
             "query_digest" => &query_digest,
             "req_size" => req_len,
             "resp_size" => response.data.len(),
-            "timeout" => ?timeout,
+            "deadline" => ?deadline,
             "permit_wait_duration" => ?permit_wait_duration,
             "snap_duration" => ?snap_duration,
             "prefetch_duration" => ?prefetch_duration,
@@ -1784,6 +1840,35 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_coprocessor_deadline_caps_worker_timeout() {
+        let mut headers = hyper::HeaderMap::new();
+        let start = Instant::now_coarse();
+        let budget = |headers: &hyper::HeaderMap, ms| coprocessor_deadline(headers, ms, start);
+        assert_eq!(
+            budget(&headers, 0).unwrap().inner(),
+            start + DEFAULT_COP_TIMEOUT
+        );
+        assert_eq!(
+            budget(&headers, 150).unwrap().inner(),
+            start + Duration::from_millis(150)
+        );
+        let now = start + Duration::from_millis(30);
+        let local = start + Duration::from_millis(150);
+        for (wall, left) in [(50, 120), (200, 50), (250, 0), (251, 0)] {
+            let deadline =
+                cap_dispatch_deadline(local, 250, now, UNIX_EPOCH + Duration::from_millis(wall));
+            assert_eq!(deadline.inner(), now + Duration::from_millis(left));
+        }
+        headers.insert(COP_DEADLINE_HEADER, "250".parse().unwrap());
+        headers.append(COP_DEADLINE_HEADER, "250".parse().unwrap());
+        budget(&headers, 0).unwrap_err();
+        for bad in ["", "-1", "invalid", "18446744073709551616"] {
+            headers.insert(COP_DEADLINE_HEADER, bad.parse().unwrap());
+            budget(&headers, 0).unwrap_err();
+        }
+    }
 
     #[test]
     fn test_draining_rejects_requests_except_liveness_metrics_and_debug() {
@@ -2108,7 +2193,33 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_unavailable_errors_record_failure_and_return_503() {
+    fn test_pool_unavailable_marks_capacity_rejections_for_all_request_types() {
+        for request_type in [
+            RemoteCopRequestType::Dag,
+            RemoteCopRequestType::Analyze,
+            RemoteCopRequestType::Checksum,
+        ] {
+            let outcome = RemoteCopOutcomeRecorder::new(request_type, true);
+            let err = ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull);
+            let message = err.to_string();
+            let rejections = crate::metrics::COP_CAPACITY_REJECTIONS.get();
+            let failures = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get();
+            let response = coprocessor_execution_error_response(err, &outcome, true).unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[COP_BUSY_HEADER], COP_BUSY_PERMITS);
+            let body =
+                futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+            assert_eq!(body.as_ref(), message.as_bytes());
+            assert_eq!(
+                crate::metrics::COP_CAPACITY_REJECTIONS.get(),
+                rejections + 1
+            );
+            assert_eq!(
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
+                failures + 1
+            );
+        }
+
         for (err, counter) in [
             (
                 ExecutionError::Stopped,
@@ -2117,10 +2228,6 @@ mod tests {
             (
                 ExecutionError::Cancelled,
                 &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.cancelled,
-            ),
-            (
-                ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull),
-                &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full,
             ),
         ] {
             let failures = REMOTE_COPR_REQUESTS_COUNTER_VEC.unknown.failure.get();
@@ -2131,6 +2238,7 @@ mod tests {
             let outcome = RemoteCopOutcomeRecorder::new(RemoteCopRequestType::Unknown, false);
             let response = coprocessor_execution_error_response(err, &outcome, false).unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(COP_BUSY_HEADER));
             let body =
                 futures::executor::block_on(hyper::body::to_bytes(response.into_body())).unwrap();
             assert_eq!(body.as_ref(), message.as_bytes());

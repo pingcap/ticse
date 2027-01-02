@@ -1176,6 +1176,9 @@ impl ServerCluster {
                 memory_upper_threshold: TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF,
                 ..Default::default()
             };
+            if let Some(timeout) = opts.coprocessor_wait_timeout {
+                tikv_worker_conf.coprocessor_limiter.wait_timeout = ReadableDuration(timeout);
+            }
             if let Some((global, keyspace)) = opts.coprocessor_concurrency_factors {
                 tikv_worker_conf
                     .coprocessor_limiter
@@ -2004,6 +2007,9 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 pub struct TikvWorkerOptions {
     pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_keyspace_metrics: bool,
+    /// Override the unary DAG permit wait for tests that hold execution
+    /// permits.
+    pub coprocessor_wait_timeout: Option<Duration>,
     /// Override request limits for admission and resource-lifetime tests.
     pub coprocessor_concurrency_factors: Option<(f64, f64)>,
     pub threads_cnt: usize,
@@ -2041,6 +2047,7 @@ impl Default for TikvWorkerOptions {
         Self {
             coprocessor_fairness: Default::default(),
             coprocessor_keyspace_metrics: false,
+            coprocessor_wait_timeout: None,
             coprocessor_concurrency_factors: None,
             threads_cnt: 2,
             cop_block_cache_size: ReadableSize::mb(8),

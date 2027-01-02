@@ -1021,6 +1021,7 @@ impl<E: Engine> Endpoint<E> {
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);
 
+        let deadline = request_deadline(&context, self.max_handle_duration);
         let req_ctx: ReqContext;
         let req_tag: ReqTag;
         let builder: RequestExecutionBuilder<E::Snap>;
@@ -1071,7 +1072,7 @@ impl<E: Engine> Endpoint<E> {
                 let mut dag_ctx = ReqContextInner::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
@@ -1219,7 +1220,7 @@ impl<E: Engine> Endpoint<E> {
                     ReqContextInner::new(
                         context,
                         ranges,
-                        self.max_handle_duration,
+                        deadline,
                         peer,
                         Some(db9.get_scan().get_desc()),
                         start_ts.into(),
@@ -1286,7 +1287,7 @@ impl<E: Engine> Endpoint<E> {
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     None,
                     start_ts.into(),
@@ -1344,7 +1345,7 @@ impl<E: Engine> Endpoint<E> {
                 req_ctx = ReqContext::new(
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    deadline,
                     peer,
                     None,
                     start_ts.into(),
@@ -1750,10 +1751,11 @@ impl<E: Engine> Endpoint<E> {
             );
             ranges.push(kv_range)
         }
+        let deadline = request_deadline(req.get_context(), self.max_handle_duration);
         let req_ctx = ReqContext::new(
             req.take_context(),
             key_ranges,
-            self.max_handle_duration,
+            deadline,
             None,
             None,
             req.start_ts.into(),
@@ -1957,12 +1959,11 @@ pub struct RemoteCopBatchOutput {
 pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopResult> {
-    let output =
-        execute_remote_cop(req, peer, max_handle_duration, max_resp_size, snap, false).await?;
+    let output = execute_remote_cop(req, peer, deadline, max_resp_size, snap, false).await?;
     Ok(RemoteCopResult {
         response: output.output.response,
         scan_stats: output.scan_stats,
@@ -1980,11 +1981,11 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopBatchOutput> {
-    execute_remote_cop(req, peer, max_handle_duration, max_resp_size, snap, true).await
+    execute_remote_cop(req, peer, deadline, max_resp_size, snap, true).await
 }
 
 /// Keep each worker item inside its own recovery boundary, including
@@ -1992,7 +1993,7 @@ pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot
 fn execute_remote_cop<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
     for_batch: bool,
@@ -2003,20 +2004,9 @@ fn execute_remote_cop<S: 'static + Snapshot>(
         dispatch_api_version!(
             api_version,
             {
-                let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
-                    req,
-                    peer,
-                    max_handle_duration,
-                    max_resp_size,
-                    snap,
-                )?;
-                handle_remote_cop_handler(
-                    handler.as_mut(),
-                    request_kind,
-                    max_handle_duration,
-                    for_batch,
-                )
-                .await
+                let (mut handler, request_kind) =
+                    build_remote_cop_handler::<S, API>(req, peer, deadline, max_resp_size, snap)?;
+                handle_remote_cop_handler(handler.as_mut(), request_kind, deadline, for_batch).await
             },
             Err(box_err!(
                 "API V3 is not supported on the cloud-engine branch"
@@ -2028,7 +2018,7 @@ fn execute_remote_cop<S: 'static + Snapshot>(
 fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     peer: Option<String>,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     max_resp_size: u64,
     snap: S,
 ) -> Result<(Box<dyn RequestHandler>, RemoteCopRequestKind)> {
@@ -2068,7 +2058,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                 let mut inner = ReqContextInner::new(
                     context,
                     ranges,
-                    max_handle_duration,
+                    deadline,
                     peer,
                     Some(is_desc_scan),
                     start_ts.into(),
@@ -2153,7 +2143,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             let mut req_ctx_inner = ReqContextInner::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 Some(db9.get_scan().get_desc()),
                 start_ts.into(),
@@ -2204,7 +2194,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             req_ctx = ReqContext::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 None,
                 start_ts.into(),
@@ -2246,7 +2236,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             req_ctx = ReqContext::new(
                 context,
                 ranges,
-                max_handle_duration,
+                deadline,
                 peer,
                 None,
                 start_ts.into(),
@@ -2302,10 +2292,9 @@ pub async fn finalize_remote_cop_batch(
 async fn handle_remote_cop_handler(
     handler: &mut dyn RequestHandler,
     request_kind: RemoteCopRequestKind,
-    max_handle_duration: Duration,
+    deadline: Deadline,
     for_batch: bool,
 ) -> Result<RemoteCopBatchOutput> {
-    let deadline = Deadline::from_now(max_handle_duration);
     let mut output = kvengine::ia::abort_on_memory_limit(async {
         check_deadline(
             async {
@@ -2548,7 +2537,7 @@ macro_rules! make_error_response_common {
                 $tag = "remote_network";
                 $resp.set_other_error($e.to_string());
             }
-            Error::RemoteServiceUnavailable(_) => {
+            Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
                 $tag = "remote_service_unavailable";
                 $resp.set_other_error($e.to_string());
             }
@@ -2651,7 +2640,7 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
             tag = "remote_network";
             resp.set_other_error(e.to_string());
         }
-        Error::RemoteServiceUnavailable(_) => {
+        Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
             tag = "remote_service_unavailable";
             resp.set_other_error(e.to_string());
         }
@@ -3037,7 +3026,7 @@ mod tests {
         ReqContext::new(
             context,
             Vec::new(),
-            deadline,
+            Deadline::from_now(deadline),
             None,
             None,
             txn_types::TimeStamp::max(),
@@ -3521,7 +3510,7 @@ mod tests {
             let result = block_on(execute_remote_cop(
                 request.clone(),
                 None,
-                Duration::from_secs(5),
+                Deadline::from_now(Duration::from_secs(5)),
                 1024,
                 PanickingSnapshot(Arc::clone(&accessed)),
                 tp == REQ_TYPE_ANALYZE,
@@ -3666,7 +3655,7 @@ mod tests {
         let outdated_req_ctx = ReqContext::new(
             Default::default(),
             Vec::new(),
-            Duration::from_secs(0),
+            Deadline::from_now(Duration::ZERO),
             None,
             None,
             TimeStamp::max(),
@@ -3914,7 +3903,7 @@ mod tests {
         let output = block_on(parse_request_and_handle_remote_cop_for_batch(
             remote_req,
             None,
-            Duration::from_secs(60),
+            Deadline::from_now(Duration::from_secs(60)),
             1024,
             snap,
         ))
@@ -4159,7 +4148,7 @@ mod tests {
         let result = block_on(parse_request_and_handle_remote_cop(
             req,
             None,
-            Duration::from_secs(60),
+            Deadline::from_now(Duration::from_secs(60)),
             1024,
             snap,
         ));
@@ -8807,6 +8796,18 @@ mod tests {
 
     #[test]
     fn test_remote_checksum_keeps_selected_worker_for_retry() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let now_ms = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        // Allow for the resolution of the coarse monotonic clock.
+        let check_deadline = |start: u64, budget_ms: u64, deadline: u64| {
+            assert!((start + budget_ms - 100..=now_ms() + budget_ms + 100).contains(&deadline));
+        };
         let mut response = coppb::Response::default();
         response.set_data(vec![9]);
         let dedicated = ScriptedWorker::start(
@@ -8832,6 +8833,8 @@ mod tests {
         let mut request = coppb::Request::default();
         request.set_tp(REQ_TYPE_CHECKSUM);
         request.set_data(ChecksumRequest::default().write_to_bytes().unwrap());
+        request.mut_context().set_max_execution_duration_ms(10_000);
+        let start = now_ms();
         let in_flight = endpoint.parse_and_handle_unary_request(request.clone(), None);
         config
             .update(|cfg| {
@@ -8841,11 +8844,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(block_on(in_flight).get_data(), &[9]);
-        assert_eq!(dedicated.bodies("/coprocessor").len(), 2);
+        let deadlines = dedicated.deadlines_ms("/coprocessor");
+        assert_eq!(deadlines.len(), 2);
+        assert_eq!(deadlines[0], deadlines[1]);
+        check_deadline(start, 10_000, deadlines[0]);
         assert!(ordinary.bodies("/coprocessor").is_empty());
+
+        // A longer client budget must still respect the five-minute dispatch cap.
+        request.mut_context().set_max_execution_duration_ms(600_000);
+        let start = now_ms();
         let next = block_on(endpoint.parse_and_handle_unary_request(request, None));
         assert_eq!(next.get_data(), &[10]);
-        assert_eq!(ordinary.bodies("/coprocessor").len(), 1);
+        let deadlines = ordinary.deadlines_ms("/coprocessor");
+        assert_eq!(deadlines.len(), 1);
+        check_deadline(start, 300_000, deadlines[0]);
+    }
+
+    #[test]
+    fn test_remote_checksum_deadline_expires_during_backoff() {
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::SERVICE_UNAVAILABLE, b"busy".to_vec()),
+                (http::StatusCode::OK, vec![]),
+            ],
+        );
+        let endpoint = remote_analyze_batch_test_endpoint(worker.url.clone());
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_CHECKSUM);
+        request.set_data(ChecksumRequest::default().write_to_bytes().unwrap());
+        // The first service backoff is at least one second.
+        request.mut_context().set_max_execution_duration_ms(500);
+        let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert!(tikv_util::deadline::is_deadline_exceeded_busy_error(
+            response.get_region_error()
+        ));
+        assert_eq!(worker.bodies("/coprocessor").len(), 1);
     }
 
     #[test]

@@ -26,7 +26,6 @@ make_static_metric! {
     pub label_enum RemoteCopFailureType {
         queue_full,
         draining,
-        wait_timeout,
         black_list,
         memory_limiter,
         body_read_timeout,
@@ -94,6 +93,24 @@ make_static_metric! {
 }
 
 lazy_static! {
+    // WorkerLimiter registers all three gauges together and refreshes them on scrape.
+    pub static ref COPROCESSOR_CAPACITY: [IntGauge; 3] = [
+            ("global_permits_limit", "Configured global permits"),
+            ("global_available_permits", "Available global permits"),
+            ("exhausted_keyspaces", "Keyspaces with no permits available"),
+        ]
+        .map(|(name, help)| {
+            IntGauge::with_opts(
+                Opts::new(format!("tikv_worker_limiter_{name}"), help)
+                    .const_label("type", "coprocessor"),
+            )
+            .unwrap()
+        });
+
+    pub static ref COP_CAPACITY_REJECTIONS: IntCounter = register_int_counter!(
+        "tikv_worker_coprocessor_capacity_rejections_total", "Unary coprocessor requests rejected by capacity before execution"
+    ).unwrap();
+
     pub static ref UPLOAD_RESERVED_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_upload_reserved_bytes",
         "Bytes currently reserved by in-flight uploads.",

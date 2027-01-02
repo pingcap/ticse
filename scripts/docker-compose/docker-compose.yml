@@ -5,8 +5,8 @@ x-no-proxy-env: &no-proxy-env
   http_proxy: ""
   https_proxy: ""
   all_proxy: ""
-  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
-  no_proxy: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,copr-router,tidb-system,tidb-normal
+  no_proxy: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,copr-router,tidb-system,tidb-normal
 
 x-common-env: &common-env
   <<: *no-proxy-env
@@ -109,6 +109,8 @@ services:
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
     depends_on:
+      copr-router:
+        condition: service_healthy
       pd:
         condition: service_healthy
       minio:
@@ -130,6 +132,8 @@ services:
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
     depends_on:
+      copr-router:
+        condition: service_healthy
       pd:
         condition: service_healthy
       minio:
@@ -151,6 +155,8 @@ services:
     command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
     environment: *common-env
     depends_on:
+      copr-router:
+        condition: service_healthy
       pd:
         condition: service_healthy
       minio:
@@ -185,6 +191,22 @@ services:
       timeout: 5s
       retries: 60
 
+  copr-router:
+    image: haproxy:3.2-alpine
+    environment:
+      <<: *no-proxy-env
+      COPR_ROUTER_SLOTS: ${COPR_ROUTER_SLOTS:-32}
+    volumes:
+      - ./scaling/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      copr-worker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:19000/readyz"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
   copr-worker:
     <<: *service-limits
     image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
@@ -194,13 +216,13 @@ services:
     depends_on:
       pd:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     volumes:
-      - copr-worker-data:/var/lib/tikv-worker
+      - /var/lib/tikv-worker
       - ./configs/copr-worker.toml:/etc/tikv-worker/config.toml:ro
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/metrics >/dev/null || wget -q -O - http://127.0.0.1:19000/metrics >/dev/null"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/readyz >/dev/null || wget -q -O - http://127.0.0.1:19000/readyz >/dev/null"]
       interval: 5s
       timeout: 5s
       retries: 60
@@ -339,7 +361,6 @@ volumes:
   tikv-2-raft:
   tikv-3-raft:
   tikv-worker-data:
-  copr-worker-data:
   minio-data:
   prometheus-data:
   grafana-data:

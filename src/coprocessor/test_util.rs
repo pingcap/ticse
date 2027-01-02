@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! A scripted remote worker for coprocessor tests. It exposes transport
-//! facts only: the captured request bodies of each route.
+//! facts only: the captured request bodies and deadlines of each route.
 
 use std::sync::{
     Arc, Mutex,
@@ -45,11 +45,17 @@ impl Script {
     }
 }
 
+struct RecordedRequest {
+    path: String,
+    body: Bytes,
+    deadline: Option<http::HeaderValue>,
+}
+
 /// A local scripted worker serving `/coprocessor` (unary) and
 /// `/coprocessor/batch` routes on its own runtime.
 pub struct ScriptedWorker {
     pub url: String,
-    requests: Arc<Mutex<Vec<(String, Bytes)>>>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -87,9 +93,17 @@ impl ScriptedWorker {
                     };
                     async move {
                         let path = request.uri().path().to_owned();
+                        let deadline = request
+                            .headers()
+                            .get(super::remote_dispatcher::COP_DEADLINE_HEADER)
+                            .cloned();
                         let request_body =
                             hyper::body::to_bytes(request.into_body()).await.unwrap();
-                        requests.lock().unwrap().push((path, request_body));
+                        requests.lock().unwrap().push(RecordedRequest {
+                            path,
+                            body: request_body,
+                            deadline,
+                        });
                         Ok::<_, std::convert::Infallible>(
                             hyper::Response::builder()
                                 .status(status)
@@ -119,8 +133,27 @@ impl ScriptedWorker {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(seen, _)| seen == path)
-            .map(|(_, body)| body.clone())
+            .filter(|req| req.path == path)
+            .map(|req| req.body.clone())
+            .collect()
+    }
+
+    /// Absolute deadline in Unix milliseconds for each request on the route.
+    pub fn deadlines_ms(&self, path: &str) -> Vec<u64> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.path == path)
+            .map(|req| {
+                req.deadline
+                    .as_ref()
+                    .expect("missing deadline")
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
             .collect()
     }
 }

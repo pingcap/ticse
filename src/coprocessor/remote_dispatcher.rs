@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -48,7 +48,7 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
-    deadline::{Deadline, timeout_at},
+    deadline::{Deadline, is_deadline_exceeded_busy_error, timeout_at},
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
@@ -86,12 +86,22 @@ pub const REMOTE_COP_FORMAT_V2: u32 = 2;
 pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
 pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
 
+/// Absolute Unix time in milliseconds shared by all remote HTTP coprocessor
+/// attempts.
+pub const COP_DEADLINE_HEADER: &str = "x-tikv-coprocessor-deadline-ms";
+
+/// Identifies the cause of a remote coprocessor HTTP 503 response.
+pub const COP_BUSY_HEADER: &str = "x-tikv-coprocessor-busy";
+/// Pre-execution capacity rejection eligible for a fast DAG retry.
+pub const COP_BUSY_PERMITS: &str = "permits";
+
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 const REMOTE_NETWORK_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 const REMOTE_NETWORK_RETRY_MAX_DELAY: Duration = Duration::from_millis(500);
+const REMOTE_PERMIT_MAX_FAST_RETRIES: usize = 2;
 const COP_WORKER_FAILSAFE_MAX_ATTEMPTS: usize = 5;
 
 const REMOTE_LOAD_STATE_UNDECIDED: u8 = 0;
@@ -134,13 +144,45 @@ fn remote_fallback_reason(err: &Error) -> &'static str {
     }
 }
 
+/// Record one outcome even if the endpoint drops the dispatcher at expiry.
+async fn track_fast_retry<T>(
+    request: impl std::future::Future<Output = Result<T>>,
+    retries: &prometheus::IntCounterVec,
+) -> Result<T> {
+    struct Outcome<'a>(&'a prometheus::IntCounterVec, &'static str);
+    impl Drop for Outcome<'_> {
+        fn drop(&mut self) {
+            self.0.with_label_values(&[self.1]).inc();
+        }
+    }
+
+    retries.with_label_values(&["attempt"]).inc();
+    let mut outcome = Outcome(retries, "cancelled");
+    let result = request.await;
+    outcome.1 = match &result {
+        Ok(_) => "response",
+        Err(Error::RemotePermitExhausted) => "busy",
+        Err(_) => "error",
+    };
+    result
+}
+
 #[derive(Default)]
 struct RemoteDispatchRetryState {
     retryable_errors: usize,
+    fast_retries: usize,
     consecutive_remote_network_errors: usize,
 }
 
 impl RemoteDispatchRetryState {
+    fn take_fast_retry(&mut self, busy: bool) -> bool {
+        if !busy || self.fast_retries >= REMOTE_PERMIT_MAX_FAST_RETRIES {
+            return false;
+        }
+        self.fast_retries += 1;
+        true
+    }
+
     fn record_retryable_error(&mut self, err: &Error) {
         self.retryable_errors += 1;
         if matches!(err, Error::RemoteNetwork(_)) {
@@ -195,39 +237,75 @@ fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
     })
 }
 
+/// Only explicit pre-execution saturation permits a fast retry.
+fn is_permit_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && headers
+            .get(COP_BUSY_HEADER)
+            .is_some_and(|value| value == COP_BUSY_PERMITS)
+}
+
+/// TiDB treats an empty `other_error` as success, so a bodyless proxy error
+/// could silently drop rows from the DAG result.
+fn remote_http_message(status: StatusCode, body: &[u8]) -> String {
+    let message = String::from_utf8_lossy(body);
+    if message.trim().is_empty() {
+        format!("remote coprocessor HTTP {status}")
+    } else {
+        message.into_owned()
+    }
+}
+
+/// Translate once per dispatch so every attempt includes prior waits and
+/// transit.
+fn dispatch_deadline_ms(deadline: Deadline) -> Result<u64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let remaining = deadline.check().map_err(|_| Error::DeadlineExceeded)?;
+    Ok((now + remaining).as_millis() as u64)
+}
+
 async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
+    deadline_ms: u64,
 ) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
+        .header(COP_DEADLINE_HEADER, deadline_ms)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
         .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
+
     let client = remote_ctx.client.clone();
     remote_ctx
         .runtime
         .spawn(CatchCopPanic(async move {
             tokio::time::timeout_at(deadline.to_tokio_instant(), async move {
+                deadline.check().map_err(|_| Error::DeadlineExceeded)?;
                 let response = client
                     .request(req)
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
-                let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                if is_permit_rejection(status, response.headers()) {
+                    return Err(Error::RemotePermitExhausted);
+                }
+                let is_pb_resp = response.headers().is_content_type_protobuf();
                 // Workers without these headers provide no read-flow sample.
                 let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 if !status.is_success() && !is_pb_resp {
-                    let msg = String::from_utf8_lossy(body.chunk()).to_string();
+                    let msg = remote_http_message(status, &body);
                     let err = if status == StatusCode::SERVICE_UNAVAILABLE {
                         Error::RemoteServiceUnavailable(msg)
                     } else {
@@ -253,43 +331,72 @@ pub async fn remote_handle_request(
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
     deadline: Deadline,
+    deadline_ms: u64,
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
-        .await?
-        .body;
-    let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
+    let resp_body = remote_request(
+        remote_ctx,
+        &remote_req.worker_url,
+        tag,
+        req_body,
+        deadline,
+        deadline_ms,
+    )
+    .await?
+    .body;
+    decode_remote_response_with_tag(&resp_body, tag)
+}
+
+fn decode_remote_response_with_tag(resp_body: &[u8], tag: &str) -> Result<Response> {
+    let resp = decode_remote_response(resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
-        !resp.has_region_error() && !resp.has_locked(),
+        // The worker reports deadline expiry as a retryable region error.
+        (!resp.has_region_error() || is_deadline_exceeded_busy_error(resp.get_region_error()))
+            && !resp.has_locked(),
         "unexpected error in remote cop resp: {:?}",
         resp
     );
     Ok(resp)
 }
 
+/// Retry a remote request within both the original request budget and the
+/// dispatch cap, sharing one absolute deadline across all HTTP attempts.
 pub async fn remote_handle_request_with_retry(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
     remote_req: &RemoteRequest,
+    request_deadline: Deadline,
 ) -> Result<Response> {
-    let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let cap = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let deadline = if request_deadline.inner() < cap.inner() {
+        request_deadline
+    } else {
+        cap
+    };
+    let deadline_ms = dispatch_deadline_ms(deadline)?;
     let mut backoff =
         ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
     loop {
-        match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
+        deadline.check()?;
+        match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline, deadline_ms)
+            .await
+        {
             Ok(resp) => return Ok(resp),
-            Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
-                if deadline.check().is_err() {
-                    warn!("{}:{}: deadline is exceeded", tag, req_type);
-                    return Err(err);
-                }
-
+            Err(
+                err @ (Error::RemoteNetwork(_)
+                | Error::RemoteServiceUnavailable(_)
+                | Error::RemotePermitExhausted),
+            ) => {
+                let remaining = deadline.check()?;
                 if let Ok(delay) = backoff.next_delay() {
+                    if delay >= remaining {
+                        sleep_async(remaining).await;
+                        return Err(Error::DeadlineExceeded);
+                    }
                     sleep_async(delay).await;
                 } else {
                     warn!("{}:{}: retry limit exceeded", tag, req_type; "backoff" => ?backoff);
@@ -1343,6 +1450,7 @@ impl RemoteDagDispatcher {
     }
 
     async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
+        let deadline_ms = dispatch_deadline_ms(deadline)?;
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
@@ -1363,22 +1471,41 @@ impl RemoteDagDispatcher {
             usize::MAX,
         );
         let mut retry_state = RemoteDispatchRetryState::default();
+        let mut fast_attempt = false;
         loop {
-            match remote_request(
+            deadline.check().map_err(|_| Error::DeadlineExceeded)?;
+            let request = remote_request(
                 &self.remote_ctx,
                 &self.worker_addr,
                 &self.tag,
                 req_body.clone(),
                 deadline,
-            )
-            .await
-            {
+                deadline_ms,
+            );
+            let result = if fast_attempt {
+                track_fast_retry(request, &super::metrics::COPR_FAST_RETRY).await
+            } else {
+                request.await
+            };
+            match result {
                 Ok(data) => return Ok((data, met_newer_ts)),
-                Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
+                Err(
+                    err @ (Error::RemoteNetwork(_)
+                    | Error::RemoteServiceUnavailable(_)
+                    | Error::RemotePermitExhausted),
+                ) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
+                    let busy = matches!(err, Error::RemotePermitExhausted)
+                        && self.req.get_tp() == REQ_TYPE_DAG;
+                    fast_attempt = retry_state.take_fast_retry(busy);
+                    if fast_attempt {
+                        let jitter = Duration::from_millis(rand::random::<u64>() % 11);
+                        sleep_async(jitter.min(dur_left)).await;
+                        continue;
+                    }
                     warn!(
                         "{} dispatch remote coprocessor error {:?}, retry {}, consecutive remote network errors {}/{}, {:?} until deadline",
                         self.tag,
@@ -1396,9 +1523,11 @@ impl RemoteDagDispatcher {
                         Error::RemoteNetwork(_) => remote_network_backoff
                             .next_delay()
                             .unwrap_or(REMOTE_NETWORK_RETRY_MAX_DELAY),
-                        Error::RemoteServiceUnavailable(_) => remote_service_unavailable_backoff
-                            .next_delay()
-                            .unwrap_or(RETRY_MAX_DELAY),
+                        Error::RemoteServiceUnavailable(_) | Error::RemotePermitExhausted => {
+                            remote_service_unavailable_backoff
+                                .next_delay()
+                                .unwrap_or(RETRY_MAX_DELAY)
+                        }
                         _ => unreachable!(),
                     };
                     if dur_left <= delay {
@@ -1868,10 +1997,13 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
                 let (request, tag) = (&*request, tag.as_str());
                 let memory_quota = &request.memory_quota;
                 let start_time = Instant::now_coarse();
+                let deadline_ms = dispatch_deadline_ms(request.deadline)?;
                 let result = retry_remote_analyze(tag, request.deadline, move || async move {
                     info!("handle analyze request, {}", tag);
                     let body = request.encode()?;
-                    let response = post_remote_analyze(remote_ctx, worker_url, tag, &body).await?;
+                    let response =
+                        post_remote_analyze(remote_ctx, worker_url, tag, &body, deadline_ms)
+                            .await?;
                     let status = response.status();
                     // The worker reports its own errors as a coprocessor
                     // response with status 500, which goes back to TiDB.
@@ -1960,6 +2092,7 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     let tag = format!("remote Analyze batch [{worker_url}]");
     let (worker_url, tag) = (worker_url.as_str(), tag.as_str());
     let mut dispatched = false;
+    let deadline_ms = dispatch_deadline_ms(top.deadline)?;
     let body = retry_remote_analyze(tag, top.deadline, || {
         // Rebuild only the envelope, not the snapshots, so the worker gets the
         // remaining budget after each backoff. If the quota cannot hold the
@@ -1974,7 +2107,8 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
                 }
                 Err(error) => return Err(error),
             };
-            let response = post_remote_analyze(remote_ctx, worker_url, tag, &envelope).await?;
+            let response =
+                post_remote_analyze(remote_ctx, worker_url, tag, &envelope, deadline_ms).await?;
             match response.status() {
                 StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
                     Ok(Err(AnalyzeBatchFallback::Unsupported))
@@ -2076,10 +2210,12 @@ async fn post_remote_analyze(
     worker_url: &str,
     tag: &str,
     body: &Bytes,
+    deadline_ms: u64,
 ) -> Result<hyper::Response<hyper::Body>> {
     let request = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(worker_url)
+        .header(COP_DEADLINE_HEADER, deadline_ms)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
         .header(DFS_REMOTE_CACHE_ADDR_HEADER, remote_ctx.status_addr.clone())
@@ -2560,6 +2696,75 @@ mod tests {
     }
 
     #[test]
+    fn test_empty_gateway_failure_has_error_text() {
+        for body in [b"".as_slice(), b"  "] {
+            assert!(remote_http_message(StatusCode::BAD_GATEWAY, body).contains("502"));
+        }
+        assert_eq!(
+            remote_http_message(StatusCode::BAD_GATEWAY, b"failed"),
+            "failed"
+        );
+    }
+
+    #[test]
+    fn test_remote_checksum_forwards_worker_deadline() {
+        let response = crate::coprocessor::make_error_response(Error::DeadlineExceeded);
+        let body = response.write_to_bytes().unwrap();
+        let decoded = decode_remote_response_with_tag(&body, "checksum").unwrap();
+        assert!(is_deadline_exceeded_busy_error(decoded.get_region_error()));
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn test_fast_retry_records_one_outcome_even_on_drop() {
+        use futures::{FutureExt, executor::block_on, future};
+
+        let counters = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("retry", "retry events"),
+            &["event"],
+        )
+        .unwrap();
+        let count = |event| counters.with_label_values(&[event]).get();
+        assert!(
+            track_fast_retry(future::pending::<Result<()>>(), &counters)
+                .now_or_never()
+                .is_none()
+        );
+        assert_eq!(count("cancelled"), 1);
+        for result in [
+            Ok(()),
+            Err(Error::RemotePermitExhausted),
+            Err(Error::DeadlineExceeded),
+        ] {
+            let _ = block_on(track_fast_retry(future::ready(result), &counters));
+        }
+        assert_eq!(count("attempt"), 4);
+        for event in ["cancelled", "busy", "response", "error"] {
+            assert_eq!(count(event), 1);
+        }
+    }
+
+    #[test]
+    fn test_only_marked_permit_rejections_consume_fast_retries() {
+        let mut state = RemoteDispatchRetryState::default();
+        let mut headers = HeaderMap::new();
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(!is_permit_rejection(unavailable, &headers));
+        headers.insert(COP_BUSY_HEADER, "other".parse().unwrap());
+        assert!(!is_permit_rejection(unavailable, &headers));
+        headers.insert(COP_BUSY_HEADER, COP_BUSY_PERMITS.parse().unwrap());
+        assert!(!is_permit_rejection(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &headers
+        ));
+        assert!(is_permit_rejection(unavailable, &headers));
+        assert!(state.take_fast_retry(true));
+        assert!(!state.take_fast_retry(false));
+        assert!(state.take_fast_retry(true));
+        assert!(!state.take_fast_retry(true));
+    }
+
+    #[test]
     fn test_remote_dispatch_retry_state_keeps_pure_service_unavailable_out_of_fallback_window() {
         let mut retry_state = RemoteDispatchRetryState::default();
         for _ in 0..COP_WORKER_FAILSAFE_MAX_ATTEMPTS * 2 {
@@ -2587,8 +2792,8 @@ mod tests {
             COP_WORKER_FAILSAFE_MAX_ATTEMPTS - 1
         );
 
-        retry_state
-            .record_retryable_error(&Error::RemoteServiceUnavailable("queue full".to_owned()));
+        retry_state.record_retryable_error(&Error::RemotePermitExhausted);
+        assert!(!should_fallback_to_local(&Error::RemotePermitExhausted));
         assert_eq!(retry_state.consecutive_remote_network_errors, 0);
         assert!(!retry_state.should_fallback_to_local());
     }
@@ -3294,7 +3499,7 @@ mod tests {
             let req = ReqContext::new(
                 Default::default(),
                 ranges.clone(),
-                Duration::from_secs(1),
+                Deadline::from_now(Duration::from_secs(1)),
                 None,
                 None,
                 TimeStamp::max(),
@@ -3333,7 +3538,7 @@ mod tests {
         let req = ReqContext::new(
             Default::default(),
             vec![range; 2],
-            Duration::from_secs(1),
+            Deadline::from_now(Duration::from_secs(1)),
             None,
             None,
             TimeStamp::max(),
@@ -3393,7 +3598,7 @@ mod tests {
         let req_ctx = ReqContext::new(
             Default::default(),
             Vec::new(),
-            Duration::from_secs(100),
+            Deadline::from_now(Duration::from_secs(100)),
             None,
             None,
             TimeStamp::max(),
