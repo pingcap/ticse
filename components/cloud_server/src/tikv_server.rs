@@ -493,7 +493,9 @@ impl TikvServer {
         }
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
-        let check_leader_worker = if config.cdc.enable {
+        // It is also required by resolved-ts to advance follower `safe_ts` for stale
+        // read.
+        let check_leader_worker = if config.cdc.enable || config.resolved_ts.enable {
             Some(WorkerBuilder::new("check-leader").thread_count(1).create())
         } else {
             None
@@ -814,6 +816,28 @@ impl TikvServer {
             None
         };
 
+        // Create resolved-ts, which maintains the resolved ts of leader regions and
+        // advances follower `safe_ts` (via CheckLeader) for stale read. The
+        // observer must be registered before raftstore starts.
+        let rts_memory_quota = Arc::new(MemoryQuota::new(
+            self.config.resolved_ts.memory_quota.0 as usize,
+        ));
+        let rts_worker = if self.config.resolved_ts.enable {
+            let rts_worker = Box::new(LazyWorker::new("resolved-ts"));
+            let rts_ob =
+                resolved_ts::Observer::new(rts_worker.scheduler(), rts_memory_quota.clone());
+            rts_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            cfg_controller.register(
+                tikv::config::Module::ResolvedTs,
+                Box::new(resolved_ts::ResolvedTsConfigManager::new(
+                    rts_worker.scheduler(),
+                )),
+            );
+            Some(rts_worker)
+        } else {
+            None
+        };
+
         // Bound pending tasks to avoid unbounded memory growth when a large number of
         // regions start (e.g. leader elections + PD heartbeats) or PD is
         // slow/unavailable.
@@ -1021,11 +1045,11 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
-        let check_leader_scheduler = if self.config.cdc.enable {
+        let check_leader_scheduler = if self.config.cdc.enable || self.config.resolved_ts.enable {
             let check_leader_runner =
                 CheckLeaderRunner::new(store_meta.clone(), self.coprocessor_host.clone().unwrap());
             // Safety: this unwrap() is safe as the `check_leader_worker` is build when
-            // cdc.enable.
+            // cdc.enable or resolved_ts.enable.
             Some(
                 self.check_leader_worker
                     .as_ref()
@@ -1191,6 +1215,23 @@ impl TikvServer {
         } else {
             None
         };
+
+        // Start resolved-ts. It must be started after node start.
+        if let Some(mut rts_worker) = rts_worker {
+            let rts_endpoint = resolved_ts::Endpoint::new(
+                &self.config.resolved_ts,
+                rts_worker.scheduler(),
+                CdcRaftRouter(self.router.clone()),
+                store_meta.clone(),
+                self.pd_client.clone(),
+                self.concurrency_manager.clone(),
+                server.env(),
+                self.security_mgr.clone(),
+                rts_memory_quota,
+            );
+            rts_worker.start_with_timer(rts_endpoint);
+            self.to_stop.push(rts_worker);
+        }
 
         // RfstoreConfigManager is only available after node started.
         let rfstore_cfg_manager = node

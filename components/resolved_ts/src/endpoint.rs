@@ -35,7 +35,7 @@ use txn_types::{Key, TimeStamp};
 use crate::{
     Error, ON_DROP_WARN_HEAP_SIZE, Result, TsSource, TxnLocks,
     advance::{AdvanceTsWorker, DEFAULT_CHECK_LEADER_TIMEOUT_DURATION, LeadershipResolver},
-    cmd::{ChangeLog, ChangeRow},
+    cmd::{ChangeLog, ChangeRow, txn_file_lock_key},
     metrics::*,
     resolver::{LastAttempt, Resolver},
     scanner::{ScanEntries, ScanTask, ScannerPool},
@@ -244,6 +244,15 @@ impl ObserveRegion {
                                     start_ts: *start_ts,
                                     commit_ts: *commit_ts,
                                 },
+                                ChangeRow::TxnFileLock { start_ts } => PendingLock::Track {
+                                    key: Key::from_raw(&txn_file_lock_key(*start_ts)),
+                                    start_ts: *start_ts,
+                                },
+                                ChangeRow::TxnFileFinish { start_ts } => PendingLock::Untrack {
+                                    key: Key::from_raw(&txn_file_lock_key(*start_ts)),
+                                    start_ts: Some(*start_ts),
+                                    commit_ts: None,
+                                },
                                 // One pc command do not contains any lock, so just skip it
                                 ChangeRow::OnePc { .. } | ChangeRow::IngestSsT => continue,
                             };
@@ -308,6 +317,16 @@ impl ObserveRegion {
                                 ChangeRow::IngestSsT => {
                                     self.resolver.update_tracked_index(*index);
                                 }
+                                ChangeRow::TxnFileLock { start_ts } => {
+                                    self.resolver.track_lock(
+                                        *start_ts,
+                                        txn_file_lock_key(*start_ts),
+                                        Some(*index),
+                                    )?;
+                                }
+                                ChangeRow::TxnFileFinish { start_ts } => self
+                                    .resolver
+                                    .untrack_lock(&txn_file_lock_key(*start_ts), Some(*index)),
                             }
                         }
                     }
@@ -327,6 +346,15 @@ impl ObserveRegion {
                 for (key, lock) in locks {
                     self.resolver
                         .track_lock(lock.ts, key.to_raw().unwrap(), Some(apply_index))?;
+                }
+            }
+            ScanEntries::TxnFileLocks(locks) => {
+                if let ResolverStatus::Ready = self.resolver_status {
+                    panic!("region {:?} resolver has ready", self.meta.id)
+                }
+                for (key, start_ts) in locks {
+                    self.resolver
+                        .track_lock(start_ts, key.to_raw().unwrap(), Some(apply_index))?;
                 }
             }
             ScanEntries::None => {
@@ -651,6 +679,7 @@ where
         concurrency_manager: ConcurrencyManager,
         env: Arc<Environment>,
         security_mgr: Arc<SecurityManager>,
+        memory_quota: Arc<MemoryQuota>,
     ) -> Self {
         let (region_read_progress, store_id) = {
             let meta = store_meta.lock().unwrap();
@@ -672,7 +701,7 @@ where
         let ep = Self {
             store_id: Some(store_id),
             cfg: cfg.clone(),
-            memory_quota: Arc::new(MemoryQuota::new(cfg.memory_quota.0 as usize)),
+            memory_quota,
             advance_notify: Arc::new(Notify::new()),
             scheduler,
             store_meta,
@@ -688,7 +717,11 @@ where
 
     fn register_region(&mut self, region: Region, backoff: Option<Duration>) {
         let region_id = region.get_id();
-        assert!(!self.regions.contains_key(&region_id));
+        if self.regions.contains_key(&region_id) {
+            // Be tolerant to duplicated register events, re-register from scratch.
+            warn!("resolved-ts register an already registered region"; "region_id" => region_id);
+            self.deregister_region(region_id);
+        }
         let Some(read_progress) = self.region_read_progress.get(&region_id) else {
             warn!("try register nonexistent region"; "region" => ?region);
             return;
@@ -864,6 +897,7 @@ where
     #[allow(dropping_references)]
     fn handle_change_log(&mut self, cmd_batch: Vec<CmdBatch>) {
         let size = cmd_batch.iter().map(|b| b.size()).sum::<usize>();
+        self.memory_quota.free(size);
         RTS_CHANNEL_PENDING_CMD_BYTES.sub(size as i64);
         for batch in cmd_batch {
             if batch.is_empty() {
@@ -1256,5 +1290,127 @@ where
 
     fn get_interval(&self) -> Duration {
         Duration::from_millis(METRICS_FLUSH_INTERVAL)
+    }
+}
+
+#[cfg(test)]
+mod txn_file_lock_tests {
+    use bytes::Bytes;
+    use kvenginepb::{TxnFileRef, TxnFileRefs};
+    use kvproto::{
+        metapb::Region,
+        raft_cmdpb::{RaftCmdRequest, RaftCmdResponse},
+    };
+    use protobuf::Message;
+    use raftstore::{
+        coprocessor::{CdcExtra, Cmd, CmdBatch, CmdObserveInfo, TxnFileCdcRecord},
+        store::util::RegionReadProgress,
+    };
+
+    use super::*;
+
+    fn txn_file_cmd(index: u64, start_ts: u64, locked: bool) -> Cmd {
+        let mut txn_file_ref = TxnFileRef::default();
+        txn_file_ref.set_start_ts(start_ts);
+        if !locked {
+            // Any non-empty user meta means committed or rolled back.
+            txn_file_ref.set_user_meta(vec![1; 17]);
+        }
+        let mut refs = TxnFileRefs::default();
+        refs.mut_txn_file_refs().push(txn_file_ref);
+        let cdc_extra = CdcExtra {
+            txn_file: Some(TxnFileCdcRecord::new(
+                1,
+                Bytes::from(refs.write_to_bytes().unwrap()),
+            )),
+        };
+        Cmd::new_with_extra(
+            index,
+            1,
+            RaftCmdRequest::default(),
+            RaftCmdResponse::default(),
+            cdc_extra,
+        )
+    }
+
+    fn change_logs(cmds: Vec<Cmd>) -> Vec<ChangeLog> {
+        let mut batch = CmdBatch::new(&CmdObserveInfo::default(), 1);
+        for cmd in cmds {
+            batch.push(&CmdObserveInfo::default(), 1, cmd);
+        }
+        ChangeLog::encode_change_log(1, batch)
+    }
+
+    fn new_ready_region() -> (ObserveRegion, Arc<RegionReadProgress>) {
+        let mut region = Region::default();
+        region.set_id(1);
+        let rrp = Arc::new(RegionReadProgress::new(&region, 0, 16, 1));
+        let (tx, _rx) = channel();
+        let mut observe_region = ObserveRegion::new(
+            region,
+            rrp.clone(),
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            tx,
+        );
+        observe_region.resolver_status = ResolverStatus::Ready;
+        (observe_region, rrp)
+    }
+
+    #[test]
+    fn test_txn_file_lock_holds_resolved_ts() {
+        let (mut observe_region, rrp) = new_ready_region();
+
+        // A txn file with start_ts 10 is locked at index 1.
+        observe_region
+            .track_change_log(&change_logs(vec![txn_file_cmd(1, 10, true)]))
+            .unwrap();
+        let ts = observe_region.resolver.resolve(100.into(), TsSource::PdTso);
+        assert_eq!(ts, 10.into());
+
+        // The txn file is committed at index 2, resolved ts can advance.
+        observe_region
+            .track_change_log(&change_logs(vec![txn_file_cmd(2, 10, false)]))
+            .unwrap();
+        let ts = observe_region.resolver.resolve(100.into(), TsSource::PdTso);
+        assert_eq!(ts, 100.into());
+
+        // The leader's read progress is advanced once the index is applied.
+        rrp.update_applied_core(2);
+        assert_eq!(rrp.safe_ts(), 100);
+    }
+
+    #[test]
+    fn test_txn_file_lock_pending_before_scan_finished() {
+        let mut region = Region::default();
+        region.set_id(1);
+        let rrp = Arc::new(RegionReadProgress::new(&region, 0, 16, 1));
+        let (tx, _rx) = channel();
+        let mut observe_region =
+            ObserveRegion::new(region, rrp, Arc::new(MemoryQuota::new(usize::MAX)), tx);
+
+        // The scan found a locked txn file with start_ts 5 at snapshot index 3.
+        observe_region
+            .track_scan_locks(
+                ScanEntries::TxnFileLocks(vec![(
+                    Key::from_raw(&txn_file_lock_key(5.into())),
+                    5.into(),
+                )]),
+                3,
+            )
+            .unwrap();
+        // While scanning, a new txn file (start_ts 20) is locked and the old one
+        // (start_ts 5) is committed.
+        observe_region
+            .track_change_log(&change_logs(vec![
+                txn_file_cmd(4, 20, true),
+                txn_file_cmd(5, 5, false),
+            ]))
+            .unwrap();
+        observe_region
+            .track_scan_locks(ScanEntries::None, 3)
+            .unwrap();
+
+        let ts = observe_region.resolver.resolve(100.into(), TsSource::PdTso);
+        assert_eq!(ts, 20.into());
     }
 }

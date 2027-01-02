@@ -7,7 +7,7 @@ use std::{
 };
 
 use fail::fail_point;
-use kvproto::kvrpcpb::LeaderInfo;
+use kvproto::kvrpcpb::{KeyRange, LeaderInfo};
 use raftstore::{coprocessor::CoprocessorHost, store::util::RegionReadProgressRegistry};
 use tikv_util::worker::Runnable;
 
@@ -26,11 +26,12 @@ pub enum Task {
         leaders: Vec<LeaderInfo>,
         cb: Box<dyn FnOnce(Vec<u64>) + Send>,
     },
-    // Get the minimal `safe_ts` from regions overlap with the key range [`start_key`, `end_key`)
-    // GetStoreTs {
-    //     key_range: KeyRange,
-    //     cb: Box<dyn FnOnce(u64) + Send>,
-    // },
+    // Get the minimal `safe_ts` of the regions in this store. CSE only supports
+    // the whole store range (TiDB always sends an empty key range).
+    GetStoreTs {
+        key_range: KeyRange,
+        cb: Box<dyn FnOnce(u64) + Send>,
+    },
 }
 
 impl fmt::Display for Task {
@@ -41,15 +42,29 @@ impl fmt::Display for Task {
                 .field("name", &"check_leader")
                 .field("leader_num", &leaders.len())
                 .finish(),
-            // Task::GetStoreTs { ref key_range, .. } => de
-            //     .field("name", &"fet_store_ts")
-            //     .field("key_range", &key_range)
-            //     .finish(),
+            Task::GetStoreTs { ref key_range, .. } => de
+                .field("name", &"get_store_ts")
+                .field("key_range", &key_range)
+                .finish(),
         }
     }
 }
 
 impl Runner {
+    /// Gets the minimal `safe_ts` of the regions in this store. A non-empty
+    /// `key_range` is answered with the whole store minimum, which is never
+    /// larger than the minimum of any subset, so it is always safe.
+    fn get_range_safe_ts(&self, _key_range: KeyRange) -> u64 {
+        self.region_read_progress.with(|registry| {
+            registry
+                .values()
+                .map(|rrp| rrp.safe_ts())
+                .filter(|ts| *ts != 0) // ts == 0 means the peer is uninitialized
+                .min()
+                .unwrap_or(0)
+        })
+    }
+
     pub fn new(store_meta: Arc<Mutex<StoreMeta>>, coprocessor: CoprocessorHost) -> Runner {
         let region_read_progress = store_meta.lock().unwrap().region_read_progress.clone();
         Runner {
@@ -79,10 +94,11 @@ impl Runnable for Runner {
                     .region_read_progress
                     .handle_check_leaders(leaders, &self.coprocessor);
                 cb(regions);
-            } /* Task::GetStoreTs { key_range, cb } => {
-               *     let ts = self.get_range_safe_ts(key_range);
-               *     cb(ts);
-               * } */
+            }
+            Task::GetStoreTs { key_range, cb } => {
+                let ts = self.get_range_safe_ts(key_range);
+                cb(ts);
+            }
         }
     }
 }

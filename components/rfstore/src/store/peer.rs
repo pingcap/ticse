@@ -2487,6 +2487,9 @@ impl Peer {
             self.mut_store()
                 .handle_raft_ready(ctx, &mut ready, last_preprocessed_index)
         {
+            // Pause `read_progress` to prevent serving stale read while applying
+            // the snapshot; it is resumed in `on_apply_snapshot_result`.
+            self.read_progress.pause();
             self.last_applying_idx = snap_res.snap_last_index;
             self.mut_store().preprocessed_region = None;
             self.set_encryption_state(self.get_store().get_encryption_state());
@@ -2649,6 +2652,7 @@ impl Peer {
                 }
             }
         }
+        let had_pending_merge = self.pending_merge_state.is_some();
         let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
         let mut preprocess_ref = PreprocessRef::from_peer(self);
         let mut preprocess_errors = PreprocessErrors::default();
@@ -2660,6 +2664,15 @@ impl Peer {
             {
                 preprocess_errors.insert_error(entry.term, entry.index, err);
             }
+        }
+        drop(preprocess_ref);
+        match (had_pending_merge, self.pending_merge_state.is_some()) {
+            // PrepareMerge is committed: the source region's data may be merged
+            // into the target region at any time, stop advancing `safe_ts`.
+            (false, true) => self.read_progress.discard(),
+            // RollbackMerge: resume updating `safe_ts`.
+            (true, false) => self.read_progress.resume(),
+            _ => {}
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
         let duration = start.saturating_elapsed();
@@ -3929,6 +3942,10 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
+        // Advance `safe_ts` with the newly applied index, so stale read can be
+        // served by this peer once the data it requires is applied.
+        self.read_progress
+            .update_applied(applied_index, &ctx.global.coprocessor_host);
         self.peer_stat.written_keys += apply_result.metrics.written_keys;
         self.peer_stat.written_bytes += apply_result.metrics.written_bytes;
         if let (Some(delta), Some(buckets)) =
@@ -4077,7 +4094,7 @@ impl Peer {
                 cb.invoke_read(self.handle_read(ctx, req, true, read_index));
                 continue;
             }
-            if req.get_header().get_replica_read() {
+            if req.get_header().get_replica_read() || is_stale_read_request(&req) {
                 // We should check epoch since the range could be changed.
                 cb.invoke_read(self.handle_read(ctx, req, true, read.read_index));
             } else {
@@ -4349,10 +4366,22 @@ impl Peer {
         });
         let is_urgent = is_request_urgent(&req);
 
-        let policy = self.inspect(&req);
+        // A follower serves stale read with its `safe_ts`, it never needs to ask
+        // the leader. A leader keeps using its lease read / read index, which
+        // always returns data that is fresh enough for any read ts.
+        let policy = if !self.is_leader() && is_stale_read_request(&req) && !req.has_admin_request()
+        {
+            RequestPolicy::StaleRead
+        } else {
+            self.inspect(&req)
+        };
         let res = match policy {
-            RequestPolicy::ReadLocal | RequestPolicy::StaleRead => {
+            RequestPolicy::ReadLocal => {
                 self.read_local(ctx, req, cb);
+                return false;
+            }
+            RequestPolicy::StaleRead => {
+                self.read_stale(ctx, req, cb);
                 return false;
             }
             RequestPolicy::ReadIndex => {
@@ -4690,6 +4719,40 @@ impl Peer {
             return Some("log gap");
         }
         None
+    }
+
+    /// Serves a stale read on a follower if `read_ts <= safe_ts`, otherwise
+    /// returns `DataIsNotReady` so that the client retries on the leader.
+    fn read_stale(&mut self, ctx: &mut RaftContext, req: RaftCmdRequest, cb: Callback) {
+        let read_ts = stale_read_ts(&req);
+        let data_is_not_ready = |peer: &Peer, safe_ts: u64| {
+            let mut response = cmd_resp::new_error(Error::DataIsNotReady {
+                region_id: peer.region_id,
+                peer_id: peer.peer_id(),
+                safe_ts,
+            });
+            cmd_resp::bind_term(&mut response, peer.term());
+            ReadResponse {
+                response,
+                snapshot: None,
+                txn_extra_op: TxnExtraOp::Noop,
+            }
+        };
+        let safe_ts = self.read_progress.safe_ts();
+        if read_ts == 0 || read_ts > safe_ts {
+            cb.invoke_read(data_is_not_ready(self, safe_ts));
+            return;
+        }
+        let applied_index = self.get_store().applied_index();
+        let resp = self.handle_read(ctx, req, true, Some(applied_index));
+        // Double check in case `safe_ts` is reset (e.g. a snapshot starts to
+        // apply) after the first check.
+        let safe_ts = self.read_progress.safe_ts();
+        if read_ts > safe_ts {
+            cb.invoke_read(data_is_not_ready(self, safe_ts));
+            return;
+        }
+        cb.invoke_read(resp);
     }
 
     fn read_local(&mut self, ctx: &mut RaftContext, req: RaftCmdRequest, cb: Callback) {
@@ -6978,4 +7041,16 @@ mod tests {
             other => panic!("unexpected apply msg: {:?}", other),
         }
     }
+}
+
+/// Whether the request is a stale read, i.e. carries the `STALE_READ` flag.
+pub(crate) fn is_stale_read_request(req: &RaftCmdRequest) -> bool {
+    WriteBatchFlags::from_bits_truncate(req.get_header().get_flags())
+        .contains(WriteBatchFlags::STALE_READ)
+}
+
+/// Decodes the `read_ts` of a stale read request. Returns 0 if absent.
+pub(crate) fn stale_read_ts(req: &RaftCmdRequest) -> u64 {
+    let mut data = req.get_header().get_flag_data();
+    tikv_util::codec::number::decode_u64(&mut data).unwrap_or(0)
 }
